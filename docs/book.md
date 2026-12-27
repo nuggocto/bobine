@@ -1,19 +1,19 @@
 # Bobine engineering book
 
-Bobine is an offline-first desktop media player written in Blood (`0.0.24`). The
+Bobine is an offline-first desktop media player written in Blood (`0.0.25`). The
 product specification and acceptance criteria live in [PROJECT.md](../PROJECT.md).
 This book tracks how the codebase is set up, structured, and operated today.
 
 ## Toolchain and host setup
 
-Bobine pins Blood `0.0.24` in `package.blood` (`toolchain: "0.0.24"`), kept
+Bobine pins Blood `0.0.25` in `package.blood` (`toolchain: "0.0.25"`), kept
 separate from Bobine's own package version (`0.0.1`).
 
 ### Linux x86_64 prerequisites
 
 Building and running the desktop window requires:
 
-- Blood `0.0.24` with its matching `std-store`
+- Blood `0.0.25` with its matching `std-store`
 - Clang 19+ (`23.1.7` on the reference host)
 - `wgpu-native` v29 installed in the standard host layout expected by `pkg/ui`:
   - `/usr/local/include/webgpu/webgpu.h`
@@ -47,7 +47,7 @@ Bobine starts as a single Blood package (`bobine`) with `bobine.main` as the
 entry point.
 
 - `package.blood` / `package.lock`: package manifest and pinned dependency lockfile
-  (`ui` and `ui.app` from Blood `v0.0.24`).
+  (`ui` and `ui.app` from Blood `v0.0.25`).
 - `main.blood`: owns the desktop `ui.app.Runner` event loop, window declaration,
   view drawing, and message dispatch.
 - `main_tests.blood`: exercises the `ui.app.Runner` lifecycle headlessly through
