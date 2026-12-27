@@ -1,0 +1,677 @@
+namespace bobine.audio
+
+priv const ALSA_OK: i32 = 0i32
+priv const ALSA_ERR_UNAVAILABLE: i32 = 1i32
+priv const ALSA_ERR_DEVICE_LOST: i32 = 2i32
+priv const ALSA_ERR_UNDERRUN: i32 = 3i32
+priv const ALSA_ERR_INTERRUPTED: i32 = 4i32
+priv const ALSA_ERR_INVALID: i32 = 5i32
+priv const ALSA_ERR_AGAIN: i32 = 6i32
+priv const ALSA_ERR_TIMEOUT: i32 = 7i32
+
+priv const ALSA_DRAIN_TIMEOUT_MS: u32 = 2_000u32
+
+@repr(transparent)
+@derive(Copy)
+priv struct AlsaHandle {
+    priv raw: u64
+}
+
+@repr(C)
+@derive(abi.C, Copy)
+priv struct AlsaConfigC {
+    priv sample_rate: u32
+    priv channels: u16
+    priv format: u8
+    priv can_pause: u8
+    priv buffer_frames: u32
+    priv period_frames: u32
+}
+
+pub extern service AlsaRaw {
+    fn open(
+        device: [u8],
+        sample_rate: u32,
+        channels: u16,
+        buffer_frames: u32,
+        period_frames: u32,
+        mut config: AlsaConfigC,
+        mut status: i32,
+    ) -> Option<AlsaHandle> = "bobine_alsa_open"
+
+    fn write_f32(handle: AlsaHandle, samples: [f32], frames: u64, mut written: u64) -> i32 =
+        "bobine_alsa_write_f32"
+
+    fn write_s16(handle: AlsaHandle, samples: [i16], frames: u64, mut written: u64) -> i32 =
+        "bobine_alsa_write_s16"
+
+    fn wait_ready(handle: AlsaHandle, timeout_ms: u32) -> i32 = "bobine_alsa_wait_ready"
+
+    fn query_delay(handle: AlsaHandle, mut avail: u64, mut delay: u64) -> i32 =
+        "bobine_alsa_query_delay"
+
+    fn pause(handle: AlsaHandle, enable: bool) -> i32 = "bobine_alsa_pause"
+
+    fn discard(handle: AlsaHandle) -> i32 = "bobine_alsa_discard"
+
+    fn drain(handle: AlsaHandle, timeout_ms: u32, mut remaining_delay: u64) -> i32 =
+        "bobine_alsa_drain"
+
+    fn close(handle: AlsaHandle) = "bobine_alsa_close"
+}
+
+pub shareable extern service AlsaWake {
+    fn interrupt(handle: AlsaHandle) = "bobine_alsa_interrupt"
+}
+
+pub struct AlsaWakeState {
+    priv slot: std.sync.Shared<std.sync.Mutex<u64>>
+}
+
+pub fn AlsaWakeState.new() -> AlsaWakeState {
+    AlsaWakeState { slot: std.sync.Shared.new_mutex<u64>(0u64) }
+}
+
+pub fn AlsaWakeState.share(w: AlsaWakeState) -> AlsaWakeState {
+    AlsaWakeState { slot: w.slot.share() }
+}
+
+pub fn AlsaWakeState.release(move w: AlsaWakeState) {
+    release_wake_slot(take_wake_slot(move w))
+}
+
+priv fn take_wake_slot(move w: AlsaWakeState) -> std.sync.Shared<std.sync.Mutex<u64>> {
+    let AlsaWakeState { slot } = move w
+    slot
+}
+
+priv fn release_wake_slot(move slot: std.sync.Shared<std.sync.Mutex<u64>>) {
+    std.sync.Shared.release_mutex<u64>(move slot)
+}
+
+priv fn alsa_handle_raw(handle: AlsaHandle) -> u64 {
+    handle.raw
+}
+
+priv fn alsa_handle_from_raw(raw: u64) -> AlsaHandle {
+    AlsaHandle { raw }
+}
+
+priv fn alsa_status_error(code: i32) -> AudioError {
+    if code == ALSA_ERR_UNAVAILABLE {
+        .Unavailable
+    } else if code == ALSA_ERR_DEVICE_LOST {
+        .DeviceLost
+    } else if code == ALSA_ERR_UNDERRUN {
+        .Underrun
+    } else if code == ALSA_ERR_INTERRUPTED {
+        .Interrupted
+    } else if code == ALSA_ERR_TIMEOUT || code == ALSA_ERR_AGAIN {
+        .Timeout
+    } else if code == ALSA_ERR_INVALID {
+        .InvalidConfig
+    } else {
+        .DeviceLost
+    }
+}
+
+priv fn f32_to_i16(x: f32) -> i16 {
+    if x.is_nan() {
+        return 0i16
+    }
+    let clamped: f32 = x.clamp(-1.0f32, 1.0f32)
+    std.f32.round(clamped * 32767.0f32).to_i16()
+}
+
+priv struct AlsaSession {
+    priv handle: Option<AlsaHandle> = .None
+    priv config: OutputConfig = OutputConfig {}
+    priv frames_written: u64 = 0
+    priv window_frames: u64 = 0
+    priv played_anchor: u64 = 0
+    priv last_reported_played: u64 = 0
+    priv underruns: u64 = 0
+    priv paused: bool = false
+    priv pause_needs_rebase: bool = false
+    priv paused_snapshot: u64 = 0
+    priv s16_buf: Vec<i16> = []
+}
+
+priv fn empty_alsa_session() -> AlsaSession {
+    AlsaSession {}
+}
+
+priv fn alsa_reset_session(mut s: AlsaSession) {
+    s.handle = .None
+    s.config = OutputConfig {}
+    s.frames_written = 0u64
+    s.window_frames = 0u64
+    s.played_anchor = 0u64
+    s.last_reported_played = 0u64
+    s.underruns = 0u64
+    s.paused = false
+    s.pause_needs_rebase = false
+    s.paused_snapshot = 0u64
+    s.s16_buf.clear()
+}
+
+priv fn alsa_estimate_played(s: AlsaSession, delay: u64) -> u64 {
+    let queued: u64 = if delay < s.window_frames { delay } else { s.window_frames }
+    let raw: u64 = s.played_anchor + (s.window_frames - queued)
+    let clamped: u64 = if raw > s.frames_written { s.frames_written } else { raw }
+    if clamped < s.last_reported_played { s.last_reported_played } else { clamped }
+}
+
+priv fn alsa_note_recovery(mut s: AlsaSession) {
+    s.underruns += 1u64
+    s.played_anchor += s.window_frames
+    if s.played_anchor > s.frames_written {
+        s.played_anchor = s.frames_written
+    }
+    s.window_frames = 0u64
+    if s.played_anchor > s.last_reported_played {
+        s.last_reported_played = s.played_anchor
+    }
+}
+
+priv fn alsa_apply_pause_status(mut s: AlsaSession, rc: i32, enable: bool) fails { AudioError } {
+    if rc == ALSA_ERR_UNDERRUN {
+        alsa_note_recovery(mut s)
+        s.paused = enable
+        return
+    }
+    if rc != ALSA_OK {
+        fail alsa_status_error(rc)
+    }
+    s.paused = enable
+}
+
+priv fn alsa_apply_write(mut s: AlsaSession, rc: i32, written_in: u64, frames: u64) -> u64 fails { AudioError } {
+    let written: u64 = if written_in > frames { frames } else { written_in }
+    if rc == ALSA_OK {
+        s.frames_written += written
+        s.window_frames += written
+        return written
+    }
+    if rc == ALSA_ERR_UNDERRUN {
+        alsa_note_recovery(mut s)
+        fail .Underrun
+    }
+    if rc == ALSA_ERR_AGAIN {
+        return 0u64
+    }
+    fail alsa_status_error(rc)
+}
+
+priv fn alsa_slot_interrupt(slot: std.sync.Shared<std.sync.Mutex<u64>>) needs { AlsaWake } {
+    std.sync.Shared.with_mutex<u64, ()>(slot, |mut raw: u64| {
+        if raw != 0u64 {
+            AlsaWake.interrupt(alsa_handle_from_raw(raw))
+        }
+    })
+}
+
+priv fn alsa_slot_clear(slot: std.sync.Shared<std.sync.Mutex<u64>>) needs { AlsaWake } {
+    std.sync.Shared.with_mutex<u64, ()>(slot, |mut raw: u64| {
+        if raw != 0u64 {
+            AlsaWake.interrupt(alsa_handle_from_raw(raw))
+            raw = 0u64
+        }
+    })
+}
+
+priv fn alsa_close_locked(
+    state: std.sync.Shared<std.sync.Mutex<AlsaSession>>,
+    slot: std.sync.Shared<std.sync.Mutex<u64>>,
+) needs { AlsaRaw, AlsaWake } {
+    // Interrupt and detach the raw handle while holding the wake slot so no worker uses it after close.
+    alsa_slot_clear(slot)
+    let handle: Option<AlsaHandle> = .None
+    std.sync.Shared.with_mutex<AlsaSession, ()>(state) { mut s =>
+        handle = s.handle
+        alsa_reset_session(mut s)
+    }
+    if handle is .Some(h) {
+        AlsaRaw.close(h)
+    }
+}
+
+priv fn alsa_release_state(
+    move state: std.sync.Shared<std.sync.Mutex<AlsaSession>>,
+    move slot: std.sync.Shared<std.sync.Mutex<u64>>,
+) needs { AlsaRaw, AlsaWake } {
+    alsa_close_locked(state, slot)
+    std.sync.Shared.release_mutex<AlsaSession>(move state)
+    std.sync.Shared.release_mutex<u64>(move slot)
+}
+
+pub layer AudioWake.Alsa(move wake: AlsaWakeState): AudioWake needs { AlsaWake } {
+    let slot: std.sync.Shared<std.sync.Mutex<u64>> = take_wake_slot(move wake)
+    defer release_wake_slot(move slot)
+
+    fn interrupt() {
+        alsa_slot_interrupt(slot)
+    }
+}
+
+pub layer AudioOutput.Alsa(move wake: AlsaWakeState): AudioOutput needs { AlsaRaw, AlsaWake } {
+    let state: std.sync.Shared<std.sync.Mutex<AlsaSession>> =
+        std.sync.Shared.new_mutex<AlsaSession>(empty_alsa_session())
+    let slot: std.sync.Shared<std.sync.Mutex<u64>> = take_wake_slot(move wake)
+    defer alsa_release_state(move state, move slot)
+
+    fn open(device: str, cfg: OutputConfig) -> OutputConfig fails { AudioError } {
+        if cfg.sample_rate == 0u32 || cfg.channels == 0u16 || cfg.channels > 64u16
+            || cfg.buffer_frames == 0u32 || cfg.period_frames == 0u32 {
+            fail .InvalidConfig
+        }
+
+        let already_open: bool =
+            std.sync.Shared.with_mutex<AlsaSession, bool>(state, |mut s: AlsaSession| -> bool {
+                s.handle.is_some()
+            })
+        if already_open {
+            fail .InvalidConfig
+        }
+
+        let device_bytes: [u8] = device
+        let c_config = AlsaConfigC {
+            sample_rate: 0u32,
+            channels: 0u16,
+            format: 0u8,
+            can_pause: 0u8,
+            buffer_frames: 0u32,
+            period_frames: 0u32,
+        }
+        let status: i32 = 0i32
+        let opened = AlsaRaw.open(
+            device_bytes,
+            cfg.sample_rate,
+            cfg.channels,
+            cfg.buffer_frames,
+            cfg.period_frames,
+            mut c_config,
+            mut status,
+        )
+
+        let handle = match opened {
+            .Some(h) => h,
+            .None => fail alsa_status_error(status),
+        }
+
+        let format: SampleFormat = if c_config.format == 1u8 { .S16Le } else { .F32Le }
+        let negotiated = OutputConfig {
+            sample_rate: c_config.sample_rate,
+            channels: c_config.channels,
+            format,
+            buffer_frames: c_config.buffer_frames,
+            period_frames: c_config.period_frames,
+            can_pause: c_config.can_pause != 0u8,
+        }
+        if negotiated.sample_rate == 0u32 || negotiated.channels == 0u16
+            || negotiated.buffer_frames == 0u32 || negotiated.period_frames == 0u32 {
+            AlsaRaw.close(handle)
+            fail .InvalidConfig
+        }
+
+        let raw: u64 = alsa_handle_raw(handle)
+        std.sync.Shared.with_mutex<u64, ()>(slot, |mut slot_raw: u64| {
+            slot_raw = raw
+        })
+        std.sync.Shared.with_mutex<AlsaSession, ()>(state, |mut s: AlsaSession| {
+            alsa_reset_session(mut s)
+            s.handle = .Some(handle)
+            s.config = negotiated
+            if negotiated.format is .S16Le {
+                let cap: u64 = negotiated.period_frames.to_u64() * negotiated.channels.to_u64()
+                s.s16_buf = Vec.with_capacity<i16>(cap)
+            }
+        })
+        negotiated
+    }
+
+    fn write_f32(samples: [f32]) -> u64 fails { AudioError } {
+        let written_out: u64 = 0u64
+        let err_out: Option<AudioError> = .None
+        std.sync.Shared.with_mutex<AlsaSession, ()>(state, |mut s: AlsaSession| {
+            let handle = match s.handle {
+                .Some(h) => h,
+                .None => {
+                    err_out = .Some(.InvalidConfig)
+                    return
+                }
+            }
+            if s.paused {
+                err_out = .Some(.InvalidConfig)
+                return
+            }
+            let channels: u64 = s.config.channels.to_u64()
+            if channels == 0u64 || samples.len() % channels != 0u64 {
+                err_out = .Some(.InvalidConfig)
+                return
+            }
+            let frames: u64 = samples.len() / channels
+            if frames == 0u64 {
+                return
+            }
+
+            if s.config.format is .F32Le {
+                let written = 0u64
+                let rc = AlsaRaw.write_f32(handle, samples, frames, mut written)
+                let result = alsa_apply_write(mut s, rc, written, frames) catch {
+                    e => {
+                        err_out = .Some(e)
+                        0u64
+                    }
+                }
+                if rc == ALSA_OK || rc == ALSA_ERR_AGAIN {
+                    written_out = result
+                }
+            } else {
+                s.s16_buf.clear()
+                for i in 0..samples.len() {
+                    s.s16_buf.push(f32_to_i16(samples[i]))
+                }
+                let written = 0u64
+                let rc = AlsaRaw.write_s16(handle, s.s16_buf.view_of(), frames, mut written)
+                let result = alsa_apply_write(mut s, rc, written, frames) catch {
+                    e => {
+                        err_out = .Some(e)
+                        0u64
+                    }
+                }
+                if rc == ALSA_OK || rc == ALSA_ERR_AGAIN {
+                    written_out = result
+                }
+            }
+        })
+
+        if err_out is .Some(err) {
+            fail err
+        }
+        written_out
+    }
+
+    fn wait_ready(timeout_ms: u32) -> bool fails { AudioError } {
+        let ready: bool = false
+        let err_out: Option<AudioError> = .None
+        std.sync.Shared.with_mutex<AlsaSession, ()>(state, |mut s: AlsaSession| {
+            let handle = match s.handle {
+                .Some(h) => h,
+                .None => {
+                    err_out = .Some(.InvalidConfig)
+                    return
+                }
+            }
+            let rc = AlsaRaw.wait_ready(handle, timeout_ms)
+            if rc == ALSA_OK {
+                ready = true
+            } else if rc == ALSA_ERR_AGAIN {
+                ready = false
+            } else if rc == ALSA_ERR_UNDERRUN {
+                alsa_note_recovery(mut s)
+                ready = false
+            } else {
+                err_out = .Some(alsa_status_error(rc))
+            }
+        })
+
+        if err_out is .Some(err) {
+            fail err
+        }
+        ready
+    }
+
+    fn query_position() -> OutputPosition fails { AudioError } {
+        let pos: OutputPosition = OutputPosition {}
+        let err_out: Option<AudioError> = .None
+        std.sync.Shared.with_mutex<AlsaSession, ()>(state, |mut s: AlsaSession| {
+            let handle = match s.handle {
+                .Some(h) => h,
+                .None => {
+                    err_out = .Some(.InvalidConfig)
+                    return
+                }
+            }
+            let avail = 0u64
+            let delay = 0u64
+            let rc = AlsaRaw.query_delay(handle, mut avail, mut delay)
+            if rc == ALSA_OK {
+                let played = alsa_estimate_played(s, delay)
+                s.last_reported_played = played
+                pos = OutputPosition {
+                    frames_written: s.frames_written,
+                    delay_frames: delay,
+                    frames_played: played,
+                    underruns: s.underruns,
+                }
+            } else if rc == ALSA_ERR_UNDERRUN {
+                alsa_note_recovery(mut s)
+                pos = OutputPosition {
+                    frames_written: s.frames_written,
+                    delay_frames: 0u64,
+                    frames_played: s.last_reported_played,
+                    underruns: s.underruns,
+                }
+            } else {
+                err_out = .Some(alsa_status_error(rc))
+            }
+        })
+
+        if err_out is .Some(err) {
+            fail err
+        }
+        pos
+    }
+
+    fn pause() fails { AudioError } {
+        let err_out: Option<AudioError> = .None
+        std.sync.Shared.with_mutex<AlsaSession, ()>(state, |mut s: AlsaSession| {
+            let handle = match s.handle {
+                .Some(h) => h,
+                .None => {
+                    err_out = .Some(.InvalidConfig)
+                    return
+                }
+            }
+            if s.paused {
+                return
+            }
+
+            if s.config.can_pause {
+                let rc = AlsaRaw.pause(handle, true)
+                match try alsa_apply_pause_status(mut s, rc, true) {
+                    .Ok(()) => {}
+                    .Err(err) => {
+                        err_out = .Some(err)
+                    }
+                }
+                return
+            }
+
+            let avail = 0u64
+            let delay = 0u64
+            let qrc = AlsaRaw.query_delay(handle, mut avail, mut delay)
+            let snapshot: u64 = if qrc == ALSA_OK {
+                alsa_estimate_played(s, delay)
+            } else if qrc == ALSA_ERR_UNDERRUN {
+                alsa_note_recovery(mut s)
+                s.last_reported_played
+            } else {
+                err_out = .Some(alsa_status_error(qrc))
+                return
+            }
+            let rc = AlsaRaw.discard(handle)
+            if rc != ALSA_OK && rc != ALSA_ERR_UNDERRUN {
+                err_out = .Some(alsa_status_error(rc))
+                return
+            }
+            if rc == ALSA_ERR_UNDERRUN {
+                s.underruns += 1u64
+            }
+            s.paused = true
+            s.paused_snapshot = snapshot
+            s.played_anchor = snapshot
+            s.window_frames = 0u64
+            s.pause_needs_rebase = true
+            if snapshot > s.last_reported_played {
+                s.last_reported_played = snapshot
+            }
+        })
+
+        if err_out is .Some(err) {
+            fail err
+        }
+    }
+
+    fn resume() fails { AudioError } {
+        let err_out: Option<AudioError> = .None
+        std.sync.Shared.with_mutex<AlsaSession, ()>(state, |mut s: AlsaSession| {
+            let handle = match s.handle {
+                .Some(h) => h,
+                .None => {
+                    err_out = .Some(.InvalidConfig)
+                    return
+                }
+            }
+            if !s.paused {
+                return
+            }
+
+            if s.config.can_pause {
+                let rc = AlsaRaw.pause(handle, false)
+                match try alsa_apply_pause_status(mut s, rc, false) {
+                    .Ok(()) => {}
+                    .Err(err) => {
+                        err_out = .Some(err)
+                    }
+                }
+                return
+            }
+
+            s.paused = false
+            if s.pause_needs_rebase {
+                s.played_anchor = s.paused_snapshot
+                s.window_frames = 0u64
+                if s.paused_snapshot > s.last_reported_played {
+                    s.last_reported_played = s.paused_snapshot
+                }
+                s.pause_needs_rebase = false
+            }
+        })
+
+        if err_out is .Some(err) {
+            fail err
+        }
+    }
+
+    fn drain() fails { AudioError } {
+        let err_out: Option<AudioError> = .None
+        std.sync.Shared.with_mutex<AlsaSession, ()>(state, |mut s: AlsaSession| {
+            let handle = match s.handle {
+                .Some(h) => h,
+                .None => {
+                    err_out = .Some(.InvalidConfig)
+                    return
+                }
+            }
+            if s.paused {
+                err_out = .Some(.InvalidConfig)
+                return
+            }
+            let remaining_delay: u64 = 0u64
+            let rc = AlsaRaw.drain(handle, ALSA_DRAIN_TIMEOUT_MS, mut remaining_delay)
+            if rc == ALSA_OK {
+                s.played_anchor += s.window_frames
+                if s.played_anchor > s.frames_written {
+                    s.played_anchor = s.frames_written
+                }
+                s.window_frames = 0u64
+                if s.played_anchor > s.last_reported_played {
+                    s.last_reported_played = s.played_anchor
+                }
+                s.paused = false
+                s.pause_needs_rebase = false
+            } else if rc == ALSA_ERR_INTERRUPTED || rc == ALSA_ERR_TIMEOUT {
+                let confirmed: u64 = alsa_estimate_played(s, remaining_delay)
+                s.played_anchor = confirmed
+                s.last_reported_played = confirmed
+                s.window_frames = 0u64
+                s.paused = false
+                s.pause_needs_rebase = false
+                if rc == ALSA_ERR_INTERRUPTED {
+                    err_out = .Some(.Interrupted)
+                } else {
+                    err_out = .Some(.Timeout)
+                }
+            } else if rc == ALSA_ERR_UNDERRUN {
+                alsa_note_recovery(mut s)
+                s.paused = false
+                s.pause_needs_rebase = false
+            } else {
+                err_out = .Some(alsa_status_error(rc))
+            }
+        })
+
+        if err_out is .Some(err) {
+            fail err
+        }
+    }
+
+    fn discard() fails { AudioError } {
+        let err_out: Option<AudioError> = .None
+        std.sync.Shared.with_mutex<AlsaSession, ()>(state, |mut s: AlsaSession| {
+            let handle = match s.handle {
+                .Some(h) => h,
+                .None => {
+                    err_out = .Some(.InvalidConfig)
+                    return
+                }
+            }
+            let avail = 0u64
+            let delay = 0u64
+            let qrc = AlsaRaw.query_delay(handle, mut avail, mut delay)
+            let snapshot: u64 = if qrc == ALSA_OK {
+                alsa_estimate_played(s, delay)
+            } else if qrc == ALSA_ERR_UNDERRUN {
+                alsa_note_recovery(mut s)
+                s.last_reported_played
+            } else {
+                err_out = .Some(alsa_status_error(qrc))
+                return
+            }
+
+            let rc = AlsaRaw.discard(handle)
+            if rc != ALSA_OK && rc != ALSA_ERR_UNDERRUN {
+                err_out = .Some(alsa_status_error(rc))
+                return
+            }
+            if rc == ALSA_ERR_UNDERRUN {
+                s.underruns += 1u64
+            }
+            s.played_anchor = snapshot
+            s.window_frames = 0u64
+            s.paused = false
+            s.pause_needs_rebase = false
+            if snapshot > s.last_reported_played {
+                s.last_reported_played = snapshot
+            }
+        })
+
+        if err_out is .Some(err) {
+            fail err
+        }
+    }
+
+    fn close() {
+        alsa_close_locked(state, slot)
+    }
+}
+
+pub fn run_alsa_tone(device: str, freq_hz: f64, duration_ms: u64) -> ToneReport needs { AlsaRaw, AlsaWake } fails { AudioError } {
+    let wake = AlsaWakeState.new()
+    let audio_wake = wake.share()
+    provide { AudioWake.Alsa(move wake), AudioOutput.Alsa(move audio_wake) } {
+        play_tone(device, freq_hz, duration_ms)?
+    }
+}
