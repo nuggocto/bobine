@@ -1,0 +1,2386 @@
+namespace bobine.sync
+
+@derive(Copy, Eq, Show)
+pub enum SyncError {
+    InvalidDimensions
+    WindowOpenFailed
+    ImageUploadFailed
+    AudioOpenFailed { cause: bobine.audio.AudioError }
+}
+
+pub fn sync_error_message(err: SyncError) -> str {
+    match err {
+        .InvalidDimensions => "width and height must be between 1 and 8192"
+        .WindowOpenFailed => "failed to open the window"
+        .ImageUploadFailed => "uploading or replacing the sync frame failed"
+        .AudioOpenFailed { cause } => {
+            let cause_text: str = match cause {
+                .Unavailable => "audio device unavailable"
+                .DeviceLost => "audio device lost"
+                .Underrun => "audio underrun"
+                .Interrupted => "audio interrupted"
+                .InvalidConfig => "invalid audio configuration"
+                .Timeout => "audio timed out"
+            }
+            "cannot open audio output: $cause_text"
+        }
+    }
+}
+
+pub struct SyncConfig {
+    pub width: u64 = 320
+    pub height: u64 = 180
+    pub duration_ms: u64 = 0
+    pub pause_at_ms: u64 = 0
+    pub pause_ms: u64 = 0
+    pub device: str = "default"
+    pub headless: bool = false
+}
+
+@derive(Copy, Eq)
+priv enum WinId {
+    Main
+}
+
+@derive(Copy, Eq)
+priv enum SyncMsg {
+    SyncFrame
+    PauseAt
+    ResumeAt
+    ExitDemo
+    TogglePause
+    SeekBack
+    SeekForward
+    ToggleFullscreen
+    Escape
+    Quit
+    Changed { info: ui.WindowInfo }
+}
+
+pub const MAX_QUEUED_PCM_MS: u64 = 250
+
+priv const AUDIO_REPLY_TIMEOUT_NS: u64 = 500_000_000
+priv const AUDIO_OPEN_TIMEOUT_NS: u64 = 2_000_000_000
+priv const AUDIO_WAIT_CAP_NS: u64 = 10_000_000
+priv const AUDIO_STALL_THRESHOLD_NS: u64 = 150_000_000
+priv const AUDIO_SUSPEND_SLICE_NS: u64 = 10_000_000
+priv const AUDIO_SUSPEND_MAX_SLICES: u32 = 50u32
+
+@derive(Copy, Eq)
+priv enum AudioCmd {
+    Start { seq: u64, generation: u64 }
+    Pause { seq: u64 }
+    Resume { seq: u64 }
+    Stop
+}
+
+@derive(Copy, Eq)
+priv enum AudioReply {
+    Opened { config: bobine.audio.OutputConfig, start_sample_frame: u64 }
+    OpenFailed { cause: bobine.audio.AudioError }
+    Started { seq: u64 }
+    Paused { seq: u64, frames_played: u64, delay_frames: u64, underruns: u64 }
+    Resumed { seq: u64, frames_played: u64, delay_frames: u64, underruns: u64 }
+    PauseFailed { seq: u64 }
+    ResumeFailed { seq: u64 }
+}
+
+@derive(Copy)
+priv struct AudioOpened {
+    config: bobine.audio.OutputConfig
+    start_sample_frame: u64
+}
+
+@derive(Copy)
+priv struct AudioBridge {
+    want_stop: bool = false
+    audio_done: bool = false
+    opened: bool = false
+    device_lost: bool = false
+    sample_rate: u32 = 48_000
+    generation: u64 = 0
+    frames_played: u64 = 0
+    device_frames_consumed: u64 = 0
+    delay_frames: u64 = 0
+    underruns: u64 = 0
+    underrun_epoch: u64 = 0
+    last_update_mono_ns: u64 = 0
+}
+
+priv struct AudioWorkerState {
+    next_sample_frame: u64 = 0
+    chunk_cursor: u64 = 0
+    chunk_samples: u64 = 0
+    chunk_filled: bool = false
+    media_base_frame: u64 = 0
+    device_base_frame: u64 = 0
+    last_media_frames: u64 = 0
+    generation: u64 = 0
+    started: bool = false
+    paused: bool = false
+    stop: bool = false
+    sample_rate: u32 = 48_000
+    can_pause: bool = false
+    last_seen_underruns: u64 = 0
+    query_timeout_slices: u32 = 0
+    write_timeout_slices: u32 = 0
+}
+
+priv struct SyncState {
+    session: bobine.playback.PlaybackSession
+    clock: bobine.playback.MediaClock
+    open_id: u64
+    img_w: u64
+    img_h: u64
+    frame_id: ui.ImageId
+    vp_w: f32
+    vp_h: f32
+    scale: f32
+    fullscreen: bool = false
+    quitting: bool = false
+    window_opened: bool = false
+    audio_started: bool = false
+    timers_armed: bool = false
+    next_cmd_seq: u64 = 0
+    exit_at_ns: Option<u64> = .None
+    pause_at_ns: Option<u64> = .None
+    resume_at_ns: Option<u64> = .None
+    next_frame_deadline_ns: Option<u64> = .None
+    pending_toggle_pause: bool = false
+    pending_pause: bool = false
+    pending_resume: bool = false
+    pending_seek_delta_us: i64 = 0
+    input_started_ns: u64 = 0
+    seen_underrun_epoch: u64 = 0
+    seen_audio_underruns: u64 = 0
+    clock_anchored: bool = false
+    audio_worker_stopped: bool = false
+    audio_interrupted: bool = false
+    audio_stalled: bool = false
+    playback_end_ns: u64 = 0
+    last_audio_snapshot: AudioBridge = AudioBridge {}
+    upload_failed: bool = false
+    last_shown_frame: Option<u64> = .None
+    frames_rendered: u64 = 0
+    dropped_frames: u64 = 0
+    flash_frames: u64 = 0
+    av_offsets_us: Vec<i64> = []
+    upload_us: Vec<u64> = []
+    render_us: Vec<u64> = []
+    input_latency_us: Vec<u64> = []
+    last_cpu_ns: u64
+    last_wall_ns: u64
+    active_cpu_ns: u64 = 0
+    active_wall_ns: u64 = 0
+    paused_cpu_ns: u64 = 0
+    paused_wall_ns: u64 = 0
+    phase_paused: bool = false
+    audio_frames_played: u64 = 0
+    audio_underruns: u64 = 0
+    audio_device_frames_consumed: u64 = 0
+    audio_gen_device_frames_seen: u64 = 0
+    audio_gen_underruns_seen: u64 = 0
+}
+
+@derive(Copy, Eq)
+priv enum StepOutcome {
+    Ok
+    ImageFailed
+    Seek { target_ns: i64 }
+}
+
+@derive(Copy, Eq)
+priv enum LoopOutcome {
+    Quit
+    Seek { target_ns: i64 }
+    RestartSilent
+    Failed { err: SyncError }
+}
+
+priv fn release_bridge(move bridge: std.sync.Shared<std.sync.Mutex<AudioBridge>>) {
+    std.sync.Shared.release_mutex<AudioBridge>(move bridge)
+}
+
+priv fn bridge_snapshot(bridge: std.sync.Shared<std.sync.Mutex<AudioBridge>>) -> AudioBridge {
+    std.sync.Shared.with_mutex<AudioBridge, AudioBridge>(bridge, |mut b: AudioBridge| -> AudioBridge { b })
+}
+
+priv fn bridge_set_want_stop(bridge: std.sync.Shared<std.sync.Mutex<AudioBridge>>) {
+    std.sync.Shared.with_mutex<AudioBridge, ()>(bridge, |mut b: AudioBridge| {
+        b.want_stop = true
+    })
+}
+
+priv fn bridge_want_stop(bridge: std.sync.Shared<std.sync.Mutex<AudioBridge>>) -> bool {
+    std.sync.Shared.with_mutex<AudioBridge, bool>(bridge, |mut b: AudioBridge| -> bool {
+        b.want_stop
+    })
+}
+
+priv fn bridge_apply_position(
+    mut b: AudioBridge,
+    played: u64,
+    delay_frames: u64,
+    underruns: u64,
+    dev_consumed: u64,
+) {
+    b.frames_played = played
+    b.delay_frames = delay_frames
+    b.underruns = std.num.max(b.underruns, underruns)
+    if dev_consumed > b.device_frames_consumed {
+        b.device_frames_consumed = dev_consumed
+        b.last_update_mono_ns = std.perf.now_ns()
+    }
+}
+
+priv fn bridge_note_opened(
+    bridge: std.sync.Shared<std.sync.Mutex<AudioBridge>>,
+    config: bobine.audio.OutputConfig,
+    generation: u64,
+    start_frame: u64,
+) {
+    std.sync.Shared.with_mutex<AudioBridge, ()>(bridge, |mut b: AudioBridge| {
+        b.sample_rate = config.sample_rate
+        b.opened = true
+        b.generation = generation
+        b.frames_played = start_frame
+        b.device_frames_consumed = 0u64
+        b.last_update_mono_ns = std.perf.now_ns()
+    })
+}
+
+priv fn bridge_note_open_failed(bridge: std.sync.Shared<std.sync.Mutex<AudioBridge>>, cause: bobine.audio.AudioError) {
+    let _ = cause
+    std.sync.Shared.with_mutex<AudioBridge, ()>(bridge, |mut b: AudioBridge| {
+        b.audio_done = true
+        b.last_update_mono_ns = std.perf.now_ns()
+    })
+}
+
+priv fn bridge_note_started(bridge: std.sync.Shared<std.sync.Mutex<AudioBridge>>, generation: u64) {
+    std.sync.Shared.with_mutex<AudioBridge, ()>(bridge, |mut b: AudioBridge| {
+        b.generation = generation
+        b.last_update_mono_ns = std.perf.now_ns()
+    })
+}
+
+priv fn bridge_note_position(
+    bridge: std.sync.Shared<std.sync.Mutex<AudioBridge>>,
+    pos: bobine.audio.OutputPosition,
+    played: u64,
+    dev_consumed: u64,
+) {
+    std.sync.Shared.with_mutex<AudioBridge, ()>(bridge, |mut b: AudioBridge| {
+        bridge_apply_position(mut b, played, pos.delay_frames, pos.underruns, dev_consumed)
+    })
+}
+
+priv fn bridge_note_paused(
+    bridge: std.sync.Shared<std.sync.Mutex<AudioBridge>>,
+    played: u64,
+    delay_frames: u64,
+    underruns: u64,
+    dev_consumed: u64,
+) {
+    std.sync.Shared.with_mutex<AudioBridge, ()>(bridge, |mut b: AudioBridge| {
+        bridge_apply_position(mut b, played, delay_frames, underruns, dev_consumed)
+    })
+}
+
+priv fn bridge_note_resumed(
+    bridge: std.sync.Shared<std.sync.Mutex<AudioBridge>>,
+    played: u64,
+    delay_frames: u64,
+    underruns: u64,
+    dev_consumed: u64,
+) {
+    std.sync.Shared.with_mutex<AudioBridge, ()>(bridge, |mut b: AudioBridge| {
+        bridge_apply_position(mut b, played, delay_frames, underruns, dev_consumed)
+        b.last_update_mono_ns = std.perf.now_ns()
+    })
+}
+
+priv fn bridge_note_underrun(
+    bridge: std.sync.Shared<std.sync.Mutex<AudioBridge>>,
+    pos: bobine.audio.OutputPosition,
+    played: u64,
+    dev_consumed: u64,
+) {
+    std.sync.Shared.with_mutex<AudioBridge, ()>(bridge, |mut b: AudioBridge| {
+        bridge_apply_position(mut b, played, pos.delay_frames, pos.underruns, dev_consumed)
+        b.underrun_epoch += 1u64
+    })
+}
+
+priv fn bridge_mark_underrun(bridge: std.sync.Shared<std.sync.Mutex<AudioBridge>>, min_underruns: u64) {
+    std.sync.Shared.with_mutex<AudioBridge, ()>(bridge, |mut b: AudioBridge| {
+        b.underrun_epoch += 1u64
+        b.underruns = std.num.max(b.underruns, min_underruns)
+    })
+}
+
+priv fn bridge_mark_device_lost(bridge: std.sync.Shared<std.sync.Mutex<AudioBridge>>) {
+    std.sync.Shared.with_mutex<AudioBridge, ()>(bridge, |mut b: AudioBridge| {
+        b.device_lost = true
+    })
+}
+
+priv fn bridge_mark_audio_done(bridge: std.sync.Shared<std.sync.Mutex<AudioBridge>>) {
+    std.sync.Shared.with_mutex<AudioBridge, ()>(bridge, |mut b: AudioBridge| {
+        b.audio_done = true
+    })
+}
+
+priv fn worker_media_frames(st: AudioWorkerState, device_frames: u64) -> u64 {
+    let delta: u64 = std.u64.saturating_sub(device_frames, st.device_base_frame)
+    std.u64.saturating_add(st.media_base_frame, delta)
+}
+
+priv fn queue_cmd(cmd_ch: std.sync.Channel<AudioCmd>, cmd: AudioCmd) -> bool {
+    match cmd_ch.try_send(cmd) {
+        .Ok(_) => true,
+        .Err(.Full { item }) => {
+            let _ = item
+            false
+        }
+        .Err(.Closed { item }) => {
+            let _ = item
+            false
+        }
+    }
+}
+
+priv fn recv_reply_timeout(reply_ch: std.sync.Channel<AudioReply>, timeout_ns: u64) -> Option<AudioReply> {
+    let res = reply_ch.recv_timeout(timeout_ns)
+    match res {
+        .Ok(reply) => .Some(reply),
+        .Err(_) => .None,
+    }
+}
+
+priv fn reply_seq(reply: AudioReply) -> Option<u64> {
+    match reply {
+        .Started { seq } => .Some(seq)
+        .Paused { seq, .. } => .Some(seq)
+        .Resumed { seq, .. } => .Some(seq)
+        .PauseFailed { seq } => .Some(seq)
+        .ResumeFailed { seq } => .Some(seq)
+        _ => .None
+    }
+}
+
+priv fn recv_reply_for_seq(
+    reply_ch: std.sync.Channel<AudioReply>,
+    expected_seq: u64,
+    timeout_ns: u64,
+) -> Option<AudioReply> {
+    let deadline: u64 = std.u64.saturating_add(std.perf.now_ns(), timeout_ns)
+    while true {
+        let now: u64 = std.perf.now_ns()
+        if now >= deadline {
+            return .None
+        }
+        let rem: u64 = deadline - now
+        match reply_ch.recv_timeout(rem) {
+            .Ok(reply) => {
+                match reply_seq(reply) {
+                    .Some(seq) => {
+                        if seq == expected_seq {
+                            return .Some(reply)
+                        }
+                    }
+                    .None => ()
+                }
+            }
+            .Err(.Closed) => return .None
+            .Err(.Timeout) => return .None
+        }
+    }
+    .None
+}
+
+priv fn worker_device_frames(st: AudioWorkerState, device_frames: u64) -> u64 {
+    std.u64.saturating_sub(device_frames, st.device_base_frame)
+}
+
+priv fn worker_record_position(
+    mut st: AudioWorkerState,
+    bridge: std.sync.Shared<std.sync.Mutex<AudioBridge>>,
+    pos: bobine.audio.OutputPosition,
+) {
+    let played = worker_media_frames(st, pos.frames_played)
+    let dev_consumed = worker_device_frames(st, pos.frames_played)
+    st.last_media_frames = played
+    if pos.underruns > st.last_seen_underruns {
+        st.last_seen_underruns = pos.underruns
+        bridge_note_underrun(bridge, pos, played, dev_consumed)
+    } else {
+        bridge_note_position(bridge, pos, played, dev_consumed)
+    }
+}
+
+priv fn worker_note_underrun(
+    mut st: AudioWorkerState,
+    bridge: std.sync.Shared<std.sync.Mutex<AudioBridge>>,
+) {
+    st.last_seen_underruns += 1u64
+    bridge_mark_underrun(bridge, st.last_seen_underruns)
+}
+
+// A query underrun marks a new epoch even if the follow-up query fails transiently.
+priv fn audio_worker_timeout_slice(
+    mut st: AudioWorkerState,
+    bridge: std.sync.Shared<std.sync.Mutex<AudioBridge>>,
+    reply_ch: std.sync.Channel<AudioReply>,
+    cmd_ch: std.sync.Channel<AudioCmd>,
+    is_write: bool,
+) -> bool needs { bobine.audio.AudioOutput } {
+    let slices: u32 = if is_write { st.write_timeout_slices } else { st.query_timeout_slices }
+    if slices >= AUDIO_SUSPEND_MAX_SLICES {
+        bridge_mark_device_lost(bridge)
+        st.stop = true
+        return false
+    }
+    if is_write {
+        st.write_timeout_slices += 1u32
+    } else {
+        st.query_timeout_slices += 1u32
+    }
+    audio_worker_wait_cmd(mut st, bridge, reply_ch, cmd_ch, AUDIO_SUSPEND_SLICE_NS)
+    !st.stop
+}
+
+priv fn worker_query_position(
+    mut st: AudioWorkerState,
+    bridge: std.sync.Shared<std.sync.Mutex<AudioBridge>>,
+    reply_ch: std.sync.Channel<AudioReply>,
+    cmd_ch: std.sync.Channel<AudioCmd>,
+    max_attempts: u32,
+) -> Option<bobine.audio.OutputPosition> needs { bobine.audio.AudioOutput } {
+    let pos: Option<bobine.audio.OutputPosition> = .None
+    let attempts: u32 = 0u32
+    let started_paused: bool = st.paused
+    while attempts < max_attempts && !st.stop && (started_paused || !st.paused) {
+        if bridge_want_stop(bridge) {
+            break
+        }
+        let qres: Result<bobine.audio.OutputPosition, bobine.audio.AudioError> =
+            try bobine.audio.AudioOutput.query_position()
+        match qres {
+            .Ok(p) => {
+                st.query_timeout_slices = 0u32
+                worker_record_position(mut st, bridge, p)
+                pos = .Some(p)
+                break
+            }
+            .Err(.Interrupted) => {
+                attempts += 1u32
+            }
+            .Err(.Underrun) => {
+                worker_note_underrun(mut st, bridge)
+                attempts += 1u32
+            }
+            .Err(.Timeout) => {
+                if !audio_worker_timeout_slice(mut st, bridge, reply_ch, cmd_ch, false) {
+                    break
+                }
+            }
+            .Err(.DeviceLost) => {
+                bridge_mark_device_lost(bridge)
+                st.stop = true
+                break
+            }
+            .Err(_) => {
+                break
+            }
+        }
+    }
+    pos
+}
+
+priv fn audio_worker_handle_underrun(
+    mut st: AudioWorkerState,
+    bridge: std.sync.Shared<std.sync.Mutex<AudioBridge>>,
+    reply_ch: std.sync.Channel<AudioReply>,
+    cmd_ch: std.sync.Channel<AudioCmd>,
+) needs { bobine.audio.AudioOutput } {
+    worker_note_underrun(mut st, bridge)
+    let _ = worker_query_position(mut st, bridge, reply_ch, cmd_ch, 4u32)
+}
+
+priv fn audio_worker_pause(
+    mut st: AudioWorkerState,
+    bridge: std.sync.Shared<std.sync.Mutex<AudioBridge>>,
+    reply_ch: std.sync.Channel<AudioReply>,
+    cmd_ch: std.sync.Channel<AudioCmd>,
+    seq: u64,
+) needs { bobine.audio.AudioOutput } {
+    let pres: Result<(), bobine.audio.AudioError> = try bobine.audio.AudioOutput.pause()
+    match pres {
+        .Ok(_) => {
+            st.query_timeout_slices = 0u32
+            st.write_timeout_slices = 0u32
+            let pos_opt = worker_query_position(mut st, bridge, reply_ch, cmd_ch, 4u32)
+            match pos_opt {
+                .Some(pos) => {
+                    let played = worker_media_frames(st, pos.frames_played)
+                    let dev_consumed = worker_device_frames(st, pos.frames_played)
+                    st.last_media_frames = played
+                    if !st.can_pause {
+                        st.next_sample_frame = played
+                        st.chunk_cursor = 0u64
+                        st.chunk_filled = false
+                    }
+                    st.paused = true
+                    bridge_note_paused(bridge, played, pos.delay_frames, pos.underruns, dev_consumed)
+                    let _ = reply_ch.try_send(.Paused {
+                        seq: seq
+                        frames_played: played
+                        delay_frames: pos.delay_frames
+                        underruns: pos.underruns
+                    })
+                }
+                .None => {
+                    if !st.stop {
+                        bridge_mark_device_lost(bridge)
+                        st.stop = true
+                    }
+                    let _ = reply_ch.try_send(.PauseFailed { seq: seq })
+                }
+            }
+        }
+        .Err(.Underrun) => {
+            audio_worker_handle_underrun(mut st, bridge, reply_ch, cmd_ch)
+            bridge_mark_device_lost(bridge)
+            st.stop = true
+            let _ = reply_ch.try_send(.PauseFailed { seq: seq })
+        }
+        .Err(_) => {
+            bridge_mark_device_lost(bridge)
+            st.stop = true
+            let _ = reply_ch.try_send(.PauseFailed { seq: seq })
+        }
+    }
+}
+
+priv fn audio_worker_resume(
+    mut st: AudioWorkerState,
+    bridge: std.sync.Shared<std.sync.Mutex<AudioBridge>>,
+    reply_ch: std.sync.Channel<AudioReply>,
+    cmd_ch: std.sync.Channel<AudioCmd>,
+    seq: u64,
+) needs { bobine.audio.AudioOutput } {
+    let rres: Result<(), bobine.audio.AudioError> = try bobine.audio.AudioOutput.resume()
+    match rres {
+        .Ok(_) => {
+            st.paused = false
+            st.query_timeout_slices = 0u32
+            st.write_timeout_slices = 0u32
+            let pos_opt = worker_query_position(mut st, bridge, reply_ch, cmd_ch, 4u32)
+            match pos_opt {
+                .Some(pos) => {
+                    let played = worker_media_frames(st, pos.frames_played)
+                    let dev_consumed = worker_device_frames(st, pos.frames_played)
+                    st.last_media_frames = played
+                    st.paused = false
+                    bridge_note_resumed(bridge, played, pos.delay_frames, pos.underruns, dev_consumed)
+                    let _ = reply_ch.try_send(.Resumed {
+                        seq: seq
+                        frames_played: played
+                        delay_frames: pos.delay_frames
+                        underruns: pos.underruns
+                    })
+                }
+                .None => {
+                    if !st.stop {
+                        bridge_mark_device_lost(bridge)
+                        st.stop = true
+                    }
+                    let _ = reply_ch.try_send(.ResumeFailed { seq: seq })
+                }
+            }
+        }
+        .Err(.Underrun) => {
+            audio_worker_handle_underrun(mut st, bridge, reply_ch, cmd_ch)
+            bridge_mark_device_lost(bridge)
+            st.stop = true
+            let _ = reply_ch.try_send(.ResumeFailed { seq: seq })
+        }
+        .Err(_) => {
+            bridge_mark_device_lost(bridge)
+            st.stop = true
+            let _ = reply_ch.try_send(.ResumeFailed { seq: seq })
+        }
+    }
+}
+
+priv fn audio_worker_handle_cmd(
+    mut st: AudioWorkerState,
+    bridge: std.sync.Shared<std.sync.Mutex<AudioBridge>>,
+    reply_ch: std.sync.Channel<AudioReply>,
+    cmd_ch: std.sync.Channel<AudioCmd>,
+    cmd: AudioCmd,
+) needs { bobine.audio.AudioOutput } {
+    match cmd {
+        .Stop => {
+            st.stop = true
+        }
+        .Start { seq, generation } => {
+            st.started = true
+            st.generation = generation
+            bridge_note_started(bridge, generation)
+            let _ = reply_ch.try_send(.Started { seq: seq })
+        }
+        .Pause { seq } => {
+            if !st.paused {
+                audio_worker_pause(mut st, bridge, reply_ch, cmd_ch, seq)
+            } else {
+                let _ = reply_ch.try_send(.Paused {
+                    seq: seq
+                    frames_played: st.last_media_frames
+                    delay_frames: 0u64
+                    underruns: st.last_seen_underruns
+                })
+            }
+        }
+        .Resume { seq } => {
+            if st.paused {
+                audio_worker_resume(mut st, bridge, reply_ch, cmd_ch, seq)
+            } else {
+                let _ = reply_ch.try_send(.Resumed {
+                    seq: seq
+                    frames_played: st.last_media_frames
+                    delay_frames: 0u64
+                    underruns: st.last_seen_underruns
+                })
+            }
+        }
+    }
+}
+
+priv fn max_queued_frames(sample_rate: u32) -> u64 {
+    let raw: u64 = (sample_rate.to_u64() * MAX_QUEUED_PCM_MS) / 1_000u64
+    std.num.max(1u64, raw)
+}
+
+priv fn audio_worker_wait_ns(st: AudioWorkerState) -> u64 {
+    let rate: u64 = st.sample_rate.to_u64()
+    if rate == 0u64 {
+        return 1_000_000u64
+    }
+    let frames: u64 = std.num.max(1u64, st.chunk_samples / 2u64)
+    let wide = std.u64.mul_wide(frames, 1_000_000_000u64)
+    let qr = std.u64.div_rem_wide(wide, rate) catch {
+        std.DivByZero { .. } => return 1_000_000u64,
+        std.Overflow { .. } => return AUDIO_WAIT_CAP_NS,
+    }
+    let bounded: u64 = std.num.min(qr.0 / 2u64, AUDIO_WAIT_CAP_NS)
+    std.num.max(1_000_000u64, bounded)
+}
+
+priv fn audio_worker_wait_cmd(
+    mut st: AudioWorkerState,
+    bridge: std.sync.Shared<std.sync.Mutex<AudioBridge>>,
+    reply_ch: std.sync.Channel<AudioReply>,
+    cmd_ch: std.sync.Channel<AudioCmd>,
+    wait_ns: u64,
+) needs { bobine.audio.AudioOutput } {
+    match cmd_ch.recv_timeout(wait_ns) {
+        .Ok(cmd) => audio_worker_handle_cmd(mut st, bridge, reply_ch, cmd_ch, cmd),
+        .Err(.Closed) => {
+            st.stop = true
+        }
+        .Err(.Timeout) => ()
+    }
+}
+
+priv fn audio_worker_run(
+    mut st: AudioWorkerState,
+    mut pcm_buf: Vec<f32>,
+    bridge: std.sync.Shared<std.sync.Mutex<AudioBridge>>,
+    cmd_ch: std.sync.Channel<AudioCmd>,
+    reply_ch: std.sync.Channel<AudioReply>,
+) needs { bobine.audio.AudioOutput } {
+    let stop: bool = false
+
+    while !stop {
+        if st.stop || bridge_want_stop(bridge) {
+            stop = true
+        } else {
+            let drain: bool = true
+            while drain {
+                match cmd_ch.try_recv() {
+                    .Ok(cmd) => {
+                        audio_worker_handle_cmd(mut st, bridge, reply_ch, cmd_ch, cmd)
+                        if st.stop {
+                            drain = false
+                        }
+                    }
+                    .Err(.Empty) => {
+                        drain = false
+                    }
+                    .Err(.Closed) => {
+                        st.stop = true
+                        drain = false
+                    }
+                }
+            }
+
+            if st.stop {
+                stop = true
+            } else if !st.started || st.paused {
+                let res: Result<AudioCmd, std.sync.ChannelClosed> = try cmd_ch.recv()
+                match res {
+                    .Ok(cmd) => {
+                        audio_worker_handle_cmd(mut st, bridge, reply_ch, cmd_ch, cmd)
+                        if st.stop {
+                            stop = true
+                        }
+                    }
+                    .Err(_) => {
+                        st.stop = true
+                        stop = true
+                    }
+                }
+            } else {
+                if !st.chunk_filled || st.chunk_cursor >= st.chunk_samples {
+                    fill_sync_audio_stereo(
+                        mut pcm_buf.slice_mut(0u64, st.chunk_samples),
+                        st.sample_rate,
+                        st.next_sample_frame,
+                        0.25f32,
+                    )
+                    st.chunk_cursor = 0u64
+                    st.chunk_filled = true
+                }
+
+                let pos_opt = worker_query_position(mut st, bridge, reply_ch, cmd_ch, 4u32)
+                if st.stop {
+                    stop = true
+                } else if st.paused {
+                    // Pause arrived during a query retry; do not write while paused.
+                    ()
+                } else {
+                    match pos_opt {
+                        .None => {
+                            let wait_ns = audio_worker_wait_ns(st)
+                            audio_worker_wait_cmd(mut st, bridge, reply_ch, cmd_ch, wait_ns)
+                        }
+                        .Some(pos) => {
+                            let max_queued: u64 = max_queued_frames(st.sample_rate)
+                            let budget: u64 = std.u64.saturating_sub(max_queued, pos.delay_frames)
+                            if budget == 0u64 {
+                                let wait_ns = audio_worker_wait_ns(st)
+                                audio_worker_wait_cmd(mut st, bridge, reply_ch, cmd_ch, wait_ns)
+                            } else {
+                                let remaining_frames: u64 =
+                                    std.u64.saturating_sub(st.chunk_samples, st.chunk_cursor) / 2u64
+                                let frames_this: u64 = std.num.min(remaining_frames, budget)
+                                let samples_this: u64 = frames_this * 2u64
+                                let cursor: u64 = st.chunk_cursor
+                                let wres: Result<u64, bobine.audio.AudioError> =
+                                    try bobine.audio.AudioOutput.write_f32(
+                                        pcm_buf.view_of()[cursor..cursor + samples_this],
+                                    )
+                                match wres {
+                                    .Ok(written) => {
+                                        st.write_timeout_slices = 0u32
+                                        if written > 0u64 {
+                                            st.chunk_cursor += written * 2u64
+                                            st.next_sample_frame += written
+                                            let _ = worker_query_position(mut st, bridge, reply_ch, cmd_ch, 4u32)
+                                            if st.stop {
+                                                stop = true
+                                            }
+                                        } else {
+                                            let wait_ns = audio_worker_wait_ns(st)
+                                            audio_worker_wait_cmd(mut st, bridge, reply_ch, cmd_ch, wait_ns)
+                                        }
+                                    }
+                                    .Err(.Underrun) => {
+                                        audio_worker_handle_underrun(mut st, bridge, reply_ch, cmd_ch)
+                                    }
+                                    .Err(.Timeout) => {
+                                        if !audio_worker_timeout_slice(mut st, bridge, reply_ch, cmd_ch, true) {
+                                            stop = true
+                                        }
+                                    }
+                                    .Err(.DeviceLost) => {
+                                        bridge_mark_device_lost(bridge)
+                                        st.stop = true
+                                        stop = true
+                                    }
+                                    .Err(.Interrupted) => {
+                                        let wait_ns = audio_worker_wait_ns(st)
+                                        audio_worker_wait_cmd(mut st, bridge, reply_ch, cmd_ch, wait_ns)
+                                    }
+                                    .Err(_) => {
+                                        bridge_mark_device_lost(bridge)
+                                        st.stop = true
+                                        stop = true
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Quit must not wait for queued PCM; drop it and close the device promptly.
+    let dres: Result<(), bobine.audio.AudioError> = try bobine.audio.AudioOutput.discard()
+    match dres {
+        .Ok(_) => ()
+        .Err(_) => ()
+    }
+    bobine.audio.AudioOutput.close()
+    bridge_mark_audio_done(bridge)
+}
+
+priv fn audio_worker_main(
+    move bridge: std.sync.Shared<std.sync.Mutex<AudioBridge>>,
+    cmd_ch: std.sync.Channel<AudioCmd>,
+    reply_ch: std.sync.Channel<AudioReply>,
+    cfg: SyncConfig,
+    target_media_ns: i64,
+    start_paused: bool,
+    initial_generation: u64,
+) needs { bobine.audio.AudioOutput } {
+    let opened: Result<bobine.audio.OutputConfig, bobine.audio.AudioError> =
+        try bobine.audio.AudioOutput.open(cfg.device, bobine.audio.OutputConfig {})
+
+    match opened {
+        .Ok(config) => {
+            let channels: u64 = config.channels.to_u64()
+            let period_frames: u64 = if config.period_frames > 0u32 { config.period_frames.to_u64() } else { 960u64 }
+            if config.sample_rate == 0u32 || channels != 2u64 || period_frames == 0u64
+                || period_frames > std.u64.MAX / channels {
+                bobine.audio.AudioOutput.close()
+                bridge_note_open_failed(bridge, .InvalidConfig)
+                let _ = reply_ch.try_send(.OpenFailed { cause: .InvalidConfig })
+            } else {
+                let start_sample_frame: u64 = media_ns_to_sample_frame(target_media_ns, config.sample_rate)
+                let chunk_samples: u64 = period_frames * channels
+                let pcm_buf: Vec<f32> = std.Vec.filled(chunk_samples, 0.0f32)
+                let st = AudioWorkerState {
+                    chunk_samples: chunk_samples
+                    sample_rate: config.sample_rate
+                    can_pause: config.can_pause
+                    media_base_frame: start_sample_frame
+                    device_base_frame: 0u64
+                    next_sample_frame: start_sample_frame
+                    last_media_frames: start_sample_frame
+                    generation: initial_generation
+                    started: start_paused
+                    paused: start_paused
+                }
+                bridge_note_opened(bridge, config, initial_generation, start_sample_frame)
+                let _ = reply_ch.try_send(.Opened { config: config, start_sample_frame: start_sample_frame })
+                audio_worker_run(mut st, mut pcm_buf, bridge, cmd_ch, reply_ch)
+            }
+        }
+        .Err(cause) => {
+            bridge_note_open_failed(bridge, cause)
+            let _ = reply_ch.try_send(.OpenFailed { cause: cause })
+        }
+    }
+
+    std.sync.Channel.close(reply_ch)
+    release_bridge(move bridge)
+}
+
+priv fn wait_for_audio_open_timeout(
+    reply_ch: std.sync.Channel<AudioReply>,
+    timeout_ns: u64,
+) -> Result<AudioOpened, bobine.audio.AudioError> {
+    let reply = recv_reply_timeout(reply_ch, timeout_ns)
+    match reply {
+        .Some(.Opened { config, start_sample_frame }) => .Ok(AudioOpened {
+            config: config
+            start_sample_frame: start_sample_frame
+        })
+        .Some(.OpenFailed { cause }) => .Err(cause)
+        .Some(_) => .Err(.Unavailable)
+        .None => .Err(.Unavailable)
+    }
+}
+
+priv fn wait_for_audio_open(reply_ch: std.sync.Channel<AudioReply>) -> Result<AudioOpened, bobine.audio.AudioError> {
+    wait_for_audio_open_timeout(reply_ch, AUDIO_OPEN_TIMEOUT_NS)
+}
+
+priv fn stop_audio_worker(
+    bridge: std.sync.Shared<std.sync.Mutex<AudioBridge>>,
+    cmd_ch: std.sync.Channel<AudioCmd>,
+) needs { bobine.audio.AudioWake } {
+    bridge_set_want_stop(bridge)
+    let _ = queue_cmd(cmd_ch, .Stop)
+    if !std.sync.Channel.is_closed(cmd_ch) {
+        std.sync.Channel.close(cmd_ch)
+    }
+    bobine.audio.AudioWake.interrupt()
+}
+
+priv fn enter_silent_fallback(mut state: SyncState, now_ns: u64) {
+    state.audio_worker_stopped = true
+    state.audio_interrupted = true
+    let gen: u64 = state.session.generation
+    if state.session.state is .Playing || state.session.state is .Draining {
+        let _ = bobine.playback.report_underrun_or_device_loss(mut state.session, gen)
+        let _ = bobine.playback.enable_silent_fallback(mut state.session, gen)
+    } else {
+        state.session.audio_silent_fallback = true
+    }
+    let clk = state.clock
+    bobine.playback.switch_to_monotonic_fallback(mut clk, now_ns)
+    state.clock = clk
+}
+
+priv fn abort_audio_to_silent_fallback(
+    mut state: SyncState,
+    bridge: std.sync.Shared<std.sync.Mutex<AudioBridge>>,
+    cmd_ch: std.sync.Channel<AudioCmd>,
+    now_ns: u64,
+) needs { bobine.audio.AudioWake } {
+    stop_audio_worker(bridge, cmd_ch)
+    enter_silent_fallback(mut state, now_ns)
+}
+
+priv fn make_media_clock(sample_rate: u32, now_ns: u64) -> bobine.playback.MediaClock {
+    let res: Result<bobine.playback.MediaClock, bobine.playback.ClockError> =
+        try bobine.playback.MediaClock.new(0i64, now_ns, sample_rate, .AudioMaster)
+    match res {
+        .Ok(c) => c
+        .Err(_) => bobine.playback.MediaClock {
+            source: .AudioMaster
+            paused: false
+            rate_milli: 1000u32
+            sample_rate: sample_rate
+            anchor_media_ns: 0i64
+            anchor_mono_ns: now_ns
+            anchor_audio_frames: 0u64
+            last_media_ns: 0i64
+        }
+    }
+}
+
+priv fn clock_sample_rate(snapshot: AudioBridge, fallback: u32) -> u32 {
+    if snapshot.sample_rate > 0u32 {
+        snapshot.sample_rate
+    } else {
+        fallback
+    }
+}
+
+priv fn clock_sample(snapshot: AudioBridge, frames_played: u64, sample_rate: u32) -> bobine.playback.AudioClockSample {
+    bobine.playback.AudioClockSample {
+        frames_played: frames_played
+        resampler_delay_frames: 0u64
+        underrun_silence_frames: 0u64
+        sample_rate: sample_rate
+    }
+}
+
+priv fn anchor_seek_clock(
+    mut clk: bobine.playback.MediaClock,
+    target_ns: i64,
+    sample_rate: u32,
+    start_sample_frame: u64,
+    now_ns: u64,
+) -> bobine.playback.MediaClock {
+    let sample = bobine.playback.AudioClockSample {
+        frames_played: start_sample_frame
+        sample_rate: sample_rate
+    }
+    bobine.playback.seek(mut clk, target_ns, .Some(sample), now_ns)
+    let reb: Result<(), bobine.playback.ClockError> =
+        try bobine.playback.rebase_audio(mut clk, sample, now_ns)
+    match reb {
+        .Ok(_) => ()
+        .Err(_) => ()
+    }
+    clk
+}
+
+priv fn apply_audio_after_start(
+    mut clk: bobine.playback.MediaClock,
+    snap: AudioBridge,
+    start_sample_frame: u64,
+    sample_rate: u32,
+) -> bobine.playback.MediaClock {
+    if snap.frames_played > start_sample_frame {
+        let sample_mono: u64 = if snap.last_update_mono_ns != 0u64 {
+            snap.last_update_mono_ns
+        } else {
+            std.perf.now_ns()
+        }
+        let sample = clock_sample(snap, snap.frames_played, sample_rate)
+        let upd: Result<i64, bobine.playback.ClockError> =
+            try bobine.playback.update_audio(mut clk, sample, sample_mono)
+        match upd {
+            .Ok(_) => ()
+            .Err(_) => ()
+        }
+    }
+    clk
+}
+
+priv fn live_media_ns(mut c: bobine.playback.MediaClock, now_ns: u64) -> i64 {
+    if c.paused {
+        return c.last_media_ns
+    }
+    if c.source is .MonotonicFallback {
+        let res: Result<i64, bobine.playback.ClockError> = try bobine.playback.media_ns(mut c, now_ns)
+        match res {
+            .Ok(v) => v
+            .Err(_) => c.last_media_ns
+        }
+    } else {
+        let res: Result<i64, bobine.playback.ClockError> =
+            try bobine.playback.estimated_media_ns(mut c, now_ns, 25_000_000u64)
+        match res {
+            .Ok(v) => v
+            .Err(_) => c.last_media_ns
+        }
+    }
+}
+
+priv fn update_clock_from_bridge(
+    mut c: bobine.playback.MediaClock,
+    snapshot: AudioBridge,
+    active_audio: bool,
+    anchored: bool,
+    now_ns: u64,
+    expected_generation: u64,
+) -> (bool, i64) {
+    let next_anchored: bool = anchored
+    if active_audio && snapshot.opened && !snapshot.device_lost
+        && snapshot.generation == expected_generation {
+        let sr: u32 = clock_sample_rate(snapshot, c.sample_rate)
+        let sample = clock_sample(snapshot, snapshot.frames_played, sr)
+        let sample_mono: u64 = if snapshot.last_update_mono_ns != 0u64 {
+            snapshot.last_update_mono_ns
+        } else {
+            now_ns
+        }
+        if !anchored && snapshot.frames_played == 0u64 {
+            let res: Result<(), bobine.playback.ClockError> = try bobine.playback.rebase_audio(mut c, sample, sample_mono)
+            match res {
+                .Ok(_) => ()
+                .Err(_) => ()
+            }
+        } else {
+            let res: Result<i64, bobine.playback.ClockError> = try bobine.playback.update_audio(mut c, sample, sample_mono)
+            match res {
+                .Ok(_) => ()
+                .Err(_) => ()
+            }
+        }
+        next_anchored = true
+    }
+    (next_anchored, live_media_ns(mut c, now_ns))
+}
+
+priv fn scaled_elapsed_ns(elapsed_ns: u64, rate_milli: u32) -> u64 {
+    let wide = std.u64.mul_wide(elapsed_ns, rate_milli.to_u64())
+    let qr = std.u64.div_rem_wide(wide, 1000u64) catch {
+        std.DivByZero { .. } => return 0u64,
+        std.Overflow { .. } => return std.u64.MAX,
+    }
+    qr.0
+}
+
+priv fn saturating_add_delta_ns(base: i64, delta_ns: u64) -> i64 {
+    let delta: i64 = if delta_ns > std.i64.MAX.to_u64() {
+        std.i64.MAX
+    } else {
+        delta_ns.to_i64()
+    }
+    std.i64.saturating_add(base, delta)
+}
+
+priv fn sync_pts_ns(frame_index: u64) -> i64 {
+    if frame_index > std.i64.MAX.to_u64() {
+        return sync_frame_pts_ns(frame_index)
+    }
+    let res: Result<i64, bobine.playback.ClockError> = try bobine.playback.rescale_pts_ns(
+        frame_index.to_i64(),
+        bobine.playback.TimeBase { num: 1u32, den: 60u32 },
+    )
+    match res {
+        .Ok(v) => v
+        .Err(_) => sync_frame_pts_ns(frame_index)
+    }
+}
+
+priv fn sync_frame_index_for_ns(media_ns: i64) -> u64 {
+    if media_ns <= 0i64 {
+        return 0u64
+    }
+    let ns: u64 = media_ns.to_u64()
+    let wide = std.u64.mul_wide(std.u64.saturating_add(ns, 1u64), SYNC_FPS)
+    let qr = std.u64.div_rem_wide(wide, 1_000_000_000u64) catch {
+        std.DivByZero { .. } => return 0u64,
+        std.Overflow { .. } => return 0u64,
+    }
+    let (q, rem) = qr
+    if rem == 0u64 {
+        if q == 0u64 { 0u64 } else { q - 1u64 }
+    } else {
+        q
+    }
+}
+
+priv fn media_ns_to_sample_frame(target_ns: i64, sample_rate: u32) -> u64 {
+    if target_ns <= 0i64 || sample_rate == 0u32 {
+        return 0u64
+    }
+    let res: Result<i64, bobine.playback.ClockError> = try bobine.playback.ns_to_frames_floor(target_ns, sample_rate)
+    match res {
+        .Ok(v) => if v <= 0i64 { 0u64 } else { v.to_u64() }
+        .Err(_) => 0u64
+    }
+}
+
+priv fn current_runner_ns(runner: ui.app.Runner<WinId, SyncMsg>) -> u64 {
+    let rnow: u64 = runner.now_ns()
+    if rnow != 0u64 { rnow } else { std.perf.now_ns() }
+}
+
+priv fn telemetry_accumulate(mut state: SyncState, now_wall_ns: u64) needs { std.sys.HostTelemetry } {
+    let snap = std.sys.HostTelemetry.sample()
+    let cpu_now: u64 = snap.proc_cpu_ns
+    let cpu_delta: u64 = std.u64.saturating_sub(cpu_now, state.last_cpu_ns)
+    let wall_delta: u64 = std.u64.saturating_sub(now_wall_ns, state.last_wall_ns)
+    if state.phase_paused {
+        state.paused_cpu_ns = std.u64.saturating_add(state.paused_cpu_ns, cpu_delta)
+        state.paused_wall_ns = std.u64.saturating_add(state.paused_wall_ns, wall_delta)
+    } else {
+        state.active_cpu_ns = std.u64.saturating_add(state.active_cpu_ns, cpu_delta)
+        state.active_wall_ns = std.u64.saturating_add(state.active_wall_ns, wall_delta)
+    }
+    state.last_cpu_ns = cpu_now
+    state.last_wall_ns = now_wall_ns
+}
+
+priv fn finish_input_latency(mut state: SyncState) {
+    let started: u64 = state.input_started_ns
+    if started != 0u64 {
+        let elapsed_ns: u64 = std.u64.saturating_sub(std.perf.now_ns(), started)
+        state.input_latency_us.push(elapsed_ns / 1_000u64)
+        state.input_started_ns = 0u64
+    }
+}
+
+priv fn arm_scripted_timers(mut state: SyncState, cfg: SyncConfig, base_ns: u64) {
+    if cfg.duration_ms > 0u64 {
+        let ns: u64 = std.u64.saturating_mul(cfg.duration_ms, 1_000_000u64)
+        state.exit_at_ns = .Some(std.u64.saturating_add(base_ns, ns))
+    }
+    if cfg.pause_at_ms > 0u64 {
+        let delta: u64 = std.u64.saturating_mul(cfg.pause_at_ms, 1_000_000u64)
+        let pause_at: u64 = std.u64.saturating_add(base_ns, delta)
+        state.pause_at_ns = .Some(pause_at)
+        if cfg.pause_ms > 0u64 {
+            let pause_ns: u64 = std.u64.saturating_mul(cfg.pause_ms, 1_000_000u64)
+            state.resume_at_ns = .Some(std.u64.saturating_add(pause_at, pause_ns))
+        }
+    }
+}
+
+priv fn declare_sync_shell(state: SyncState, mut sh: ui.app.Shell<WinId, SyncMsg>) {
+    sh.window(.Main, "Bobine", state.vp_w, state.vp_h)
+    sh.on_close(.Quit)
+    sh.on_change { info => SyncMsg.Changed { info } }
+    sh.on_quit(.Quit)
+
+    if !state.quitting {
+        // Paused playback schedules no frame timer at all.
+        if state.session.state is .Playing {
+            match state.next_frame_deadline_ns {
+                .Some(deadline) => sh.at("sync-frame", deadline, .SyncFrame)
+                .None => ()
+            }
+        }
+        match state.pause_at_ns {
+            .Some(deadline) => sh.at("demo-pause", deadline, .PauseAt)
+            .None => ()
+        }
+        match state.resume_at_ns {
+            .Some(deadline) => sh.at("demo-resume", deadline, .ResumeAt)
+            .None => ()
+        }
+        match state.exit_at_ns {
+            .Some(deadline) => sh.at("demo-exit", deadline, .ExitDemo)
+            .None => ()
+        }
+    }
+}
+
+priv fn draw_sync_window(_id: WinId, state: SyncState, mut v: ui.View<SyncMsg>) {
+    let root_style = v.style(ui.Style { bg: .Some(ui.Color.srgb(0u8, 0u8, 0u8, 1.0)) })
+    v.col("root", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: root_style }) { mut v =>
+        if !state.frame_id.is_none() {
+            let rect = bobine.fit_rect(state.vp_w, state.vp_h, state.img_w, state.img_h, 1u64, 1u64, .Deg0)
+            if rect.w > 0.0 && rect.h > 0.0 {
+                v.image("frame", ui.Size { w: rect.w, h: rect.h }, state.frame_id)
+            }
+        }
+        v.key(ui.KeyIn.Space, ui.Mods {}, .TogglePause)
+        v.key(ui.KeyIn.Left, ui.Mods {}, .SeekBack)
+        v.key(ui.KeyIn.Right, ui.Mods {}, .SeekForward)
+        v.key(ui.KeyIn.Char { ch: 102u32 }, ui.Mods {}, .ToggleFullscreen)
+        v.key(ui.KeyIn.Char { ch: 70u32 }, ui.Mods {}, .ToggleFullscreen)
+        v.key(ui.KeyIn.Char { ch: 70u32 }, ui.Mods { shift: true }, .ToggleFullscreen)
+        v.key(ui.KeyIn.Escape, ui.Mods {}, .Escape)
+        v.key(ui.KeyIn.Char { ch: 113u32 }, ui.Mods {}, .Quit)
+        v.key(ui.KeyIn.Char { ch: 81u32 }, ui.Mods {}, .Quit)
+        v.key(ui.KeyIn.Char { ch: 81u32 }, ui.Mods { shift: true }, .Quit)
+    }
+}
+
+priv fn begin_sync_close(mut state: SyncState) {
+    if !(state.session.state is .Closed) && !(state.session.state is .Closing) {
+        let _ = bobine.playback.begin_close(mut state.session)
+    }
+}
+
+priv fn handle_sync_msg(mut state: SyncState, move msg: SyncMsg, mut cmds: ui.Cmds<SyncMsg>) {
+    match msg {
+        .SyncFrame => {
+            state.next_frame_deadline_ns = .None
+        }
+        .PauseAt => {
+            state.pause_at_ns = .None
+            state.pending_pause = true
+        }
+        .ResumeAt => {
+            state.resume_at_ns = .None
+            state.pending_resume = true
+        }
+        .ExitDemo => {
+            state.exit_at_ns = .None
+            if state.session.state is .Playing {
+                let gen: u64 = state.session.generation
+                let eof_ok = bobine.playback.report_eof_input(mut state.session, gen)
+                if eof_ok {
+                    let _ = bobine.playback.finish_drain(mut state.session, gen)
+                }
+            }
+            if state.playback_end_ns == 0u64 {
+        state.playback_end_ns = std.perf.now_ns()
+    }
+    begin_sync_close(mut state)
+            state.quitting = true
+            cmds.quit()
+        }
+        .TogglePause => {
+            state.pending_toggle_pause = true
+            state.input_started_ns = std.perf.now_ns()
+        }
+        .SeekBack => {
+            state.pending_seek_delta_us = -1_000_000i64
+            state.input_started_ns = std.perf.now_ns()
+        }
+        .SeekForward => {
+            state.pending_seek_delta_us = 1_000_000i64
+            state.input_started_ns = std.perf.now_ns()
+        }
+        .ToggleFullscreen => {
+            let started: u64 = std.perf.now_ns()
+            state.fullscreen = !state.fullscreen
+            cmds.fullscreen()
+            let elapsed: u64 = std.u64.saturating_sub(std.perf.now_ns(), started)
+            state.input_latency_us.push(elapsed / 1_000u64)
+        }
+        .Escape => {
+            if state.fullscreen {
+                let started: u64 = std.perf.now_ns()
+                state.fullscreen = false
+                cmds.fullscreen()
+                let elapsed: u64 = std.u64.saturating_sub(std.perf.now_ns(), started)
+                state.input_latency_us.push(elapsed / 1_000u64)
+            } else {
+                if state.playback_end_ns == 0u64 {
+        state.playback_end_ns = std.perf.now_ns()
+    }
+    begin_sync_close(mut state)
+                state.quitting = true
+                cmds.quit()
+            }
+        }
+        .Quit => {
+            if state.playback_end_ns == 0u64 {
+        state.playback_end_ns = std.perf.now_ns()
+    }
+    begin_sync_close(mut state)
+            state.quitting = true
+            cmds.quit()
+        }
+        .Changed { info } => {
+            state.vp_w = info.w
+            state.vp_h = info.h
+            state.scale = info.scale
+        }
+    }
+}
+
+priv fn note_audio_underruns(mut state: SyncState, underruns: u64) {
+    if underruns > state.seen_audio_underruns {
+        state.seen_audio_underruns = underruns
+        if underruns > state.audio_gen_underruns_seen {
+            let delta: u64 = underruns - state.audio_gen_underruns_seen
+            state.audio_underruns = std.u64.saturating_add(state.audio_underruns, delta)
+            state.audio_gen_underruns_seen = underruns
+        }
+        state.audio_interrupted = true
+    }
+}
+
+priv fn pause_sync_playback(
+    mut state: SyncState,
+    bridge: std.sync.Shared<std.sync.Mutex<AudioBridge>>,
+    cmd_ch: std.sync.Channel<AudioCmd>,
+    reply_ch: std.sync.Channel<AudioReply>,
+) needs { bobine.audio.AudioWake, std.sys.HostTelemetry } {
+    let snap = bridge_snapshot(bridge)
+    state.last_audio_snapshot = snap
+    note_audio_underruns(mut state, snap.underruns)
+    let audio_dead: bool = snap.device_lost || snap.audio_done || !snap.opened
+    let fallback: bool = state.audio_worker_stopped || state.session.audio_silent_fallback || audio_dead
+
+    let pause_ns: u64 = std.perf.now_ns()
+    if fallback {
+        pause_ns = std.perf.now_ns()
+        if audio_dead && !state.session.audio_silent_fallback {
+            abort_audio_to_silent_fallback(mut state, bridge, cmd_ch, pause_ns)
+        }
+    } else {
+        state.next_cmd_seq += 1u64
+        let seq: u64 = state.next_cmd_seq
+        let queued = queue_cmd(cmd_ch, .Pause { seq: seq })
+        let replied: bool = false
+        if queued {
+            let reply = recv_reply_for_seq(reply_ch, seq, AUDIO_REPLY_TIMEOUT_NS)
+            pause_ns = std.perf.now_ns()
+            match reply {
+                .Some(.Paused { seq: _, frames_played, delay_frames: _, underruns }) => {
+                    note_audio_underruns(mut state, underruns)
+                    let sr: u32 = clock_sample_rate(snap, state.clock.sample_rate)
+                    let sample = clock_sample(snap, frames_played, sr)
+                    let clk = state.clock
+                    let upd: Result<i64, bobine.playback.ClockError> =
+                        try bobine.playback.update_audio(mut clk, sample, pause_ns)
+                    match upd {
+                        .Ok(_) => ()
+                        .Err(_) => ()
+                    }
+                    state.clock = clk
+                    state.audio_frames_played = frames_played
+                    replied = true
+                }
+                _ => ()
+            }
+        } else {
+            pause_ns = std.perf.now_ns()
+        }
+        if !replied {
+            abort_audio_to_silent_fallback(mut state, bridge, cmd_ch, pause_ns)
+        }
+    }
+
+    let clk = state.clock
+    let pause_res: Result<(), bobine.playback.ClockError> =
+        try bobine.playback.MediaClock.pause(mut clk, pause_ns)
+    match pause_res {
+        .Ok(_) => ()
+        .Err(_) => ()
+    }
+    state.clock = clk
+    state.next_frame_deadline_ns = .None
+    telemetry_accumulate(mut state, std.perf.now_ns())
+    state.phase_paused = true
+}
+
+priv fn resume_sync_playback(
+    mut state: SyncState,
+    bridge: std.sync.Shared<std.sync.Mutex<AudioBridge>>,
+    cmd_ch: std.sync.Channel<AudioCmd>,
+    reply_ch: std.sync.Channel<AudioReply>,
+) needs { bobine.audio.AudioWake, std.sys.HostTelemetry } {
+    let snap = bridge_snapshot(bridge)
+    state.last_audio_snapshot = snap
+    note_audio_underruns(mut state, snap.underruns)
+    let audio_dead: bool = state.audio_worker_stopped || snap.device_lost || snap.audio_done || !snap.opened
+    let resume_ns: u64 = std.perf.now_ns()
+    if audio_dead && !state.session.audio_silent_fallback {
+        abort_audio_to_silent_fallback(mut state, bridge, cmd_ch, resume_ns)
+    }
+
+    if state.session.audio_silent_fallback || audio_dead {
+        let after_ns: u64 = std.perf.now_ns()
+        let clk = state.clock
+        let res: Result<(), bobine.playback.ClockError> =
+            try bobine.playback.MediaClock.resume(mut clk, .None, after_ns)
+        match res {
+            .Ok(_) => ()
+            .Err(_) => ()
+        }
+        state.clock = clk
+    } else {
+        state.next_cmd_seq += 1u64
+        let seq: u64 = state.next_cmd_seq
+        let queued = queue_cmd(cmd_ch, .Resume { seq: seq })
+        let replied: bool = false
+        if queued {
+            let reply = recv_reply_for_seq(reply_ch, seq, AUDIO_REPLY_TIMEOUT_NS)
+            resume_ns = std.perf.now_ns()
+            match reply {
+                .Some(.Resumed { seq: _, frames_played, delay_frames: _, underruns }) => {
+                    note_audio_underruns(mut state, underruns)
+                    let sr: u32 = clock_sample_rate(snap, state.clock.sample_rate)
+                    let sample = clock_sample(snap, frames_played, sr)
+                    let clk = state.clock
+                    let res: Result<(), bobine.playback.ClockError> =
+                        try bobine.playback.MediaClock.resume(mut clk, .Some(sample), resume_ns)
+                    match res {
+                        .Ok(_) => ()
+                        .Err(_) => ()
+                    }
+                    state.clock = clk
+                    state.audio_frames_played = frames_played
+                    replied = true
+                }
+                _ => ()
+            }
+        } else {
+            resume_ns = std.perf.now_ns()
+        }
+        if !replied {
+            abort_audio_to_silent_fallback(mut state, bridge, cmd_ch, resume_ns)
+            let clk = state.clock
+            let res: Result<(), bobine.playback.ClockError> =
+                try bobine.playback.MediaClock.resume(mut clk, .None, resume_ns)
+            match res {
+                .Ok(_) => ()
+                .Err(_) => ()
+            }
+            state.clock = clk
+        }
+    }
+    telemetry_accumulate(mut state, std.perf.now_ns())
+    state.phase_paused = false
+}
+
+priv fn sync_accumulate_audio_progress(mut state: SyncState, snap: AudioBridge) {
+    state.last_audio_snapshot = snap
+    if !state.audio_worker_stopped
+        && !state.session.audio_silent_fallback
+        && snap.opened
+        && !snap.device_lost
+        && snap.generation == state.session.generation {
+        let dev: u64 = snap.device_frames_consumed
+        if dev > state.audio_gen_device_frames_seen {
+            let delta: u64 = dev - state.audio_gen_device_frames_seen
+            state.audio_device_frames_consumed =
+                std.u64.saturating_add(state.audio_device_frames_consumed, delta)
+            state.audio_gen_device_frames_seen = dev
+        }
+        let und: u64 = snap.underruns
+        if und > state.audio_gen_underruns_seen {
+            let delta: u64 = und - state.audio_gen_underruns_seen
+            state.audio_underruns = std.u64.saturating_add(state.audio_underruns, delta)
+            state.audio_gen_underruns_seen = und
+        }
+    }
+}
+
+priv fn render_sync_frame(
+    mut runner: ui.app.Runner<WinId, SyncMsg>,
+    mut state: SyncState,
+    bridge: std.sync.Shared<std.sync.Mutex<AudioBridge>>,
+    mut pixels: Vec<u8>,
+    width: u64,
+    height: u64,
+    frame_index: u64,
+) -> Option<i64> needs { ui.WindowHost } {
+    let byte_len: u64 = width * height * 4u64
+    let render_start: u64 = std.perf.now_ns()
+    fill_sync_frame_rgba(mut pixels.slice_mut(0u64, byte_len), width, height, frame_index)
+    let render_end: u64 = std.perf.now_ns()
+    state.render_us.push(std.u64.saturating_sub(render_end, render_start) / 1_000u64)
+
+    let old_id: ui.ImageId = state.frame_id
+    let new_id: ui.ImageId = ui.ImageId.none()
+    let upload_start: u64 = std.perf.now_ns()
+    let with_ok = runner.with_window(.Main, { mut w =>
+        if old_id.is_none() {
+            new_id = w.upload_image(pixels.view_of(), width, height)
+        } else {
+            new_id = w.replace_image(old_id, pixels.view_of(), width, height)
+        }
+    })
+    let upload_end: u64 = std.perf.now_ns()
+    state.upload_us.push(std.u64.saturating_sub(upload_end, upload_start) / 1_000u64)
+
+    if !with_ok || new_id.is_none() {
+        state.upload_failed = true
+        return .None
+    }
+
+    state.frame_id = new_id
+    runner.invalidate(.Main)
+
+    let fresh_snap = bridge_snapshot(bridge)
+    sync_accumulate_audio_progress(mut state, fresh_snap)
+    let clk_post = state.clock
+    let present_media_ns: i64 = clk_post.last_media_ns
+
+    let audio_active: bool = !state.audio_worker_stopped
+        && !state.session.audio_silent_fallback
+        && fresh_snap.opened
+        && !fresh_snap.device_lost
+        && fresh_snap.generation == state.session.generation
+
+    if audio_active {
+        let sr: u32 = clock_sample_rate(fresh_snap, clk_post.sample_rate)
+        let sample = clock_sample(fresh_snap, fresh_snap.frames_played, sr)
+        let sample_mono: u64 = if fresh_snap.last_update_mono_ns != 0u64 {
+            fresh_snap.last_update_mono_ns
+        } else {
+            upload_end
+        }
+        let upd: Result<i64, bobine.playback.ClockError> =
+            try bobine.playback.update_audio(mut clk_post, sample, sample_mono)
+        match upd {
+            .Ok(_) => ()
+            .Err(_) => ()
+        }
+        let elapsed: u64 = std.u64.saturating_sub(upload_end, clk_post.anchor_mono_ns)
+        let delta_ns: u64 = scaled_elapsed_ns(elapsed, clk_post.rate_milli)
+        present_media_ns = saturating_add_delta_ns(clk_post.last_media_ns, delta_ns)
+    } else if clk_post.source is .MonotonicFallback {
+        let clk_fallback = clk_post
+        let res: Result<i64, bobine.playback.ClockError> =
+            try bobine.playback.media_ns(mut clk_fallback, upload_end)
+        match res {
+            .Ok(v) => present_media_ns = v
+            .Err(_) => present_media_ns = clk_fallback.last_media_ns
+        }
+    } else {
+        let clk_other = clk_post
+        present_media_ns = live_media_ns(mut clk_other, upload_end)
+    }
+
+    let offset_valid: bool = !state.session.audio_silent_fallback
+        && !state.audio_worker_stopped
+        && fresh_snap.opened
+        && !fresh_snap.device_lost
+        && fresh_snap.generation == state.session.generation
+        && fresh_snap.device_frames_consumed > 0u64
+
+    let pts_ns: i64 = sync_frame_pts_ns(frame_index)
+    if offset_valid {
+        state.av_offsets_us.push((present_media_ns - pts_ns) / 1_000i64)
+    }
+    state.frames_rendered += 1u64
+    if sync_is_flash_frame(frame_index) {
+        state.flash_frames += 1u64
+    }
+    state.last_shown_frame = .Some(frame_index)
+    .Some(present_media_ns)
+}
+
+priv fn prepare_sync_seek(mut state: SyncState, bridge: std.sync.Shared<std.sync.Mutex<AudioBridge>>, delta_us: i64) -> Option<i64> {
+    let now_ns: u64 = std.perf.now_ns()
+    let clk_now = state.clock
+    let media_now: i64 = live_media_ns(mut clk_now, now_ns)
+    let target: i64 = std.i64.saturating_add(media_now, delta_us * 1_000i64)
+    let clamped: i64 = if target < 0i64 { 0i64 } else { target }
+
+    let old_snap = bridge_snapshot(bridge)
+    sync_accumulate_audio_progress(mut state, old_snap)
+
+    let gen_opt = bobine.playback.begin_seek(mut state.session, clamped)
+    match gen_opt {
+        .Some(_gen) => {
+            state.audio_gen_device_frames_seen = 0u64
+            state.audio_gen_underruns_seen = 0u64
+            state.seen_underrun_epoch = 0u64
+            state.seen_audio_underruns = 0u64
+            state.next_frame_deadline_ns = .None
+            .Some(clamped)
+        }
+        .None => .None,
+    }
+}
+
+priv fn finish_sync_seek(
+    mut runner: ui.app.Runner<WinId, SyncMsg>,
+    mut state: SyncState,
+    bridge: std.sync.Shared<std.sync.Mutex<AudioBridge>>,
+    mut pixels: Vec<u8>,
+    cfg: SyncConfig,
+    target_ns: i64,
+) -> bool needs { ui.WindowHost } {
+    let gen: u64 = state.session.generation
+    let _ = bobine.playback.complete_seek(mut state.session, gen, target_ns)
+
+    let frame_index: u64 = sync_frame_index_for_ns(target_ns)
+    let ok = match render_sync_frame(mut runner, mut state, bridge, mut pixels, cfg.width, cfg.height, frame_index) {
+        .Some(present_media_ns) => {
+            if state.session.state is .Playing {
+                let next_pts: i64 = sync_pts_ns(frame_index + 1u64)
+                let clk2 = state.clock
+                state.next_frame_deadline_ns = bobine.playback.next_deadline_from_ns(
+                    clk2,
+                    present_media_ns,
+                    next_pts,
+                    current_runner_ns(runner),
+                )
+            }
+            true
+        }
+        .None => false,
+    }
+    finish_input_latency(mut state)
+    ok
+}
+
+priv fn process_pending_actions(
+    mut state: SyncState,
+    bridge: std.sync.Shared<std.sync.Mutex<AudioBridge>>,
+    cmd_ch: std.sync.Channel<AudioCmd>,
+    reply_ch: std.sync.Channel<AudioReply>,
+) -> StepOutcome needs { bobine.audio.AudioWake, std.sys.HostTelemetry } {
+    if state.pending_toggle_pause {
+        state.pending_toggle_pause = false
+        let toggled = bobine.playback.toggle_pause(mut state.session)
+        if toggled {
+            if state.session.state is .Paused {
+                pause_sync_playback(mut state, bridge, cmd_ch, reply_ch)
+            } else if state.session.state is .Playing {
+                resume_sync_playback(mut state, bridge, cmd_ch, reply_ch)
+            }
+        }
+        finish_input_latency(mut state)
+    }
+
+    if state.pending_pause {
+        state.pending_pause = false
+        if state.session.state is .Playing {
+            let _ = bobine.playback.PlaybackSession.pause(mut state.session)
+            pause_sync_playback(mut state, bridge, cmd_ch, reply_ch)
+        }
+    }
+
+    if state.pending_resume {
+        state.pending_resume = false
+        if state.session.state is .Paused {
+            let _ = bobine.playback.PlaybackSession.resume(mut state.session)
+            resume_sync_playback(mut state, bridge, cmd_ch, reply_ch)
+        }
+    }
+
+    if state.pending_seek_delta_us != 0i64 {
+        let delta: i64 = state.pending_seek_delta_us
+        state.pending_seek_delta_us = 0i64
+        match prepare_sync_seek(mut state, bridge, delta) {
+            .Some(target_ns) => {
+                return .Seek { target_ns: target_ns }
+            }
+            .None => {
+                finish_input_latency(mut state)
+            }
+        }
+    }
+    .Ok
+}
+
+priv fn sync_playback_step(
+    mut runner: ui.app.Runner<WinId, SyncMsg>,
+    mut state: SyncState,
+    bridge: std.sync.Shared<std.sync.Mutex<AudioBridge>>,
+    cmd_ch: std.sync.Channel<AudioCmd>,
+    mut pixels: Vec<u8>,
+    cfg: SyncConfig,
+) -> bool needs { ui.WindowHost, bobine.audio.AudioWake } {
+    if !(state.session.state is .Playing) {
+        state.next_frame_deadline_ns = .None
+        return true
+    }
+
+    let snap = bridge_snapshot(bridge)
+    sync_accumulate_audio_progress(mut state, snap)
+    let audio_current_before: bool = !state.audio_worker_stopped
+        && !state.session.audio_silent_fallback
+        && snap.generation == state.session.generation
+    if audio_current_before {
+        state.audio_frames_played = snap.frames_played
+    }
+
+    let now_ns: u64 = std.perf.now_ns()
+    if snap.device_lost && !state.session.audio_silent_fallback {
+        abort_audio_to_silent_fallback(mut state, bridge, cmd_ch, now_ns)
+    }
+
+    let audio_live: bool = !state.phase_paused
+        && !state.audio_worker_stopped
+        && !state.session.audio_silent_fallback
+        && snap.opened
+        && !snap.device_lost
+        && snap.generation == state.session.generation
+        && snap.last_update_mono_ns != 0u64
+    if audio_live {
+        let stall_ns: u64 = std.u64.saturating_sub(now_ns, snap.last_update_mono_ns)
+        if stall_ns > AUDIO_STALL_THRESHOLD_NS {
+            state.audio_stalled = true
+            state.audio_interrupted = true
+        }
+    }
+
+    let audio_current: bool = !state.audio_worker_stopped
+        && !state.session.audio_silent_fallback
+        && snap.generation == state.session.generation
+        && bobine.playback.accept_output(state.session, state.session.generation)
+    let underrun_seen: bool = snap.underrun_epoch != state.seen_underrun_epoch
+        || snap.underruns > state.seen_audio_underruns
+    if underrun_seen && audio_current {
+        state.seen_underrun_epoch = snap.underrun_epoch
+        note_audio_underruns(mut state, snap.underruns)
+        state.audio_interrupted = true
+        let gen: u64 = state.session.generation
+        let sr: u32 = clock_sample_rate(snap, state.clock.sample_rate)
+        let sample = clock_sample(snap, snap.frames_played, sr)
+        let sample_mono: u64 = if snap.last_update_mono_ns != 0u64 {
+            snap.last_update_mono_ns
+        } else {
+            now_ns
+        }
+        let clk = state.clock
+        let upd: Result<i64, bobine.playback.ClockError> =
+            try bobine.playback.update_audio(mut clk, sample, sample_mono)
+        match upd {
+            .Ok(_) => ()
+            .Err(_) => ()
+        }
+        let _ = bobine.playback.report_underrun_or_device_loss(mut state.session, gen)
+        let reb: Result<(), bobine.playback.ClockError> =
+            try bobine.playback.rebase_audio(mut clk, sample, sample_mono)
+        match reb {
+            .Ok(_) => ()
+            .Err(_) => ()
+        }
+        state.clock = clk
+        let _ = bobine.playback.buffering_ready(mut state.session, gen)
+    }
+
+    let now_ns_active: u64 = std.perf.now_ns()
+    let active_audio: bool = !state.audio_worker_stopped
+        && !state.session.audio_silent_fallback
+        && snap.generation == state.session.generation
+        && snap.opened
+        && !snap.device_lost
+    let clk = state.clock
+    let (anchored, media_ns) = update_clock_from_bridge(
+        mut clk,
+        snap,
+        active_audio,
+        state.clock_anchored,
+        now_ns_active,
+        state.session.generation,
+    )
+    state.clock = clk
+    state.clock_anchored = anchored
+
+    let target: u64 = sync_frame_index_for_ns(media_ns)
+    let rendered: bool = false
+    let present_media_ns: i64 = media_ns
+
+    let needs_render: bool = match state.last_shown_frame {
+        .None => true,
+        .Some(prev) => target > prev,
+    }
+    if needs_render {
+        match state.last_shown_frame {
+            .Some(prev) => {
+                if target > prev + 1u64 {
+                    state.dropped_frames += target - prev - 1u64
+                }
+            }
+            .None => {
+                if target > 0u64 {
+                    state.dropped_frames += target
+                }
+            }
+        }
+        match render_sync_frame(mut runner, mut state, bridge, mut pixels, cfg.width, cfg.height, target) {
+            .Some(present) => {
+                rendered = true
+                present_media_ns = present
+            }
+            .None => return false,
+        }
+    }
+
+    let base_index: u64 = match state.last_shown_frame {
+        .Some(prev) => if rendered { target } else { std.num.max(prev, target) },
+        .None => target,
+    }
+    let next_pts: i64 = sync_pts_ns(base_index + 1u64)
+    let clk2 = state.clock
+    state.next_frame_deadline_ns = bobine.playback.next_deadline_from_ns(
+        clk2,
+        present_media_ns,
+        next_pts,
+        current_runner_ns(runner),
+    )
+    true
+}
+
+priv fn sync_step(
+    mut runner: ui.app.Runner<WinId, SyncMsg>,
+    mut state: SyncState,
+    bridge: std.sync.Shared<std.sync.Mutex<AudioBridge>>,
+    cmd_ch: std.sync.Channel<AudioCmd>,
+    reply_ch: std.sync.Channel<AudioReply>,
+    mut pixels: Vec<u8>,
+    cfg: SyncConfig,
+) -> StepOutcome needs { ui.WindowHost, bobine.audio.AudioWake, std.sys.HostTelemetry } {
+    let wall_now: u64 = std.perf.now_ns()
+    telemetry_accumulate(mut state, wall_now)
+
+    let rnow: u64 = current_runner_ns(runner)
+    if state.window_opened && !state.audio_started {
+        state.audio_started = true
+        state.next_cmd_seq += 1u64
+        let seq: u64 = state.next_cmd_seq
+        let queued = queue_cmd(cmd_ch, .Start {
+            seq: seq
+            generation: state.session.generation
+        })
+        let started: bool = false
+        if queued {
+            let reply = recv_reply_for_seq(reply_ch, seq, AUDIO_REPLY_TIMEOUT_NS)
+            match reply {
+                .Some(.Started { seq: _ }) => started = true
+                _ => ()
+            }
+        }
+        let start_mono: u64 = std.perf.now_ns()
+        let clk = state.clock
+        let sample = clock_sample(bridge_snapshot(bridge), 0u64, clk.sample_rate)
+        let res: Result<(), bobine.playback.ClockError> = try bobine.playback.rebase_audio(mut clk, sample, start_mono)
+        match res {
+            .Ok(_) => ()
+            .Err(_) => ()
+        }
+        state.clock = clk
+        state.clock_anchored = true
+        if !started {
+            abort_audio_to_silent_fallback(mut state, bridge, cmd_ch, start_mono)
+        }
+        // Reset CPU baseline after window creation so active CPU reflects playback, not Vulkan init.
+        let snap_cpu = std.sys.HostTelemetry.sample()
+        state.last_cpu_ns = snap_cpu.proc_cpu_ns
+        state.last_wall_ns = start_mono
+        state.active_cpu_ns = 0u64
+        state.active_wall_ns = 0u64
+    }
+    if state.window_opened && !state.timers_armed && rnow != 0u64 {
+        state.timers_armed = true
+        arm_scripted_timers(mut state, cfg, rnow)
+    }
+
+    match process_pending_actions(mut state, bridge, cmd_ch, reply_ch) {
+        .Seek { target_ns } => return .Seek { target_ns: target_ns }
+        .ImageFailed => return .ImageFailed
+        .Ok => ()
+    }
+    if sync_playback_step(mut runner, mut state, bridge, cmd_ch, mut pixels, cfg) {
+        .Ok
+    } else {
+        .ImageFailed
+    }
+}
+
+priv fn sync_event_loop(
+    mut runner: ui.app.Runner<WinId, SyncMsg>,
+    mut state: SyncState,
+    bridge: std.sync.Shared<std.sync.Mutex<AudioBridge>>,
+    cmd_ch: std.sync.Channel<AudioCmd>,
+    reply_ch: std.sync.Channel<AudioReply>,
+    mut pixels: Vec<u8>,
+    cfg: SyncConfig,
+) -> LoopOutcome needs { ui.WindowHost, bobine.audio.AudioWake, std.sys.HostTelemetry } {
+    let failed: Option<SyncError> = .None
+    let outcome: LoopOutcome = .Quit
+    let seeking: bool = false
+    runner.wake_now()
+    while runner.next(mut state, declare_sync_shell, draw_sync_window, handle_sync_msg) {
+        if state.quitting {
+            break
+        }
+        if !runner.is_open(.Main) || runner.has_open_error(.Main) {
+            failed = .Some(.WindowOpenFailed)
+            break
+        }
+        state.window_opened = true
+        let step = sync_step(mut runner, mut state, bridge, cmd_ch, reply_ch, mut pixels, cfg)
+        match step {
+            .Ok => ()
+            .ImageFailed => {
+                failed = .Some(.ImageUploadFailed)
+                break
+            }
+            .Seek { target_ns } => {
+                outcome = .Seek { target_ns: target_ns }
+                seeking = true
+                break
+            }
+        }
+        if state.quitting {
+            break
+        }
+    }
+    if failed is .None && !seeking && !state.window_opened && !state.quitting {
+        failed = .Some(.WindowOpenFailed)
+    }
+    match failed {
+        .Some(err) => .Failed { err: err },
+        .None => outcome
+    }
+}
+
+priv fn build_sync_report(cfg: SyncConfig, state: SyncState) -> SyncReport {
+    let av_offset_stats = summarize_i64(state.av_offsets_us.view_of())
+    let av_abs_stats = summarize_abs_i64(state.av_offsets_us.view_of())
+    let upload_stats = summarize_u64(state.upload_us.view_of())
+    let render_stats = summarize_u64(state.render_us.view_of())
+    let input_stats = summarize_u64(state.input_latency_us.view_of())
+
+    let end_wall_ns: u64 = if state.playback_end_ns != 0u64 {
+        state.playback_end_ns
+    } else {
+        std.perf.now_ns()
+    }
+    let snapshot: AudioBridge = state.last_audio_snapshot
+    let live_stall: bool = !state.phase_paused
+        && !state.session.audio_silent_fallback
+        && !state.audio_worker_stopped
+        && snapshot.opened
+        && !snapshot.device_lost
+        && snapshot.last_update_mono_ns != 0u64
+        && std.u64.saturating_sub(end_wall_ns, snapshot.last_update_mono_ns) > AUDIO_STALL_THRESHOLD_NS
+    let stalled: bool = state.audio_stalled || live_stall
+
+    let prior_underruns: u64 = std.u64.saturating_sub(state.audio_underruns, state.audio_gen_underruns_seen)
+    let live_underruns: u64 = std.num.max(snapshot.underruns, state.seen_audio_underruns)
+    let total_underruns: u64 = std.u64.saturating_add(prior_underruns, live_underruns)
+    let audio_interrupted: bool = state.audio_interrupted || stalled || total_underruns > 0u64
+
+    let elapsed_ms: u64 = (state.active_wall_ns + state.paused_wall_ns) / 1_000_000u64
+    let progress_measured: bool = !stalled
+        && total_underruns == 0u64
+        && state.frames_rendered > 0u64
+        && state.audio_device_frames_consumed > 0u64
+        && av_abs_stats.count > 0u64
+    let verdict = evaluate_sync_verdict(av_abs_stats, state.frames_rendered, progress_measured)
+
+    SyncReport {
+        width: cfg.width
+        height: cfg.height
+        duration_ms: elapsed_ms
+        frames_rendered: state.frames_rendered
+        dropped_frames: state.dropped_frames
+        flash_frames: state.flash_frames
+        audio_underruns: total_underruns
+        audio_frames_played: state.audio_frames_played
+        internal_av_offset_us: av_offset_stats
+        internal_av_abs_us: av_abs_stats
+        upload_us: upload_stats
+        render_us: render_stats
+        input_latency_us: input_stats
+        active_cpu_pct: cpu_percent(state.active_cpu_ns, state.active_wall_ns)
+        paused_cpu_pct: cpu_percent(state.paused_cpu_ns, state.paused_wall_ns)
+        rss_bytes: std.perf.rss_bytes() ?? 0u64
+        peak_rss_bytes: std.perf.peak_rss_bytes() ?? 0u64
+        within_40ms_sync: verdict is .WithinTarget
+        sync_verdict: verdict
+        audio_interrupted: audio_interrupted
+        silent_fallback: state.session.audio_silent_fallback
+    }
+}
+
+priv fn sync_run_worker_epoch(
+    mut runner: ui.app.Runner<WinId, SyncMsg>,
+    mut state: SyncState,
+    mut pixels: Vec<u8>,
+    cfg: SyncConfig,
+    target_media_ns: i64,
+    start_paused: bool,
+    initial_generation: u64,
+) -> LoopOutcome
+    needs {
+        ui.WindowHost,
+        std.tasks.Tasks,
+        std.sys.HostTelemetry,
+        bobine.audio.AudioOutput,
+        bobine.audio.AudioWake,
+    } {
+    state.playback_end_ns = 0u64
+    let bridge = std.sync.Shared.new_mutex<AudioBridge>(AudioBridge {})
+    let cmd_ch = std.sync.Channel.new<AudioCmd>(16u64)
+    let reply_ch = std.sync.Channel.new<AudioReply>(16u64)
+    let outcome: LoopOutcome = .Quit
+    let run_loop: bool = true
+    let silent_seek: bool = false
+    let silent_seek_target_ns: i64 = 0i64
+
+    scope {
+        let task = fork {
+            let bw = bridge.share()
+            audio_worker_main(
+                move bw,
+                cmd_ch,
+                reply_ch,
+                cfg,
+                target_media_ns,
+                start_paused,
+                initial_generation,
+            )
+        }
+
+        if state.session.state is .Opening {
+            match wait_for_audio_open(reply_ch) {
+                .Ok(opened) => {
+                    let config = opened.config
+                    if bobine.playback.probe_succeeded(mut state.session, state.open_id, 0i64) {
+                        let gen: u64 = state.session.generation
+                        let _ = bobine.playback.buffering_ready(mut state.session, gen)
+                        state.clock = make_media_clock(config.sample_rate, std.perf.now_ns())
+                    } else {
+                        outcome = .Failed { err: .AudioOpenFailed { cause: .InvalidConfig } }
+                        run_loop = false
+                    }
+                }
+                .Err(cause) => {
+                    let _ = bobine.playback.probe_failed(mut state.session, state.open_id)
+                    outcome = .Failed { err: .AudioOpenFailed { cause: cause } }
+                    run_loop = false
+                }
+            }
+        } else if state.session.state is .Seeking {
+            let target_ns: i64 = state.session.position_ns
+            let ready_ok: bool = false
+            match wait_for_audio_open_timeout(reply_ch, AUDIO_REPLY_TIMEOUT_NS) {
+                .Ok(opened) => {
+                    let anchor_ns: u64 = std.perf.now_ns()
+                    let clk = state.clock
+                    state.clock = anchor_seek_clock(
+                        mut clk,
+                        target_ns,
+                        opened.config.sample_rate,
+                        opened.start_sample_frame,
+                        anchor_ns,
+                    )
+                    state.clock_anchored = true
+                    state.audio_started = true
+                    state.audio_frames_played = opened.start_sample_frame
+                    if start_paused {
+                        ready_ok = true
+                    } else {
+                        state.next_cmd_seq += 1u64
+                        let seq: u64 = state.next_cmd_seq
+                        let gen: u64 = state.session.generation
+                        let queued = queue_cmd(cmd_ch, .Start { seq: seq, generation: gen })
+                        let started: bool = false
+                        if queued {
+                            match recv_reply_for_seq(reply_ch, seq, AUDIO_REPLY_TIMEOUT_NS) {
+                                .Some(.Started { seq: _ }) => started = true
+                                _ => ()
+                            }
+                        }
+                        if started {
+                            let snap = bridge_snapshot(bridge)
+                            state.last_audio_snapshot = snap
+                            let clk2 = state.clock
+                            state.clock = apply_audio_after_start(
+                                mut clk2,
+                                snap,
+                                opened.start_sample_frame,
+                                opened.config.sample_rate,
+                            )
+                            if snap.frames_played > opened.start_sample_frame {
+                                state.audio_frames_played = snap.frames_played
+                            }
+                        }
+                        ready_ok = started
+                    }
+                }
+                .Err(_) => ()
+            }
+            if ready_ok {
+                let finalized = finish_sync_seek(
+                    mut runner,
+                    mut state,
+                    bridge,
+                    mut pixels,
+                    cfg,
+                    target_ns,
+                )
+                if !finalized {
+                    outcome = .Failed { err: .ImageUploadFailed }
+                    run_loop = false
+                }
+            } else {
+                stop_audio_worker(bridge, cmd_ch)
+                silent_seek = true
+                silent_seek_target_ns = target_ns
+                run_loop = false
+            }
+        } else {
+            outcome = .Failed { err: .AudioOpenFailed { cause: .Unavailable } }
+            run_loop = false
+        }
+
+        if run_loop {
+            outcome = sync_event_loop(mut runner, mut state, bridge, cmd_ch, reply_ch, mut pixels, cfg)
+            let final_snap = bridge_snapshot(bridge)
+            if final_snap.opened
+                && !final_snap.device_lost
+                && final_snap.generation == state.session.generation
+                && !state.audio_worker_stopped
+                && !state.session.audio_silent_fallback {
+                state.audio_frames_played = final_snap.frames_played
+                sync_accumulate_audio_progress(mut state, final_snap)
+            } else {
+                state.last_audio_snapshot = final_snap
+            }
+        }
+
+        // Capture playback end and telemetry before teardown so worker join does not skew duration or stalls.
+        let end_now: u64 = std.perf.now_ns()
+        state.playback_end_ns = end_now
+        telemetry_accumulate(mut state, end_now)
+        stop_audio_worker(bridge, cmd_ch)
+        let _ = std.tasks.Task.join_ok(move task)
+    }
+
+    std.sync.Channel.release<AudioCmd>(move cmd_ch)
+    std.sync.Channel.release<AudioReply>(move reply_ch)
+    release_bridge(move bridge)
+
+    if silent_seek {
+        let after_join_ns: u64 = std.perf.now_ns()
+        enter_silent_fallback(mut state, after_join_ns)
+        let clk = state.clock
+        bobine.playback.seek(mut clk, silent_seek_target_ns, .None, after_join_ns)
+        state.clock = clk
+        let dummy = std.sync.Shared.new_mutex<AudioBridge>(AudioBridge {})
+        let ok = finish_sync_seek(
+            mut runner,
+            mut state,
+            dummy,
+            mut pixels,
+            cfg,
+            silent_seek_target_ns,
+        )
+        release_bridge(move dummy)
+        if ok {
+            outcome = .RestartSilent
+        } else {
+            outcome = .Failed { err: .ImageUploadFailed }
+        }
+    }
+    outcome
+}
+
+priv fn sync_run_silent_epoch(
+    mut runner: ui.app.Runner<WinId, SyncMsg>,
+    mut state: SyncState,
+    mut pixels: Vec<u8>,
+    cfg: SyncConfig,
+) -> LoopOutcome needs { ui.WindowHost, bobine.audio.AudioWake, std.sys.HostTelemetry } {
+    state.playback_end_ns = 0u64
+    let bridge = std.sync.Shared.new_mutex<AudioBridge>(AudioBridge {})
+    let cmd_ch = std.sync.Channel.new<AudioCmd>(16u64)
+    let reply_ch = std.sync.Channel.new<AudioReply>(16u64)
+    let outcome = sync_event_loop(mut runner, mut state, bridge, cmd_ch, reply_ch, mut pixels, cfg)
+    let end_now: u64 = std.perf.now_ns()
+    state.playback_end_ns = end_now
+    telemetry_accumulate(mut state, end_now)
+    std.sync.Channel.release<AudioCmd>(move cmd_ch)
+    std.sync.Channel.release<AudioReply>(move reply_ch)
+    release_bridge(move bridge)
+    outcome
+}
+
+priv fn sync_run_ui(cfg: SyncConfig) -> Result<SyncReport, SyncError>
+    needs {
+        ui.WindowHost,
+        std.tasks.Tasks,
+        std.sys.HostTelemetry,
+        bobine.audio.AudioOutput,
+        bobine.audio.AudioWake,
+    } {
+    let session = bobine.playback.PlaybackSession.new()
+    let open_id: u64 = bobine.playback.begin_open(mut session)
+    let baseline = std.sys.HostTelemetry.sample()
+    let baseline_wall: u64 = std.perf.now_ns()
+    let clock = make_media_clock(48_000u32, baseline_wall)
+    let runner: ui.app.Runner<WinId, SyncMsg> = if cfg.headless {
+        ui.app.Runner.open_headless<WinId, SyncMsg>(.Scale1x)
+    } else {
+        ui.app.Runner.open<WinId, SyncMsg>()
+    }
+    let state = SyncState {
+        session: session
+        clock: clock
+        open_id: open_id
+        img_w: cfg.width
+        img_h: cfg.height
+        frame_id: ui.ImageId.none()
+        vp_w: cfg.width.to_f32()
+        vp_h: cfg.height.to_f32()
+        scale: 1.0f32
+        last_cpu_ns: baseline.proc_cpu_ns
+        last_wall_ns: baseline_wall
+    }
+    let byte_len: u64 = cfg.width * cfg.height * 4u64
+    let pixels: Vec<u8> = std.Vec.filled(byte_len, 0u8)
+    let loop_error: Option<SyncError> = .None
+
+    let done: bool = false
+    let is_initial: bool = true
+    let target_media_ns: i64 = 0i64
+    let start_paused: bool = false
+    let initial_generation: u64 = 0u64
+    let entry: LoopOutcome = .Quit
+
+    while !done && loop_error is .None {
+        let use_worker: bool = is_initial
+            || !(state.audio_worker_stopped || state.session.audio_silent_fallback)
+        if use_worker {
+            entry = sync_run_worker_epoch(
+                mut runner,
+                mut state,
+                mut pixels,
+                cfg,
+                target_media_ns,
+                start_paused,
+                initial_generation,
+            )
+            is_initial = false
+        } else {
+            if state.session.state is .Seeking {
+                let after_ns: u64 = std.perf.now_ns()
+                let target_ns: i64 = state.session.position_ns
+                let clk = state.clock
+                bobine.playback.seek(mut clk, target_ns, .None, after_ns)
+                state.clock = clk
+                let dummy = std.sync.Shared.new_mutex<AudioBridge>(AudioBridge {})
+                let ok = finish_sync_seek(
+                    mut runner,
+                    mut state,
+                    dummy,
+                    mut pixels,
+                    cfg,
+                    target_ns,
+                )
+                release_bridge(move dummy)
+                if !ok {
+                    loop_error = .Some(.ImageUploadFailed)
+                    break
+                }
+            }
+            entry = sync_run_silent_epoch(mut runner, mut state, mut pixels, cfg)
+        }
+
+        match entry {
+            .Quit => {
+                done = true
+            }
+            .Failed { err } => {
+                loop_error = .Some(err)
+                done = true
+            }
+            .RestartSilent => ()
+            .Seek { target_ns } => {
+                if use_worker {
+                    target_media_ns = target_ns
+                    start_paused = state.session.intent is .Pause
+                    initial_generation = state.session.generation
+                }
+            }
+        }
+    }
+
+    if state.playback_end_ns == 0u64 {
+        let end_now: u64 = std.perf.now_ns()
+        state.playback_end_ns = end_now
+        telemetry_accumulate(mut state, end_now)
+    }
+    begin_sync_close(mut state)
+    if !state.frame_id.is_none() {
+        let id: ui.ImageId = state.frame_id
+        if runner.is_open(.Main) {
+            let _ = runner.with_window(.Main, { mut w => w.release_image(id) })
+        }
+        state.frame_id = ui.ImageId.none()
+    }
+    if state.session.state is .Closing {
+        let _ = bobine.playback.finish_close(mut state.session)
+    }
+    runner.close()
+
+    match loop_error {
+        .Some(err) => .Err(err),
+        .None => .Ok(build_sync_report(cfg, state)),
+    }
+}
+
+priv fn run_sync_demo(cfg: SyncConfig) -> Result<SyncReport, SyncError>
+    needs {
+        ui.WindowHost,
+        bobine.audio.AudioOutput,
+        bobine.audio.AudioWake,
+        std.tasks.Tasks,
+        std.sys.HostTelemetry,
+    } {
+    if cfg.width == 0u64 || cfg.height == 0u64 || cfg.width > 8192u64 || cfg.height > 8192u64 {
+        return .Err(.InvalidDimensions)
+    }
+    if cfg.width > std.u64.MAX / 4u64 || cfg.height > std.u64.MAX / (cfg.width * 4u64) {
+        return .Err(.InvalidDimensions)
+    }
+    sync_run_ui(cfg)
+}
+
+pub fn run_sync_demo_alsa(cfg: SyncConfig) -> Result<SyncReport, SyncError>
+    needs {
+        bobine.audio.AlsaRaw,
+        bobine.audio.AlsaWake,
+        ui.WindowHost,
+        std.tasks.Tasks,
+        std.sys.HostTelemetry,
+    } {
+    let wake = bobine.audio.AlsaWakeState.new()
+    let wake_output = wake.share()
+    provide { bobine.audio.AudioWake.Alsa(move wake), bobine.audio.AudioOutput.Alsa(move wake_output) } {
+        run_sync_demo(cfg)
+    }
+}
+
+pub fn run_sync_demo_fake_headless(cfg: SyncConfig) -> Result<SyncReport, SyncError>
+    needs { ui.WindowHost, std.tasks.Tasks, std.sys.HostTelemetry } {
+    let wake = bobine.audio.FakeWakeState.new()
+    let wake_output = wake.share()
+    provide { bobine.audio.AudioOutput.Fake(move wake_output), bobine.audio.AudioWake.Fake(move wake) } {
+        bobine.audio.FakeAudio.set_realtime_pacing(true)
+        let headless_cfg = cfg
+        headless_cfg.headless = true
+        run_sync_demo(headless_cfg)
+    }
+}

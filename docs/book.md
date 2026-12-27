@@ -52,16 +52,39 @@ point.
   lockfile (`ui` and `ui.app` from Blood `v0.0.25`, plus the ALSA C shim).
 - `main.blood`: owns the desktop `ui.app.Runner` event loop, keyboard
   bindings, pattern image upload and replacement, CLI parsing, and the
-  pattern-check, window-demo, and tone commands.
+  pattern-check, window-demo, tone, and sync-demo commands.
 - `main_tests.blood`: runs the `ui.app.Runner` lifecycle headlessly through
   `Runner.open_headless`, including image upload, replacement, pixel readback,
-  release, and quit teardown.
+  release, quit teardown, and sync-demo CLI parsing.
 - `fit.blood` / `fit_tests.blood`: zero-allocation aspect-ratio fit for
   letterbox, pillarbox, non-square SAR, and rotation.
 - `pattern.blood` / `pattern_tests.blood`: zero-allocation RGBA8 quadrant
   pattern generator used by headless pixel checks and visible windows.
+- `playback/clock.blood` / `playback/clock_tests.blood`: media clock math,
+  audio-master anchoring, pause/resume/seek rebasing, monotonic fallback, and
+  frame-step decisions.
+- `playback/session.blood` / `playback/session_tests.blood`: playback session
+  state machine, generations, open/probe, seek, underrun, silent fallback,
+  EOF drain, and close invariants.
+- `sync/signal.blood` / `sync/signal_tests.blood`: generated 60 fps frame
+  sequence (sweep bar, one-frame flash each second, frame number) and stereo
+  tone bursts on the same media timeline.
+- `sync/metrics.blood` / `sync/metrics_tests.blood`: sample summaries, CPU
+  percentage, the 40 ms sync verdict, and report formatting.
+- `sync/runner.blood` / `sync/runner_tests.blood`: live synchronized
+  picture+sound runner with per-generation scoped audio workers, bounded
+  command and reply channels, paced frame uploads, controls, telemetry, and
+  headless tests. Committed seeks tear down the old worker scope, channels, and
+  device handle before spawning a replacement; the replacement opens the device
+  first, converts the target at the negotiated sample rate, and the UI rebases
+  the clock to that rate before starting audio. Paused seeks open the
+  replacement without starting audio. Pause, resume, seek-timeout fallback, and
+  timed-out commands anchor the clock at a fresh timestamp after worker join or
+  wait. Bridge updates are gated by the playback generation.
 - `audio/output.blood` / `audio/output_tests.blood`: audio output service
-  contract, tone generation, fake output layer, and deterministic tests.
+  contract, tone generation, fake output layer (deterministic by default with
+  opt-in real-time pacing, a bounded queue, and interruptible waits), and
+  tests.
 - `audio/alsa.blood` / `audio/alsa/audio_alsa.c` / `audio/alsa/audio_alsa.h`:
   ALSA C shim, `AudioOutput.Alsa` layer, and `run_alsa_tone`.
 - `docs/decisions/`: numbered architecture decision records
@@ -90,6 +113,36 @@ Run from the repository root after `blood build`:
   negotiated format, sample rate, channels, buffer and period frames, pause
   support, frame counts, maximum delay, and underruns, and exits 1 with the
   reason when the device cannot open.
+- `./bobine --sync-demo [--width W] [--height H] [--duration-ms N] [--pause-at-ms N] [--pause-ms N] [--device NAME] [--headless]`
+  opens a window and plays generated 60 fps numbered frames at 320×180 by
+  default, flashing a frame and playing a 50 ms tone once per second. Audio
+  progress drives the media clock; `Space` pauses/resumes, `Left`/`Right` seek
+  by one second, `F` toggles fullscreen, and `Esc` leaves fullscreen before
+  closing. `Q` closes cleanly. `--duration-ms` makes the run self-terminating;
+  `--pause-at-ms` and `--pause-ms` script a pause and auto-resume. The report
+  includes frame, drop, flash, underrun, render, upload, input-latency,
+  internal A/V offset, CPU and RSS figures. Internal A/V offsets come from the
+  runner's own media/upload timestamps only; external sync checks need a
+  separate hardware recording that compares recorded flash and tone onsets on
+  a common clock. The report prints a sync verdict of `within 40 ms`,
+  `over 40 ms`, or `unmeasured`, plus `audio_interrupted` and
+  `silent_fallback` flags. The verdict is `unmeasured` unless frames rendered,
+  real device-consumed audio frames, and valid live A/V offset samples are all
+  present; silent fallback intervals are excluded from A/V offsets, and a
+  sustained mid-run audio stall or any observed underrun (including during
+  pause) marks playback interrupted and invalidates the verdict. Device loss
+  or a failed audio command stops the worker and continues on the monotonic
+  clock. `--headless` uses an offscreen window and the in-memory fake audio
+  layer with opt-in real-time pacing for CI and tests. The visible path uses
+  real ALSA.
+  Blood `0.0.25` lacks a usable `Thread.spawn` path for this worker, so the
+  audio thread runs in a scoped `std.tasks.PoolTasks` fork over non-blocking
+  ALSA writes, bounded command/reply channels, and short `Channel.recv_timeout`
+  pacing waits instead of blocking native poll on pool tasks, including bounded
+  suspend-recovery retries. The worker enforces a 250 ms PCM queue cap and
+  verifies the played position and underruns before each write; the UI thread
+  joins the worker before releasing channels or shared state, and seek-timeout
+  fallback finalizes after that join.
 - `./scripts/build-ffmpeg-lgpl.sh --help` lists the FFmpeg download, build,
   and audit options documented in `third_party/ffmpeg/README.md`.
 - `nix flake check --no-build` evaluates `flake.nix` and

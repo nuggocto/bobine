@@ -1,0 +1,131 @@
+namespace bobine.sync
+
+priv fn zero_stats() -> SampleStats {
+    SampleStats { count: 0u64, min: 0i64, median: 0i64, p95: 0i64, max: 0i64 }
+}
+
+priv fn sample_report(av_offset: SampleStats, av_abs: SampleStats, within: bool) -> SyncReport {
+    SyncReport {
+        width: 320u64,
+        height: 180u64,
+        duration_ms: 600_000u64,
+        frames_rendered: 36_000u64,
+        dropped_frames: 0u64,
+        flash_frames: 600u64,
+        audio_underruns: 0u64,
+        audio_frames_played: 172_800_000u64,
+        internal_av_offset_us: av_offset,
+        internal_av_abs_us: av_abs,
+        upload_us: SampleStats { count: 2u64, min: 100i64, median: 100i64, p95: 200i64, max: 200i64 },
+        render_us: SampleStats { count: 2u64, min: 40i64, median: 40i64, p95: 80i64, max: 80i64 },
+        input_latency_us: SampleStats { count: 2u64, min: 300i64, median: 300i64, p95: 600i64, max: 600i64 },
+        active_cpu_pct: 1.5,
+        paused_cpu_pct: 0.25,
+        rss_bytes: 1_000u64,
+        peak_rss_bytes: 2_000u64,
+        within_40ms_sync: within,
+        sync_verdict: evaluate_sync_verdict(av_abs, 36_000u64, true),
+    }
+}
+
+test "summarize_i64 handles empty, single, and unsorted samples" {
+    let empty: Vec<i64> = []
+    let none = summarize_i64(empty.view_of())
+    assert none.count == 0u64 && none.min == 0i64 && none.median == 0i64 && none.p95 == 0i64 && none.max == 0i64
+
+    let single: [i64; 1] = [42i64]
+    let one = summarize_i64(single)
+    assert one.count == 1u64 && one.min == 42i64 && one.median == 42i64 && one.p95 == 42i64 && one.max == 42i64
+
+    let values: [i64; 10] = [50i64, -10i64, 30i64, 0i64, 20i64, 10i64, -5i64, 40i64, 15i64, 25i64]
+    let stats = summarize_i64(values)
+    assert stats.count == 10u64
+    assert stats.min == -10i64
+    assert stats.median == 15i64
+    assert stats.p95 == 40i64
+    assert stats.max == 50i64
+}
+
+test "summarize_u64 and summarize_abs_i64 keep sorted extents" {
+    let values: [u64; 5] = [50u64, 10u64, 30u64, 40u64, 20u64]
+    let stats = summarize_u64(values)
+    assert stats.count == 5u64
+    assert stats.min == 10i64
+    assert stats.median == 30i64
+    assert stats.p95 == 40i64
+    assert stats.max == 50i64
+
+    let signed: [i64; 3] = [-40i64, -10i64, 5i64]
+    let signed_stats = summarize_i64(signed)
+    assert signed_stats.min == -40i64
+    assert signed_stats.median == -10i64
+    assert signed_stats.max == 5i64
+
+    let offsets: [i64; 4] = [-30i64, 10i64, -5i64, 20i64]
+    let abs_stats = summarize_abs_i64(offsets)
+    assert abs_stats.count == 4u64
+    assert abs_stats.min == 5i64
+    assert abs_stats.median == 10i64
+    assert abs_stats.p95 == 20i64
+    assert abs_stats.max == 30i64
+}
+
+test "cpu_percent handles zero wall time" {
+    assert cpu_percent(0u64, 0u64) == 0.0
+    assert cpu_percent(50u64, 100u64) == 50.0
+    assert cpu_percent(25u64, 200u64) == 12.5
+}
+
+test "within_40ms uses an inclusive 40,000 us limit" {
+    assert within_40ms(0i64)
+    assert within_40ms(40_000i64)
+    assert !within_40ms(40_001i64)
+    assert !within_40ms(-1i64)
+}
+
+test "format_sync_report labels internal and external sync sources" {
+    let offset = SampleStats { count: 3u64, min: -1200i64, median: -50i64, p95: 900i64, max: 900i64 }
+    let abs = SampleStats { count: 3u64, min: 50i64, median: 300i64, p95: 900i64, max: 1200i64 }
+    let report = sample_report(offset, abs, within_40ms(abs.max))
+    let text = format_sync_report(report)
+    assert text.contains("320x180")
+    assert text.contains("600000 ms")
+    assert text.contains("internal A/V offset (signed, internal timestamps only)")
+    assert text.contains("min=-1200")
+    assert text.contains("internal A/V offset (absolute, internal timestamps only)")
+    assert text.contains("external hardware capture")
+    assert text.contains("within 40 ms")
+}
+
+test "format_sync_report handles empty stats" {
+    let report = sample_report(zero_stats(), zero_stats(), true)
+    let text = format_sync_report(report)
+    assert text.contains("n=0 min=0 median=0 p95=0 max=0")
+    assert text.contains("render")
+}
+
+test "evaluate_sync_verdict distinguishes target, over, and unmeasured" {
+    let within = SampleStats { count: 3u64, min: 50i64, median: 300i64, p95: 900i64, max: 40_000i64 }
+    assert evaluate_sync_verdict(within, 36_000u64, true) == .WithinTarget
+
+    let over = SampleStats { count: 2u64, min: 100i64, median: 100i64, p95: 40_001i64, max: 40_001i64 }
+    assert evaluate_sync_verdict(over, 36_000u64, true) == .OverTarget
+
+    assert evaluate_sync_verdict(within, 0u64, true) == .Unmeasured
+    assert evaluate_sync_verdict(zero_stats(), 36_000u64, true) == .Unmeasured
+    assert evaluate_sync_verdict(within, 36_000u64, false) == .Unmeasured
+}
+
+test "format_sync_report reports unmeasured verdict and audio disruption flags" {
+    let report = sample_report(zero_stats(), zero_stats(), false)
+    report.sync_verdict = .Unmeasured
+    report.audio_interrupted = true
+    report.silent_fallback = true
+    let text = format_sync_report(report)
+    assert text.contains("sync status: unmeasured (no valid A/V sync samples)")
+    assert text.contains("audio_interrupted=true silent_fallback=true")
+
+    let over = sample_report(zero_stats(), zero_stats(), false)
+    over.sync_verdict = .OverTarget
+    assert format_sync_report(over).contains("sync status: over 40 ms")
+}

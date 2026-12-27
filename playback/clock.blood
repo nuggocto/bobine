@@ -1,0 +1,404 @@
+namespace bobine.playback
+
+@derive(Copy, Eq, Show)
+pub enum ClockError {
+    InvalidTimeBase
+    Overflow
+    InvalidRate
+    InvalidSampleRate
+}
+
+@derive(Copy, Eq, Show)
+pub struct TimeBase {
+    pub num: u32
+    pub den: u32
+}
+
+@derive(Copy, Eq, Show)
+pub enum ClockSource {
+    AudioMaster
+    MonotonicFallback
+}
+
+@derive(Copy, Eq, Show)
+pub struct AudioClockSample {
+    pub frames_played: u64
+    pub resampler_delay_frames: u64 = 0
+    pub underrun_silence_frames: u64 = 0
+    pub sample_rate: u32 = 48_000
+}
+
+@derive(Copy, Eq, Show)
+pub struct MediaClock {
+    pub source: ClockSource
+    pub paused: bool
+    pub rate_milli: u32
+    pub sample_rate: u32
+    pub anchor_media_ns: i64
+    pub anchor_mono_ns: u64
+    pub anchor_audio_frames: u64
+    pub last_audio_frames: u64 = 0u64
+    pub last_media_ns: i64
+}
+
+@derive(Copy, Eq, Show)
+pub struct FrameDecision {
+    pub due_index: u64
+    pub dropped_count: u64
+}
+
+priv fn clock_div_wide(w: std.u64.Wide, d: u64, zero_err: ClockError) -> (u64, u64) fails { ClockError } {
+    std.u64.div_rem_wide(w, d) catch {
+        std.DivByZero { .. } => fail zero_err,
+        std.Overflow { .. } => fail .Overflow,
+    }
+}
+
+priv fn clock_mul_div_floor(a: u64, b: u64, d: u64, zero_err: ClockError) -> u64 fails { ClockError } {
+    let w = std.u64.mul_wide(a, b)
+    let (q, _rem) = clock_div_wide(w, d, zero_err)?
+    q
+}
+
+priv fn clock_mul_div_saturating(a: u64, b: u64, d: u64) -> u64 {
+    if d == 0u64 {
+        return std.u64.MAX
+    }
+    let w = std.u64.mul_wide(a, b)
+    let qr = std.u64.div_rem_wide(w, d) catch {
+        std.DivByZero { .. } => return std.u64.MAX,
+        std.Overflow { .. } => return std.u64.MAX,
+    }
+    qr.0
+}
+
+priv fn clock_add_delta(base: i64, delta: u64) -> i64 fails { ClockError } {
+    if delta > std.i64.MAX.to_u64() {
+        fail .Overflow
+    }
+    let d: i64 = delta.to_i64()
+    if base > std.i64.MAX - d {
+        fail .Overflow
+    }
+    base + d
+}
+
+/// Exact checked rescaling from `tb` ticks to signed media nanoseconds, truncating toward zero.
+pub fn rescale_pts_ns(pts: i64, tb: TimeBase) -> i64 fails { ClockError } {
+    if tb.num == 0u32 || tb.den == 0u32 {
+        fail .InvalidTimeBase
+    }
+
+    let negative: bool = pts < 0i64
+    let abs_pts: u64 = std.i64.unsigned_abs(pts)
+    let num_ns: u64 = tb.num.to_u64() * 1_000_000_000u64
+    let wide = std.u64.mul_wide(abs_pts, num_ns)
+    let (abs_result, _rem) = clock_div_wide(wide, tb.den.to_u64(), .InvalidTimeBase)?
+
+    if negative {
+        if abs_result > 9_223_372_036_854_775_808u64 {
+            fail .Overflow
+        }
+        if abs_result == 9_223_372_036_854_775_808u64 {
+            return std.i64.MIN
+        }
+        return -abs_result.to_i64()
+    }
+
+    if abs_result > 9_223_372_036_854_775_807u64 {
+        fail .Overflow
+    }
+    abs_result.to_i64()
+}
+
+/// Converts media frames to nanoseconds at `sample_rate`, truncating toward zero.
+priv fn frames_to_ns(frames: u64, sample_rate: u32) -> i64 fails { ClockError } {
+    if sample_rate == 0u32 {
+        fail .InvalidSampleRate
+    }
+    let wide = std.u64.mul_wide(frames, 1_000_000_000u64)
+    let (q, _rem) = clock_div_wide(wide, sample_rate.to_u64(), .InvalidSampleRate)?
+    if q > std.i64.MAX.to_u64() {
+        fail .Overflow
+    }
+    q.to_i64()
+}
+
+/// Converts signed nanoseconds to the floor frame index at `sample_rate`.
+pub fn ns_to_frames_floor(ns: i64, sample_rate: u32) -> i64 fails { ClockError } {
+    if sample_rate == 0u32 {
+        fail .InvalidSampleRate
+    }
+
+    let negative: bool = ns < 0i64
+    let abs_ns: u64 = std.i64.unsigned_abs(ns)
+    let wide = std.u64.mul_wide(abs_ns, sample_rate.to_u64())
+    let (q, rem) = clock_div_wide(wide, 1_000_000_000u64, .InvalidSampleRate)?
+
+    let abs_frames: u64 = if negative && rem != 0u64 {
+        if q == std.u64.MAX {
+            fail .Overflow
+        }
+        q + 1u64
+    } else {
+        q
+    }
+
+    if negative {
+        if abs_frames > 9_223_372_036_854_775_808u64 {
+            fail .Overflow
+        }
+        if abs_frames == 9_223_372_036_854_775_808u64 {
+            return std.i64.MIN
+        }
+        return -abs_frames.to_i64()
+    }
+
+    if abs_frames > 9_223_372_036_854_775_807u64 {
+        fail .Overflow
+    }
+    abs_frames.to_i64()
+}
+
+pub fn MediaClock.new(
+    start_media_ns: i64,
+    start_mono_ns: u64,
+    sample_rate: u32,
+    source: ClockSource,
+) -> MediaClock fails { ClockError } {
+    if sample_rate == 0u32 {
+        fail .InvalidSampleRate
+    }
+    MediaClock {
+        source: source
+        paused: false
+        rate_milli: 1000u32
+        sample_rate: sample_rate
+        anchor_media_ns: start_media_ns
+        anchor_mono_ns: start_mono_ns
+        anchor_audio_frames: 0u64
+        last_audio_frames: 0u64
+        last_media_ns: start_media_ns
+    }
+}
+
+/// Frames the device really consumed: underrun silence and resampler delay are removed once.
+pub fn effective_audio_frames(sample: AudioClockSample) -> u64 {
+    let without_silence: u64 = std.u64.saturating_sub(sample.frames_played, sample.underrun_silence_frames)
+    std.u64.saturating_sub(without_silence, sample.resampler_delay_frames)
+}
+
+pub fn update_audio(mut c: MediaClock, sample: AudioClockSample, now_ns: u64) -> i64 fails { ClockError } {
+    if c.paused {
+        return c.last_media_ns
+    }
+    if c.source is .MonotonicFallback {
+        return media_ns(mut c, now_ns)?
+    }
+    if sample.sample_rate == 0u32 || sample.sample_rate != c.sample_rate {
+        fail .InvalidSampleRate
+    }
+
+    let effective: u64 = effective_audio_frames(sample)
+    if effective > c.last_audio_frames {
+        c.last_audio_frames = effective
+    }
+    let delta_frames: u64 = std.u64.saturating_sub(effective, c.anchor_audio_frames)
+    let scale: u64 = c.rate_milli.to_u64() * 1_000_000_000u64
+    let denom: u64 = c.sample_rate.to_u64() * 1000u64
+    let delta_ns: u64 = clock_mul_div_floor(delta_frames, scale, denom, .InvalidSampleRate)?
+    let candidate: i64 = clock_add_delta(c.anchor_media_ns, delta_ns)?
+
+    if candidate > c.last_media_ns {
+        c.last_media_ns = candidate
+        c.anchor_mono_ns = now_ns
+    }
+    c.last_media_ns
+}
+
+pub fn media_ns(mut c: MediaClock, now_ns: u64) -> i64 fails { ClockError } {
+    if c.paused {
+        return c.last_media_ns
+    }
+    match c.source {
+        .AudioMaster => c.last_media_ns,
+        .MonotonicFallback => {
+            let elapsed: u64 = std.u64.saturating_sub(now_ns, c.anchor_mono_ns)
+            let delta_ns: u64 = clock_mul_div_floor(elapsed, c.rate_milli.to_u64(), 1000u64, .InvalidRate)?
+            let candidate: i64 = clock_add_delta(c.anchor_media_ns, delta_ns)?
+            if candidate > c.last_media_ns {
+                c.last_media_ns = candidate
+            }
+            c.last_media_ns
+        }
+    }
+}
+
+/// Extrapolates audio-master time for UI scheduling, bounded by `max_extrap_ns` of monotonic time.
+pub fn estimated_media_ns(mut c: MediaClock, now_ns: u64, max_extrap_ns: u64) -> i64 fails { ClockError } {
+    if c.paused {
+        return c.last_media_ns
+    }
+    if c.source is .MonotonicFallback {
+        return media_ns(mut c, now_ns)?
+    }
+
+    let elapsed_raw: u64 = std.u64.saturating_sub(now_ns, c.anchor_mono_ns)
+    let elapsed: u64 = if elapsed_raw < max_extrap_ns { elapsed_raw } else { max_extrap_ns }
+    let delta_ns: u64 = clock_mul_div_floor(elapsed, c.rate_milli.to_u64(), 1000u64, .InvalidRate)?
+    let candidate: i64 = clock_add_delta(c.last_media_ns, delta_ns)?
+    if candidate > c.last_media_ns { candidate } else { c.last_media_ns }
+}
+
+pub fn MediaClock.pause(mut c: MediaClock, now_ns: u64) fails { ClockError } {
+    if c.paused {
+        return
+    }
+    let current: i64 = media_ns(mut c, now_ns)?
+    c.last_media_ns = current
+    c.anchor_media_ns = current
+    c.anchor_mono_ns = now_ns
+    c.paused = true
+}
+
+pub fn MediaClock.resume(mut c: MediaClock, sample: Option<AudioClockSample>, now_ns: u64) fails { ClockError } {
+    if !c.paused {
+        return
+    }
+    match sample {
+        .Some(s) => {
+            if s.sample_rate == 0u32 || s.sample_rate != c.sample_rate {
+                fail .InvalidSampleRate
+            }
+            let effective: u64 = effective_audio_frames(s)
+            // Preserve the accepted frame anchor within a device generation; resets use rebase_audio/seek.
+            let anchor: u64 = if effective > c.last_audio_frames { effective } else { c.last_audio_frames }
+            c.anchor_audio_frames = anchor
+            c.last_audio_frames = anchor
+        }
+        .None => {
+            c.anchor_audio_frames = c.last_audio_frames
+        }
+    }
+    c.anchor_media_ns = c.last_media_ns
+    c.anchor_mono_ns = now_ns
+    c.paused = false
+}
+
+pub fn seek(mut c: MediaClock, target_media_ns: i64, sample: Option<AudioClockSample>, now_ns: u64) {
+    c.anchor_media_ns = target_media_ns
+    c.last_media_ns = target_media_ns
+    c.anchor_mono_ns = now_ns
+    c.anchor_audio_frames = match sample {
+        .Some(s) => effective_audio_frames(s),
+        .None => 0u64,
+    }
+    c.last_audio_frames = c.anchor_audio_frames
+}
+
+priv fn set_rate_milli(
+    mut c: MediaClock,
+    rate_milli: u32,
+    sample: Option<AudioClockSample>,
+    now_ns: u64,
+) fails { ClockError } {
+    if rate_milli < 250u32 || rate_milli > 4000u32 {
+        fail .InvalidRate
+    }
+    match sample {
+        .Some(s) => {
+            if s.sample_rate == 0u32 || s.sample_rate != c.sample_rate {
+                fail .InvalidSampleRate
+            }
+            if !c.paused && (c.source is .AudioMaster) {
+                let _ = update_audio(mut c, s, now_ns)?
+            }
+        }
+        .None => ()
+    }
+
+    let current: i64 = media_ns(mut c, now_ns)?
+    c.rate_milli = rate_milli
+    c.anchor_media_ns = current
+    c.last_media_ns = current
+    c.anchor_mono_ns = now_ns
+    match sample {
+        .Some(s) => {
+            let effective: u64 = effective_audio_frames(s)
+            let anchor: u64 = if effective > c.last_audio_frames { effective } else { c.last_audio_frames }
+            c.anchor_audio_frames = anchor
+            c.last_audio_frames = anchor
+        }
+        .None => {
+            c.anchor_audio_frames = c.last_audio_frames
+        }
+    }
+}
+
+pub fn rebase_audio(mut c: MediaClock, sample: AudioClockSample, now_ns: u64) fails { ClockError } {
+    if sample.sample_rate == 0u32 {
+        fail .InvalidSampleRate
+    }
+    let effective: u64 = effective_audio_frames(sample)
+    c.source = .AudioMaster
+    c.sample_rate = sample.sample_rate
+    c.anchor_media_ns = c.last_media_ns
+    c.anchor_mono_ns = now_ns
+    c.anchor_audio_frames = effective
+    c.last_audio_frames = effective
+}
+
+pub fn switch_to_monotonic_fallback(mut c: MediaClock, now_ns: u64) {
+    c.source = .MonotonicFallback
+    c.anchor_media_ns = c.last_media_ns
+    c.anchor_mono_ns = now_ns
+}
+
+pub fn next_deadline_from_ns(
+    c: MediaClock,
+    current_media_ns: i64,
+    next_pts_ns: i64,
+    now_ns: u64,
+) -> Option<u64> {
+    if c.paused {
+        return .None
+    }
+    if next_pts_ns <= current_media_ns {
+        return .Some(now_ns)
+    }
+
+    let diff: u64 = std.i64.cast_unsigned(next_pts_ns)
+        .wrapping_sub(std.i64.cast_unsigned(current_media_ns))
+    let rate: u64 = if c.rate_milli == 0u32 { 1000u64 } else { c.rate_milli.to_u64() }
+    let wall_delta: u64 = clock_mul_div_saturating(diff, 1000u64, rate)
+    .Some(std.u64.saturating_add(now_ns, wall_delta))
+}
+
+priv fn next_deadline_mono_ns(c: MediaClock, next_pts_ns: i64, now_ns: u64) -> Option<u64> {
+    next_deadline_from_ns(c, c.last_media_ns, next_pts_ns, now_ns)
+}
+
+priv fn decide_frame_step(
+    media_ns: i64,
+    last_shown_index: Option<u64>,
+    frame_duration_ns: u64,
+) -> Option<FrameDecision> {
+    if frame_duration_ns == 0u64 || media_ns < 0i64 {
+        return .None
+    }
+
+    let target: u64 = media_ns.to_u64() / frame_duration_ns
+    match last_shown_index {
+        .None => .Some(FrameDecision { due_index: target, dropped_count: target }),
+        .Some(prev) => {
+            if target <= prev {
+                .None
+            } else {
+                .Some(FrameDecision {
+                    due_index: target
+                    dropped_count: target - prev - 1u64
+                })
+            }
+        }
+    }
+}

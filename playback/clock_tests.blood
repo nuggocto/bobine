@@ -1,0 +1,515 @@
+namespace bobine.playback
+
+priv fn clock_rescale_err(pts: i64, num: u32, den: u32) -> Option<ClockError> {
+    let res: Result<i64, ClockError> = try rescale_pts_ns(pts, TimeBase { num: num, den: den })
+    match res {
+        .Ok(_) => .None,
+        .Err(err) => .Some(err),
+    }
+}
+
+priv fn clock_frames_err(frames: u64, sample_rate: u32) -> Option<ClockError> {
+    let res: Result<i64, ClockError> = try frames_to_ns(frames, sample_rate)
+    match res {
+        .Ok(_) => .None,
+        .Err(err) => .Some(err),
+    }
+}
+
+priv fn clock_floor_err(ns: i64, sample_rate: u32) -> Option<ClockError> {
+    let res: Result<i64, ClockError> = try ns_to_frames_floor(ns, sample_rate)
+    match res {
+        .Ok(_) => .None,
+        .Err(err) => .Some(err),
+    }
+}
+
+priv fn clock_expect_ok(res: Result<i64, ClockError>) -> i64 {
+    match res {
+        .Ok(v) => v,
+        .Err(_) => {
+            assert false
+            0i64
+        }
+    }
+}
+
+test "rescale_pts_ns handles zero positive negative and common time bases" {
+    assert rescale_pts_ns(0i64, TimeBase { num: 1u32, den: 1_000u32 })? == 0i64
+    assert rescale_pts_ns(1_000i64, TimeBase { num: 1u32, den: 1_000u32 })? == 1_000_000_000i64
+    assert rescale_pts_ns(250i64, TimeBase { num: 1u32, den: 1_000u32 })? == 250_000_000i64
+    assert rescale_pts_ns(-250i64, TimeBase { num: 1u32, den: 1_000u32 })? == -250_000_000i64
+
+    assert rescale_pts_ns(90_000i64, TimeBase { num: 1u32, den: 90_000u32 })? == 1_000_000_000i64
+    assert rescale_pts_ns(-45_000i64, TimeBase { num: 1u32, den: 90_000u32 })? == -500_000_000i64
+
+    assert rescale_pts_ns(48_000i64, TimeBase { num: 1u32, den: 48_000u32 })? == 1_000_000_000i64
+    assert rescale_pts_ns(1i64, TimeBase { num: 1u32, den: 48_000u32 })? == 20_833i64
+    assert rescale_pts_ns(-1i64, TimeBase { num: 1u32, den: 48_000u32 })? == -20_833i64
+
+    let ntsc = TimeBase { num: 1_001u32, den: 60_000u32 }
+    assert rescale_pts_ns(60_000i64, ntsc)? == 1_001_000_000_000i64
+    assert rescale_pts_ns(-60_000i64, ntsc)? == -1_001_000_000_000i64
+    assert rescale_pts_ns(60i64, ntsc)? == 1_001_000_000i64
+    assert rescale_pts_ns(30i64, ntsc)? == 500_500_000i64
+
+    let ns_ticks = TimeBase { num: 1u32, den: 1_000_000_000u32 }
+    assert rescale_pts_ns(999_999_999i64, ns_ticks)? == 999_999_999i64
+}
+
+test "rescale_pts_ns handles i64 extremes and rejects invalid or overflowing input" {
+    let ns_ticks = TimeBase { num: 1u32, den: 1_000_000_000u32 }
+    assert rescale_pts_ns(std.i64.MIN, ns_ticks)? == std.i64.MIN
+    assert rescale_pts_ns(std.i64.MAX, ns_ticks)? == std.i64.MAX
+    assert rescale_pts_ns(-4_611_686_018_427_387_904i64, TimeBase { num: 1u32, den: 2_000_000_000u32 })?
+        == -2_305_843_009_213_693_952i64
+    assert rescale_pts_ns(-4_611_686_018_427_387_905i64, TimeBase { num: 1u32, den: 2_000_000_000u32 })?
+        == -2_305_843_009_213_693_952i64
+
+    assert clock_rescale_err(100i64, 0u32, 1_000u32) == .Some(.InvalidTimeBase)
+    assert clock_rescale_err(100i64, 1u32, 0u32) == .Some(.InvalidTimeBase)
+    assert clock_rescale_err(std.i64.MIN, 2u32, 1_000_000_000u32) == .Some(.Overflow)
+    assert clock_rescale_err(std.i64.MAX, 2u32, 1_000_000_000u32) == .Some(.Overflow)
+    assert rescale_pts_ns(1i64, TimeBase { num: std.u32.MAX, den: 1u32 })? == 4_294_967_295_000_000_000i64
+    assert clock_rescale_err(3i64, std.u32.MAX, 1u32) == .Some(.Overflow)
+    assert clock_expect_ok(try rescale_pts_ns(1i64, TimeBase { num: 1u32, den: 1_000_000_000u32 })) == 1i64
+}
+
+test "frames_to_ns and ns_to_frames_floor agree at boundaries" {
+    assert frames_to_ns(0u64, 48_000u32)? == 0i64
+    assert frames_to_ns(48_000u64, 48_000u32)? == 1_000_000_000i64
+    assert frames_to_ns(1u64, 48_000u32)? == 20_833i64
+    assert frames_to_ns(24_000u64, 48_000u32)? == 500_000_000i64
+
+    assert ns_to_frames_floor(0i64, 48_000u32)? == 0i64
+    assert ns_to_frames_floor(1_000_000_000i64, 48_000u32)? == 48_000i64
+    assert ns_to_frames_floor(20_833i64, 48_000u32)? == 0i64
+    assert ns_to_frames_floor(20_834i64, 48_000u32)? == 1i64
+    assert ns_to_frames_floor(-1i64, 48_000u32)? == -1i64
+    assert ns_to_frames_floor(-20_833i64, 48_000u32)? == -1i64
+    assert ns_to_frames_floor(-1_000_000_000i64, 48_000u32)? == -48_000i64
+    assert ns_to_frames_floor(-1_000_000_001i64, 48_000u32)? == -48_001i64
+
+    assert clock_frames_err(1u64, 0u32) == .Some(.InvalidSampleRate)
+    assert clock_floor_err(1i64, 0u32) == .Some(.InvalidSampleRate)
+    assert clock_frames_err(std.u64.MAX, 48_000u32) == .Some(.Overflow)
+    assert clock_frames_err(std.u64.MAX, 1u32) == .Some(.Overflow)
+    assert clock_floor_err(std.i64.MAX, 2_000_000_000u32) == .Some(.Overflow)
+    assert clock_floor_err(std.i64.MAX, std.u32.MAX) == .Some(.Overflow)
+}
+
+test "update_audio accounts delay and underrun silence once" {
+    let c = MediaClock.new(0i64, 0u64, 48_000u32, .AudioMaster)?
+    assert update_audio(mut c, AudioClockSample { frames_played: 480u64 }, 1_000_000u64)? == 10_000_000i64
+
+    let delayed = AudioClockSample {
+        frames_played: 960u64
+        resampler_delay_frames: 240u64
+        underrun_silence_frames: 0u64
+        sample_rate: 48_000u32
+    }
+    assert effective_audio_frames(delayed) == 720u64
+    assert update_audio(mut c, delayed, 2_000_000u64)? == 15_000_000i64
+
+    let more = AudioClockSample {
+        frames_played: 1_920u64
+        resampler_delay_frames: 240u64
+        underrun_silence_frames: 0u64
+        sample_rate: 48_000u32
+    }
+    assert update_audio(mut c, more, 3_000_000u64)? == 35_000_000i64
+
+    let with_silence = AudioClockSample {
+        frames_played: 2_880u64
+        resampler_delay_frames: 0u64
+        underrun_silence_frames: 480u64
+        sample_rate: 48_000u32
+    }
+    assert effective_audio_frames(with_silence) == 2_400u64
+    assert update_audio(mut c, with_silence, 4_000_000u64)? == 50_000_000i64
+
+    assert update_audio(mut c, AudioClockSample { frames_played: 480u64 }, 5_000_000u64)? == 50_000_000i64
+    assert update_audio(mut c, AudioClockSample { frames_played: 0u64 }, 6_000_000u64)? == 50_000_000i64
+    assert media_ns(mut c, 9_000_000_000u64)? == 50_000_000i64
+
+    rebase_audio(mut c, AudioClockSample { frames_played: 5_000u64 }, 7_000_000_000u64)?
+    assert update_audio(mut c, AudioClockSample { frames_played: 5_480u64 }, 8_000_000_000u64)?
+        == 60_000_000i64
+}
+
+test "MediaClock pause freezes and resume rebases without replay" {
+    let c = MediaClock.new(0i64, 0u64, 48_000u32, .AudioMaster)?
+    assert update_audio(mut c, AudioClockSample { frames_played: 480u64 }, 5_000_000u64)? == 10_000_000i64
+    c.pause(20_000_000u64)?
+    assert c.paused
+    assert c.last_media_ns == 10_000_000i64
+
+    assert update_audio(mut c, AudioClockSample { frames_played: 1_440u64 }, 30_000_000u64)? == 10_000_000i64
+    assert media_ns(mut c, 5_000_000_000u64)? == 10_000_000i64
+
+    c.resume(.Some(AudioClockSample { frames_played: 1_440u64 }), 50_000_000u64)?
+    assert !c.paused
+    assert c.last_media_ns == 10_000_000i64
+    assert media_ns(mut c, 50_000_000u64)? == 10_000_000i64
+    assert update_audio(mut c, AudioClockSample { frames_played: 1_920u64 }, 60_000_000u64)? == 20_000_000i64
+}
+
+test "MediaClock seek works while playing and stays frozen while paused" {
+    let c = MediaClock.new(0i64, 0u64, 48_000u32, .AudioMaster)?
+    assert update_audio(mut c, AudioClockSample { frames_played: 48_000u64 }, 1_000_000u64)? == 1_000_000_000i64
+
+    let seek_sample = AudioClockSample {
+        frames_played: 1_000u64
+        resampler_delay_frames: 100u64
+        underrun_silence_frames: 0u64
+        sample_rate: 48_000u32
+    }
+    seek(mut c, -500_000_000i64, .Some(seek_sample), 2_000_000u64)
+    assert media_ns(mut c, 2_000_000u64)? == -500_000_000i64
+    assert update_audio(mut c, seek_sample, 3_000_000u64)? == -500_000_000i64
+
+    let moved = AudioClockSample {
+        frames_played: 1_480u64
+        resampler_delay_frames: 100u64
+        underrun_silence_frames: 0u64
+        sample_rate: 48_000u32
+    }
+    assert update_audio(mut c, moved, 4_000_000u64)? == -490_000_000i64
+
+    c.pause(5_000_000u64)?
+    assert update_audio(mut c, AudioClockSample { frames_played: 1_480u64 }, 6_000_000u64)? == -490_000_000i64
+
+    seek(mut c, 5_000_000_000i64, .Some(AudioClockSample { frames_played: 48_000u64 }), 7_000_000u64)
+    assert c.paused
+    assert c.last_media_ns == 5_000_000_000i64
+    assert media_ns(mut c, 9_000_000_000u64)? == 5_000_000_000i64
+    assert update_audio(mut c, AudioClockSample { frames_played: 48_000u64 }, 9_000_000_000u64)?
+        == 5_000_000_000i64
+
+    seek(mut c, 2_000_000_000i64, .None, 10_000_000_000u64)
+    assert c.paused
+    assert media_ns(mut c, 12_000_000_000u64)? == 2_000_000_000i64
+
+    c.resume(.Some(AudioClockSample { frames_played: 960u64 }), 13_000_000_000u64)?
+    assert media_ns(mut c, 13_000_000_000u64)? == 2_000_000_000i64
+    assert update_audio(mut c, AudioClockSample { frames_played: 1_440u64 }, 14_000_000_000u64)?
+        == 2_010_000_000i64
+}
+
+test "MediaClock resume without sample does not double count played audio" {
+    let c = MediaClock.new(0i64, 0u64, 48_000u32, .AudioMaster)?
+    assert update_audio(mut c, AudioClockSample { frames_played: 48_000u64 }, 1_000_000_000u64)?
+        == 1_000_000_000i64
+
+    c.pause(1_500_000_000u64)?
+    assert c.last_audio_frames == 48_000u64
+
+    c.resume(.None, 2_000_000_000u64)?
+    assert media_ns(mut c, 2_000_000_000u64)? == 1_000_000_000i64
+    assert update_audio(mut c, AudioClockSample { frames_played: 48_000u64 }, 2_100_000_000u64)?
+        == 1_000_000_000i64
+    assert update_audio(mut c, AudioClockSample { frames_played: 48_480u64 }, 2_200_000_000u64)?
+        == 1_010_000_000i64
+}
+
+test "MediaClock rate change without sample does not jump on unchanged audio" {
+    let c = MediaClock.new(0i64, 0u64, 48_000u32, .AudioMaster)?
+    assert update_audio(mut c, AudioClockSample { frames_played: 48_000u64 }, 1_000_000_000u64)?
+        == 1_000_000_000i64
+
+    set_rate_milli(mut c, 2_000u32, .None, 1_500_000_000u64)?
+    assert media_ns(mut c, 1_500_000_000u64)? == 1_000_000_000i64
+    assert update_audio(mut c, AudioClockSample { frames_played: 48_000u64 }, 2_000_000_000u64)?
+        == 1_000_000_000i64
+    assert update_audio(mut c, AudioClockSample { frames_played: 48_480u64 }, 2_100_000_000u64)?
+        == 1_020_000_000i64
+}
+
+test "rebase_audio restores audio-master source after monotonic fallback" {
+    let c = MediaClock.new(0i64, 0u64, 48_000u32, .AudioMaster)?
+    assert update_audio(mut c, AudioClockSample { frames_played: 48_000u64 }, 1_000_000_000u64)?
+        == 1_000_000_000i64
+
+    switch_to_monotonic_fallback(mut c, 1_500_000_000u64)
+    assert c.source is .MonotonicFallback
+    assert media_ns(mut c, 2_500_000_000u64)? == 2_000_000_000i64
+
+    rebase_audio(mut c, AudioClockSample { frames_played: 48_000u64 }, 3_000_000_000u64)?
+    assert c.source is .AudioMaster
+    assert media_ns(mut c, 3_000_000_000u64)? == 2_000_000_000i64
+    assert update_audio(mut c, AudioClockSample { frames_played: 48_000u64 }, 4_000_000_000u64)?
+        == 2_000_000_000i64
+    assert update_audio(mut c, AudioClockSample { frames_played: 48_480u64 }, 4_100_000_000u64)?
+        == 2_010_000_000i64
+}
+
+test "MediaClock rate changes rebase without jumping" {
+    let c = MediaClock.new(0i64, 0u64, 48_000u32, .AudioMaster)?
+    assert update_audio(mut c, AudioClockSample { frames_played: 48_000u64 }, 1_000_000_000u64)?
+        == 1_000_000_000i64
+
+    set_rate_milli(mut c, 500u32, .Some(AudioClockSample { frames_played: 48_000u64 }), 2_000_000_000u64)?
+    assert media_ns(mut c, 2_000_000_000u64)? == 1_000_000_000i64
+    assert update_audio(mut c, AudioClockSample { frames_played: 52_800u64 }, 3_000_000_000u64)?
+        == 1_050_000_000i64
+
+    set_rate_milli(mut c, 2_000u32, .Some(AudioClockSample { frames_played: 52_800u64 }), 4_000_000_000u64)?
+    assert update_audio(mut c, AudioClockSample { frames_played: 57_600u64 }, 5_000_000_000u64)?
+        == 1_250_000_000i64
+
+    set_rate_milli(mut c, 1_500u32, .Some(AudioClockSample { frames_played: 57_600u64 }), 6_000_000_000u64)?
+    assert update_audio(mut c, AudioClockSample { frames_played: 62_400u64 }, 7_000_000_000u64)?
+        == 1_400_000_000i64
+
+    let rejected: Result<(), ClockError> = try set_rate_milli(mut c, 249u32, .None, 8_000_000_000u64)
+    assert match rejected {
+        .Err(.InvalidRate) => true,
+        _ => false,
+    }
+    let rejected_high: Result<(), ClockError> = try set_rate_milli(mut c, 4_001u32, .None, 8_000_000_000u64)
+    assert match rejected_high {
+        .Err(.InvalidRate) => true,
+        _ => false,
+    }
+    set_rate_milli(mut c, 250u32, .None, 9_000_000_000u64)?
+    set_rate_milli(mut c, 4_000u32, .None, 9_000_000_000u64)?
+}
+
+test "monotonic fallback advances while playing and freezes while paused" {
+    let c = MediaClock.new(0i64, 1_000u64, 48_000u32, .AudioMaster)?
+    assert update_audio(mut c, AudioClockSample { frames_played: 480u64 }, 2_000_000u64)? == 10_000_000i64
+    switch_to_monotonic_fallback(mut c, 1_000_000_000u64)
+    assert c.source is .MonotonicFallback
+    assert media_ns(mut c, 2_000_000_000u64)? == 1_010_000_000i64
+    assert media_ns(mut c, 1_500_000_000u64)? == 1_010_000_000i64
+
+    let slow = MediaClock.new(0i64, 0u64, 48_000u32, .MonotonicFallback)?
+    set_rate_milli(mut slow, 500u32, .None, 0u64)?
+    assert media_ns(mut slow, 2_000_000_000u64)? == 1_000_000_000i64
+    slow.pause(3_000_000_000u64)?
+    assert slow.paused
+    assert slow.last_media_ns == 1_500_000_000i64
+    assert media_ns(mut slow, 10_000_000_000u64)? == 1_500_000_000i64
+    assert update_audio(mut slow, AudioClockSample { frames_played: 99_999u64 }, 10_000_000_000u64)?
+        == 1_500_000_000i64
+    slow.resume(.None, 11_000_000_000u64)?
+    assert media_ns(mut slow, 12_000_000_000u64)? == 2_000_000_000i64
+}
+
+test "estimated_media_ns bounds extrapolation and stays frozen when paused" {
+    let c = MediaClock.new(0i64, 0u64, 48_000u32, .AudioMaster)?
+    assert update_audio(mut c, AudioClockSample { frames_played: 480u64 }, 1_000_000_000u64)? == 10_000_000i64
+    assert estimated_media_ns(mut c, 1_050_000_000u64, 100_000_000u64)? == 60_000_000i64
+    assert estimated_media_ns(mut c, 1_050_000_000u64, 20_000_000u64)? == 30_000_000i64
+
+    set_rate_milli(mut c, 2_000u32, .Some(AudioClockSample { frames_played: 480u64 }), 1_060_000_000u64)?
+    assert estimated_media_ns(mut c, 1_110_000_000u64, 1_000_000_000u64)? == 110_000_000i64
+
+    c.pause(1_120_000_000u64)?
+    assert estimated_media_ns(mut c, 5_000_000_000u64, 1_000_000_000u64)? == 10_000_000i64
+
+    let fallback = MediaClock.new(0i64, 0u64, 48_000u32, .MonotonicFallback)?
+    assert estimated_media_ns(mut fallback, 500_000_000u64, 10_000_000u64)? == 500_000_000i64
+    assert media_ns(mut fallback, 500_000_000u64)? == 500_000_000i64
+}
+
+test "next_deadline_mono_ns is none paused and exact while playing" {
+    let c = MediaClock.new(0i64, 0u64, 48_000u32, .AudioMaster)?
+    assert update_audio(mut c, AudioClockSample { frames_played: 480u64 }, 0u64)? == 10_000_000i64
+    assert next_deadline_mono_ns(c, 10_000_000i64, 123u64) == .Some(123u64)
+    assert next_deadline_mono_ns(c, 20_000_000i64, 1_000_000_000u64) == .Some(1_010_000_000u64)
+
+    c.pause(2_000_000_000u64)?
+    assert next_deadline_mono_ns(c, 20_000_000i64, 2_000_000_000u64) == .None
+    assert next_deadline_mono_ns(c, 5_000_000i64, 2_000_000_000u64) == .None
+
+    c.resume(.None, 3_000_000_000u64)?
+    set_rate_milli(mut c, 2_000u32, .None, 3_000_000_000u64)?
+    assert next_deadline_mono_ns(c, 20_000_000i64, 4_000_000_000u64) == .Some(4_005_000_000u64)
+    assert next_deadline_mono_ns(c, std.i64.MAX, std.u64.MAX) == .Some(std.u64.MAX)
+}
+
+test "decide_frame_step drops late frames and never steps backward" {
+    assert decide_frame_step(-1i64, .None, 1_000_000u64) is .None
+    assert decide_frame_step(0i64, .None, 0u64) is .None
+
+    let first = decide_frame_step(0i64, .None, 1_000_000u64) ?? FrameDecision { due_index: 999u64, dropped_count: 0u64 }
+    assert first.due_index == 0u64 && first.dropped_count == 0u64
+
+    assert decide_frame_step(0i64, .Some(0u64), 1_000_000u64) is .None
+    let second = decide_frame_step(1_500_000i64, .Some(0u64), 1_000_000u64)
+        ?? FrameDecision { due_index: 999u64, dropped_count: 0u64 }
+    assert second.due_index == 1u64 && second.dropped_count == 0u64
+
+    let late = decide_frame_step(5_000_000i64, .Some(1u64), 1_000_000u64)
+        ?? FrameDecision { due_index: 999u64, dropped_count: 0u64 }
+    assert late.due_index == 5u64 && late.dropped_count == 3u64
+
+    assert decide_frame_step(4_000_000i64, .Some(5u64), 1_000_000u64) is .None
+    assert decide_frame_step(0i64, .Some(0u64), 1_000_000u64) is .None
+
+    let late_first = decide_frame_step(3_500_000i64, .None, 1_000_000u64)
+        ?? FrameDecision { due_index: 999u64, dropped_count: 0u64 }
+    assert late_first.due_index == 3u64 && late_first.dropped_count == 3u64
+}
+
+test "MediaClock stays in sync with fake audio output across controls" {
+    let wake = bobine.audio.playback_test_wake()
+    provide { bobine.audio.AudioOutput.Fake(move wake) } {
+        let cfg = bobine.audio.OutputConfig {
+            sample_rate: 48_000u32
+            channels: 2u16
+            format: .F32Le
+            buffer_frames: 3_840u32
+            period_frames: 960u32
+            can_pause: true
+        }
+        let negotiated = bobine.audio.AudioOutput.open("fake", cfg)?
+        assert negotiated.sample_rate == 48_000u32
+
+        let clock = MediaClock.new(0i64, 0u64, 48_000u32, .AudioMaster)?
+        let samples: Vec<f32> = std.Vec.filled(1_920u64, 0.0f32)
+        let silence_total: u64 = 0u64
+        let now_ns: u64 = 1_000_000u64
+
+        for _ in 0..4u64 {
+            assert bobine.audio.AudioOutput.write_f32(samples.view_of())? == 960u64
+            let pos = bobine.audio.AudioOutput.query_position()?
+            let sample = AudioClockSample {
+                frames_played: pos.frames_played + silence_total
+                resampler_delay_frames: 0u64
+                underrun_silence_frames: silence_total
+                sample_rate: 48_000u32
+            }
+            let media = update_audio(mut clock, sample, now_ns)?
+            assert media == frames_to_ns(pos.frames_played, 48_000u32)?
+            now_ns += 10_000_000u64
+        }
+
+        let pos_before_pause = bobine.audio.AudioOutput.query_position()?
+        let pre_pause_sample = AudioClockSample {
+            frames_played: pos_before_pause.frames_played + silence_total
+            resampler_delay_frames: 0u64
+            underrun_silence_frames: silence_total
+            sample_rate: 48_000u32
+        }
+        let frozen = update_audio(mut clock, pre_pause_sample, now_ns)?
+        assert frozen == frames_to_ns(pos_before_pause.frames_played, 48_000u32)?
+        assert media_ns(mut clock, now_ns)? == frozen
+
+        clock.pause(now_ns)?
+        bobine.audio.AudioOutput.pause()?
+        let paused_pos = bobine.audio.AudioOutput.query_position()?
+        assert paused_pos.frames_played == pos_before_pause.frames_played
+        assert media_ns(mut clock, now_ns + 5_000_000_000u64)? == frozen
+        let paused_sample = AudioClockSample {
+            frames_played: paused_pos.frames_played + silence_total
+            resampler_delay_frames: 0u64
+            underrun_silence_frames: silence_total
+            sample_rate: 48_000u32
+        }
+        assert update_audio(mut clock, paused_sample, now_ns + 5_000_000_000u64)? == frozen
+        assert media_ns(mut clock, now_ns + 9_000_000_000u64)? == frozen
+
+        bobine.audio.AudioOutput.resume()?
+        clock.resume(.Some(paused_sample), now_ns + 10_000_000_000u64)?
+        assert bobine.audio.AudioOutput.write_f32(samples.view_of())? == 960u64
+        let resumed_pos = bobine.audio.AudioOutput.query_position()?
+        let resumed_sample = AudioClockSample {
+            frames_played: resumed_pos.frames_played + silence_total
+            resampler_delay_frames: 0u64
+            underrun_silence_frames: silence_total
+            sample_rate: 48_000u32
+        }
+        let resumed_media = update_audio(mut clock, resumed_sample, now_ns + 10_000_000_000u64)?
+        assert resumed_media == frames_to_ns(resumed_pos.frames_played, 48_000u32)?
+        assert resumed_media > frozen
+        now_ns += 10_000_000_000u64
+
+        let pos_before_underrun = bobine.audio.AudioOutput.query_position()?
+        let underrun_media = frames_to_ns(pos_before_underrun.frames_played, 48_000u32)?
+        bobine.audio.FakeAudio.inject_underrun(1u32)
+        let failed: Result<u64, bobine.audio.AudioError> = try bobine.audio.AudioOutput.write_f32(samples.view_of())
+        assert match failed {
+            .Err(.Underrun) => true,
+            _ => false,
+        }
+        silence_total += 240u64
+        let silence_sample = AudioClockSample {
+            frames_played: pos_before_underrun.frames_played + silence_total
+            resampler_delay_frames: 0u64
+            underrun_silence_frames: silence_total
+            sample_rate: 48_000u32
+        }
+        assert update_audio(mut clock, silence_sample, now_ns)? == underrun_media
+        rebase_audio(mut clock, silence_sample, now_ns)?
+        assert media_ns(mut clock, now_ns)? == underrun_media
+
+        assert bobine.audio.AudioOutput.write_f32(samples.view_of())? == 960u64
+        let recovered_pos = bobine.audio.AudioOutput.query_position()?
+        let recovered_sample = AudioClockSample {
+            frames_played: recovered_pos.frames_played + silence_total
+            resampler_delay_frames: 0u64
+            underrun_silence_frames: silence_total
+            sample_rate: 48_000u32
+        }
+        assert update_audio(mut clock, recovered_sample, now_ns)? == frames_to_ns(recovered_pos.frames_played, 48_000u32)?
+        now_ns += 10_000_000u64
+
+        bobine.audio.AudioOutput.discard()?
+        let pos_at_seek = bobine.audio.AudioOutput.query_position()?
+        let seek_target: i64 = 2_000_000_000i64
+        let seek_sample = AudioClockSample {
+            frames_played: pos_at_seek.frames_played + silence_total
+            resampler_delay_frames: 0u64
+            underrun_silence_frames: silence_total
+            sample_rate: 48_000u32
+        }
+        seek(mut clock, seek_target, .Some(seek_sample), now_ns)
+        assert media_ns(mut clock, now_ns)? == seek_target
+
+        assert bobine.audio.AudioOutput.write_f32(samples.view_of())? == 960u64
+        let after_seek_pos = bobine.audio.AudioOutput.query_position()?
+        let after_seek_sample = AudioClockSample {
+            frames_played: after_seek_pos.frames_played + silence_total
+            resampler_delay_frames: 0u64
+            underrun_silence_frames: silence_total
+            sample_rate: 48_000u32
+        }
+        let after_seek_media = update_audio(mut clock, after_seek_sample, now_ns)?
+        let moved_frames = after_seek_pos.frames_played - pos_at_seek.frames_played
+        assert after_seek_media == seek_target + frames_to_ns(moved_frames, 48_000u32)?
+        assert after_seek_media > seek_target
+
+        bobine.audio.AudioOutput.close()
+    }
+}
+
+test "clock preserves frame anchor on regressing sample and accounts new frames before rate change" {
+    // Regressing sample 48_000 -> 0 -> pause -> resume(.None) -> 48_000 must stay at 1s.
+    let c = MediaClock.new(0i64, 0u64, 48_000u32, .AudioMaster)?
+    assert update_audio(mut c, AudioClockSample { frames_played: 48_000u64 }, 1_000_000_000u64)? == 1_000_000_000i64
+    assert update_audio(mut c, AudioClockSample { frames_played: 0u64 }, 1_010_000_000u64)? == 1_000_000_000i64
+    c.pause(1_020_000_000u64)?
+    c.resume(.None, 2_000_000_000u64)?
+    assert update_audio(mut c, AudioClockSample { frames_played: 48_000u64 }, 2_010_000_000u64)? == 1_000_000_000i64
+
+    // Resume with a regressed explicit sample must also preserve the accepted frame anchor.
+    c.pause(2_020_000_000u64)?
+    c.resume(.Some(AudioClockSample { frames_played: 0u64 }), 3_000_000_000u64)?
+    assert update_audio(mut c, AudioClockSample { frames_played: 48_000u64 }, 3_010_000_000u64)? == 1_000_000_000i64
+
+    // Rate change given a newer sample accounts the 50 ms played at 1x before switching to 2x.
+    let r = MediaClock.new(0i64, 0u64, 48_000u32, .AudioMaster)?
+    assert update_audio(mut r, AudioClockSample { frames_played: 48_000u64 }, 1_000_000_000u64)? == 1_000_000_000i64
+    set_rate_milli(mut r, 2_000u32, .Some(AudioClockSample { frames_played: 50_400u64 }), 1_050_000_000u64)?
+    assert media_ns(mut r, 1_050_000_000u64)? == 1_050_000_000i64
+    assert update_audio(mut r, AudioClockSample { frames_played: 52_800u64 }, 1_100_000_000u64)? == 1_150_000_000i64
+}
+
+namespace bobine.audio
+
+/// Test-only access to the fake audio wake state without widening the audio module.
+pub fn playback_test_wake() -> FakeWakeState {
+    fake_wake_new()
+}

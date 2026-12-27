@@ -258,6 +258,7 @@ priv struct FakeAudioState {
     priv frames_written: u64 = 0
     priv buffered_frames: u64 = 0
     priv frames_played: u64 = 0
+    priv max_delay_frames: u64 = 0
     priv underruns: u64 = 0
     priv paused: bool = false
     priv paused_snapshot: u64 = 0
@@ -276,12 +277,18 @@ priv struct FakeAudioState {
     priv drain_blocking: bool = false
     priv drain_entered: std.sync.Shared<std.sync.WaitFlag>
     priv drain_wake: std.sync.Shared<std.sync.WaitFlag>
+    priv realtime_pacing: bool = false
+    priv realtime_last_ns: u64 = 0
+    priv realtime_rem_ns: u64 = 0
+    priv wait_blocking: bool = false
+    priv wait_wake: std.sync.Shared<std.sync.WaitFlag>
 }
 
 priv fn empty_fake_audio_state() -> FakeAudioState {
     FakeAudioState {
         drain_entered: std.sync.Shared.new<std.sync.WaitFlag>(std.sync.WaitFlag.new())
         drain_wake: std.sync.Shared.new<std.sync.WaitFlag>(std.sync.WaitFlag.new())
+        wait_wake: std.sync.Shared.new<std.sync.WaitFlag>(std.sync.WaitFlag.new())
     }
 }
 
@@ -295,7 +302,17 @@ priv fn fake_refresh_drain_flags(mut st: FakeAudioState) {
     std.sync.Shared.release<std.sync.WaitFlag>(move old_wake)
 }
 
+priv fn fake_refresh_wait_flag(mut st: FakeAudioState) {
+    let next_wake = std.sync.Shared.new<std.sync.WaitFlag>(std.sync.WaitFlag.new())
+    let old_wake = std.mem.replace(mut st.wait_wake, move next_wake)
+    std.sync.Shared.release<std.sync.WaitFlag>(move old_wake)
+}
+
 priv fn fake_advance(mut st: FakeAudioState) {
+    if st.realtime_pacing {
+        fake_advance_realtime(mut st)
+        return
+    }
     if !st.active || st.dead || st.paused {
         return
     }
@@ -309,7 +326,45 @@ priv fn fake_advance(mut st: FakeAudioState) {
     st.frames_played += advance
 }
 
+priv fn fake_advance_realtime(mut st: FakeAudioState) {
+    let now: u64 = std.perf.now_ns()
+    if !st.active || st.dead || st.paused || st.script_stalled {
+        st.realtime_last_ns = now
+        return
+    }
+    let rate: u64 = st.config.sample_rate.to_u64()
+    if rate == 0u64 {
+        st.realtime_last_ns = now
+        return
+    }
+    let elapsed: u64 = std.u64.saturating_sub(now, st.realtime_last_ns)
+    st.realtime_last_ns = now
+
+    let wide = std.u64.mul_wide(elapsed, rate)
+    let qr = std.u64.div_rem_wide(wide, 1_000_000_000u64) catch {
+        std.DivByZero { .. } => (0u64, 0u64),
+        std.Overflow { .. } => (std.u64.MAX, 0u64),
+    }
+    let (whole, rem) = qr
+    let extra_ns: u64 = std.u64.saturating_add(rem, st.realtime_rem_ns)
+    let carry_frames: u64 = extra_ns / 1_000_000_000u64
+    let next_rem: u64 = extra_ns % 1_000_000_000u64
+    let frames: u64 = std.u64.saturating_add(whole, carry_frames)
+
+    let advance: u64 = if st.buffered_frames < frames { st.buffered_frames } else { frames }
+    st.buffered_frames -= advance
+    st.frames_played += advance
+    if st.buffered_frames == 0u64 {
+        st.realtime_rem_ns = 0u64
+    } else {
+        st.realtime_rem_ns = next_rem
+    }
+}
+
 priv fn fake_sync_position(mut st: FakeAudioState) {
+    if st.buffered_frames > st.max_delay_frames {
+        st.max_delay_frames = st.buffered_frames
+    }
     st.last_position = OutputPosition {
         frames_written: st.frames_written,
         delay_frames: st.buffered_frames,
@@ -326,6 +381,7 @@ pub shareable service FakeAudio {
     fn set_negotiated_period_frames(frames: Option<u32>)
     fn set_can_pause(enable: bool)
     fn set_stalled(enable: bool)
+    fn set_realtime_pacing(enable: bool)
     fn set_block_drain(enable: bool)
     fn wait_drain_entered(timeout_ms: u32) -> bool
     fn inject_open_error(err: Option<AudioError>)
@@ -340,6 +396,7 @@ pub shareable service FakeAudio {
     fn last_device() -> str
     fn last_config() -> OutputConfig
     fn position() -> OutputPosition
+    fn max_delay_frames() -> u64
     fn drain_count() -> u64
     fn discard_count() -> u64
     fn pause_count() -> u64
@@ -347,9 +404,10 @@ pub shareable service FakeAudio {
 }
 
 priv fn release_fake_audio_fields(move st: FakeAudioState) {
-    let FakeAudioState { drain_entered, drain_wake, .. } = move st
+    let FakeAudioState { drain_entered, drain_wake, wait_wake, .. } = move st
     std.sync.Shared.release<std.sync.WaitFlag>(move drain_entered)
     std.sync.Shared.release<std.sync.WaitFlag>(move drain_wake)
+    std.sync.Shared.release<std.sync.WaitFlag>(move wait_wake)
 }
 
 priv fn release_fake_audio_state(move state: std.sync.Shared<std.sync.Mutex<FakeAudioState>>) {
@@ -370,6 +428,14 @@ priv fn fake_wake_share(w: FakeWakeState) -> FakeWakeState {
     FakeWakeState { state: w.state.share() }
 }
 
+pub fn FakeWakeState.new() -> FakeWakeState {
+    fake_wake_new()
+}
+
+pub fn FakeWakeState.share(w: FakeWakeState) -> FakeWakeState {
+    fake_wake_share(w)
+}
+
 priv fn take_fake_wake_state(move w: FakeWakeState) -> std.sync.Shared<std.sync.Mutex<FakeAudioState>> {
     let FakeWakeState { state } = move w
     state
@@ -380,6 +446,8 @@ priv fn fake_interrupt(state: std.sync.Shared<std.sync.Mutex<FakeAudioState>>) {
         if st.active && !st.dead {
             if st.drain_blocking {
                 st.drain_wake.with { f => f.notify_all() }
+            } else if st.wait_blocking {
+                st.wait_wake.with { f => f.notify_all() }
             } else {
                 st.pending_interrupted += 1u32
             }
@@ -442,6 +510,14 @@ pub layer AudioOutput.Fake(move wake: FakeWakeState): AudioOutput, FakeAudio {
         })
     }
 
+    fn set_realtime_pacing(enable: bool) {
+        std.sync.Shared.with_mutex<FakeAudioState, ()>(state, |mut st: FakeAudioState| {
+            st.realtime_pacing = enable
+            st.realtime_last_ns = std.perf.now_ns()
+            st.realtime_rem_ns = 0u64
+        })
+    }
+
     fn set_block_drain(enable: bool) {
         std.sync.Shared.with_mutex<FakeAudioState, ()>(state, |mut st: FakeAudioState| {
             st.block_drain = enable
@@ -497,6 +573,11 @@ pub layer AudioOutput.Fake(move wake: FakeWakeState): AudioOutput, FakeAudio {
             if !st.drain_blocking {
                 fake_refresh_drain_flags(mut st)
             }
+            if st.wait_blocking {
+                st.wait_wake.with { f => f.notify_all() }
+            }
+            st.wait_blocking = false
+            fake_refresh_wait_flag(mut st)
         })
     }
 
@@ -539,6 +620,12 @@ pub layer AudioOutput.Fake(move wake: FakeWakeState): AudioOutput, FakeAudio {
     fn position() -> OutputPosition {
         std.sync.Shared.with_mutex<FakeAudioState, OutputPosition>(state, |mut st: FakeAudioState| -> OutputPosition {
             st.last_position
+        })
+    }
+
+    fn max_delay_frames() -> u64 {
+        std.sync.Shared.with_mutex<FakeAudioState, u64>(state, |mut st: FakeAudioState| -> u64 {
+            st.max_delay_frames
         })
     }
 
@@ -605,12 +692,17 @@ pub layer AudioOutput.Fake(move wake: FakeWakeState): AudioOutput, FakeAudio {
             st.frames_written = 0u64
             st.buffered_frames = 0u64
             st.frames_played = 0u64
+            st.max_delay_frames = 0u64
             st.underruns = 0u64
             st.paused = false
             st.paused_snapshot = 0u64
             st.pause_needs_rebase = false
             st.drain_blocking = false
+            st.wait_blocking = false
+            st.realtime_last_ns = std.perf.now_ns()
+            st.realtime_rem_ns = 0u64
             fake_refresh_drain_flags(mut st)
+            fake_refresh_wait_flag(mut st)
             st.last_position = OutputPosition {}
             st.open_count += 1u64
             fake_sync_position(mut st)
@@ -651,6 +743,9 @@ pub layer AudioOutput.Fake(move wake: FakeWakeState): AudioOutput, FakeAudio {
                 err_out = .Some(.Underrun)
                 return
             }
+            if st.realtime_pacing {
+                fake_advance(mut st)
+            }
             if st.script_stalled {
                 fake_sync_position(mut st)
                 written = 0u64
@@ -663,10 +758,18 @@ pub layer AudioOutput.Fake(move wake: FakeWakeState): AudioOutput, FakeAudio {
                 return
             }
             let frames: u64 = samples.len() / channels
-            st.frames_written += frames
-            st.buffered_frames += frames
+            let cap: u64 = st.config.buffer_frames.to_u64()
+            let space: u64 = std.u64.saturating_sub(cap, st.buffered_frames)
+            if space == 0u64 {
+                fake_sync_position(mut st)
+                written = 0u64
+                return
+            }
+            let take: u64 = std.num.min(frames, space)
+            st.frames_written += take
+            st.buffered_frames += take
             fake_sync_position(mut st)
-            written = frames
+            written = take
         })
 
         if err_out is .Some(err) {
@@ -677,38 +780,112 @@ pub layer AudioOutput.Fake(move wake: FakeWakeState): AudioOutput, FakeAudio {
 
     fn wait_ready(timeout_ms: u32) -> bool fails { AudioError } {
         let ready: bool = false
+        let wait_ns_out: u64 = 0u64
         let err_out: Option<AudioError> = .None
-        std.sync.Shared.with_mutex<FakeAudioState, ()>(state, |mut st: FakeAudioState| {
-            if !st.active {
-                err_out = .Some(.InvalidConfig)
-                return
-            }
-            if st.dead {
-                err_out = .Some(.DeviceLost)
-                return
-            }
-            if st.pending_device_lost > 0u32 {
-                st.pending_device_lost -= 1u32
-                st.dead = true
-                err_out = .Some(.DeviceLost)
-                return
-            }
-            if st.pending_interrupted > 0u32 {
-                st.pending_interrupted -= 1u32
-                err_out = .Some(.Interrupted)
-                return
-            }
+        let wake_flag: Option<std.sync.Shared<std.sync.WaitFlag>> =
+            std.sync.Shared.with_mutex<FakeAudioState, Option<std.sync.Shared<std.sync.WaitFlag>>>(
+                state,
+                |mut st: FakeAudioState| -> Option<std.sync.Shared<std.sync.WaitFlag>> {
+                    if !st.active {
+                        err_out = .Some(.InvalidConfig)
+                        return .None
+                    }
+                    if st.dead {
+                        err_out = .Some(.DeviceLost)
+                        return .None
+                    }
+                    if st.pending_device_lost > 0u32 {
+                        st.pending_device_lost -= 1u32
+                        st.dead = true
+                        err_out = .Some(.DeviceLost)
+                        return .None
+                    }
+                    if st.pending_interrupted > 0u32 {
+                        st.pending_interrupted -= 1u32
+                        err_out = .Some(.Interrupted)
+                        return .None
+                    }
 
-            if st.script_stalled {
-                ready = false
-                fake_sync_position(mut st)
-                return
+                    if !st.realtime_pacing {
+                        if st.script_stalled {
+                            ready = false
+                            fake_sync_position(mut st)
+                            return .None
+                        }
+                        fake_advance(mut st)
+                        let cap: u64 = st.config.buffer_frames.to_u64()
+                        ready = st.buffered_frames < cap || timeout_ms > 0u32
+                        fake_sync_position(mut st)
+                        return .None
+                    }
+
+                    fake_advance(mut st)
+                    let cap_now: u64 = st.config.buffer_frames.to_u64()
+                    if !st.script_stalled && st.buffered_frames < cap_now {
+                        ready = true
+                        fake_sync_position(mut st)
+                        return .None
+                    }
+
+                    let timeout_ns: u64 = timeout_ms.to_u64() * 1_000_000u64
+                    if timeout_ns == 0u64 {
+                        ready = false
+                        fake_sync_position(mut st)
+                        return .None
+                    }
+
+                    let wait_ns: u64 = if st.script_stalled {
+                        timeout_ns
+                    } else {
+                        let period_frames: u64 = st.config.period_frames.to_u64()
+                        let buffered: u64 = st.buffered_frames
+                        let diff: u64 = if std.u64.saturating_add(buffered, period_frames) > cap_now {
+                            std.u64.saturating_add(buffered, period_frames) - cap_now
+                        } else {
+                            0u64
+                        }
+                        let want_raw: u64 = std.num.max(1u64, diff)
+                        let want_frames: u64 = std.num.min(period_frames, want_raw)
+                        let rate: u64 = st.config.sample_rate.to_u64()
+                        let raw_ns: u64 = if rate == 0u64 {
+                            timeout_ns
+                        } else {
+                            let wide = std.u64.mul_wide(want_frames, 1_000_000_000u64)
+                            let qr = std.u64.div_rem_wide(wide, rate) catch {
+                                std.DivByZero { .. } => (timeout_ns, 0u64),
+                                std.Overflow { .. } => (timeout_ns, 0u64),
+                            }
+                            qr.0
+                        }
+                        let floor_ns: u64 = std.num.max(1_000_000u64, raw_ns)
+                        std.num.min(timeout_ns, floor_ns)
+                    }
+                    wait_ns_out = wait_ns
+                    st.wait_blocking = true
+                    fake_sync_position(mut st)
+                    .Some(st.wait_wake.share())
+                },
+            )
+
+        match move wake_flag {
+            .Some(wf) => {
+                let woken: bool = wf.with { f => f.wait_timeout(wait_ns_out) }
+                std.sync.Shared.release<std.sync.WaitFlag>(move wf)
+                std.sync.Shared.with_mutex<FakeAudioState, ()>(state, |mut st: FakeAudioState| {
+                    st.wait_blocking = false
+                    fake_refresh_wait_flag(mut st)
+                    if woken {
+                        err_out = .Some(.Interrupted)
+                    } else {
+                        fake_advance(mut st)
+                        let cap: u64 = st.config.buffer_frames.to_u64()
+                        ready = !st.script_stalled && st.buffered_frames < cap
+                    }
+                    fake_sync_position(mut st)
+                })
             }
-            fake_advance(mut st)
-            let cap: u64 = st.config.buffer_frames.to_u64()
-            ready = st.buffered_frames < cap || timeout_ms > 0u32
-            fake_sync_position(mut st)
-        })
+            .None => {}
+        }
 
         if err_out is .Some(err) {
             fail err
@@ -732,6 +909,11 @@ pub layer AudioOutput.Fake(move wake: FakeWakeState): AudioOutput, FakeAudio {
                 st.pending_device_lost -= 1u32
                 st.dead = true
                 err_out = .Some(.DeviceLost)
+                return
+            }
+            if st.pending_interrupted > 0u32 {
+                st.pending_interrupted -= 1u32
+                err_out = .Some(.Interrupted)
                 return
             }
 
@@ -766,6 +948,10 @@ pub layer AudioOutput.Fake(move wake: FakeWakeState): AudioOutput, FakeAudio {
             if st.paused {
                 return
             }
+            if st.realtime_pacing {
+                fake_advance(mut st)
+            }
+            st.realtime_last_ns = std.perf.now_ns()
 
             st.paused = true
             st.paused_snapshot = st.frames_played
@@ -805,6 +991,7 @@ pub layer AudioOutput.Fake(move wake: FakeWakeState): AudioOutput, FakeAudio {
                 return
             }
 
+            st.realtime_last_ns = std.perf.now_ns()
             st.paused = false
             if st.pause_needs_rebase {
                 st.frames_played = st.paused_snapshot
@@ -915,6 +1102,8 @@ pub layer AudioOutput.Fake(move wake: FakeWakeState): AudioOutput, FakeAudio {
             st.buffered_frames = 0u64
             st.paused = false
             st.pause_needs_rebase = false
+            st.realtime_last_ns = std.perf.now_ns()
+            st.realtime_rem_ns = 0u64
             st.discard_count += 1u64
             fake_sync_position(mut st)
         })
@@ -937,6 +1126,11 @@ pub layer AudioOutput.Fake(move wake: FakeWakeState): AudioOutput, FakeAudio {
             }
             st.drain_blocking = false
             fake_refresh_drain_flags(mut st)
+            if st.wait_blocking {
+                st.wait_wake.with { f => f.notify_all() }
+            }
+            st.wait_blocking = false
+            fake_refresh_wait_flag(mut st)
             st.pending_underruns = 0u32
             st.pending_device_lost = 0u32
             st.pending_interrupted = 0u32
