@@ -1,0 +1,204 @@
+namespace bobine.sync
+
+pub const SYNC_FPS: u64 = 60
+pub const SYNC_FRAME_DURATION_NS: u64 = 16_666_667
+pub const SYNC_BURST_MS: u64 = 50
+pub const SYNC_TONE_HZ: f64 = 1000.0
+
+priv const BG_R: u8 = 18
+priv const BG_G: u8 = 20
+priv const BG_B: u8 = 26
+priv const SWEEP_R: u8 = 48
+priv const SWEEP_G: u8 = 200
+priv const SWEEP_B: u8 = 255
+priv const TEXT_R: u8 = 235
+priv const TEXT_G: u8 = 240
+priv const TEXT_B: u8 = 245
+priv const PIXEL_A: u8 = 255
+
+// Five-by-seven digit rows, most significant bit is the leftmost column.
+priv const DIGIT_ROWS: [u8; 70] = [
+    0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E,
+    0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E,
+    0x0E, 0x11, 0x01, 0x02, 0x04, 0x08, 0x1F,
+    0x0E, 0x11, 0x01, 0x06, 0x01, 0x11, 0x0E,
+    0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02,
+    0x1F, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E,
+    0x06, 0x08, 0x10, 0x1E, 0x11, 0x11, 0x0E,
+    0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08,
+    0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E,
+    0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x0C,
+]
+
+priv const COLUMN_MASKS: [u8; 5] = [0x10, 0x08, 0x04, 0x02, 0x01]
+
+/// Exact media timestamp of a frame, with no cumulative rounding drift.
+pub fn sync_frame_pts_ns(frame_index: u64) -> i64 {
+    let seconds: u64 = frame_index / SYNC_FPS
+    let rem: u64 = frame_index % SYNC_FPS
+    let max_seconds: u64 = std.i64.MAX.to_u64() / 1_000_000_000u64
+    if seconds > max_seconds {
+        return std.i64.MAX
+    }
+    let base: u64 = seconds * 1_000_000_000u64
+    let tail: u64 = (rem * 1_000_000_000u64) / SYNC_FPS
+    let total: u64 = base + tail
+    if total > std.i64.MAX.to_u64() {
+        return std.i64.MAX
+    }
+    total.to_i64()
+}
+
+pub fn sync_is_flash_frame(frame_index: u64) -> bool {
+    frame_index % SYNC_FPS == 0u64
+}
+
+priv fn fill_rect(
+    mut dst: [u8],
+    width: u64,
+    height: u64,
+    x: u64,
+    y: u64,
+    rect_w: u64,
+    rect_h: u64,
+    r: u8,
+    g: u8,
+    b: u8,
+) {
+    if rect_w == 0u64 || rect_h == 0u64 || x >= width || y >= height {
+        return
+    }
+    let x_end: u64 = std.num.min(width, x + rect_w)
+    let y_end: u64 = std.num.min(height, y + rect_h)
+    let row_bytes: u64 = width * 4u64
+    for py in y..y_end {
+        let row: u64 = py * row_bytes
+        for px in x..x_end {
+            let off: u64 = row + px * 4u64
+            dst[off] = r
+            dst[off + 1u64] = g
+            dst[off + 2u64] = b
+            dst[off + 3u64] = PIXEL_A
+        }
+    }
+}
+
+/// Fills a synchronized test frame: sweep bar, second flash, and frame number.
+pub fn fill_sync_frame_rgba(mut dst: [u8], width: u64, height: u64, frame_index: u64) {
+    if width == 0u64 || height == 0u64 {
+        return
+    }
+    if width > std.u64.MAX / 4u64 {
+        return
+    }
+    let row_bytes: u64 = width * 4u64
+    if height > std.u64.MAX / row_bytes {
+        return
+    }
+    if dst.len() < row_bytes * height {
+        return
+    }
+
+    let pixels: u64 = width * height
+    for p in 0..pixels {
+        let off: u64 = p * 4u64
+        dst[off] = BG_R
+        dst[off + 1u64] = BG_G
+        dst[off + 2u64] = BG_B
+        dst[off + 3u64] = PIXEL_A
+    }
+
+    let sweep_x: u64 = ((frame_index % SYNC_FPS) * width) / SYNC_FPS
+    let bar_w: u64 = std.num.max(4u64, width / 40u64)
+    fill_rect(mut dst, width, height, sweep_x, 0u64, bar_w, height, SWEEP_R, SWEEP_G, SWEEP_B)
+
+    if sync_is_flash_frame(frame_index) {
+        let band_h: u64 = std.num.max(1u64, height / 4u64)
+        fill_rect(mut dst, width, height, 0u64, height - band_h, width, band_h, 255u8, 255u8, 255u8)
+
+        let border: u64 = std.num.min(
+            std.num.max(2u64, std.num.min(width, height) / 120u64),
+            std.num.min(width, height),
+        )
+        let right_x: u64 = std.u64.saturating_sub(width, border)
+        let bottom_y: u64 = std.u64.saturating_sub(height, border)
+        fill_rect(mut dst, width, height, 0u64, 0u64, width, border, 255u8, 255u8, 255u8)
+        fill_rect(mut dst, width, height, 0u64, bottom_y, width, border, 255u8, 255u8, 255u8)
+        fill_rect(mut dst, width, height, 0u64, 0u64, border, height, 255u8, 255u8, 255u8)
+        fill_rect(mut dst, width, height, right_x, 0u64, border, height, 255u8, 255u8, 255u8)
+    }
+
+    let digits: [u8; 6] = [0u8; 6]
+    let value: u64 = frame_index % 1_000_000u64
+    let remaining: u64 = value
+    for i in 0..6u64 {
+        let slot: u64 = 5u64 - i
+        digits[slot] = (remaining % 10u64).to_u8()
+        remaining = remaining / 10u64
+    }
+
+    let cell: u64 = std.num.max(2u64, height / 60u64)
+    let advance: u64 = cell * 6u64
+    let total_w: u64 = advance * 6u64 - cell
+    let x0: u64 = if width > total_w { (width - total_w) / 2u64 } else { 0u64 }
+    let y0: u64 = height / 12u64
+
+    for pos in 0..6u64 {
+        let digit: u64 = digits[pos].to_u64()
+        let glyph_x: u64 = x0 + pos * advance
+        for row in 0..7u64 {
+            let bits: u8 = DIGIT_ROWS[digit * 7u64 + row]
+            for col in 0..5u64 {
+                if (bits & COLUMN_MASKS[col]) != 0u8 {
+                    let px: u64 = glyph_x + col * cell
+                    let py: u64 = y0 + row * cell
+                    fill_rect(mut dst, width, height, px, py, cell, cell, TEXT_R, TEXT_G, TEXT_B)
+                }
+            }
+        }
+    }
+}
+
+/// Fills interleaved stereo sync tones: a 50 ms burst at each integer second.
+pub fn fill_sync_audio_stereo(mut dst: [f32], sample_rate: u32, start_frame: u64, gain: f32) {
+    if sample_rate == 0u32 || !gain.is_finite() {
+        for i in 0..dst.len() {
+            dst[i] = 0.0f32
+        }
+        return
+    }
+
+    let rate: u64 = sample_rate.to_u64()
+    let frames: u64 = dst.len() / 2u64
+    let burst_frames: u64 = (rate * SYNC_BURST_MS) / 1000u64
+    let ramp_frames: u64 = std.num.min(rate / 500u64, burst_frames / 2u64)
+    let rate_f: f64 = rate.to_f64()
+    let g: f64 = gain.to_f64()
+    let base_mod: u64 = start_frame % rate
+
+    for i in 0..frames {
+        let pos: u64 = (base_mod + (i % rate)) % rate
+        let sample: f32 = 0.0f32
+        if pos < burst_frames {
+            let env: f64 = if ramp_frames == 0u64 {
+                1.0
+            } else if pos < ramp_frames {
+                pos.to_f64() / ramp_frames.to_f64()
+            } else if pos + ramp_frames + 1u64 >= burst_frames {
+                let fade: u64 = burst_frames - 1u64 - pos
+                fade.to_f64() / ramp_frames.to_f64()
+            } else {
+                1.0
+            }
+            let phase: f64 = std.f64.TAU * SYNC_TONE_HZ * pos.to_f64() / rate_f
+            sample = (std.f64.sin(phase) * env * g).to_f32()
+        }
+        let left: u64 = i * 2u64
+        dst[left] = sample
+        dst[left + 1u64] = sample
+    }
+
+    if dst.len() % 2u64 != 0u64 {
+        dst[dst.len() - 1u64] = 0.0f32
+    }
+}

@@ -1,0 +1,350 @@
+namespace bobine.playback
+
+@derive(Copy, Eq, Hash, Show)
+pub enum SessionState {
+    Closed
+    Opening
+    Buffering
+    Playing
+    Paused
+    Seeking
+    Draining
+    Ended
+    Failed
+    Closing
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum PlaybackIntent {
+    Play
+    Pause
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum TrackKind {
+    Video
+    Audio
+    Subtitle
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct SessionOutput {
+    pub generation: u64
+    pub active_open_id: u64
+}
+
+@derive(Eq, Hash, Show)
+pub struct PlaybackSession {
+    pub state: SessionState = .Closed
+    pub generation: u64 = 0
+    pub next_open_id: u64 = 0
+    pub pending_open_id: Option<u64> = .None
+    pub active_open_id: u64 = 0
+    pub intent: PlaybackIntent = .Play
+    pub position_ns: i64 = 0
+    pub audio_silent_fallback: bool = false
+    pub draining_before_buffer: bool = false
+    pub subtitle_enabled: bool = true
+    pub active_resources: u64 = 0
+    pub released_resources: u64 = 0
+    pub end_advances: u64 = 0
+    pub last_error_track: Option<TrackKind> = .None
+}
+
+pub fn PlaybackSession.new() -> PlaybackSession {
+    PlaybackSession {}
+}
+
+/// Advances the generation, releasing the previous decode generation before acquiring the next.
+priv fn playback_session_new_generation(mut s: PlaybackSession) {
+    if s.active_resources > 0u64 {
+        s.released_resources += 1u64
+    } else {
+        s.active_resources = 1u64
+    }
+    s.generation += 1u64
+}
+
+priv fn playback_session_intent_for_seek(state: SessionState, intent: PlaybackIntent) -> PlaybackIntent {
+    match state {
+        .Paused => .Pause,
+        .Playing | .Draining | .Ended => .Play,
+        .Buffering | .Seeking => intent,
+        _ => intent,
+    }
+}
+
+pub fn begin_open(mut s: PlaybackSession) -> u64 {
+    if s.state is .Closing {
+        return 0u64
+    }
+
+    s.next_open_id += 1u64
+    let open_id: u64 = s.next_open_id
+    match s.state {
+        .Closed | .Ended | .Failed => {
+            s.state = .Opening
+            s.pending_open_id = .Some(open_id)
+        }
+        .Opening | .Playing | .Paused | .Buffering | .Seeking | .Draining => {
+            s.pending_open_id = .Some(open_id)
+        }
+        .Closing => ()
+    }
+    open_id
+}
+
+pub fn probe_succeeded(mut s: PlaybackSession, open_id: u64, start_pos_ns: i64) -> bool {
+    if s.state is .Closing {
+        return false
+    }
+    let pending: u64 = match s.pending_open_id {
+        .Some(id) => id,
+        .None => return false,
+    }
+    if pending != open_id {
+        return false
+    }
+
+    if s.active_resources > 0u64 {
+        s.active_resources -= 1u64
+        s.released_resources += 1u64
+    }
+    s.generation += 1u64
+    s.active_resources += 1u64
+    s.active_open_id = open_id
+    s.pending_open_id = .None
+    s.position_ns = start_pos_ns
+    s.subtitle_enabled = true
+    s.audio_silent_fallback = false
+    s.draining_before_buffer = false
+    s.intent = .Play
+    s.last_error_track = .None
+    s.state = .Buffering
+    true
+}
+
+pub fn probe_failed(mut s: PlaybackSession, open_id: u64) -> bool {
+    let pending: u64 = match s.pending_open_id {
+        .Some(id) => id,
+        .None => return false,
+    }
+    if pending != open_id {
+        return false
+    }
+
+    s.pending_open_id = .None
+    if s.state is .Opening {
+        s.state = .Failed
+    }
+    true
+}
+
+pub fn buffering_ready(mut s: PlaybackSession, gen: u64) -> bool {
+    if !(s.state is .Buffering) || gen != s.generation {
+        return false
+    }
+    s.state = match s.intent {
+        .Play => {
+            if s.draining_before_buffer {
+                s.draining_before_buffer = false
+                .Draining
+            } else {
+                .Playing
+            }
+        }
+        .Pause => .Paused,
+    }
+    true
+}
+
+pub fn PlaybackSession.pause(mut s: PlaybackSession) -> bool {
+    match s.state {
+        .Playing => {
+            s.state = .Paused
+            s.intent = .Pause
+            true
+        }
+        .Buffering | .Seeking => {
+            s.intent = .Pause
+            true
+        }
+        _ => false,
+    }
+}
+
+pub fn PlaybackSession.resume(mut s: PlaybackSession) -> bool {
+    match s.state {
+        .Paused => {
+            if s.draining_before_buffer {
+                s.draining_before_buffer = false
+                s.state = .Draining
+            } else {
+                s.state = .Playing
+            }
+            s.intent = .Play
+            true
+        }
+        .Buffering | .Seeking => {
+            s.intent = .Play
+            true
+        }
+        _ => false,
+    }
+}
+
+pub fn toggle_pause(mut s: PlaybackSession) -> bool {
+    match s.state {
+        .Playing => s.pause(),
+        .Paused => s.resume(),
+        .Buffering | .Seeking => {
+            s.intent = match s.intent {
+                .Play => .Pause,
+                .Pause => .Play,
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+pub fn begin_seek(mut s: PlaybackSession, target_ns: i64) -> Option<u64> {
+    match s.state {
+        .Playing | .Paused | .Buffering | .Draining | .Ended | .Seeking => ()
+        _ => return .None,
+    }
+
+    s.intent = playback_session_intent_for_seek(s.state, s.intent)
+    s.draining_before_buffer = false
+    playback_session_new_generation(mut s)
+    s.position_ns = target_ns
+    s.state = .Seeking
+    .Some(s.generation)
+}
+
+pub fn complete_seek(mut s: PlaybackSession, gen: u64, landed_ns: i64) -> bool {
+    if !(s.state is .Seeking) || gen != s.generation {
+        return false
+    }
+
+    s.position_ns = landed_ns
+    s.state = match s.intent {
+        .Play => .Playing,
+        .Pause => .Paused,
+    }
+    true
+}
+
+priv fn switch_track(mut s: PlaybackSession) -> Option<u64> {
+    match s.state {
+        .Playing | .Paused | .Buffering | .Draining | .Ended | .Seeking => ()
+        _ => return .None,
+    }
+    let target_ns: i64 = s.position_ns
+    begin_seek(mut s, target_ns)
+}
+
+pub fn report_underrun_or_device_loss(mut s: PlaybackSession, gen: u64) -> bool {
+    if gen != s.generation {
+        return false
+    }
+    if !(s.state is .Playing) && !(s.state is .Draining) {
+        return false
+    }
+    if s.state is .Draining {
+        s.draining_before_buffer = true
+    }
+    s.state = .Buffering
+    true
+}
+
+pub fn enable_silent_fallback(mut s: PlaybackSession, gen: u64) -> bool {
+    if !(s.state is .Buffering) || gen != s.generation {
+        return false
+    }
+    s.audio_silent_fallback = true
+    s.state = match s.intent {
+        .Play => {
+            if s.draining_before_buffer {
+                s.draining_before_buffer = false
+                .Draining
+            } else {
+                .Playing
+            }
+        }
+        .Pause => .Paused,
+    }
+    true
+}
+
+pub fn report_eof_input(mut s: PlaybackSession, gen: u64) -> bool {
+    if !(s.state is .Playing) || gen != s.generation {
+        return false
+    }
+    s.state = .Draining
+    true
+}
+
+pub fn finish_drain(mut s: PlaybackSession, gen: u64) -> bool {
+    if !(s.state is .Draining) || gen != s.generation {
+        return false
+    }
+    s.draining_before_buffer = false
+    s.state = .Ended
+    s.end_advances += 1u64
+    true
+}
+
+priv fn report_error(mut s: PlaybackSession, gen: u64, track: TrackKind) -> bool {
+    if gen != s.generation {
+        return false
+    }
+    match s.state {
+        .Playing | .Paused | .Buffering | .Seeking | .Draining => ()
+        _ => return false,
+    }
+
+    if track is .Subtitle {
+        s.subtitle_enabled = false
+        return true
+    }
+    s.draining_before_buffer = false
+    s.state = .Failed
+    s.last_error_track = .Some(track)
+    true
+}
+
+pub fn accept_output(s: PlaybackSession, gen: u64) -> bool {
+    if gen != s.generation {
+        return false
+    }
+    match s.state {
+        .Playing | .Buffering | .Seeking | .Draining | .Paused => true,
+        _ => false,
+    }
+}
+
+pub fn begin_close(mut s: PlaybackSession) -> bool {
+    if s.state is .Closed || s.state is .Closing {
+        return false
+    }
+    s.pending_open_id = .None
+    s.draining_before_buffer = false
+    s.state = .Closing
+    true
+}
+
+pub fn finish_close(mut s: PlaybackSession) -> bool {
+    if !(s.state is .Closing) {
+        return false
+    }
+    if s.active_resources > 0u64 {
+        s.active_resources -= 1u64
+        s.released_resources += 1u64
+    }
+    s.pending_open_id = .None
+    s.active_open_id = 0u64
+    s.draining_before_buffer = false
+    s.state = .Closed
+    true
+}

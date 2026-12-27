@@ -39,6 +39,7 @@ priv enum CliMode {
     WindowDemo
     PatternCheck
     Tone
+    SyncDemo
 }
 
 priv struct CliOptions {
@@ -48,9 +49,15 @@ priv struct CliOptions {
     exit_ms: u64 = 0
     width: f32 = 960.0
     height: f32 = 540.0
+    sync_width: u64 = 320
+    sync_height: u64 = 180
     tone_ms: u64 = 1000
     tone_hz: f64 = 440.0
     device: str = "default"
+    sync_duration_ms: u64 = 0
+    sync_pause_at_ms: u64 = 0
+    sync_pause_ms: u64 = 0
+    sync_headless: bool = false
 }
 
 priv fn other_pattern(kind: PatternKind) -> PatternKind {
@@ -504,7 +511,7 @@ priv fn parse_f64_opt(s: str) -> Option<f64> {
 }
 
 priv fn print_usage() needs { std.sys.Stdio } {
-    std.sys.Stdio.eprintln("usage: bobine [--pattern-check | --window-demo [--pattern a|b] [--switch-ms N] [--exit-ms N] [--width W] [--height H] | --tone [--ms N] [--hz F] [--device NAME]]")
+    std.sys.Stdio.eprintln("usage: bobine [--pattern-check | --window-demo [--pattern a|b] [--switch-ms N] [--exit-ms N] [--width W] [--height H] | --tone [--ms N] [--hz F] [--device NAME] | --sync-demo [--width W] [--height H] [--duration-ms N] [--pause-at-ms N] [--pause-ms N] [--device NAME] [--headless]]")
 }
 
 priv fn usage_error(msg: str) -> Option<CliOptions> needs { std.sys.Stdio } {
@@ -517,7 +524,10 @@ priv fn parse_cli(args: Vec<str>) -> Option<CliOptions> needs { std.sys.Stdio } 
     let opts = CliOptions {}
     let saw_mode = false
     let saw_window_option = false
+    let saw_dimension_option = false
     let saw_tone_option = false
+    let saw_device_option = false
+    let saw_sync_option = false
     let i: u64 = 0u64
     while i < args.len() {
         let arg: str = args[i].clone()
@@ -538,6 +548,12 @@ priv fn parse_cli(args: Vec<str>) -> Option<CliOptions> needs { std.sys.Stdio } 
                 return usage_error("specify only one mode")
             }
             opts.mode = .Tone
+            saw_mode = true
+        } else if arg == "--sync-demo" {
+            if saw_mode {
+                return usage_error("specify only one mode")
+            }
+            opts.mode = .SyncDemo
             saw_mode = true
         } else if arg == "--pattern" {
             i += 1u64
@@ -590,10 +606,11 @@ priv fn parse_cli(args: Vec<str>) -> Option<CliOptions> needs { std.sys.Stdio } 
                         return usage_error("--width must be positive")
                     }
                     opts.width = n.to_f32()
+                    opts.sync_width = n
                 }
                 .None => return usage_error("--width expects a positive integer")
             }
-            saw_window_option = true
+            saw_dimension_option = true
         } else if arg == "--height" {
             i += 1u64
             if i >= args.len() {
@@ -607,10 +624,11 @@ priv fn parse_cli(args: Vec<str>) -> Option<CliOptions> needs { std.sys.Stdio } 
                         return usage_error("--height must be positive")
                     }
                     opts.height = n.to_f32()
+                    opts.sync_height = n
                 }
                 .None => return usage_error("--height expects a positive integer")
             }
-            saw_window_option = true
+            saw_dimension_option = true
         } else if arg == "--ms" {
             i += 1u64
             if i >= args.len() {
@@ -640,13 +658,52 @@ priv fn parse_cli(args: Vec<str>) -> Option<CliOptions> needs { std.sys.Stdio } 
                 .None => return usage_error("--hz expects a number")
             }
             saw_tone_option = true
+        } else if arg == "--duration-ms" {
+            i += 1u64
+            if i >= args.len() {
+                return usage_error("--duration-ms needs a millisecond count")
+            }
+            let val: str = args[i].clone()
+            let parsed = parse_u64_opt(val)
+            opts.sync_duration_ms = match parsed {
+                .Some(n) => n
+                .None => return usage_error("--duration-ms expects a non-negative integer")
+            }
+            saw_sync_option = true
+        } else if arg == "--pause-at-ms" {
+            i += 1u64
+            if i >= args.len() {
+                return usage_error("--pause-at-ms needs a millisecond count")
+            }
+            let val: str = args[i].clone()
+            let parsed = parse_u64_opt(val)
+            opts.sync_pause_at_ms = match parsed {
+                .Some(n) => n
+                .None => return usage_error("--pause-at-ms expects a non-negative integer")
+            }
+            saw_sync_option = true
+        } else if arg == "--pause-ms" {
+            i += 1u64
+            if i >= args.len() {
+                return usage_error("--pause-ms needs a millisecond count")
+            }
+            let val: str = args[i].clone()
+            let parsed = parse_u64_opt(val)
+            opts.sync_pause_ms = match parsed {
+                .Some(n) => n
+                .None => return usage_error("--pause-ms expects a non-negative integer")
+            }
+            saw_sync_option = true
+        } else if arg == "--headless" {
+            opts.sync_headless = true
+            saw_sync_option = true
         } else if arg == "--device" {
             i += 1u64
             if i >= args.len() {
                 return usage_error("--device needs a name")
             }
             opts.device = args[i].clone()
-            saw_tone_option = true
+            saw_device_option = true
         } else {
             return usage_error("unknown argument \"$arg\"")
         }
@@ -655,25 +712,100 @@ priv fn parse_cli(args: Vec<str>) -> Option<CliOptions> needs { std.sys.Stdio } 
 
     match opts.mode {
         .Tone => {
-            if saw_window_option {
+            if saw_window_option || saw_dimension_option {
                 return usage_error("window options require a window mode")
+            }
+            if saw_sync_option {
+                return usage_error("sync options require --sync-demo")
             }
         }
         .PatternCheck => {
-            if saw_window_option || saw_tone_option {
+            if saw_window_option || saw_dimension_option || saw_tone_option || saw_device_option
+                || saw_sync_option {
                 return usage_error("--pattern-check takes no other options")
             }
         }
         .Window | .WindowDemo => {
+            if saw_tone_option || saw_device_option {
+                return usage_error("tone options require --tone")
+            }
+            if saw_sync_option {
+                return usage_error("sync options require --sync-demo")
+            }
+        }
+        .SyncDemo => {
+            if saw_window_option {
+                return usage_error("pattern options require a window mode")
+            }
             if saw_tone_option {
                 return usage_error("tone options require --tone")
+            }
+            if opts.sync_width == 0u64 || opts.sync_width > 8192u64 {
+                return usage_error("--width must be between 1 and 8192")
+            }
+            if opts.sync_height == 0u64 || opts.sync_height > 8192u64 {
+                return usage_error("--height must be between 1 and 8192")
+            }
+            if opts.sync_width > std.u64.MAX / 4u64
+                || opts.sync_height > std.u64.MAX / (opts.sync_width * 4u64) {
+                return usage_error("--width and --height are too large")
             }
         }
     }
     .Some(opts)
 }
 
-priv fn run_cli() -> u8 needs { std.sys.Env, std.sys.Stdio, ui.WindowHost, bobine.audio.AlsaRaw, bobine.audio.AlsaWake } {
+priv fn run_sync_demo_cli(opts: CliOptions) -> u8 needs {
+    std.sys.Stdio,
+    ui.WindowHost,
+    bobine.audio.AlsaRaw,
+    bobine.audio.AlsaWake,
+    std.tasks.Tasks,
+    std.sys.HostTelemetry,
+} {
+    let cfg = bobine.sync.SyncConfig {
+        width: opts.sync_width
+        height: opts.sync_height
+        duration_ms: opts.sync_duration_ms
+        pause_at_ms: opts.sync_pause_at_ms
+        pause_ms: opts.sync_pause_ms
+        device: opts.device.clone()
+        headless: opts.sync_headless
+    }
+    let result: Result<bobine.sync.SyncReport, bobine.sync.SyncError> = if cfg.headless {
+        bobine.sync.run_sync_demo_fake_headless(cfg)
+    } else {
+        bobine.sync.run_sync_demo_alsa(cfg)
+    }
+    match result {
+        .Ok(report) => {
+            if report.audio_interrupted {
+                std.sys.Stdio.eprintln("bobine --sync-demo: audio interrupted (silent_fallback=${report.silent_fallback})")
+            }
+            let text: str = bobine.sync.format_sync_report(report)
+            if !write_stdout(text) {
+                std.sys.Stdio.eprintln("bobine --sync-demo: failed to write the report")
+                1u8
+            } else {
+                0u8
+            }
+        }
+        .Err(err) => {
+            std.sys.Stdio.eprintln("bobine --sync-demo: ${bobine.sync.sync_error_message(err)}")
+            1u8
+        }
+    }
+}
+
+priv fn run_cli() -> u8 needs {
+    std.sys.Env,
+    std.sys.Stdio,
+    ui.WindowHost,
+    bobine.audio.AlsaRaw,
+    bobine.audio.AlsaWake,
+    std.tasks.Tasks,
+    std.sys.HostTelemetry,
+} {
     let args = std.os.args()
     let opts = match parse_cli(args) {
         .Some(value) => value
@@ -684,11 +816,19 @@ priv fn run_cli() -> u8 needs { std.sys.Env, std.sys.Stdio, ui.WindowHost, bobin
         .Tone => run_tone(opts.device, opts.tone_hz, opts.tone_ms)
         .Window => run_visible_window(opts, false)
         .WindowDemo => run_visible_window(opts, true)
+        .SyncDemo => run_sync_demo_cli(opts)
     }
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, ui.WindowHost, bobine.audio.AlsaRaw, bobine.audio.AlsaWake } {
+    provide {
+        std.sys.Host,
+        std.sys.HostTelemetry.Live,
+        std.tasks.PoolTasks,
+        ui.WindowHost,
+        bobine.audio.AlsaRaw,
+        bobine.audio.AlsaWake,
+    } {
         run_cli()
     }
 }

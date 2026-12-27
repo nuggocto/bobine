@@ -1,0 +1,169 @@
+namespace bobine.sync
+
+@derive(Copy, Eq)
+pub struct SampleStats {
+    pub count: u64,
+    pub min: i64,
+    pub median: i64,
+    pub p95: i64,
+    pub max: i64,
+}
+
+pub const SYNC_MAX_AV_OFFSET_US: i64 = 40_000
+
+pub fn within_40ms(av_abs_max_us: i64) -> bool {
+    av_abs_max_us >= 0i64 && av_abs_max_us <= SYNC_MAX_AV_OFFSET_US
+}
+
+@derive(Copy, Eq, Show)
+pub enum SyncVerdict {
+    WithinTarget
+    OverTarget
+    Unmeasured
+}
+
+pub fn evaluate_sync_verdict(
+    av_abs: SampleStats,
+    frames_rendered: u64,
+    progress_measured: bool,
+) -> SyncVerdict {
+    if frames_rendered == 0u64 || av_abs.count == 0u64 || !progress_measured {
+        return .Unmeasured
+    }
+    if within_40ms(av_abs.max) {
+        return .WithinTarget
+    }
+    .OverTarget
+}
+
+priv fn empty_stats() -> SampleStats {
+    SampleStats { count: 0u64, min: 0i64, median: 0i64, p95: 0i64, max: 0i64 }
+}
+
+priv fn median_index(count: u64) -> u64 {
+    (count - 1u64) / 2u64
+}
+
+priv fn p95_index(count: u64) -> u64 {
+    ((count - 1u64) * 95u64) / 100u64
+}
+
+priv fn stats_from_sorted_i64(sorted: [i64]) -> SampleStats {
+    let count: u64 = sorted.len()
+    if count == 0u64 {
+        return empty_stats()
+    }
+    SampleStats {
+        count: count,
+        min: sorted[0],
+        median: sorted[median_index(count)],
+        p95: sorted[p95_index(count)],
+        max: sorted[count - 1u64],
+    }
+}
+
+pub fn summarize_i64(samples: [i64]) -> SampleStats {
+    let sorted: Vec<i64> = []
+    for x in samples {
+        sorted.push(x)
+    }
+    sorted.sort()
+    stats_from_sorted_i64(sorted.view_of())
+}
+
+priv fn clamp_u64_to_i64(v: u64) -> i64 {
+    if v > std.i64.MAX.to_u64() {
+        std.i64.MAX
+    } else {
+        v.to_i64()
+    }
+}
+
+pub fn summarize_u64(samples: [u64]) -> SampleStats {
+    let sorted: Vec<u64> = []
+    for x in samples {
+        sorted.push(x)
+    }
+    sorted.sort()
+    let count: u64 = sorted.len()
+    if count == 0u64 {
+        return empty_stats()
+    }
+    SampleStats {
+        count: count,
+        min: clamp_u64_to_i64(sorted[0]),
+        median: clamp_u64_to_i64(sorted[median_index(count)]),
+        p95: clamp_u64_to_i64(sorted[p95_index(count)]),
+        max: clamp_u64_to_i64(sorted[count - 1u64]),
+    }
+}
+
+pub fn summarize_abs_i64(samples: [i64]) -> SampleStats {
+    let sorted: Vec<i64> = []
+    for x in samples {
+        let magnitude: u64 = std.i64.unsigned_abs(x)
+        if magnitude > std.i64.MAX.to_u64() {
+            sorted.push(std.i64.MAX)
+        } else {
+            sorted.push(magnitude.to_i64())
+        }
+    }
+    sorted.sort()
+    stats_from_sorted_i64(sorted.view_of())
+}
+
+pub fn cpu_percent(cpu_ns_delta: u64, wall_ns_delta: u64) -> f64 {
+    if wall_ns_delta == 0u64 {
+        return 0.0
+    }
+    (cpu_ns_delta.to_f64() * 100.0) / wall_ns_delta.to_f64()
+}
+
+pub struct SyncReport {
+    pub width: u64
+    pub height: u64
+    pub duration_ms: u64
+    pub frames_rendered: u64
+    pub dropped_frames: u64
+    pub flash_frames: u64
+    pub audio_underruns: u64
+    pub audio_frames_played: u64
+    pub internal_av_offset_us: SampleStats
+    pub internal_av_abs_us: SampleStats
+    pub upload_us: SampleStats
+    pub render_us: SampleStats
+    pub input_latency_us: SampleStats
+    pub active_cpu_pct: f64
+    pub paused_cpu_pct: f64
+    pub rss_bytes: u64
+    pub peak_rss_bytes: u64
+    pub within_40ms_sync: bool
+    pub sync_verdict: SyncVerdict = .Unmeasured
+    pub audio_interrupted: bool = false
+    pub silent_fallback: bool = false
+}
+
+priv fn format_stats_line(label: str, stats: SampleStats) -> str {
+    "$label: n=${stats.count} min=${stats.min} median=${stats.median} p95=${stats.p95} max=${stats.max} us"
+}
+
+pub fn format_sync_report(r: SyncReport) -> str {
+    let sync_label: str = match r.sync_verdict {
+        .WithinTarget => "within 40 ms"
+        .OverTarget => "over 40 ms"
+        .Unmeasured => "unmeasured (no valid A/V sync samples)"
+    }
+    let header: str = "sync report: ${r.width}x${r.height}, ${r.duration_ms} ms"
+    let frames_line: str = "frames: rendered=${r.frames_rendered} dropped=${r.dropped_frames} flash=${r.flash_frames}"
+    let audio_line: str = "audio: frames=${r.audio_frames_played} underruns=${r.audio_underruns} audio_interrupted=${r.audio_interrupted} silent_fallback=${r.silent_fallback}"
+    let render_line: str = format_stats_line("render", r.render_us)
+    let upload_line: str = format_stats_line("upload", r.upload_us)
+    let input_line: str = format_stats_line("input latency", r.input_latency_us)
+    let av_signed: str = format_stats_line("internal A/V offset (signed, internal timestamps only)", r.internal_av_offset_us)
+    let av_abs: str = format_stats_line("internal A/V offset (absolute, internal timestamps only)", r.internal_av_abs_us)
+    let external_line: str = "external hardware capture: separate from internal A/V numbers, compare recorded flash and tone onsets on a common clock"
+    let cpu_line: str = "cpu: active=${r.active_cpu_pct}% paused=${r.paused_cpu_pct}%"
+    let rss_line: str = "rss: ${r.rss_bytes} bytes, peak ${r.peak_rss_bytes} bytes"
+    let sync_line: str = "sync status: $sync_label"
+    "${header}\n${frames_line}\n${audio_line}\n${render_line}\n${upload_line}\n${input_line}\n${av_signed}\n${av_abs}\n${external_line}\n${cpu_line}\n${rss_line}\n${sync_line}"
+}

@@ -1,0 +1,1075 @@
+namespace bobine.sync
+
+@timeout(ms: 5000)
+test "headless sync run renders frames advances audio and cleans up" {
+    let wake = bobine.audio.FakeWakeState.new()
+    let wake_output = wake.share()
+    provide {
+        ui.WindowHost,
+        std.tasks.PoolTasks,
+        std.sys.HostTelemetry.Live,
+        bobine.audio.AudioOutput.Fake(move wake_output),
+        bobine.audio.AudioWake.Fake(move wake),
+    } {
+        bobine.audio.FakeAudio.set_realtime_pacing(true)
+        let cfg = SyncConfig {
+            width: 320u64
+            height: 180u64
+            duration_ms: 250u64
+            headless: true
+        }
+        let report = run_sync_demo(cfg)?
+        assert report.frames_rendered > 1u64
+        assert report.flash_frames <= report.frames_rendered
+        assert report.audio_frames_played >= 6_000u64
+        assert report.audio_frames_played <= 20_000u64
+        assert bobine.audio.FakeAudio.position().delay_frames <= 3_840u64
+        assert report.sync_verdict is .WithinTarget
+        assert report.within_40ms_sync
+        assert report.internal_av_abs_us.max <= 40_000i64
+        assert !report.audio_interrupted
+        assert !report.silent_fallback
+        assert report.render_us.count == report.frames_rendered
+        assert report.upload_us.count == report.frames_rendered
+        assert bobine.audio.FakeAudio.open_count() == 1u64
+        assert bobine.audio.FakeAudio.close_count() == 1u64
+        assert bobine.audio.FakeAudio.active_handles() == 0u64
+        assert bobine.audio.FakeAudio.discard_count() >= 1u64
+    }
+}
+
+priv fn check_sync_pause_case(can_pause: bool) needs {
+    ui.WindowHost,
+    std.tasks.Tasks,
+    std.sys.HostTelemetry,
+    bobine.audio.AudioOutput,
+    bobine.audio.AudioWake,
+    bobine.audio.FakeAudio,
+} fails { SyncError } {
+    bobine.audio.FakeAudio.set_realtime_pacing(true)
+    bobine.audio.FakeAudio.set_can_pause(can_pause)
+    let cfg = SyncConfig {
+        width: 320u64
+        height: 180u64
+        duration_ms: 320u64
+        pause_at_ms: 80u64
+        pause_ms: 100u64
+        headless: true
+    }
+    let report = run_sync_demo(cfg)?
+    assert report.frames_rendered > 1u64
+    assert report.audio_frames_played > 0u64
+    assert report.sync_verdict is .WithinTarget
+    assert report.within_40ms_sync
+    assert !report.audio_interrupted
+    assert !report.silent_fallback
+    assert bobine.audio.FakeAudio.pause_count() == 1u64
+    assert bobine.audio.FakeAudio.resume_count() == 1u64
+    assert !bobine.audio.FakeAudio.paused()
+    assert bobine.audio.FakeAudio.active_handles() == 0u64
+    assert bobine.audio.FakeAudio.close_count() == 1u64
+}
+
+@timeout(ms: 5000)
+test "headless sync run pauses and resumes without stale audio with device pause" {
+    let wake = bobine.audio.FakeWakeState.new()
+    let wake_output = wake.share()
+    provide {
+        ui.WindowHost,
+        std.tasks.PoolTasks,
+        std.sys.HostTelemetry.Live,
+        bobine.audio.AudioOutput.Fake(move wake_output),
+        bobine.audio.AudioWake.Fake(move wake),
+    } {
+        check_sync_pause_case(true)?
+    }
+}
+
+@timeout(ms: 5000)
+test "headless sync run pauses and resumes without stale audio with software pause" {
+    let wake = bobine.audio.FakeWakeState.new()
+    let wake_output = wake.share()
+    provide {
+        ui.WindowHost,
+        std.tasks.PoolTasks,
+        std.sys.HostTelemetry.Live,
+        bobine.audio.AudioOutput.Fake(move wake_output),
+        bobine.audio.AudioWake.Fake(move wake),
+    } {
+        check_sync_pause_case(false)?
+    }
+}
+
+@timeout(ms: 5000)
+test "headless sync run falls back to monotonic clock after device loss" {
+    let wake = bobine.audio.FakeWakeState.new()
+    let wake_output = wake.share()
+    provide {
+        ui.WindowHost,
+        std.tasks.PoolTasks,
+        std.sys.HostTelemetry.Live,
+        bobine.audio.AudioOutput.Fake(move wake_output),
+        bobine.audio.AudioWake.Fake(move wake),
+    } {
+        bobine.audio.FakeAudio.set_realtime_pacing(true)
+        bobine.audio.FakeAudio.inject_device_lost()
+        let cfg = SyncConfig {
+            width: 320u64
+            height: 180u64
+            duration_ms: 250u64
+            headless: true
+        }
+        let report = run_sync_demo(cfg)?
+        assert report.frames_rendered > 1u64
+        assert report.silent_fallback
+        assert report.audio_interrupted
+        assert report.sync_verdict is .Unmeasured
+        assert !report.within_40ms_sync
+        assert bobine.audio.FakeAudio.active_handles() == 0u64
+        assert bobine.audio.FakeAudio.close_count() == 1u64
+    }
+}
+
+@timeout(ms: 5000)
+test "stalled real-time fake device does not spin or claim sync" {
+    let wake = bobine.audio.FakeWakeState.new()
+    let wake_output = wake.share()
+    provide {
+        ui.WindowHost,
+        std.tasks.PoolTasks,
+        std.sys.HostTelemetry.Live,
+        bobine.audio.AudioOutput.Fake(move wake_output),
+        bobine.audio.AudioWake.Fake(move wake),
+    } {
+        bobine.audio.FakeAudio.set_realtime_pacing(true)
+        bobine.audio.FakeAudio.set_stalled(true)
+        let cfg = SyncConfig {
+            width: 320u64
+            height: 180u64
+            duration_ms: 200u64
+            headless: true
+        }
+        let report = run_sync_demo(cfg)?
+        assert report.audio_frames_played == 0u64
+        assert report.sync_verdict is .Unmeasured
+        assert !report.within_40ms_sync
+        assert report.active_cpu_pct < 25.0
+        assert bobine.audio.FakeAudio.active_handles() == 0u64
+        assert bobine.audio.FakeAudio.close_count() == 1u64
+    }
+}
+
+@timeout(ms: 5000)
+test "underrun followed by interrupted query still flags recovery and increments underruns" {
+    let wake = bobine.audio.FakeWakeState.new()
+    let wake_output = wake.share()
+    provide { ui.WindowHost, bobine.audio.AudioOutput.Fake(move wake_output), bobine.audio.AudioWake.Fake(move wake) } {
+        let runner = ui.app.Runner.open_headless<WinId, SyncMsg>(.Scale1x)
+        let session = bobine.playback.PlaybackSession.new()
+        let open_id = bobine.playback.begin_open(mut session)
+        assert bobine.playback.probe_succeeded(mut session, open_id, 0i64)
+        let gen = session.generation
+        assert bobine.playback.buffering_ready(mut session, gen)
+
+        bobine.audio.AudioOutput.open("default", bobine.audio.OutputConfig {})?
+        bobine.audio.FakeAudio.inject_underrun(1u32)
+        let samples: Vec<f32> = std.Vec.filled(960u64, 0.1f32)
+        let wrote: Result<u64, bobine.audio.AudioError> =
+            try bobine.audio.AudioOutput.write_f32(samples.view_of())
+        assert match wrote { .Err(.Underrun) => true, _ => false }
+
+        let bridge = std.sync.Shared.new_mutex<AudioBridge>(AudioBridge {})
+        defer release_bridge(move bridge)
+        bridge_note_opened(bridge, bobine.audio.OutputConfig {}, gen, 0u64)
+        let st = AudioWorkerState {
+            sample_rate: 48_000u32
+            generation: gen
+        }
+        let cmd_ch = std.sync.Channel.new<AudioCmd>(4u64)
+        let reply_ch = std.sync.Channel.new<AudioReply>(4u64)
+        bobine.audio.FakeAudio.inject_interrupted(5u32)
+        audio_worker_handle_underrun(mut st, bridge, reply_ch, cmd_ch)
+
+        assert !st.stop
+        assert st.last_seen_underruns == 1u64
+        let snap = bridge_snapshot(bridge)
+        assert snap.underrun_epoch == 1u64
+        assert snap.underruns == 1u64
+
+        let clock = make_media_clock(48_000u32, 1_000_000_000u64)
+        let state = SyncState {
+            session: session
+            clock: clock
+            open_id: open_id
+            img_w: 320u64
+            img_h: 180u64
+            frame_id: ui.ImageId.none()
+            vp_w: 320.0f32
+            vp_h: 180.0f32
+            scale: 1.0f32
+            last_shown_frame: .Some(10_000u64)
+            clock_anchored: true
+            last_cpu_ns: 0u64
+            last_wall_ns: 1_000_000_000u64
+        }
+        let pixels: Vec<u8> = []
+        let cfg = SyncConfig { width: 320u64, height: 180u64, headless: true }
+        assert sync_playback_step(mut runner, mut state, bridge, cmd_ch, mut pixels, cfg)
+
+        assert state.audio_interrupted
+        assert state.seen_underrun_epoch == 1u64
+        assert state.seen_audio_underruns == 1u64
+        assert state.audio_underruns == 1u64
+        assert state.session.state is .Playing
+
+        bobine.audio.AudioOutput.close()
+        runner.close()
+        std.sync.Channel.release<AudioCmd>(move cmd_ch)
+        std.sync.Channel.release<AudioReply>(move reply_ch)
+    }
+}
+
+@timeout(ms: 5000)
+test "underrun recovery preserves consumed media time and flags interruption" {
+    let wake = bobine.audio.FakeWakeState.new()
+    provide { ui.WindowHost, bobine.audio.AudioWake.Fake(move wake) } {
+        let runner = ui.app.Runner.open_headless<WinId, SyncMsg>(.Scale1x)
+        let cmd_ch = std.sync.Channel.new<AudioCmd>(4u64)
+        let start_mono: u64 = 1_000_000_000u64
+
+        let session = bobine.playback.PlaybackSession.new()
+        let open_id = bobine.playback.begin_open(mut session)
+        assert bobine.playback.probe_succeeded(mut session, open_id, 0i64)
+        let gen = session.generation
+        assert bobine.playback.buffering_ready(mut session, gen)
+
+        let clock = make_media_clock(48_000u32, start_mono)
+        let prior_sample = bobine.playback.AudioClockSample { frames_played: 240u64, sample_rate: 48_000u32 }
+        let prior: Result<i64, bobine.playback.ClockError> =
+            try bobine.playback.update_audio(mut clock, prior_sample, start_mono + 5_000_000u64)
+        match prior {
+            .Ok(_) => ()
+            .Err(_) => ()
+        }
+        assert clock.last_media_ns == 5_000_000i64
+
+        let bridge = std.sync.Shared.new_mutex<AudioBridge>(AudioBridge {
+            opened: true
+            sample_rate: 48_000u32
+            generation: gen
+            frames_played: 480u64
+            underrun_epoch: 1u64
+            last_update_mono_ns: start_mono + 10_000_000u64
+        })
+        let state = SyncState {
+            session: session
+            clock: clock
+            open_id: open_id
+            img_w: 320u64
+            img_h: 180u64
+            frame_id: ui.ImageId.none()
+            vp_w: 320.0f32
+            vp_h: 180.0f32
+            scale: 1.0f32
+            last_shown_frame: .Some(10_000u64)
+            clock_anchored: true
+            last_cpu_ns: 0u64
+            last_wall_ns: start_mono
+        }
+        let pixels: Vec<u8> = []
+        let cfg = SyncConfig { width: 320u64, height: 180u64, headless: true }
+        assert sync_playback_step(mut runner, mut state, bridge, cmd_ch, mut pixels, cfg)
+
+        assert state.audio_interrupted
+        assert state.seen_underrun_epoch == 1u64
+        assert state.clock.last_media_ns == 10_000_000i64
+        assert state.clock.source is .AudioMaster
+        assert state.clock.anchor_audio_frames == 480u64
+        assert state.session.state is .Playing
+        assert state.frames_rendered == 0u64
+
+        runner.close()
+        std.sync.Channel.release<AudioCmd>(move cmd_ch)
+        release_bridge(move bridge)
+    }
+}
+
+priv fn check_committed_seek_case(paused: bool) needs {
+    ui.WindowHost,
+    std.tasks.Tasks,
+    std.sys.HostTelemetry,
+    bobine.audio.AudioOutput,
+    bobine.audio.AudioWake,
+    bobine.audio.FakeAudio,
+} {
+    bobine.audio.FakeAudio.set_realtime_pacing(true)
+    let runner = ui.app.Runner.open_headless<WinId, SyncMsg>(.Scale1x)
+    let session = bobine.playback.PlaybackSession.new()
+    let open_id = bobine.playback.begin_open(mut session)
+    let baseline = std.sys.HostTelemetry.sample()
+    let now_wall: u64 = std.perf.now_ns()
+    let state = SyncState {
+        session: session
+        clock: make_media_clock(48_000u32, now_wall)
+        open_id: open_id
+        img_w: 320u64
+        img_h: 180u64
+        frame_id: ui.ImageId.none()
+        vp_w: 320.0f32
+        vp_h: 180.0f32
+        scale: 1.0f32
+        last_cpu_ns: baseline.proc_cpu_ns
+        last_wall_ns: now_wall
+        pending_seek_delta_us: 1_000_000i64
+        pending_toggle_pause: paused
+    }
+    let pixels: Vec<u8> = std.Vec.filled(320u64 * 180u64 * 4u64, 0u8)
+    let cfg = SyncConfig { width: 320u64, height: 180u64, duration_ms: 160u64, headless: true }
+
+    let first = sync_run_worker_epoch(mut runner, mut state, mut pixels, cfg, 0i64, false, 0u64)
+    let target_ns: i64 = match first {
+        .Seek { target_ns } => target_ns,
+        _ => 0i64,
+    }
+    assert first is .Seek { .. }
+    assert target_ns > 0i64
+    assert bobine.audio.FakeAudio.open_count() == 1u64
+    assert bobine.audio.FakeAudio.close_count() == 1u64
+    assert bobine.audio.FakeAudio.active_handles() == 0u64
+
+    let gen: u64 = state.session.generation
+    let sr: u32 = state.clock.sample_rate
+    let consumed_before: u64 = state.audio_device_frames_consumed
+    let start_frame: u64 = media_ns_to_sample_frame(target_ns, sr)
+    let start_paused: bool = state.session.intent is .Pause
+    let second = sync_run_worker_epoch(
+        mut runner,
+        mut state,
+        mut pixels,
+        cfg,
+        target_ns,
+        start_paused,
+        gen,
+    )
+    assert second is .Quit
+    assert bobine.audio.FakeAudio.open_count() == 2u64
+    assert bobine.audio.FakeAudio.close_count() == 2u64
+    assert bobine.audio.FakeAudio.active_handles() == 0u64
+
+    if paused {
+        assert state.session.state is .Closing
+        assert state.clock.paused
+        assert state.clock.last_media_ns == target_ns
+        assert state.audio_device_frames_consumed == consumed_before
+        assert state.audio_gen_device_frames_seen == 0u64
+        assert state.frames_rendered > 0u64
+        assert bobine.audio.FakeAudio.position().frames_written == 0u64
+        assert bobine.audio.FakeAudio.position().frames_played == 0u64
+        assert bobine.audio.FakeAudio.resume_count() == 0u64
+    } else {
+        assert state.clock.last_media_ns >= target_ns
+        assert state.audio_device_frames_consumed > 0u64
+        assert state.audio_frames_played > start_frame
+        assert bobine.audio.FakeAudio.position().frames_played > 0u64
+    }
+
+    begin_sync_close(mut state)
+    if !state.frame_id.is_none() {
+        let id: ui.ImageId = state.frame_id
+        if runner.is_open(.Main) {
+            let _ = runner.with_window(.Main, { mut w => w.release_image(id) })
+        }
+        state.frame_id = ui.ImageId.none()
+    }
+    if state.session.state is .Closing {
+        let _ = bobine.playback.finish_close(mut state.session)
+    }
+    runner.close()
+}
+
+@timeout(ms: 5000)
+test "committed seek during playing playback replaces worker and channels" {
+    let wake = bobine.audio.FakeWakeState.new()
+    let wake_output = wake.share()
+    provide {
+        ui.WindowHost,
+        std.tasks.PoolTasks,
+        std.sys.HostTelemetry.Live,
+        bobine.audio.AudioOutput.Fake(move wake_output),
+        bobine.audio.AudioWake.Fake(move wake),
+    } {
+        check_committed_seek_case(false)
+    }
+}
+
+@timeout(ms: 5000)
+test "committed seek while paused replaces worker stopped without starting audio" {
+    let wake = bobine.audio.FakeWakeState.new()
+    let wake_output = wake.share()
+    provide {
+        ui.WindowHost,
+        std.tasks.PoolTasks,
+        std.sys.HostTelemetry.Live,
+        bobine.audio.AudioOutput.Fake(move wake_output),
+        bobine.audio.AudioWake.Fake(move wake),
+    } {
+        check_committed_seek_case(true)
+    }
+}
+
+@timeout(ms: 5000)
+test "seeking on a stalled device stays unmeasured" {
+    let wake = bobine.audio.FakeWakeState.new()
+    let wake_output = wake.share()
+    provide {
+        ui.WindowHost,
+        std.tasks.PoolTasks,
+        std.sys.HostTelemetry.Live,
+        bobine.audio.AudioOutput.Fake(move wake_output),
+        bobine.audio.AudioWake.Fake(move wake),
+    } {
+        bobine.audio.FakeAudio.set_realtime_pacing(true)
+        bobine.audio.FakeAudio.set_stalled(true)
+        let runner = ui.app.Runner.open_headless<WinId, SyncMsg>(.Scale1x)
+        let session = bobine.playback.PlaybackSession.new()
+        let open_id = bobine.playback.begin_open(mut session)
+        let baseline = std.sys.HostTelemetry.sample()
+        let now_wall: u64 = std.perf.now_ns()
+        let state = SyncState {
+            session: session
+            clock: make_media_clock(48_000u32, now_wall)
+            open_id: open_id
+            img_w: 320u64
+            img_h: 180u64
+            frame_id: ui.ImageId.none()
+            vp_w: 320.0f32
+            vp_h: 180.0f32
+            scale: 1.0f32
+            last_cpu_ns: baseline.proc_cpu_ns
+            last_wall_ns: now_wall
+            pending_seek_delta_us: 1_000_000i64
+        }
+        let pixels: Vec<u8> = std.Vec.filled(320u64 * 180u64 * 4u64, 0u8)
+        let cfg = SyncConfig { width: 320u64, height: 180u64, duration_ms: 200u64, headless: true }
+
+        let first = sync_run_worker_epoch(mut runner, mut state, mut pixels, cfg, 0i64, false, 0u64)
+        let target_ns: i64 = match first {
+            .Seek { target_ns } => target_ns,
+            _ => 0i64,
+        }
+        assert first is .Seek { .. }
+        let gen: u64 = state.session.generation
+        let second = sync_run_worker_epoch(
+            mut runner,
+            mut state,
+            mut pixels,
+            cfg,
+            target_ns,
+            false,
+            gen,
+        )
+        assert second is .Quit
+
+        begin_sync_close(mut state)
+        if !state.frame_id.is_none() {
+            let id: ui.ImageId = state.frame_id
+            if runner.is_open(.Main) {
+                let _ = runner.with_window(.Main, { mut w => w.release_image(id) })
+            }
+            state.frame_id = ui.ImageId.none()
+        }
+        if state.session.state is .Closing {
+            let _ = bobine.playback.finish_close(mut state.session)
+        }
+        runner.close()
+        telemetry_accumulate(mut state, std.perf.now_ns())
+        assert state.audio_device_frames_consumed == 0u64
+
+        let report = build_sync_report(cfg, state)
+        assert report.frames_rendered > 0u64
+        assert report.sync_verdict is .Unmeasured
+        assert !report.within_40ms_sync
+        assert bobine.audio.FakeAudio.open_count() == 2u64
+        assert bobine.audio.FakeAudio.close_count() == 2u64
+        assert bobine.audio.FakeAudio.active_handles() == 0u64
+    }
+}
+
+@timeout(ms: 5000)
+test "queued PCM stays within the 250 ms cap with a larger device buffer" {
+    let wake = bobine.audio.FakeWakeState.new()
+    let wake_output = wake.share()
+    provide {
+        ui.WindowHost,
+        std.tasks.PoolTasks,
+        std.sys.HostTelemetry.Live,
+        bobine.audio.AudioOutput.Fake(move wake_output),
+        bobine.audio.AudioWake.Fake(move wake),
+    } {
+        bobine.audio.FakeAudio.set_realtime_pacing(true)
+        bobine.audio.FakeAudio.set_negotiated_buffer_frames(.Some(24_000u32))
+        let cfg = SyncConfig {
+            width: 320u64
+            height: 180u64
+            duration_ms: 300u64
+            headless: true
+        }
+        let report = run_sync_demo(cfg)?
+        assert report.frames_rendered > 1u64
+        assert report.audio_frames_played > 0u64
+        let max_queued: u64 = (48_000u64 * MAX_QUEUED_PCM_MS) / 1_000u64
+        assert max_queued == 12_000u64
+        assert bobine.audio.FakeAudio.max_delay_frames() > 0u64
+        assert bobine.audio.FakeAudio.max_delay_frames() <= max_queued
+        assert report.sync_verdict is .WithinTarget
+        assert bobine.audio.FakeAudio.active_handles() == 0u64
+    }
+}
+
+@timeout(ms: 3000)
+test "pause timeout anchors the clock after the wait without skipping media" {
+    let wake = bobine.audio.FakeWakeState.new()
+    provide { std.sys.HostTelemetry.Live, bobine.audio.AudioWake.Fake(move wake) } {
+        let session = bobine.playback.PlaybackSession.new()
+        let open_id = bobine.playback.begin_open(mut session)
+        assert bobine.playback.probe_succeeded(mut session, open_id, 0i64)
+        let gen = session.generation
+        assert bobine.playback.buffering_ready(mut session, gen)
+
+        let start_ns: u64 = std.perf.now_ns()
+        let frozen_ns: i64 = 123_456_789i64
+        let mut_clock = make_media_clock(48_000u32, start_ns)
+        let state = SyncState {
+            session: session
+            clock: mut_clock
+            open_id: open_id
+            img_w: 320u64
+            img_h: 180u64
+            frame_id: ui.ImageId.none()
+            vp_w: 320.0f32
+            vp_h: 180.0f32
+            scale: 1.0f32
+            last_cpu_ns: 0u64
+            last_wall_ns: start_ns
+        }
+        state.clock.last_media_ns = frozen_ns
+        state.clock.anchor_media_ns = frozen_ns
+        state.clock.anchor_mono_ns = start_ns
+
+        let bridge = std.sync.Shared.new_mutex<AudioBridge>(AudioBridge {
+            opened: true
+            sample_rate: 48_000u32
+            generation: gen
+            frames_played: 100u64
+            device_frames_consumed: 25u64
+            delay_frames: 0u64
+            last_update_mono_ns: start_ns
+        })
+        let cmd_ch = std.sync.Channel.new<AudioCmd>(4u64)
+        let reply_ch = std.sync.Channel.new<AudioReply>(4u64)
+
+        let before: u64 = std.perf.now_ns()
+        pause_sync_playback(mut state, bridge, cmd_ch, reply_ch)
+        let after: u64 = std.perf.now_ns()
+
+        assert state.clock.paused
+        assert state.clock.last_media_ns == frozen_ns
+        assert state.clock.anchor_media_ns == frozen_ns
+        assert state.clock.anchor_mono_ns >= before + 450_000_000u64
+        assert state.clock.anchor_mono_ns <= after
+        assert state.clock.source is .MonotonicFallback
+        assert state.audio_interrupted
+        assert state.session.audio_silent_fallback
+
+        std.sync.Channel.release<AudioCmd>(move cmd_ch)
+        std.sync.Channel.release<AudioReply>(move reply_ch)
+        release_bridge(move bridge)
+    }
+}
+
+@timeout(ms: 5000)
+test "mid-run audio stall invalidates the sync verdict" {
+    let wake = bobine.audio.FakeWakeState.new()
+    provide { ui.WindowHost, bobine.audio.AudioWake.Fake(move wake) } {
+        let runner = ui.app.Runner.open_headless<WinId, SyncMsg>(.Scale1x)
+        let session = bobine.playback.PlaybackSession.new()
+        let open_id = bobine.playback.begin_open(mut session)
+        assert bobine.playback.probe_succeeded(mut session, open_id, 0i64)
+        let gen = session.generation
+        assert bobine.playback.buffering_ready(mut session, gen)
+
+        let now_ns: u64 = std.perf.now_ns()
+        let stale_ns: u64 = std.u64.saturating_sub(now_ns, 200_000_000u64)
+        let bridge = std.sync.Shared.new_mutex<AudioBridge>(AudioBridge {
+            opened: true
+            sample_rate: 48_000u32
+            generation: gen
+            frames_played: 48_000u64
+            device_frames_consumed: 48_000u64
+            last_update_mono_ns: stale_ns
+        })
+        let clock = make_media_clock(48_000u32, stale_ns)
+        let state = SyncState {
+            session: session
+            clock: clock
+            open_id: open_id
+            img_w: 320u64
+            img_h: 180u64
+            frame_id: ui.ImageId.none()
+            vp_w: 320.0f32
+            vp_h: 180.0f32
+            scale: 1.0f32
+            last_shown_frame: .Some(100_000u64)
+            clock_anchored: true
+            frames_rendered: 40u64
+            audio_device_frames_consumed: 48_000u64
+            last_cpu_ns: 0u64
+            last_wall_ns: now_ns
+            active_wall_ns: 200_000_000u64
+        }
+        state.av_offsets_us.push(1_000i64)
+
+        let cmd_ch = std.sync.Channel.new<AudioCmd>(4u64)
+        let pixels: Vec<u8> = []
+        let cfg = SyncConfig { width: 320u64, height: 180u64, headless: true }
+        assert sync_playback_step(mut runner, mut state, bridge, cmd_ch, mut pixels, cfg)
+        assert state.audio_stalled
+        assert state.audio_interrupted
+
+        let report = build_sync_report(cfg, state)
+        assert !(report.sync_verdict is .WithinTarget)
+        assert !report.within_40ms_sync
+        assert report.audio_interrupted
+        assert report.audio_underruns == 0u64
+
+        runner.close()
+        std.sync.Channel.release<AudioCmd>(move cmd_ch)
+        release_bridge(move bridge)
+    }
+}
+
+@timeout(ms: 5000)
+test "committed seek renegotiates sample rate and rebases the clock" {
+    let wake = bobine.audio.FakeWakeState.new()
+    let wake_output = wake.share()
+    provide {
+        ui.WindowHost,
+        std.tasks.PoolTasks,
+        std.sys.HostTelemetry.Live,
+        bobine.audio.AudioOutput.Fake(move wake_output),
+        bobine.audio.AudioWake.Fake(move wake),
+    } {
+        bobine.audio.FakeAudio.set_realtime_pacing(true)
+        let runner = ui.app.Runner.open_headless<WinId, SyncMsg>(.Scale1x)
+        let session = bobine.playback.PlaybackSession.new()
+        let open_id = bobine.playback.begin_open(mut session)
+        let baseline = std.sys.HostTelemetry.sample()
+        let now_wall: u64 = std.perf.now_ns()
+        let state = SyncState {
+            session: session
+            clock: make_media_clock(48_000u32, now_wall)
+            open_id: open_id
+            img_w: 320u64
+            img_h: 180u64
+            frame_id: ui.ImageId.none()
+            vp_w: 320.0f32
+            vp_h: 180.0f32
+            scale: 1.0f32
+            last_cpu_ns: baseline.proc_cpu_ns
+            last_wall_ns: now_wall
+            pending_seek_delta_us: 1_000_000i64
+        }
+        let pixels: Vec<u8> = std.Vec.filled(320u64 * 180u64 * 4u64, 0u8)
+        let cfg = SyncConfig { width: 320u64, height: 180u64, duration_ms: 220u64, headless: true }
+
+        let first = sync_run_worker_epoch(mut runner, mut state, mut pixels, cfg, 0i64, false, 0u64)
+        let target_ns: i64 = match first {
+            .Seek { target_ns } => target_ns,
+            _ => 0i64,
+        }
+        assert first is .Seek { .. }
+        assert target_ns > 0i64
+
+        bobine.audio.FakeAudio.set_negotiated_rate(.Some(44_100u32))
+        let gen: u64 = state.session.generation
+        let second = sync_run_worker_epoch(
+            mut runner,
+            mut state,
+            mut pixels,
+            cfg,
+            target_ns,
+            false,
+            gen,
+        )
+        assert second is .Quit
+        assert state.clock.sample_rate == 44_100u32
+        assert state.clock.source is .AudioMaster
+        let expected_start: u64 = media_ns_to_sample_frame(target_ns, 44_100u32)
+        assert state.clock.anchor_audio_frames == expected_start
+        assert state.audio_frames_played > expected_start
+        assert state.clock.last_audio_frames > expected_start
+        assert state.clock.last_media_ns > target_ns
+        assert bobine.audio.FakeAudio.active_handles() == 0u64
+
+        begin_sync_close(mut state)
+        if !state.frame_id.is_none() {
+            let id: ui.ImageId = state.frame_id
+            if runner.is_open(.Main) {
+                let _ = runner.with_window(.Main, { mut w => w.release_image(id) })
+            }
+            state.frame_id = ui.ImageId.none()
+        }
+        if state.session.state is .Closing {
+            let _ = bobine.playback.finish_close(mut state.session)
+        }
+        runner.close()
+    }
+}
+
+@timeout(ms: 3000)
+test "delayed UI handoff after seek start preserves consumed audio frames" {
+    let anchor_ns: u64 = 5_000_000_000u64
+    let target_ns: i64 = 1_250_000_000i64
+    let rate: u32 = 44_100u32
+    let start_frame: u64 = media_ns_to_sample_frame(target_ns, rate)
+
+    let clock = make_media_clock(48_000u32, anchor_ns)
+    let anchored = anchor_seek_clock(mut clock, target_ns, rate, start_frame, anchor_ns)
+    assert anchored.sample_rate == rate
+    assert anchored.source is .AudioMaster
+    assert anchored.last_media_ns == target_ns
+    assert anchored.anchor_audio_frames == start_frame
+    assert anchored.anchor_mono_ns == anchor_ns
+
+    // 441 frames at 44.1 kHz are consumed before the UI resumes after .Started.
+    let consumed_frames: u64 = std.u64.saturating_add(start_frame, 441u64)
+    let snap = AudioBridge {
+        opened: true
+        sample_rate: rate
+        generation: 3u64
+        frames_played: consumed_frames
+        device_frames_consumed: 441u64
+        last_update_mono_ns: std.u64.saturating_add(anchor_ns, 10_000_000u64)
+    }
+    let handoff_clock = anchored
+    let updated = apply_audio_after_start(mut handoff_clock, snap, start_frame, rate)
+    assert updated.last_media_ns == std.i64.saturating_add(target_ns, 10_000_000i64)
+    assert updated.anchor_audio_frames == start_frame
+    assert updated.last_audio_frames == consumed_frames
+    assert updated.sample_rate == rate
+}
+
+@timeout(ms: 3000)
+test "underrun observed during pause is reported after immediate close" {
+    let wake = bobine.audio.FakeWakeState.new()
+    provide { std.sys.HostTelemetry.Live, bobine.audio.AudioWake.Fake(move wake) } {
+        let session = bobine.playback.PlaybackSession.new()
+        let open_id = bobine.playback.begin_open(mut session)
+        assert bobine.playback.probe_succeeded(mut session, open_id, 0i64)
+        let gen = session.generation
+        assert bobine.playback.buffering_ready(mut session, gen)
+        assert bobine.playback.PlaybackSession.pause(mut session)
+
+        let now_ns: u64 = std.perf.now_ns()
+        let state = SyncState {
+            session: session
+            clock: make_media_clock(48_000u32, now_ns)
+            open_id: open_id
+            img_w: 320u64
+            img_h: 180u64
+            frame_id: ui.ImageId.none()
+            vp_w: 320.0f32
+            vp_h: 180.0f32
+            scale: 1.0f32
+            last_cpu_ns: 0u64
+            last_wall_ns: now_ns
+        }
+        let bridge = std.sync.Shared.new_mutex<AudioBridge>(AudioBridge {
+            opened: true
+            sample_rate: 48_000u32
+            generation: gen
+            frames_played: 480u64
+            device_frames_consumed: 480u64
+            last_update_mono_ns: now_ns
+        })
+        let cmd_ch = std.sync.Channel.new<AudioCmd>(4u64)
+        let reply_ch = std.sync.Channel.new<AudioReply>(4u64)
+        let _ = reply_ch.try_send(.Paused {
+            seq: 1u64
+            frames_played: 480u64
+            delay_frames: 0u64
+            underruns: 1u64
+        })
+
+        pause_sync_playback(mut state, bridge, cmd_ch, reply_ch)
+        assert state.seen_audio_underruns == 1u64
+        assert state.audio_interrupted
+
+        begin_sync_close(mut state)
+        let _ = bobine.playback.finish_close(mut state.session)
+        let cfg = SyncConfig { width: 320u64, height: 180u64, headless: true }
+        let report = build_sync_report(cfg, state)
+        assert report.audio_underruns >= 1u64
+        assert report.audio_interrupted
+
+        std.sync.Channel.release<AudioCmd>(move cmd_ch)
+        std.sync.Channel.release<AudioReply>(move reply_ch)
+        release_bridge(move bridge)
+    }
+}
+
+@timeout(ms: 5000)
+test "timed out replacement worker seek keeps fallback clock after teardown" {
+    let wake = bobine.audio.FakeWakeState.new()
+    let wake_output = wake.share()
+    provide {
+        ui.WindowHost,
+        std.tasks.PoolTasks,
+        std.sys.HostTelemetry.Live,
+        bobine.audio.AudioOutput.Fake(move wake_output),
+        bobine.audio.AudioWake.Fake(move wake),
+    } {
+        bobine.audio.FakeAudio.set_realtime_pacing(true)
+        let runner = ui.app.Runner.open_headless<WinId, SyncMsg>(.Scale1x)
+        let session = bobine.playback.PlaybackSession.new()
+        let open_id = bobine.playback.begin_open(mut session)
+        let baseline = std.sys.HostTelemetry.sample()
+        let now_wall: u64 = std.perf.now_ns()
+        let state = SyncState {
+            session: session
+            clock: make_media_clock(48_000u32, now_wall)
+            open_id: open_id
+            img_w: 320u64
+            img_h: 180u64
+            frame_id: ui.ImageId.none()
+            vp_w: 320.0f32
+            vp_h: 180.0f32
+            scale: 1.0f32
+            last_cpu_ns: baseline.proc_cpu_ns
+            last_wall_ns: now_wall
+            pending_seek_delta_us: 1_000_000i64
+        }
+        let pixels: Vec<u8> = std.Vec.filled(320u64 * 180u64 * 4u64, 0u8)
+        let cfg = SyncConfig { width: 320u64, height: 180u64, duration_ms: 180u64, headless: true }
+
+        let first = sync_run_worker_epoch(mut runner, mut state, mut pixels, cfg, 0i64, false, 0u64)
+        let target_ns: i64 = match first {
+            .Seek { target_ns } => target_ns,
+            _ => 0i64,
+        }
+        assert first is .Seek { .. }
+
+        bobine.audio.FakeAudio.inject_open_error(.Some(.Timeout))
+        let gen: u64 = state.session.generation
+        let before_replacement: u64 = std.perf.now_ns()
+        let second = sync_run_worker_epoch(
+            mut runner,
+            mut state,
+            mut pixels,
+            cfg,
+            target_ns,
+            false,
+            gen,
+        )
+        assert second is .RestartSilent
+        assert state.audio_worker_stopped
+        assert state.session.audio_silent_fallback
+        assert state.clock.source is .MonotonicFallback
+        assert state.clock.anchor_mono_ns >= before_replacement
+        assert state.clock.last_media_ns >= target_ns
+        assert bobine.audio.FakeAudio.active_handles() == 0u64
+
+        let third = sync_run_silent_epoch(mut runner, mut state, mut pixels, cfg)
+        assert third is .Quit
+        assert state.frames_rendered > 1u64
+        assert state.dropped_frames == 0u64
+
+        begin_sync_close(mut state)
+        if !state.frame_id.is_none() {
+            let id: ui.ImageId = state.frame_id
+            if runner.is_open(.Main) {
+                let _ = runner.with_window(.Main, { mut w => w.release_image(id) })
+            }
+            state.frame_id = ui.ImageId.none()
+        }
+        if state.session.state is .Closing {
+            let _ = bobine.playback.finish_close(mut state.session)
+        }
+        runner.close()
+    }
+}
+
+@timeout(ms: 3000)
+test "closing bounded channels wakes blocked sender and receiver" {
+    provide { std.tasks.PoolTasks } {
+        let full_ch = std.sync.Channel.new<u64>(1u64)
+        let empty_ch = std.sync.Channel.new<u64>(1u64)
+        let ready_sender = std.sync.Channel.new<u64>(1u64)
+        let ready_receiver = std.sync.Channel.new<u64>(1u64)
+
+        assert match full_ch.try_send(1u64) {
+            .Ok(_) => true,
+            _ => false,
+        }
+
+        scope {
+            let sender = fork {
+                let _ = ready_sender.try_send(1u64)
+                match full_ch.send(2u64) {
+                    .Err(.Closed { item: _ }) => true,
+                    _ => false,
+                }
+            }
+            let receiver = fork {
+                let _ = ready_receiver.try_send(1u64)
+                let got: Result<u64, std.sync.ChannelClosed> = try empty_ch.recv()
+                match got {
+                    .Err(_) => true,
+                    .Ok(_) => false,
+                }
+            }
+            assert match ready_sender.recv_timeout(2_000_000_000u64) {
+                .Ok(_) => true,
+                _ => false,
+            }
+            assert match ready_receiver.recv_timeout(2_000_000_000u64) {
+                .Ok(_) => true,
+                _ => false,
+            }
+            std.tasks.fiber_yield()
+            std.tasks.fiber_yield()
+            std.sync.Channel.close(full_ch)
+            std.sync.Channel.close(empty_ch)
+            assert std.tasks.Task.join_ok(move sender)
+            assert std.tasks.Task.join_ok(move receiver)
+        }
+
+        std.sync.Channel.release<u64>(move ready_receiver)
+        std.sync.Channel.release<u64>(move ready_sender)
+        std.sync.Channel.release<u64>(move empty_ch)
+        std.sync.Channel.release<u64>(move full_ch)
+    }
+}
+
+@timeout(ms: 5000)
+test "write timeout budget is independent of query retries and underrun or teardown timestamps respect verdict" {
+    // 1. Successful query_position must not reset write_timeout_slices.
+    let wake = bobine.audio.FakeWakeState.new()
+    let wake_output = wake.share()
+    provide { bobine.audio.AudioOutput.Fake(move wake_output), bobine.audio.AudioWake.Fake(move wake) } {
+        bobine.audio.AudioOutput.open("default", bobine.audio.OutputConfig {})?
+        let bridge = std.sync.Shared.new_mutex<AudioBridge>(AudioBridge { opened: true })
+        let cmd_ch = std.sync.Channel.new<AudioCmd>(4u64)
+        let reply_ch = std.sync.Channel.new<AudioReply>(4u64)
+        let st = AudioWorkerState { sample_rate: 48_000u32, started: true }
+        st.write_timeout_slices = AUDIO_SUSPEND_MAX_SLICES
+        let pos_opt = worker_query_position(mut st, bridge, reply_ch, cmd_ch, 1u32)
+        assert pos_opt is .Some(_)
+        assert st.query_timeout_slices == 0u32
+        assert st.write_timeout_slices == AUDIO_SUSPEND_MAX_SLICES
+        assert !audio_worker_timeout_slice(mut st, bridge, reply_ch, cmd_ch, true)
+        assert st.stop
+        assert bridge_snapshot(bridge).device_lost
+
+        bobine.audio.AudioOutput.close()
+        std.sync.Channel.release<AudioCmd>(move cmd_ch)
+        std.sync.Channel.release<AudioReply>(move reply_ch)
+        release_bridge(move bridge)
+    }
+
+    // 2. Any underrun invalidates sync verdict; 3. Slow teardown after playback_end_ns does not.
+    let now_ns: u64 = std.perf.now_ns()
+    let cfg = SyncConfig { width: 320u64, height: 180u64, headless: true }
+    let base_snap = AudioBridge {
+        opened: true
+        frames_played: 48_000u64
+        device_frames_consumed: 48_000u64
+        underruns: 0u64
+        last_update_mono_ns: now_ns - 500_000_000u64
+    }
+    let clean_state = SyncState {
+        session: bobine.playback.PlaybackSession.new()
+        clock: make_media_clock(48_000u32, now_ns)
+        open_id: 1u64
+        img_w: 320u64
+        img_h: 180u64
+        frame_id: ui.ImageId.none()
+        vp_w: 320.0f32
+        vp_h: 180.0f32
+        scale: 1.0f32
+        frames_rendered: 10u64
+        av_offsets_us: [500i64, 600i64]
+        last_cpu_ns: 0u64
+        last_wall_ns: now_ns
+        audio_frames_played: 48_000u64
+        audio_device_frames_consumed: 48_000u64
+        playback_end_ns: now_ns - 490_000_000u64
+        last_audio_snapshot: base_snap
+    }
+    let clean_report = build_sync_report(cfg, clean_state)
+    assert clean_report.sync_verdict is .WithinTarget
+    assert clean_report.within_40ms_sync
+    assert !clean_report.audio_interrupted
+
+    let underrun_snap = base_snap
+    underrun_snap.underruns = 1u64
+    let underrun_state = SyncState {
+        session: bobine.playback.PlaybackSession.new()
+        clock: make_media_clock(48_000u32, now_ns)
+        open_id: 1u64
+        img_w: 320u64
+        img_h: 180u64
+        frame_id: ui.ImageId.none()
+        vp_w: 320.0f32
+        vp_h: 180.0f32
+        scale: 1.0f32
+        frames_rendered: 10u64
+        av_offsets_us: [500i64, 600i64]
+        last_cpu_ns: 0u64
+        last_wall_ns: now_ns
+        audio_frames_played: 48_000u64
+        audio_device_frames_consumed: 48_000u64
+        playback_end_ns: now_ns - 490_000_000u64
+        last_audio_snapshot: underrun_snap
+    }
+    let underrun_report = build_sync_report(cfg, underrun_state)
+    assert underrun_report.audio_underruns == 1u64
+    assert underrun_report.audio_interrupted
+    assert underrun_report.sync_verdict is .Unmeasured
+    assert !underrun_report.within_40ms_sync
+
+    // 4. Committed seek must preserve prior historical offsets (cannot erase >40ms drift).
+    let seek_session = bobine.playback.PlaybackSession.new()
+    let seek_open_id = bobine.playback.begin_open(mut seek_session)
+    assert bobine.playback.probe_succeeded(mut seek_session, seek_open_id, 0i64)
+    let seek_gen = seek_session.generation
+    assert bobine.playback.buffering_ready(mut seek_session, seek_gen)
+    let seek_state = SyncState {
+        session: seek_session
+        clock: make_media_clock(48_000u32, now_ns)
+        open_id: seek_open_id
+        img_w: 320u64
+        img_h: 180u64
+        frame_id: ui.ImageId.none()
+        vp_w: 320.0f32
+        vp_h: 180.0f32
+        scale: 1.0f32
+        frames_rendered: 10u64
+        av_offsets_us: [71_700i64, 9_200i64]
+        last_cpu_ns: 0u64
+        last_wall_ns: now_ns
+        audio_frames_played: 48_000u64
+        audio_device_frames_consumed: 48_000u64
+        playback_end_ns: now_ns - 490_000_000u64
+        last_audio_snapshot: base_snap
+    }
+    let dummy_bridge = std.sync.Shared.new_mutex<AudioBridge>(base_snap)
+    let seek_target = prepare_sync_seek(mut seek_state, dummy_bridge, 1_000_000i64)
+    release_bridge(move dummy_bridge)
+    assert seek_target is .Some(_)
+    assert seek_state.av_offsets_us.len() == 2u64
+    let seek_report = build_sync_report(cfg, seek_state)
+    assert seek_report.internal_av_abs_us.max == 71_700i64
+    assert seek_report.sync_verdict is .OverTarget
+    assert !seek_report.within_40ms_sync
+}

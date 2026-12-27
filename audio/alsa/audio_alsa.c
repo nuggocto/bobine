@@ -14,8 +14,6 @@
 #define BOBINE_ALSA_MAX_FRAMES 1000000u
 #define BOBINE_ALSA_MAX_POLL_FDS 8
 #define BOBINE_ALSA_DRAIN_SLICE_MS 10u
-#define BOBINE_ALSA_RESUME_SLICES 10u
-#define BOBINE_ALSA_RESUME_SLICE_MS 10
 #define BOBINE_ALSA_OP_ATTEMPTS 4u
 
 static_assert(sizeof(bobine_alsa_config_t) == 16u, "bobine_alsa_config_t size must match Blood");
@@ -126,33 +124,13 @@ static bobine_alsa_status_t map_pcm_error(bobine_alsa_t *h, int rc) {
         return BOBINE_ALSA_ERR_UNDERRUN;
     }
     if (err == ESTRPIPE) {
-        for (unsigned int attempt = 0u; attempt < BOBINE_ALSA_RESUME_SLICES; attempt += 1u) {
-            int resumed = snd_pcm_resume(h->pcm);
-            if (resumed >= 0) {
-                return BOBINE_ALSA_ERR_AGAIN;
-            }
-            if (-resumed != EAGAIN) {
-                h->dead = true;
-                return BOBINE_ALSA_ERR_DEVICE_LOST;
-            }
-            if (h->wake_fd < 0) {
-                continue;
-            }
-            struct pollfd pfd = { .fd = h->wake_fd, .events = POLLIN, .revents = 0 };
-            int polled = poll(&pfd, 1u, BOBINE_ALSA_RESUME_SLICE_MS);
-            if (polled < 0) {
-                if (errno == EINTR) {
-                    (void) consume_wake_fd(h);
-                    return BOBINE_ALSA_ERR_INTERRUPTED;
-                }
-                h->dead = true;
-                return BOBINE_ALSA_ERR_DEVICE_LOST;
-            }
-            if (polled > 0 && (pfd.revents & (POLLIN | POLLERR | POLLHUP)) != 0) {
-                if (consume_wake_fd(h)) {
-                    return BOBINE_ALSA_ERR_INTERRUPTED;
-                }
-            }
+        int resumed = snd_pcm_resume(h->pcm);
+        if (resumed >= 0) {
+            return BOBINE_ALSA_ERR_AGAIN;
+        }
+        if (-resumed == EAGAIN) {
+            // Leave retry pacing to callers so PoolTasks workers never run native poll().
+            return BOBINE_ALSA_ERR_TIMEOUT;
         }
         h->dead = true;
         return BOBINE_ALSA_ERR_DEVICE_LOST;
@@ -732,7 +710,7 @@ bobine_alsa_status_t bobine_alsa_drain(
                 break;
             }
             bobine_alsa_status_t mapped = map_pcm_error(h, rc);
-            if (mapped == BOBINE_ALSA_ERR_AGAIN) {
+            if (mapped == BOBINE_ALSA_ERR_AGAIN || mapped == BOBINE_ALSA_ERR_TIMEOUT) {
                 wait_bound = UINT64_MAX;
             } else if (mapped == BOBINE_ALSA_ERR_INTERRUPTED) {
                 *out_remaining_delay = pending_delay_bound(h);
