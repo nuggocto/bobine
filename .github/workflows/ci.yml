@@ -1,0 +1,212 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - shrek
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux-x86_64:
+    name: Linux x86_64 build and render
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install system dependencies and Clang 19+
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends \
+            binutils \
+            ca-certificates \
+            curl \
+            gnupg \
+            libasound2-dev \
+            libfontconfig-dev \
+            libfreetype-dev \
+            libharfbuzz-dev \
+            libvulkan-dev \
+            libwayland-dev \
+            libxcb-randr0-dev \
+            libxcb1-dev \
+            libxkbcommon-dev \
+            mesa-vulkan-drivers \
+            pkg-config \
+            shellcheck \
+            unzip
+
+          clang_version=""
+          for candidate in 23 19; do
+            if apt-cache show "clang-${candidate}" >/dev/null 2>&1; then
+              sudo apt-get install --yes --no-install-recommends "clang-${candidate}"
+              clang_version="$candidate"
+              break
+            fi
+          done
+
+          if [ -z "$clang_version" ]; then
+            # Ubuntu's own repositories do not always carry Clang 19 yet.
+            . /etc/os-release
+            sudo install -d -m 0755 /usr/share/keyrings
+            curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key |
+              sudo gpg --dearmor --yes -o /usr/share/keyrings/llvm-snapshot.gpg
+            for candidate in 23 19; do
+              if curl -fsSI "https://apt.llvm.org/${VERSION_CODENAME}/dists/llvm-toolchain-${VERSION_CODENAME}-${candidate}/Release" >/dev/null 2>&1; then
+                echo "deb [signed-by=/usr/share/keyrings/llvm-snapshot.gpg] https://apt.llvm.org/${VERSION_CODENAME}/ llvm-toolchain-${VERSION_CODENAME}-${candidate} main" |
+                  sudo tee /etc/apt/sources.list.d/llvm.list >/dev/null
+                sudo apt-get update
+                sudo apt-get install --yes --no-install-recommends \
+                  "clang-${candidate}" "lld-${candidate}"
+                clang_version="$candidate"
+                break
+              fi
+            done
+          fi
+
+          if [ -z "$clang_version" ]; then
+            echo "Could not install Clang 23 or Clang 19" >&2
+            exit 1
+          fi
+
+          if ! command -v "lld-${clang_version}" >/dev/null 2>&1 &&
+            apt-cache show "lld-${clang_version}" >/dev/null 2>&1; then
+            sudo apt-get install --yes --no-install-recommends "lld-${clang_version}"
+          fi
+
+          clang_path="$(command -v "clang-${clang_version}")"
+          echo "BLOOD_CC=${clang_path}" >> "$GITHUB_ENV"
+          echo "CC=${clang_path}" >> "$GITHUB_ENV"
+          "${clang_path}" --version
+
+      - name: Install pinned wgpu-native v29.0.1.1
+        run: |
+          set -euo pipefail
+          curl -fsSL -o "$RUNNER_TEMP/wgpu-native.zip" \
+            https://github.com/gfx-rs/wgpu-native/releases/download/v29.0.1.1/wgpu-linux-x86_64-release.zip
+          echo "95a4d90c071005a98d03eab348beaa6b07e16eb00d1dcdb9f8348f75eb97ec5a  $RUNNER_TEMP/wgpu-native.zip" |
+            sha256sum -c -
+          unzip -q -o "$RUNNER_TEMP/wgpu-native.zip" -d "$RUNNER_TEMP/wgpu-native"
+          sudo install -d /usr/local/include/webgpu /usr/local/lib
+          sudo install -m 0644 \
+            "$RUNNER_TEMP/wgpu-native/include/webgpu/webgpu.h" \
+            "$RUNNER_TEMP/wgpu-native/include/webgpu/wgpu.h" \
+            /usr/local/include/webgpu/
+          sudo install -m 0755 \
+            "$RUNNER_TEMP/wgpu-native/lib/libwgpu_native.so" \
+            /usr/local/lib/libwgpu_native.so
+          sudo ldconfig
+
+      - name: Install pinned Blood 0.0.25
+        run: |
+          set -euo pipefail
+          curl -fsSL -o "$RUNNER_TEMP/blood-0.0.25.tar.gz" \
+            https://github.com/anomalyco/blood/releases/download/v0.0.25/blood-0.0.25-linux-x86_64.tar.gz
+          echo "0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84  $RUNNER_TEMP/blood-0.0.25.tar.gz" |
+            sha256sum -c -
+          sudo mkdir -p /opt/blood-0.0.25
+          sudo tar -xzf "$RUNNER_TEMP/blood-0.0.25.tar.gz" -C /opt/blood-0.0.25
+          test -x /opt/blood-0.0.25/blood
+          test -d /opt/blood-0.0.25/std-store
+          echo "/opt/blood-0.0.25" >> "$GITHUB_PATH"
+          /opt/blood-0.0.25/blood --version | grep -F "blood 0.0.25"
+
+      - name: Check graphics prerequisites
+        run: |
+          set -euo pipefail
+          for path in \
+            /usr/local/include/webgpu/webgpu.h \
+            /usr/local/include/webgpu/wgpu.h \
+            /usr/local/lib/libwgpu_native.so; do
+            if [ ! -f "$path" ]; then
+              echo "missing graphics prerequisite: $path" >&2
+              exit 1
+            fi
+          done
+          missing=()
+          for package in wayland-client xkbcommon xcb xcb-randr freetype2 harfbuzz fontconfig alsa; do
+            if ! pkg-config --exists "$package"; then
+              missing+=("$package")
+            fi
+          done
+          if [ "${#missing[@]}" -ne 0 ]; then
+            echo "missing pkg-config packages: ${missing[*]}" >&2
+            exit 1
+          fi
+
+      - name: Fetch locked dependencies
+        run: blood pkg fetch
+
+      - name: Validate lockfile against package manifest
+        run: blood --frozen pkg lock
+
+      - name: Reject lockfile drift
+        run: git diff --exit-code -- package.lock
+
+      - name: Run tests
+        run: blood test
+
+      - name: Check types
+        run: blood check
+
+      - name: Lint
+        run: blood lint
+
+      - name: Build
+        run: blood build
+
+      - name: Shellcheck FFmpeg build script
+        run: |
+          if [ -f scripts/build-ffmpeg-lgpl.sh ]; then
+            shellcheck scripts/build-ffmpeg-lgpl.sh
+          fi
+
+      - name: Verify binary and Vulkan pattern render
+        run: |
+          set -euo pipefail
+          readelf -d ./bobine > "$RUNNER_TEMP/bobine.dynamic"
+          grep -q 'libwgpu_native\.so' "$RUNNER_TEMP/bobine.dynamic"
+          if ! compgen -G '/dev/dri/renderD*' >/dev/null; then
+            icd="$(find /usr/share/vulkan/icd.d -maxdepth 1 -type f \( -name 'lvp_icd*.json' -o -name '*lavapipe*.json' \) 2>/dev/null | sort | head -n 1 || true)"
+            if [ -z "$icd" ]; then
+              echo "no hardware GPU and no Mesa lavapipe Vulkan ICD found" >&2
+              exit 1
+            fi
+            echo "No hardware GPU detected; using software Vulkan ICD: $icd"
+            export VK_ICD_FILENAMES="$icd"
+            export VK_DRIVER_FILES="$icd"
+          fi
+          ./bobine --pattern-check
+
+  nix-sandbox:
+    name: Nix sandbox evaluation
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Nix
+        uses: cachix/install-nix-action@13d8dd58da0234aa297dedd986986ccb8e7f3e24 # v31
+        with:
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+
+      - name: Evaluate Nix flake
+        run: |
+          # Blood's package cache fixed-output hash is not pinned yet, so a full
+          # offline sandbox build is intentionally not attempted here.
+          nix flake check --no-build --print-build-logs

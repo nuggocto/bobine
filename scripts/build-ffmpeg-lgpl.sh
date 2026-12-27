@@ -1,0 +1,307 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+export LC_ALL=C
+export LANG=C
+
+readonly FFMPEG_VERSION="8.0.1"
+readonly FFMPEG_TARBALL="ffmpeg-${FFMPEG_VERSION}.tar.xz"
+readonly FFMPEG_URL="https://ffmpeg.org/releases/${FFMPEG_TARBALL}"
+readonly FFMPEG_SHA256="05ee0b03119b45c0bdb4df654b96802e909e0a752f72e4fe3794f487229e5a41"
+readonly SOURCE_MARKER=".bobine-ffmpeg-managed"
+
+work_dir="${TMPDIR:-/tmp}/bobine-ffmpeg-lgpl"
+prefix="${TMPDIR:-/tmp}/bobine-ffmpeg-lgpl-prefix"
+download_only=0
+audit_only=0
+
+die() {
+    printf 'error: %s\n' "$*" >&2
+    exit 1
+}
+
+log() {
+    printf '==> %s\n' "$*"
+}
+
+usage() {
+    cat <<'EOF'
+Usage: build-ffmpeg-lgpl.sh [options]
+
+Builds the pinned LGPL-2.1+ FFmpeg libraries used by Bobine.
+
+Options:
+  --prefix DIR          install prefix (default: $TMPDIR/bobine-ffmpeg-lgpl-prefix)
+  --work-dir DIR        download and build directory (default: $TMPDIR/bobine-ffmpeg-lgpl)
+  --audit-only PREFIX   audit an installed prefix instead of building
+  --download-only       download and verify the FFmpeg tarball only
+  -h, --help            show this help
+EOF
+}
+
+abspath() {
+    realpath -m -- "$1"
+}
+
+download_tarball() {
+    local tarball="$work_dir/$FFMPEG_TARBALL"
+    local partial="$tarball.partial"
+
+    mkdir -p "$work_dir"
+
+    if [[ -f "$tarball" ]]; then
+        if printf '%s  %s\n' "$FFMPEG_SHA256" "$tarball" | sha256sum -c --status -; then
+            log "using verified $tarball"
+            return
+        fi
+        die "existing $tarball failed SHA-256 verification; remove it and retry"
+    fi
+
+    rm -f -- "$partial"
+    log "downloading $FFMPEG_URL"
+    curl -fsSL --retry 3 --retry-delay 2 -o "$partial" "$FFMPEG_URL"
+    if ! printf '%s  %s\n' "$FFMPEG_SHA256" "$partial" | sha256sum -c --status -; then
+        rm -f -- "$partial"
+        die "SHA-256 mismatch for $FFMPEG_TARBALL"
+    fi
+    mv -f -- "$partial" "$tarball"
+}
+
+audit_config_mak() {
+    local config_mak="$1"
+    local expected_prefix="$2"
+    local component
+    local config_line
+    local config_prefix
+    local prefix_count
+    local flag
+
+    [[ -f "$config_mak" ]] || die "missing $config_mak"
+
+    # FFmpeg 8 writes the install path as lowercase `prefix=`; accept PREFIX= too.
+    prefix_count="$(grep -cE '^(PREFIX|prefix)=' "$config_mak" || true)"
+    [[ "$prefix_count" -eq 1 ]] || die "$config_mak must contain exactly one PREFIX= line"
+    config_prefix="$(sed -nE 's/^(PREFIX|prefix)=//p' "$config_mak")"
+    [[ -n "$config_prefix" ]] || die "$config_mak has an empty PREFIX="
+    [[ "$(abspath "$config_prefix")" == "$expected_prefix" ]] ||
+        die "$config_mak PREFIX is $config_prefix, expected $expected_prefix"
+
+    for component in AVCODEC AVUTIL; do
+        grep -Eq "^[[:space:]]*CONFIG_${component}=yes[[:space:]]*$" "$config_mak" ||
+            die "$config_mak does not set CONFIG_${component}=yes"
+    done
+
+    for flag in GPL NONFREE VERSION3; do
+        if grep -Eq "^[[:space:]]*CONFIG_${flag}=(yes|1)[[:space:]]*$" "$config_mak"; then
+            die "$config_mak enables CONFIG_${flag}"
+        fi
+    done
+
+    config_line="$(grep -m1 -E '^[[:space:]]*FFMPEG_CONFIGURATION=' "$config_mak" || true)"
+    [[ -n "$config_line" ]] || die "$config_mak lacks FFMPEG_CONFIGURATION"
+    config_line="${config_line#*FFMPEG_CONFIGURATION=}"
+    for flag in gpl nonfree version3; do
+        if ! grep -Eq -- "(^|[[:space:]'\"])--disable-${flag}([[:space:]'\"]|$)" <<< "$config_line"; then
+            die "$config_mak FFMPEG_CONFIGURATION is missing --disable-${flag}"
+        fi
+    done
+}
+
+audit_install() {
+    local target_prefix="$1"
+    local config_mak="$2"
+    local libdir="$target_prefix/lib"
+    local pc_dir="$libdir/pkgconfig"
+    local allowed="libavutil libc libm libpthread libdl"
+    local lib
+    local lib_path
+    local needed_entries
+    local needed_count
+    local has_libavutil
+    local line
+    local needed
+    local base
+    local pc_prefix
+    local expected_prefix
+
+    expected_prefix="$(abspath "$target_prefix")"
+    [[ "$expected_prefix" != "/usr" ]] || die "refusing a prefix of /usr"
+
+    audit_config_mak "$config_mak" "$expected_prefix"
+
+    command -v pkg-config >/dev/null 2>&1 || die "pkg-config is required for the audit"
+    command -v readelf >/dev/null 2>&1 || die "readelf is required for the audit"
+
+    for lib in libavcodec.so libavutil.so; do
+        lib_path="$libdir/$lib"
+        [[ -e "$lib_path" ]] || die "missing installed library: $lib_path"
+
+        needed_entries="$(readelf -d "$lib_path")" || die "readelf failed for $lib_path"
+        needed_count=0
+        has_libavutil=0
+        while IFS= read -r line; do
+            [[ "$line" == *"(NEEDED)"* ]] || continue
+            if [[ "$line" =~ \(NEEDED\).*Shared[[:space:]]+library:[[:space:]]+\[(.+)\] ]]; then
+                needed="${BASH_REMATCH[1]}"
+            else
+                die "$lib has an unparseable NEEDED entry: $line"
+            fi
+            [[ -n "$needed" ]] || die "$lib has an empty NEEDED library name"
+            needed_count=$((needed_count + 1))
+            if [[ "$needed" == libavutil.so* ]]; then
+                has_libavutil=1
+            fi
+            base="${needed%%.so*}"
+            if [[ -z "$base" || "$base" == "$needed" ]]; then
+                die "$lib links an unexpected library entry: $needed"
+            fi
+            case " $allowed " in
+                *" $base "*) ;;
+                *) die "$lib links a disallowed library: $needed" ;;
+            esac
+        done <<< "$needed_entries"
+
+        (( needed_count > 0 )) || die "$lib has no parsed NEEDED entries"
+        if [[ "$lib" == "libavcodec.so" && "$has_libavutil" -ne 1 ]]; then
+            die "$lib does not list libavutil.so* in its NEEDED entries"
+        fi
+    done
+
+    for lib in libavcodec libavutil; do
+        pc_prefix="$(PKG_CONFIG_LIBDIR="$pc_dir" PKG_CONFIG_PATH='' \
+            pkg-config --variable=prefix "$lib" 2>/dev/null)" ||
+            die "pkg-config cannot read $lib from $pc_dir"
+        [[ -n "$pc_prefix" ]] || die "pkg-config returned an empty prefix for $lib"
+        pc_prefix="$(abspath "$pc_prefix")"
+        [[ "$pc_prefix" != "/usr" ]] || die "pkg-config prefix for $lib is /usr"
+        [[ "$pc_prefix" == "$expected_prefix" ]] ||
+            die "pkg-config prefix for $lib is $pc_prefix, expected $expected_prefix"
+    done
+}
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --prefix)
+            [[ $# -ge 2 ]] || die "--prefix requires a directory"
+            prefix="$2"
+            shift 2
+            ;;
+        --work-dir)
+            [[ $# -ge 2 ]] || die "--work-dir requires a directory"
+            work_dir="$2"
+            shift 2
+            ;;
+        --audit-only)
+            [[ $# -ge 2 ]] || die "--audit-only requires a prefix"
+            prefix="$2"
+            audit_only=1
+            shift 2
+            ;;
+        --download-only)
+            download_only=1
+            shift
+            ;;
+        -h | --help)
+            usage
+            exit 0
+            ;;
+        *)
+            die "unknown option: $1"
+            ;;
+    esac
+done
+
+(( download_only && audit_only )) && die "--download-only and --audit-only cannot be combined"
+
+work_dir="$(abspath "$work_dir")"
+[[ "$work_dir" != "/" ]] || die "work directory cannot be /"
+
+if (( ! download_only )); then
+    prefix="$(abspath "$prefix")"
+    [[ "$prefix" != "/usr" ]] || die "refusing a prefix of /usr"
+fi
+
+if (( download_only )); then
+    download_tarball
+    log "downloaded $work_dir/$FFMPEG_TARBALL"
+    exit 0
+fi
+
+source_dir="$work_dir/ffmpeg-${FFMPEG_VERSION}"
+
+if (( audit_only )); then
+    log "auditing $prefix"
+    audit_install "$prefix" "$source_dir/ffbuild/config.mak"
+    log "audit passed for $prefix"
+    exit 0
+fi
+
+if [[ -e "$source_dir" || -L "$source_dir" ]]; then
+    if [[ ! -f "$source_dir/$SOURCE_MARKER" ]]; then
+        die "refusing to delete unmanaged directory $source_dir: missing $SOURCE_MARKER; remove it or choose another --work-dir"
+    fi
+fi
+
+download_tarball
+
+log "extracting $FFMPEG_TARBALL"
+rm -rf -- "$source_dir"
+tar -xJf "$work_dir/$FFMPEG_TARBALL" -C "$work_dir"
+touch "$source_dir/$SOURCE_MARKER"
+[[ -x "$source_dir/configure" ]] || die "missing configure in $source_dir"
+
+configure_args=(
+    "--prefix=$prefix"
+    --disable-everything
+    --disable-autodetect
+    --enable-shared
+    --disable-static
+    --disable-programs
+    --disable-doc
+    --disable-debug
+    --disable-network
+    --disable-avdevice
+    --disable-avformat
+    --disable-avfilter
+    --disable-swscale
+    --disable-swresample
+    --enable-avcodec
+    --enable-avutil
+    "--enable-decoder=h264,aac"
+    "--enable-parser=h264,aac"
+    "--enable-bsf=h264_mp4toannexb,aac_adtstoasc"
+    --enable-pic
+    --enable-stripping
+    --disable-gpl
+    --disable-nonfree
+    --disable-version3
+)
+
+# FFmpeg 8 dropped libpostproc; keep the explicit disable on releases that still have it.
+configure_help="$( (cd "$source_dir" && ./configure --help 2>/dev/null) || true )"
+if grep -q -- '--disable-postproc' <<< "$configure_help"; then
+    configure_args+=(--disable-postproc)
+fi
+
+# Hand-written x86 assembly is optional; skip it when nasm/yasm is unavailable.
+if ! command -v nasm >/dev/null 2>&1 && ! command -v yasm >/dev/null 2>&1; then
+    configure_args+=(--disable-x86asm)
+fi
+
+log "configuring FFmpeg ${FFMPEG_VERSION} (LGPL 2.1+)"
+(
+    cd "$source_dir"
+    ./configure "${configure_args[@]}"
+)
+
+audit_config_mak "$source_dir/ffbuild/config.mak" "$prefix"
+
+jobs="${JOBS:-$(nproc)}"
+log "building FFmpeg with $jobs job(s)"
+make -C "$source_dir" -j"$jobs"
+make -C "$source_dir" install
+
+audit_install "$prefix" "$source_dir/ffbuild/config.mak"
+
+log "installed LGPL FFmpeg ${FFMPEG_VERSION} into $prefix"
+log "audit passed for $prefix"

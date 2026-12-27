@@ -1,0 +1,703 @@
+namespace bobine.audio
+
+test "play_tone completes drains and closes" {
+    let wake = fake_wake_new()
+    provide { AudioOutput.Fake(move wake) } {
+        let report = play_tone("default", 440.0f64, 20u64)?
+        assert report.config.sample_rate == 48_000u32
+        assert report.config.channels == 2u16
+        assert report.frames_written == 960u64
+        assert report.frames_played == report.frames_written
+        assert report.frames_played > 0u64
+        assert report.max_delay_frames <= report.frames_written
+        assert report.underruns == 0u64
+        assert FakeAudio.drain_count() == 1u64
+        assert FakeAudio.open_count() == 1u64
+        assert FakeAudio.close_count() == 1u64
+        assert FakeAudio.active_handles() == 0u64
+        assert FakeAudio.position().frames_played == report.frames_played
+    }
+}
+
+test "play_tone recovers from an injected underrun" {
+    let wake = fake_wake_new()
+    provide { AudioOutput.Fake(move wake) } {
+        FakeAudio.inject_underrun(1u32)
+        let report = play_tone("default", 440.0f64, 20u64)?
+        assert report.underruns == 1u64
+        assert report.frames_written == 960u64
+        assert report.frames_played == report.frames_written
+        assert FakeAudio.active_handles() == 0u64
+    }
+}
+
+test "play_tone fails instead of hanging on a stalled device" {
+    let wake = fake_wake_new()
+    provide { AudioOutput.Fake(move wake) } {
+        FakeAudio.set_stalled(true)
+        let result: Result<ToneReport, AudioError> = try play_tone("default", 440.0f64, 20u64)
+        let timed_out = match result {
+            .Err(.Timeout) => true
+            _ => false,
+        }
+        assert timed_out
+        assert FakeAudio.active_handles() == 0u64
+        assert FakeAudio.close_count() == 1u64
+    }
+}
+
+test "play_tone rejects zero non-finite and Nyquist frequencies" {
+    let wake = fake_wake_new()
+    provide { AudioOutput.Fake(move wake) } {
+        let zero: Result<ToneReport, AudioError> = try play_tone("default", 0.0f64, 20u64)
+        assert match zero { .Err(.InvalidConfig) => true, _ => false }
+
+        let negative: Result<ToneReport, AudioError> = try play_tone("default", -440.0f64, 20u64)
+        assert match negative { .Err(.InvalidConfig) => true, _ => false }
+
+        let nan: Result<ToneReport, AudioError> = try play_tone("default", std.f64.NAN, 20u64)
+        assert match nan { .Err(.InvalidConfig) => true, _ => false }
+
+        let infinite: Result<ToneReport, AudioError> = try play_tone("default", std.f64.INFINITY, 20u64)
+        assert match infinite { .Err(.InvalidConfig) => true, _ => false }
+
+        let nyquist: Result<ToneReport, AudioError> = try play_tone("default", 24_000.0f64, 20u64)
+        assert match nyquist { .Err(.InvalidConfig) => true, _ => false }
+
+        let above: Result<ToneReport, AudioError> = try play_tone("default", 30_000.0f64, 20u64)
+        assert match above { .Err(.InvalidConfig) => true, _ => false }
+
+        assert FakeAudio.active_handles() == 0u64
+    }
+}
+
+test "write while paused is rejected without advancing or resuming" {
+    let wake = fake_wake_new()
+    provide { AudioOutput.Fake(move wake) } {
+        AudioOutput.open("default", OutputConfig {})?
+        let samples: Vec<f32> = std.Vec.filled(960u64, 0.25f32)
+        let first = AudioOutput.write_f32(samples.view_of())?
+        assert first == 480u64
+
+        AudioOutput.pause()?
+        let before = AudioOutput.query_position()?
+        assert FakeAudio.paused()
+
+        let rejected: Result<u64, AudioError> = try AudioOutput.write_f32(samples.view_of())
+        let invalid = match rejected {
+            .Err(.InvalidConfig) => true
+            _ => false,
+        }
+        assert invalid
+
+        let after = AudioOutput.query_position()?
+        assert FakeAudio.paused()
+        assert after.frames_written == before.frames_written
+        assert after.frames_played == before.frames_played
+        assert after.delay_frames == before.delay_frames
+        assert FakeAudio.resume_count() == 0u64
+
+        AudioOutput.close()
+        assert FakeAudio.active_handles() == 0u64
+    }
+}
+
+test "pause and resume freeze and continue without replay on a pausable device" {
+    let wake = fake_wake_new()
+    provide { AudioOutput.Fake(move wake) } {
+        FakeAudio.set_can_pause(true)
+        AudioOutput.open("default", OutputConfig {})?
+
+        let samples: Vec<f32> = std.Vec.filled(1_920u64, 0.25f32)
+        let written = AudioOutput.write_f32(samples.view_of())?
+        assert written == 960u64
+
+        let before = AudioOutput.query_position()?
+        assert before.frames_played == 480u64
+        assert before.delay_frames == 480u64
+
+        AudioOutput.pause()?
+        let paused_pos = AudioOutput.query_position()?
+        assert paused_pos.frames_played == before.frames_played
+        assert paused_pos.delay_frames == before.delay_frames
+
+        AudioOutput.resume()?
+        let resumed = AudioOutput.query_position()?
+        assert resumed.frames_played > paused_pos.frames_played
+        assert resumed.frames_played <= resumed.frames_written
+        assert resumed.frames_played == 960u64
+        assert FakeAudio.pause_count() == 1u64
+        assert FakeAudio.resume_count() == 1u64
+
+        AudioOutput.close()
+        assert FakeAudio.active_handles() == 0u64
+    }
+}
+
+test "pause and resume freeze and rebase without replay when pause is unsupported" {
+    let wake = fake_wake_new()
+    provide { AudioOutput.Fake(move wake) } {
+        FakeAudio.set_can_pause(false)
+        AudioOutput.open("default", OutputConfig {})?
+
+        let samples: Vec<f32> = std.Vec.filled(1_920u64, 0.25f32)
+        let written = AudioOutput.write_f32(samples.view_of())?
+        assert written == 960u64
+
+        let before = AudioOutput.query_position()?
+        assert before.frames_played == 480u64
+        assert before.delay_frames == 480u64
+
+        AudioOutput.pause()?
+        let paused_pos = AudioOutput.query_position()?
+        assert paused_pos.frames_played == before.frames_played
+        assert paused_pos.delay_frames == 0u64
+
+        AudioOutput.resume()?
+        let resumed = AudioOutput.query_position()?
+        assert resumed.frames_played == paused_pos.frames_played
+        assert resumed.delay_frames == 0u64
+
+        let more: Vec<f32> = std.Vec.filled(960u64, 0.25f32)
+        let written_again = AudioOutput.write_f32(more.view_of())?
+        assert written_again == 480u64
+        let after = AudioOutput.query_position()?
+        assert after.frames_written == 1_440u64
+        assert after.frames_played == 960u64
+        assert after.frames_played < after.frames_written
+        assert FakeAudio.pause_count() == 1u64
+        assert FakeAudio.resume_count() == 1u64
+
+        AudioOutput.close()
+        assert FakeAudio.active_handles() == 0u64
+    }
+}
+
+test "drain plays buffered frames while discard drops them" {
+    let wake = fake_wake_new()
+    provide { AudioOutput.Fake(move wake) } {
+        AudioOutput.open("default", OutputConfig {})?
+
+        let samples: Vec<f32> = std.Vec.filled(960u64, 0.25f32)
+        let first = AudioOutput.write_f32(samples.view_of())?
+        assert first == 480u64
+        AudioOutput.drain()?
+        let played = AudioOutput.query_position()?
+        assert played.frames_played == 480u64
+        assert played.delay_frames == 0u64
+        assert FakeAudio.drain_count() == 1u64
+
+        let second = AudioOutput.write_f32(samples.view_of())?
+        assert second == 480u64
+        AudioOutput.discard()?
+        let after_discard = AudioOutput.query_position()?
+        assert after_discard.delay_frames == 0u64
+        assert after_discard.frames_played == played.frames_played
+        assert after_discard.frames_written == 960u64
+        assert FakeAudio.discard_count() == 1u64
+
+        AudioOutput.close()
+        assert FakeAudio.active_handles() == 0u64
+    }
+}
+
+test "drain while paused is rejected without resuming or changing position on a pausable device" {
+    let wake = fake_wake_new()
+    provide { AudioOutput.Fake(move wake) } {
+        FakeAudio.set_can_pause(true)
+        AudioOutput.open("default", OutputConfig {})?
+
+        let samples: Vec<f32> = std.Vec.filled(1_920u64, 0.25f32)
+        let written = AudioOutput.write_f32(samples.view_of())?
+        assert written == 960u64
+
+        AudioOutput.pause()?
+        let before = AudioOutput.query_position()?
+        let rejected: Result<(), AudioError> = try AudioOutput.drain()
+        let invalid = match rejected {
+            .Err(.InvalidConfig) => true
+            _ => false,
+        }
+        assert invalid
+        assert FakeAudio.paused()
+
+        let after = AudioOutput.query_position()?
+        assert after.frames_played == before.frames_played
+        assert after.delay_frames == before.delay_frames
+        assert FakeAudio.drain_count() == 0u64
+
+        AudioOutput.resume()?
+        AudioOutput.close()
+        assert FakeAudio.active_handles() == 0u64
+    }
+}
+
+test "drain while paused is rejected without resuming or changing position without device pause" {
+    let wake = fake_wake_new()
+    provide { AudioOutput.Fake(move wake) } {
+        FakeAudio.set_can_pause(false)
+        AudioOutput.open("default", OutputConfig {})?
+
+        let samples: Vec<f32> = std.Vec.filled(1_920u64, 0.25f32)
+        let written = AudioOutput.write_f32(samples.view_of())?
+        assert written == 960u64
+
+        AudioOutput.pause()?
+        let before = AudioOutput.query_position()?
+        let rejected: Result<(), AudioError> = try AudioOutput.drain()
+        let invalid = match rejected {
+            .Err(.InvalidConfig) => true
+            _ => false,
+        }
+        assert invalid
+        assert FakeAudio.paused()
+
+        let after = AudioOutput.query_position()?
+        assert after.frames_played == before.frames_played
+        assert after.delay_frames == before.delay_frames
+        assert FakeAudio.drain_count() == 0u64
+
+        AudioOutput.resume()?
+        AudioOutput.close()
+        assert FakeAudio.active_handles() == 0u64
+    }
+}
+
+test "underrun recovery increments counter without corrupting media progress" {
+    let wake = fake_wake_new()
+    provide { AudioOutput.Fake(move wake) } {
+        AudioOutput.open("default", OutputConfig {})?
+        FakeAudio.inject_underrun(1u32)
+
+        let samples: Vec<f32> = std.Vec.filled(480u64, 0.1f32)
+        let failed: Result<u64, AudioError> = try AudioOutput.write_f32(samples.view_of())
+        let is_underrun = match failed {
+            .Err(.Underrun) => true
+            _ => false,
+        }
+        assert is_underrun
+
+        let before = AudioOutput.query_position()?
+        assert before.frames_written == 0u64
+        assert before.frames_played == 0u64
+        assert before.underruns == 1u64
+
+        let retried = AudioOutput.write_f32(samples.view_of())?
+        assert retried == 240u64
+        let after = AudioOutput.query_position()?
+        assert after.frames_written == 240u64
+        assert after.frames_played == 240u64
+        assert after.underruns == 1u64
+
+        AudioOutput.drain()?
+        let drained = AudioOutput.query_position()?
+        assert drained.frames_played == 240u64
+        assert drained.underruns == 1u64
+
+        AudioOutput.close()
+        assert FakeAudio.active_handles() == 0u64
+    }
+}
+
+test "device loss fails cleanly and closes the handle" {
+    let wake = fake_wake_new()
+    provide { AudioOutput.Fake(move wake) } {
+        AudioOutput.open("default", OutputConfig {})?
+        FakeAudio.inject_device_lost()
+
+        let samples: Vec<f32> = std.Vec.filled(64u64, 0.1f32)
+        let failed: Result<u64, AudioError> = try AudioOutput.write_f32(samples.view_of())
+        let is_lost = match failed {
+            .Err(.DeviceLost) => true
+            _ => false,
+        }
+        assert is_lost
+
+        AudioOutput.close()
+        assert FakeAudio.active_handles() == 0u64
+        assert FakeAudio.close_count() == 1u64
+    }
+}
+
+test "interrupted wait wakes cleanly" {
+    let wake = fake_wake_new()
+    let wake_output = fake_wake_share(wake)
+    provide { AudioOutput.Fake(move wake_output), AudioWake.Fake(move wake) } {
+        AudioOutput.open("default", OutputConfig {})?
+
+        FakeAudio.inject_interrupted(1u32)
+        let failed: Result<bool, AudioError> = try AudioOutput.wait_ready(1_000u32)
+        let is_interrupted = match failed {
+            .Err(.Interrupted) => true
+            _ => false,
+        }
+        assert is_interrupted
+
+        let ready = AudioOutput.wait_ready(1_000u32)?
+        assert ready
+
+        AudioWake.interrupt()
+        let interrupted_again: Result<bool, AudioError> = try AudioOutput.wait_ready(1_000u32)
+        let is_interrupted_again = match interrupted_again {
+            .Err(.Interrupted) => true
+            _ => false,
+        }
+        assert is_interrupted_again
+
+        let ready_again = AudioOutput.wait_ready(1_000u32)?
+        assert ready_again
+
+        AudioOutput.close()
+        assert FakeAudio.active_handles() == 0u64
+    }
+}
+
+test "repeated open close cycles leak no handles and apply scripted negotiation" {
+    let wake = fake_wake_new()
+    provide { AudioOutput.Fake(move wake) } {
+        FakeAudio.set_negotiated_format(.Some(.S16Le))
+        FakeAudio.set_negotiated_rate(.Some(44_100u32))
+        FakeAudio.set_can_pause(false)
+
+        let index: u64 = 0u64
+        while index < 5u64 {
+            let cfg = AudioOutput.open("default", OutputConfig {})?
+            assert cfg.format is .S16Le
+            assert cfg.sample_rate == 44_100u32
+            assert !cfg.can_pause
+            assert FakeAudio.active_handles() == 1u64
+            AudioOutput.close()
+            index += 1u64
+        }
+
+        assert FakeAudio.open_count() == 5u64
+        assert FakeAudio.close_count() == 5u64
+        assert FakeAudio.active_handles() == 0u64
+        assert FakeAudio.last_device() == "default"
+    }
+}
+
+test "ALSA wake interrupts a wait once across a worker thread" {
+    provide { std.tasks.PoolTasks, AlsaRaw, AlsaWake } {
+        let wake = AlsaWakeState.new()
+        let wake_output = wake.share()
+        provide { AudioOutput.Alsa(move wake_output), AudioWake.Alsa(move wake) } {
+            let cfg = OutputConfig {
+                sample_rate: 48_000u32,
+                channels: 2u16,
+                format: .F32Le,
+                buffer_frames: 3_840u32,
+                period_frames: 960u32,
+                can_pause: false,
+            }
+            let negotiated = AudioOutput.open("null", cfg)?
+            assert negotiated.sample_rate > 0u32
+            assert negotiated.channels > 0u16
+
+            let samples: Vec<f32> = std.Vec.filled(960u64, 0.0f32)
+            let wrote = AudioOutput.write_f32(samples.view_of())?
+            assert wrote > 0u64
+
+            scope {
+                let worker = fork {
+                    AudioWake.interrupt()
+                    1u64
+                }
+                assert std.tasks.Task.join_ok(move worker) == 1u64
+            }
+
+            let first: Result<bool, AudioError> = try AudioOutput.wait_ready(2_000u32)
+            let is_interrupted = match first {
+                .Err(.Interrupted) => true
+                _ => false,
+            }
+            assert is_interrupted
+
+            let ready = AudioOutput.wait_ready(2_000u32)?
+            assert ready
+
+            AudioOutput.drain()?
+            AudioOutput.close()
+
+            let reopened = AudioOutput.open("null", cfg)?
+            assert reopened.sample_rate > 0u32
+            scope {
+                let worker = fork {
+                    AudioWake.interrupt()
+                    2u64
+                }
+                assert std.tasks.Task.join_ok(move worker) == 2u64
+            }
+            let second: Result<bool, AudioError> = try AudioOutput.wait_ready(2_000u32)
+            let is_interrupted_again = match second {
+                .Err(.Interrupted) => true
+                _ => false,
+            }
+            assert is_interrupted_again
+
+            let ready_again = AudioOutput.wait_ready(2_000u32)?
+            assert ready_again
+            AudioOutput.close()
+        }
+    }
+}
+
+test "pausing and resuming a prepared ALSA null PCM keeps it usable" {
+    provide { AlsaRaw, AlsaWake } {
+        let wake = AlsaWakeState.new()
+        let wake_output = wake.share()
+        provide { AudioOutput.Alsa(move wake_output), AudioWake.Alsa(move wake) } {
+            let negotiated = AudioOutput.open("null", OutputConfig {})?
+            defer AudioOutput.close()
+            assert negotiated.sample_rate > 0u32
+
+            let samples: Vec<f32> = std.Vec.filled(960u64, 0.0f32)
+
+            // Pause immediately after open (PREPARED state).
+            AudioOutput.pause()?
+            AudioOutput.resume()?
+            assert AudioOutput.write_f32(samples.view_of())? > 0u64
+
+            // Pause immediately after discard (PREPARED state).
+            AudioOutput.discard()?
+            AudioOutput.pause()?
+            AudioOutput.resume()?
+            assert AudioOutput.write_f32(samples.view_of())? > 0u64
+
+            // Pause immediately after drain (PREPARED state).
+            AudioOutput.drain()?
+            AudioOutput.pause()?
+            AudioOutput.resume()?
+            assert AudioOutput.write_f32(samples.view_of())? > 0u64
+        }
+    }
+}
+
+test "fake wake interrupts an actively blocked drain from a worker thread" {
+    let wake = fake_wake_new()
+    let wake_output = fake_wake_share(wake)
+    provide { std.tasks.PoolTasks, AudioOutput.Fake(move wake_output), AudioWake.Fake(move wake) } {
+        FakeAudio.set_block_drain(true)
+        AudioOutput.open("default", OutputConfig {})?
+
+        let samples: Vec<f32> = std.Vec.filled(1_920u64, 0.25f32)
+        let first = AudioOutput.write_f32(samples.view_of())?
+        assert first == 960u64
+        let before = AudioOutput.query_position()?
+        assert before.frames_played == 480u64
+        assert before.delay_frames == 480u64
+
+        let drain_res: Result<(), AudioError> = .Ok(())
+        scope {
+            let waker = fork {
+                let entered = FakeAudio.wait_drain_entered(2_000u32)
+                if entered {
+                    AudioWake.interrupt()
+                    1u64
+                } else {
+                    0u64
+                }
+            }
+            drain_res = try AudioOutput.drain()
+            assert std.tasks.Task.join_ok(move waker) == 1u64
+        }
+        let was_interrupted = match drain_res {
+            .Err(.Interrupted) => true
+            _ => false
+        }
+        assert was_interrupted
+
+        let after = AudioOutput.query_position()?
+        assert after.frames_played == before.frames_played
+        assert after.delay_frames == 0u64
+        assert FakeAudio.drain_count() == 0u64
+
+        // One interrupt must not cancel the subsequent wait or reuse.
+        let ready_after = AudioOutput.wait_ready(1_000u32)?
+        assert ready_after
+
+        FakeAudio.set_block_drain(false)
+        let second = AudioOutput.write_f32(samples.view_of())?
+        assert second == 960u64
+        AudioOutput.drain()?
+        let final_pos = AudioOutput.query_position()?
+        assert final_pos.frames_written == 1_920u64
+        assert final_pos.frames_played == 1_440u64
+        assert final_pos.delay_frames == 0u64
+        assert FakeAudio.drain_count() == 1u64
+
+        AudioOutput.close()
+        assert FakeAudio.active_handles() == 0u64
+        AudioOutput.open("default", OutputConfig {})?
+        AudioOutput.close()
+        assert FakeAudio.close_count() == 2u64
+        assert FakeAudio.active_handles() == 0u64
+    }
+}
+
+test "AlsaConfigC layout matches the C shim" {
+    assert std.mem.size_of<AlsaConfigC>() == 16u64
+    assert std.mem.align_of<AlsaConfigC>() == 4u64
+    let decl: str = abi.C.c_decl(Option<AlsaConfigC>.None)
+    let expected_fields = "    uint32_t sample_rate;\n    uint16_t channels;\n    uint8_t format;\n    uint8_t can_pause;\n    uint32_t buffer_frames;\n    uint32_t period_frames;\n"
+    assert decl.contains(expected_fields)
+    assert decl.contains("_Static_assert(sizeof(AlsaConfigC) == 16, \"AlsaConfigC: size\");")
+    assert decl.contains("_Static_assert(_Alignof(AlsaConfigC) == 4, \"AlsaConfigC: align\");")
+    assert decl.contains("_Static_assert(offsetof(AlsaConfigC, sample_rate) == 0, \"AlsaConfigC.sample_rate: offset\");")
+    assert decl.contains("_Static_assert(offsetof(AlsaConfigC, channels) == 4, \"AlsaConfigC.channels: offset\");")
+    assert decl.contains("_Static_assert(offsetof(AlsaConfigC, format) == 6, \"AlsaConfigC.format: offset\");")
+    assert decl.contains("_Static_assert(offsetof(AlsaConfigC, can_pause) == 7, \"AlsaConfigC.can_pause: offset\");")
+    assert decl.contains("_Static_assert(offsetof(AlsaConfigC, buffer_frames) == 8, \"AlsaConfigC.buffer_frames: offset\");")
+    assert decl.contains("_Static_assert(offsetof(AlsaConfigC, period_frames) == 12, \"AlsaConfigC.period_frames: offset\");")
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn fill_tone_zero_alloc(mut dst: [f32], start_frame: u64) {
+    fill_tone_stereo(mut dst, 440.0f64, 48_000u32, start_frame, 0.25f32)
+}
+
+test "fill_tone_stereo stays phase continuous across chunks" {
+    let full: Vec<f32> = std.Vec.filled(128u64, 0.0f32)
+    let first: Vec<f32> = std.Vec.filled(64u64, 0.0f32)
+    let second: Vec<f32> = std.Vec.filled(64u64, 0.0f32)
+    let full_dst: [f32] = std.Vec.view_of_mut(mut full)
+    let first_dst: [f32] = std.Vec.view_of_mut(mut first)
+    let second_dst: [f32] = std.Vec.view_of_mut(mut second)
+    fill_tone_zero_alloc(mut full_dst, 0u64)
+    fill_tone_zero_alloc(mut first_dst, 0u64)
+    fill_tone_zero_alloc(mut second_dst, 32u64)
+
+    for i in 0..32u64 {
+        let a: f32 = first[i * 2u64]
+        let b: f32 = full[i * 2u64]
+        let diff_first: f32 = if a > b { a - b } else { b - a }
+        assert diff_first < 0.0001f32
+
+        let c: f32 = second[i * 2u64]
+        let d: f32 = full[64u64 + i * 2u64]
+        let diff_second: f32 = if c > d { c - d } else { d - c }
+        assert diff_second < 0.0001f32
+    }
+    assert full[2u64] != 0.0f32
+
+    let odd: Vec<f32> = std.Vec.filled(5u64, 1.0f32)
+    let odd_dst: [f32] = std.Vec.view_of_mut(mut odd)
+    fill_tone_stereo(mut odd_dst, 440.0f64, 48_000u32, 0u64, 0.25f32)
+    assert odd[4u64] == 0.0f32
+}
+
+test "alsa_estimate_played treats an unknown remaining delay as never played" {
+    let s = AlsaSession {
+        frames_written: 1_440u64
+        window_frames: 960u64
+        played_anchor: 480u64
+        last_reported_played: 480u64
+    }
+    assert alsa_estimate_played(s, 240u64) == 1_200u64
+    assert alsa_estimate_played(s, 960u64) == 480u64
+    assert alsa_estimate_played(s, std.u64.MAX) == 480u64
+}
+
+test "alsa pause and resume record underrun recovery and complete transition" {
+    let s_pause = AlsaSession {
+        frames_written: 3_840u64
+        window_frames: 3_840u64
+        played_anchor: 0u64
+        last_reported_played: 2_432u64
+        underruns: 0u64
+        paused: false
+    }
+    alsa_apply_pause_status(mut s_pause, ALSA_ERR_UNDERRUN, true)?
+    assert s_pause.paused
+    assert s_pause.underruns == 1u64
+    assert s_pause.window_frames == 0u64
+    assert s_pause.played_anchor == 3_840u64
+    assert s_pause.last_reported_played == 3_840u64
+    assert alsa_estimate_played(s_pause, 0u64) == 3_840u64
+
+    let s_resume = AlsaSession {
+        frames_written: 3_840u64
+        window_frames: 1_920u64
+        played_anchor: 1_920u64
+        last_reported_played: 2_880u64
+        underruns: 1u64
+        paused: true
+    }
+    alsa_apply_pause_status(mut s_resume, ALSA_ERR_UNDERRUN, false)?
+    assert !s_resume.paused
+    assert s_resume.underruns == 2u64
+    assert s_resume.window_frames == 0u64
+    assert s_resume.played_anchor == 3_840u64
+    assert s_resume.last_reported_played == 3_840u64
+}
+
+test "fake blocked drain refreshes wait flags and consumes pending interrupts" {
+    let wake = fake_wake_new()
+    let wake_output = fake_wake_share(wake)
+    provide { std.tasks.PoolTasks, AudioOutput.Fake(move wake_output), AudioWake.Fake(move wake) } {
+        FakeAudio.set_block_drain(true)
+        AudioOutput.open("default", OutputConfig {})?
+
+        let samples: Vec<f32> = std.Vec.filled(1_920u64, 0.25f32)
+        assert AudioOutput.write_f32(samples.view_of())? == 960u64
+
+        // Pending interrupt before a blocked drain must fail immediately without leaking.
+        AudioWake.interrupt()
+        let pre_res: Result<(), AudioError> = try AudioOutput.drain()
+        let pre_interrupted = match pre_res {
+            .Err(.Interrupted) => true
+            _ => false
+        }
+        assert pre_interrupted
+        assert AudioOutput.wait_ready(1_000u32)?
+        let after_pre = AudioOutput.query_position()?
+        assert after_pre.delay_frames == 0u64
+
+        // Consecutive blocked drains in the same session and across reopen must wait for fresh wakes.
+        for cycle in 0..3u64 {
+            assert !FakeAudio.wait_drain_entered(0u32)
+            assert AudioOutput.write_f32(samples.view_of())? == 960u64
+            let drain_res: Result<(), AudioError> = .Ok(())
+            scope {
+                let waker = fork {
+                    if FakeAudio.wait_drain_entered(2_000u32) {
+                        AudioWake.interrupt()
+                        1u64
+                    } else {
+                        0u64
+                    }
+                }
+                drain_res = try AudioOutput.drain()
+                assert std.tasks.Task.join_ok(move waker) == 1u64
+            }
+            let was_interrupted = match drain_res {
+                .Err(.Interrupted) => true
+                _ => false
+            }
+            assert was_interrupted
+            assert !FakeAudio.wait_drain_entered(0u32)
+            if cycle == 1u64 {
+                AudioOutput.close()
+                AudioOutput.open("default", OutputConfig {})?
+            }
+        }
+
+        AudioOutput.close()
+    }
+}
+
+test "fill_tone stays finite for a huge start frame and extreme frequency" {
+    let huge: Vec<f32> = std.Vec.filled(64u64, 1.0f32)
+    let huge_dst: [f32] = std.Vec.view_of_mut(mut huge)
+    fill_tone_stereo(mut huge_dst, 440.0f64, 48_000u32, std.u64.MAX, 0.25f32)
+    for i in 0..huge.len() {
+        assert huge[i].is_finite()
+    }
+
+    let extreme: Vec<f32> = std.Vec.filled(64u64, 1.0f32)
+    let extreme_dst: [f32] = std.Vec.view_of_mut(mut extreme)
+    fill_tone_stereo(mut extreme_dst, 1.0e308f64, 48_000u32, std.u64.MAX, 0.25f32)
+    for i in 0..extreme.len() {
+        assert extreme[i].is_finite()
+    }
+}
