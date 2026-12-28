@@ -386,3 +386,221 @@ test "decode_check_find_configs propagates ffmpeg_lib_dir to video and audio con
     }
     assert audio.lib_dir == "/tmp/bobine-swap"
 }
+
+test "parse_cli accepts positional film paths and playback options" {
+    provide { std.sys.Stdio.Null } {
+        let basic = parse_cli(cli_args(["film.mkv"])) ?? CliOptions {}
+        assert basic.mode is .Play
+        match basic.play_path {
+            .Some(path) => assert path.display_safe() == "film.mkv"
+            .None => assert false
+        }
+
+        let dash = parse_cli(cli_args(["--", "-leading-dash.mkv"])) ?? CliOptions {}
+        assert dash.mode is .Play
+        match dash.play_path {
+            .Some(path) => assert path.display_safe() == "-leading-dash.mkv"
+            .None => assert false
+        }
+
+        let full = parse_cli(cli_args([
+            "film.mkv",
+            "--device",
+            "null",
+            "--ffmpeg-lib-dir",
+            "/tmp/ff",
+            "--volume",
+            "60",
+            "--mute",
+            "--headless",
+            "--play-to-end",
+            "--duration-ms",
+            "1200",
+            "--exit-at-ms",
+            "900",
+            "--pause-at-ms",
+            "100",
+            "--pause-ms",
+            "300",
+            "--seek-at-ms",
+            "500",
+            "--seek-delta-ms",
+            "-2000",
+            "--open-second",
+            "second.mkv",
+            "--open-second-at-ms",
+            "700",
+            "--report",
+        ])) ?? CliOptions {}
+        assert full.mode is .Play
+        assert full.device == "null"
+        assert full.ffmpeg_lib_dir == "/tmp/ff"
+        assert full.play_volume == 60u8
+        assert full.play_mute
+        assert full.play_headless
+        assert full.sync_headless
+        assert full.play_to_end
+        assert full.sync_duration_ms == 1200u64
+        assert full.play_exit_ms == 900u64
+        assert full.sync_pause_at_ms == 100u64
+        assert full.sync_pause_ms == 300u64
+        assert full.play_seek_at_ms == 500u64
+        assert full.play_seek_target_ns is .None
+        assert full.play_seek_delta_ns == -2_000_000_000i64
+        assert full.play_open_second_at_ms == 700u64
+        assert full.play_report
+        match full.play_second_path {
+            .Some(path) => assert path.display_safe() == "second.mkv"
+            .None => assert false
+        }
+
+        let seek_to = parse_cli(cli_args([
+            "--seek-at-ms",
+            "500",
+            "--seek-to-ms",
+            "5450",
+            "film.mkv",
+        ])) ?? CliOptions {}
+        assert seek_to.mode is .Play
+        assert seek_to.play_seek_at_ms == 500u64
+        match seek_to.play_seek_target_ns {
+            .Some(ns) => assert ns == 5_450_000_000i64
+            .None => assert false
+        }
+        assert seek_to.play_seek_delta_ns == 0i64
+
+        let edge_volume = parse_cli(cli_args(["film.mkv", "--volume", "100"])) ?? CliOptions {}
+        assert edge_volume.play_volume == 100u8
+        let zero_volume = parse_cli(cli_args(["film.mkv", "--volume", "0"])) ?? CliOptions {}
+        assert zero_volume.play_volume == 0u8
+    }
+}
+
+test "parse_cli treats all arguments after double dash as positional" {
+    provide { std.sys.Stdio.Null } {
+        let muted = parse_cli(cli_args(["--", "--mute"])) ?? CliOptions {}
+        assert muted.mode is .Play
+        assert !muted.play_mute
+        match muted.play_path {
+            .Some(path) => assert path.display_safe() == "--mute"
+            .None => assert false
+        }
+
+        let headless = parse_cli(cli_args(["--headless", "--", "--volume"])) ?? CliOptions {}
+        assert headless.mode is .Play
+        assert headless.play_headless
+        match headless.play_path {
+            .Some(path) => assert path.display_safe() == "--volume"
+            .None => assert false
+        }
+
+        assert parse_cli(cli_args(["--", "a.mkv", "--mute"])).is_none()
+    }
+}
+
+test "parse_cli preserves non-UTF-8 positional and open-second playback paths" {
+    provide { std.sys.Stdio.Null } {
+        let raw_args: Vec<std.bytes.Bytes> = []
+        let path_bytes: [u8] = [0x2Fu8, 0x66u8, 0xFFu8, 0x2Eu8, 0x6Du8, 0x6Bu8, 0x76u8]
+        let path_arg = std.bytes.Bytes.new()
+        path_arg.push_bytes(path_bytes)
+        raw_args.push(move path_arg)
+        let parsed = parse_cli(raw_args)
+        let opts = parsed ?? CliOptions {}
+        assert opts.mode is .Play
+        let raw_match = match opts.play_path {
+            .Some(path) => {
+                let raw = path.view_of()
+                raw.len() == path_bytes.len() && raw[2u64] == 0xFFu8
+            }
+            .None => false,
+        }
+        assert raw_match
+
+        let second_args: Vec<std.bytes.Bytes> = []
+        let film_arg = std.bytes.Bytes.new()
+        film_arg.push_str("film.mkv")
+        second_args.push(move film_arg)
+        let flag_arg = std.bytes.Bytes.new()
+        flag_arg.push_str("--open-second")
+        second_args.push(move flag_arg)
+        let second_bytes: [u8] = [0x2Fu8, 0x73u8, 0xFFu8, 0x2Eu8, 0x6Du8, 0x6Bu8, 0x76u8]
+        let second_arg = std.bytes.Bytes.new()
+        second_arg.push_bytes(second_bytes)
+        second_args.push(move second_arg)
+        let at_flag = std.bytes.Bytes.new()
+        at_flag.push_str("--open-second-at-ms")
+        second_args.push(move at_flag)
+        let at_arg = std.bytes.Bytes.new()
+        at_arg.push_str("250")
+        second_args.push(move at_arg)
+        let second_opts = parse_cli(second_args) ?? CliOptions {}
+        assert second_opts.mode is .Play
+        assert second_opts.play_open_second_at_ms == 250u64
+        let second_match = match second_opts.play_second_path {
+            .Some(path) => {
+                let raw = path.view_of()
+                raw.len() == second_bytes.len() && raw[2u64] == 0xFFu8
+            }
+            .None => false,
+        }
+        assert second_match
+    }
+}
+
+test "parse_cli rejects invalid playback options and mode conflicts" {
+    provide { std.sys.Stdio.Null } {
+        assert parse_cli(cli_args(["film.mkv", "--volume", "101"])).is_none()
+        assert parse_cli(cli_args(["film.mkv", "--volume", "-1"])).is_none()
+        assert parse_cli(cli_args(["film.mkv", "--volume", "abc"])).is_none()
+        assert parse_cli(cli_args(["film.mkv", "--volume"])).is_none()
+        assert parse_cli(cli_args(["film.mkv", "--ffmpeg-lib-dir", ""])).is_none()
+        assert parse_cli(cli_args(["film.mkv", "--ffmpeg-lib-dir"])).is_none()
+        assert parse_cli(cli_args(["a.mkv", "b.mkv"])).is_none()
+        assert parse_cli(cli_args(["--", "a.mkv", "b.mkv"])).is_none()
+        assert parse_cli(cli_args(["a.mkv", "--tone"])).is_none()
+        assert parse_cli(cli_args(["--tone", "a.mkv"])).is_none()
+        assert parse_cli(cli_args(["a.mkv", "--decode-check", "b.mkv"])).is_none()
+        assert parse_cli(cli_args(["--decode-check", "a.mkv", "--report"])).is_none()
+        assert parse_cli(cli_args(["--probe-mkv", "a.mkv", "--volume", "50"])).is_none()
+        assert parse_cli(cli_args(["a.mkv", "--pattern-check"])).is_none()
+        assert parse_cli(cli_args(["a.mkv", "--window-demo"])).is_none()
+        assert parse_cli(cli_args(["a.mkv", "--sync-demo"])).is_none()
+        assert parse_cli(cli_args(["a.mkv", "--ffv1-demo"])).is_none()
+        assert parse_cli(cli_args(["a.mkv", "--pattern", "a"])).is_none()
+        assert parse_cli(cli_args(["a.mkv", "--width", "640"])).is_none()
+        assert parse_cli(cli_args(["a.mkv", "--ms", "100"])).is_none()
+        assert parse_cli(cli_args(["a.mkv", "--corrupt-once"])).is_none()
+        assert parse_cli(cli_args([
+            "a.mkv",
+            "--seek-at-ms",
+            "500",
+            "--seek-to-ms",
+            "5450",
+            "--seek-delta-ms",
+            "-2000",
+        ])).is_none()
+        assert parse_cli(cli_args(["a.mkv", "--seek-to-ms", "5450"])).is_none()
+        assert parse_cli(cli_args(["a.mkv", "--seek-at-ms", "500", "--seek-delta-ms", "abc"])).is_none()
+        assert parse_cli(cli_args(["a.mkv", "--seek-at-ms", "500", "--seek-delta-ms"])).is_none()
+        assert parse_cli(cli_args(["a.mkv", "--open-second"])).is_none()
+        assert parse_cli(cli_args(["--pattern-check", "--report"])).is_none()
+    }
+}
+
+test "run_play_cli reports missing files without trapping" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Stdio.Null,
+        ui.WindowHost,
+        bobine.audio.AlsaRaw,
+        bobine.audio.AlsaWake,
+        std.tasks.PoolTasks,
+        std.sys.HostTelemetry.Live,
+        bobine.codec.FfmpegRaw,
+    } {
+        let opts = parse_cli(cli_args(["/missing.mkv", "--headless"])) ?? CliOptions {}
+        assert opts.mode is .Play
+        assert run_play_cli(opts) == 1u8
+    }
+}

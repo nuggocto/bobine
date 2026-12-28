@@ -14,6 +14,8 @@
     {
       packages.${system} = {
         inherit bobine;
+        ffmpeg-lgpl = bobine.passthru.ffmpegLgpl;
+        blood-pkg-cache = bobine.passthru.bloodPackageCache;
         default = bobine;
       };
 

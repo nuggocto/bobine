@@ -256,6 +256,15 @@ jobs:
             | tee "$RUNNER_TEMP/decode-check-swap.txt"
           grep -q "avcodec_path=$swap_dir/" "$RUNNER_TEMP/decode-check-swap.txt"
           grep -q "avutil_path=$swap_dir/" "$RUNNER_TEMP/decode-check-swap.txt"
+          ./bobine fixtures/reference-h264-aac.mkv --headless --play-to-end --report \
+            | tee "$RUNNER_TEMP/play-eof.txt"
+          grep -q "reached_ended=true" "$RUNNER_TEMP/play-eof.txt"
+          grep -q "within 40 ms" "$RUNNER_TEMP/play-eof.txt"
+          ./bobine fixtures/reference-h264-aac.mkv --headless --pause-at-ms 100 --pause-ms 3000 \
+            --seek-at-ms 300 --seek-to-ms 5450 --duration-ms 1200 --report \
+            | tee "$RUNNER_TEMP/play-paused-seek.txt"
+          grep -q "seeks_completed=1" "$RUNNER_TEMP/play-paused-seek.txt"
+          ./bobine "$RUNNER_TEMP/"$'bad\xffref.mkv' --headless --duration-ms 800 --report
 
   nix-sandbox:
     name: Nix sandbox evaluation
@@ -273,8 +282,27 @@ jobs:
           extra_nix_config: |
             experimental-features = nix-command flakes
 
-      - name: Evaluate Nix flake
+      - name: Build and verify Nix package
         run: |
-          # Blood's package cache fixed-output hash is not pinned yet, so a full
-          # offline sandbox build is intentionally not attempted here.
-          nix flake check --no-build --print-build-logs
+          set -euo pipefail
+          nix build --print-build-logs
+          readelf -d ./result/bin/bobine > "$RUNNER_TEMP/bobine-nix.dynamic"
+          grep -q 'libwgpu_native\.so' "$RUNNER_TEMP/bobine-nix.dynamic"
+          for forbidden in \
+            libavcodec \
+            libavutil \
+            libx264 \
+            libx265 \
+            libfdk-aac \
+            libavformat \
+            libavfilter \
+            libswscale \
+            libswresample \
+            libpostproc; do
+            if grep -Eq "\(NEEDED\).*${forbidden}" "$RUNNER_TEMP/bobine-nix.dynamic"; then
+              echo "nix binary must not link ${forbidden}" >&2
+              exit 1
+            fi
+          done
+          nix path-info -r ./result | grep -q ffmpeg-lgpl
+          env -u BOBINE_FFMPEG_LIB_DIR ./result/bin/bobine --decode-check fixtures/reference-h264-aac.mkv

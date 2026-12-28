@@ -1,0 +1,139 @@
+namespace bobine.audio
+
+pub const VOLUME_MIN_PERCENT: u8 = 0u8
+pub const VOLUME_MAX_PERCENT: u8 = 100u8
+pub const VOLUME_STEP_PERCENT: u8 = 5u8
+/// Anti-click linear ramp length in stereo frames (~2.7 ms at 48 kHz).
+pub const VOLUME_RAMP_FRAMES: u32 = 128u32
+
+@derive(Copy, Eq, Show)
+pub struct VolumeControl {
+    pub percent: u8 = 100u8
+    pub muted: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub struct GainRamper {
+    priv current_gain: f32 = 1.0f32
+    priv target_gain: f32 = 1.0f32
+    priv step_delta: f32 = 0.0f32
+    priv remaining_frames: u32 = 0u32
+}
+
+priv fn clamp_gain(gain: f32) -> f32 {
+    if gain.is_nan() || gain <= 0.0f32 {
+        return 0.0f32
+    }
+    if gain >= 1.0f32 {
+        return 1.0f32
+    }
+    gain
+}
+
+pub fn VolumeControl.new(percent: u8, muted: bool) -> VolumeControl {
+    let clamped: u8 = if percent > VOLUME_MAX_PERCENT { VOLUME_MAX_PERCENT } else { percent }
+    VolumeControl { percent: clamped, muted: muted }
+}
+
+/// Steps volume up; mute is left untouched so toggling mute never loses the level.
+pub fn VolumeControl.step_up(c: VolumeControl) -> VolumeControl {
+    let next: u8 = std.u8.saturating_add(c.percent, VOLUME_STEP_PERCENT)
+    let clamped: u8 = if next > VOLUME_MAX_PERCENT { VOLUME_MAX_PERCENT } else { next }
+    VolumeControl { percent: clamped, muted: c.muted }
+}
+
+pub fn VolumeControl.step_down(c: VolumeControl) -> VolumeControl {
+    if c.percent <= VOLUME_STEP_PERCENT {
+        return VolumeControl { percent: VOLUME_MIN_PERCENT, muted: c.muted }
+    }
+    VolumeControl { percent: c.percent - VOLUME_STEP_PERCENT, muted: c.muted }
+}
+
+pub fn VolumeControl.toggle_mute(c: VolumeControl) -> VolumeControl {
+    VolumeControl { percent: c.percent, muted: !c.muted }
+}
+
+/// Squared percent curve: 0% -> 0.0, 50% -> 0.25, 100% -> 1.0.
+pub fn VolumeControl.target_gain(c: VolumeControl) -> f32 {
+    if c.muted || c.percent == 0u8 {
+        return 0.0f32
+    }
+    if c.percent >= 100u8 {
+        return 1.0f32
+    }
+    let x: f32 = c.percent.to_f32() / 100.0f32
+    x * x
+}
+
+pub fn GainRamper.new(initial_gain: f32) -> GainRamper {
+    let gain: f32 = clamp_gain(initial_gain)
+    GainRamper {
+        current_gain: gain,
+        target_gain: gain,
+        step_delta: 0.0f32,
+        remaining_frames: 0u32,
+    }
+}
+
+pub fn GainRamper.set_target(mut r: GainRamper, target_gain: f32, ramp_frames: u32) {
+    let target: f32 = clamp_gain(target_gain)
+    let delta: f32 = target - r.current_gain
+    let abs_delta: f32 = if delta < 0.0f32 { -delta } else { delta }
+    if ramp_frames == 0u32 || abs_delta <= 1.0e-7f32 {
+        r.current_gain = target
+        r.target_gain = target
+        r.step_delta = 0.0f32
+        r.remaining_frames = 0u32
+        return
+    }
+    r.target_gain = target
+    r.remaining_frames = ramp_frames
+    r.step_delta = delta / ramp_frames.to_f32()
+}
+
+/// Snaps gain immediately so a pending ramp never crosses a seek boundary.
+pub fn GainRamper.snap(mut r: GainRamper, gain: f32) {
+    let snapped: f32 = clamp_gain(gain)
+    r.current_gain = snapped
+    r.target_gain = snapped
+    r.step_delta = 0.0f32
+    r.remaining_frames = 0u32
+}
+
+pub fn GainRamper.current(r: GainRamper) -> f32 {
+    r.current_gain
+}
+
+pub fn GainRamper.apply_interleaved_stereo_f32(mut r: GainRamper, mut pcm: [f32]) {
+    if r.remaining_frames == 0u32 {
+        if r.current_gain == 1.0f32 {
+            return
+        }
+        if r.current_gain == 0.0f32 {
+            for i in 0..pcm.len() {
+                pcm[i] = 0.0f32
+            }
+            return
+        }
+        let gain: f32 = r.current_gain
+        for i in 0..pcm.len() {
+            pcm[i] = pcm[i] * gain
+        }
+        return
+    }
+
+    let frames: u64 = pcm.len() / 2u64
+    for frame in 0..frames {
+        if r.remaining_frames > 0u32 {
+            r.current_gain = r.current_gain + r.step_delta
+            r.remaining_frames -= 1u32
+            if r.remaining_frames == 0u32 {
+                r.current_gain = r.target_gain
+            }
+        }
+        let gain: f32 = r.current_gain
+        let base: u64 = frame * 2u64
+        pcm[base] = pcm[base] * gain
+        pcm[base + 1u64] = pcm[base + 1u64] * gain
+    }
+}

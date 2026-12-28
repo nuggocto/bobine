@@ -16,6 +16,9 @@
   alsa-lib,
   vulkan-loader,
   mesa,
+  git,
+  cacert,
+  binutils,
   bloodPackageCache ? null,
   bloodCpu ? "x86-64-v3",
 }:
@@ -23,8 +26,35 @@ let
   bloodVersion = "0.0.25";
   bloodHash = "sha256-DF6Qh37aKhdFANvgLzezWwxedxp+YJGbPrQstRf9foQ=";
 
+  ffmpegVersion = "8.0.1";
+  ffmpegHash = "sha256-Be4LAxGbRcC9tN9lS5aALpCeCnUvcuT+N5T0hyKeWkE=";
+
   wgpuVersion = "29.0.1.1";
   wgpuHash = "sha256-laTZDAcQBamNA+qzSL6qawfhbrANHc25+DSPdeuX7Fo=";
+
+  # Sandboxed Blood tests get a scrubbed environment, so the loader must find
+  # Mesa's lavapipe ICD through its built-in search path instead of VK_* vars.
+  mesaVulkanIcd = stdenv.mkDerivation {
+    pname = "mesa-vulkan-lavapipe-icd";
+    version = "1";
+
+    dontUnpack = true;
+    dontConfigure = true;
+    dontBuild = true;
+
+    installPhase = ''
+      mkdir -p "$out/share/vulkan/icd.d"
+      for icd in ${mesa}/share/vulkan/icd.d/lvp_icd*.json; do
+        ln -s "$icd" "$out/share/vulkan/icd.d/"
+      done
+    '';
+  };
+
+  vulkanLoader = vulkan-loader.overrideAttrs (old: {
+    cmakeFlags =
+      (builtins.filter (flag: !(lib.hasPrefix "-DSYSCONFDIR=" flag)) (old.cmakeFlags or [ ]))
+      ++ [ "-DSYSCONFDIR=${mesaVulkanIcd}/share" ];
+  });
 
   bloodToolchain = stdenv.mkDerivation {
     pname = "blood-toolchain";
@@ -91,21 +121,309 @@ let
     '';
 
     # wgpu-native loads libvulkan.so.1 with dlopen, so it is not a NEEDED entry.
-    appendRunpaths = [ "${lib.getLib vulkan-loader}/lib" ];
+    appendRunpaths = [ "${lib.getLib vulkanLoader}/lib" ];
   };
 
-  includeFlags = map (dir: "-I${dir}") (
-    [
-      "${lib.getDev wayland}/include"
-      "${lib.getDev libxkbcommon}/include"
-      "${lib.getDev libxcb}/include"
-      "${lib.getDev freetype}/include/freetype2"
-      "${lib.getDev harfbuzz}/include/harfbuzz"
-      "${lib.getDev fontconfig}/include"
-      "${lib.getDev alsa-lib}/include"
-      "${wgpuNative}/include"
-    ]
-  );
+  # Mirror scripts/build-ffmpeg-lgpl.sh exactly; the audit fails closed if the
+  # configuration drifts from LGPL-2.1-or-later or links unexpected libraries.
+  ffmpegLgpl = stdenv.mkDerivation {
+    pname = "ffmpeg-lgpl";
+    version = ffmpegVersion;
+
+    src = fetchurl {
+      url = "https://ffmpeg.org/releases/ffmpeg-${ffmpegVersion}.tar.xz";
+      hash = ffmpegHash;
+    };
+
+    nativeBuildInputs = [
+      pkg-config
+      binutils
+    ];
+
+    enableParallelBuilding = true;
+
+    configurePhase = ''
+      runHook preConfigure
+      ./configure \
+        --prefix="$out" \
+        --disable-everything \
+        --disable-autodetect \
+        --enable-shared \
+        --disable-static \
+        --disable-programs \
+        --disable-doc \
+        --disable-debug \
+        --disable-network \
+        --disable-avdevice \
+        --disable-avformat \
+        --disable-avfilter \
+        --disable-swscale \
+        --disable-swresample \
+        --enable-avcodec \
+        --enable-avutil \
+        --enable-decoder=h264,aac \
+        --enable-parser=h264,aac \
+        --enable-bsf=h264_mp4toannexb,aac_adtstoasc \
+        --enable-pic \
+        --enable-stripping \
+        --disable-gpl \
+        --disable-nonfree \
+        --disable-version3 \
+        --disable-x86asm
+      runHook postConfigure
+    '';
+
+    postInstall = ''
+      export LC_ALL=C
+      export LANG=C
+
+      config_mak="ffbuild/config.mak"
+      if [ ! -f "$config_mak" ]; then
+        echo "error: missing $config_mak" >&2
+        exit 1
+      fi
+
+      expected_prefix="$(realpath -m -- "$out")"
+      prefix_count="$(grep -cE '^(PREFIX|prefix)=' "$config_mak" || true)"
+      if [ "$prefix_count" -ne 1 ]; then
+        echo "error: $config_mak must contain exactly one PREFIX= line" >&2
+        exit 1
+      fi
+      config_prefix="$(sed -nE 's/^(PREFIX|prefix)=//p' "$config_mak")"
+      if [ -z "$config_prefix" ]; then
+        echo "error: $config_mak has an empty PREFIX=" >&2
+        exit 1
+      fi
+      if [ "$(realpath -m -- "$config_prefix")" != "$expected_prefix" ]; then
+        echo "error: $config_mak PREFIX is $config_prefix, expected $expected_prefix" >&2
+        exit 1
+      fi
+
+      for component in AVCODEC AVUTIL; do
+        if ! grep -Eq "^[[:space:]]*CONFIG_''${component}=yes[[:space:]]*$" "$config_mak"; then
+          echo "error: $config_mak does not set CONFIG_''${component}=yes" >&2
+          exit 1
+        fi
+      done
+
+      for flag in GPL NONFREE VERSION3; do
+        if grep -Eq "^[[:space:]]*CONFIG_''${flag}=(yes|1)[[:space:]]*$" "$config_mak"; then
+          echo "error: $config_mak enables CONFIG_''${flag}" >&2
+          exit 1
+        fi
+      done
+
+      config_line="$(grep -m1 -E '^[[:space:]]*FFMPEG_CONFIGURATION=' "$config_mak" || true)"
+      if [ -z "$config_line" ]; then
+        echo "error: $config_mak lacks FFMPEG_CONFIGURATION" >&2
+        exit 1
+      fi
+      config_line="''${config_line#*FFMPEG_CONFIGURATION=}"
+      for flag in gpl nonfree version3; do
+        if ! grep -Eq -- "(^|[[:space:]'\"])--disable-''${flag}([[:space:]'\"]|$)" <<< "$config_line"; then
+          echo "error: $config_mak FFMPEG_CONFIGURATION is missing --disable-''${flag}" >&2
+          exit 1
+        fi
+      done
+
+      allowed="libavutil libc libm libpthread libdl"
+      for lib in libavcodec.so libavutil.so; do
+        lib_path="$out/lib/$lib"
+        if [ ! -e "$lib_path" ]; then
+          echo "error: missing installed library: $lib_path" >&2
+          exit 1
+        fi
+
+        needed_entries="$(readelf -d "$lib_path")"
+        needed_count=0
+        has_libavutil=0
+        while IFS= read -r line; do
+          [[ "$line" == *"(NEEDED)"* ]] || continue
+          if [[ "$line" =~ \(NEEDED\).*Shared[[:space:]]+library:[[:space:]]+\[(.+)\] ]]; then
+            needed="''${BASH_REMATCH[1]}"
+          else
+            echo "error: $lib has an unparseable NEEDED entry: $line" >&2
+            exit 1
+          fi
+          if [ -z "$needed" ]; then
+            echo "error: $lib has an empty NEEDED library name" >&2
+            exit 1
+          fi
+          needed_count=$((needed_count + 1))
+          if [[ "$needed" == libavutil.so* ]]; then
+            has_libavutil=1
+          fi
+          base="''${needed%%.so*}"
+          if [ -z "$base" ] || [ "$base" = "$needed" ]; then
+            echo "error: $lib links an unexpected library entry: $needed" >&2
+            exit 1
+          fi
+          case " $allowed " in
+            *" $base "*) ;;
+            *)
+              echo "error: $lib links a disallowed library: $needed" >&2
+              exit 1
+              ;;
+          esac
+        done <<< "$needed_entries"
+
+        if [ "$needed_count" -eq 0 ]; then
+          echo "error: $lib has no parsed NEEDED entries" >&2
+          exit 1
+        fi
+        if [ "$lib" = "libavcodec.so" ] && [ "$has_libavutil" -ne 1 ]; then
+          echo "error: $lib does not list libavutil.so* in its NEEDED entries" >&2
+          exit 1
+        fi
+      done
+
+      for lib in libavcodec libavutil; do
+        if ! pc_prefix="$(PKG_CONFIG_LIBDIR="$out/lib/pkgconfig" PKG_CONFIG_PATH= pkg-config --variable=prefix "$lib")"; then
+          echo "error: pkg-config cannot read $lib from $out/lib/pkgconfig" >&2
+          exit 1
+        fi
+        if [ -z "$pc_prefix" ]; then
+          echo "error: pkg-config returned an empty prefix for $lib" >&2
+          exit 1
+        fi
+        pc_prefix="$(realpath -m -- "$pc_prefix")"
+        if [ "$pc_prefix" = "/usr" ]; then
+          echo "error: pkg-config prefix for $lib is /usr" >&2
+          exit 1
+        fi
+        if [ "$pc_prefix" != "$expected_prefix" ]; then
+          echo "error: pkg-config prefix for $lib is $pc_prefix, expected $expected_prefix" >&2
+          exit 1
+        fi
+      done
+    '';
+  };
+
+  defaultBloodPackageCache = stdenv.mkDerivation {
+    pname = "bobine-blood-pkg-cache";
+    version = "0.0.1";
+
+    src = lib.fileset.toSource {
+      root = ../..;
+      fileset = lib.fileset.unions [
+        ../../package.blood
+        ../../package.lock
+      ];
+    };
+
+    nativeBuildInputs = [
+      git
+      cacert
+    ];
+
+    outputHashMode = "recursive";
+    outputHashAlgo = "sha256";
+    outputHash = "sha256-z83C+25WtqH3Ew9X9wYcZqbuaNGMQouixbcsXLYpBGM=";
+
+    dontConfigure = true;
+    dontBuild = true;
+    dontFixup = true;
+
+    installPhase = ''
+      export HOME="$TMPDIR"
+      export SSL_CERT_FILE="${cacert}/etc/ssl/certs/ca-bundle.crt"
+      export GIT_SSL_CAINFO="${cacert}/etc/ssl/certs/ca-bundle.crt"
+      export BLOOD_PKG_CACHE="$out"
+      mkdir -p "$out"
+      "${bloodToolchain}/blood" pkg fetch
+      # Strip the 46 MiB bare git mirror; `blood --frozen pkg fetch` validates the
+      # 14 content-addressed package directories and receipt files offline.
+      rm -rf "$out/git"
+    '';
+  };
+
+  effectivePackageCache =
+    if bloodPackageCache == null then defaultBloodPackageCache else bloodPackageCache;
+
+  buildLibraries = [
+    wgpuNative
+    wayland
+    libxkbcommon
+    libxcb
+    freetype
+    harfbuzz
+    fontconfig
+    alsa-lib
+    vulkanLoader
+    mesa
+    ffmpegLgpl
+    glibc
+    stdenv.cc.cc.lib
+  ];
+
+  extraHeaderDirs = [
+    "${lib.getDev freetype}/include/freetype2"
+    "${lib.getDev harfbuzz}/include/harfbuzz"
+  ];
+  extraHeaderArgument = map (dir: "\"${dir}\"") extraHeaderDirs;
+
+  # Blood confines external package C headers to the compiler prefix or system
+  # paths. Nix store headers live outside those roots, so stage a merged include
+  # tree under a wrapper compiler prefix for the sandboxed native build.
+  nativeClang = stdenv.mkDerivation {
+    pname = "bobine-native-clang";
+    version = "19";
+
+    dontUnpack = true;
+    dontConfigure = true;
+    dontBuild = true;
+
+    buildInputs = buildLibraries;
+
+    installPhase = ''
+      mkdir -p "$out/bin" "$out/include" "$out/lib"
+
+      {
+        echo "#!${stdenv.shell}"
+        echo 'exec "${llvmPackages_19.clang}/bin/clang" -nostdinc "$@"'
+      } > "$out/bin/clang"
+      chmod +x "$out/bin/clang"
+
+      ln -s "${llvmPackages_19.clang}/resource-root/include" "$out/lib/clang"
+
+      seen=" "
+      copy_headers() {
+        local dir="$1"
+        [ -d "$dir" ] || return 0
+        case "$seen" in
+          *" $dir "*) return 0 ;;
+        esac
+        seen="$seen$dir "
+        cp -rL --no-preserve=mode -- "$dir/." "$out/include/"
+      }
+
+      set -- $NIX_CFLAGS_COMPILE
+      while [ $# -gt 0 ]; do
+        case "$1" in
+          -isystem|-idirafter|-I)
+            copy_headers "$2"
+            shift 2
+            ;;
+          -I?*)
+            copy_headers "''${1#-I}"
+            shift
+            ;;
+          *)
+            shift
+            ;;
+        esac
+      done
+      for dir in ${lib.concatStringsSep " " extraHeaderArgument}; do
+        copy_headers "$dir"
+      done
+    '';
+  };
+
+  compileFlags = lib.concatStringsSep " " [
+    "-isystem ${llvmPackages_19.clang}/resource-root/include"
+    "-isystem ${nativeClang}/include"
+    "-DBOBINE_FFMPEG_DEFAULT_LIB_DIR=\"${ffmpegLgpl}/lib\""
+  ];
 
   libraryDirs = map (pkg: "${lib.getLib pkg}/lib") [
     wayland
@@ -115,7 +433,7 @@ let
     harfbuzz
     fontconfig
     alsa-lib
-    vulkan-loader
+    vulkanLoader
     mesa
     wgpuNative
   ];
@@ -132,6 +450,8 @@ stdenv.mkDerivation {
       ) ../..)
       ../../package.lock
       ../../LICENSE
+      ../../fixtures/reference-h264-aac.mkv
+      ../../third_party/ffmpeg/COPYING.LGPLv2.1
     ];
   };
 
@@ -140,26 +460,16 @@ stdenv.mkDerivation {
     autoPatchelfHook
     llvmPackages_19.clang
     llvmPackages_19.lld
+    binutils
   ];
-  buildInputs = [
-    wgpuNative
-    wayland
-    libxkbcommon
-    libxcb
-    freetype
-    harfbuzz
-    fontconfig
-    alsa-lib
-    vulkan-loader
-    mesa
-    glibc
-    stdenv.cc.cc.lib
-  ];
+  buildInputs = buildLibraries;
 
   dontConfigure = true;
 
-  # pkg/ui probes headers with __has_include; point Clang at the Nix store, not /usr.
-  NIX_CFLAGS_COMPILE = lib.concatStringsSep " " includeFlags;
+  # pkg/ui probes headers with __has_include; point Clang at the staged headers.
+  # cc-wrapper splits NIX_CFLAGS_COMPILE on spaces without shell quote removal, so
+  # the literal double quotes stay attached to the macro value for Clang.
+  NIX_CFLAGS_COMPILE = compileFlags;
   # nixpkgs' cc-wrapper prepends -Wl, to NIX_LDFLAGS entries, so rpaths use the
   # raw `-rpath DIR` form; `-Wl,-rpath,DIR` would be wrapped twice.
   NIX_LDFLAGS = lib.concatStringsSep " " (
@@ -168,41 +478,77 @@ stdenv.mkDerivation {
   );
 
   BLOOD_BIN = "${bloodToolchain}/blood";
-  BLOOD_CC = "${llvmPackages_19.clang}/bin/clang";
+  BLOOD_CC = "${nativeClang}/bin/clang";
   # Linux baseline is x86-64-v3 (Haswell/Zen); pass bloodCpu = "generic" for older CPUs.
   BLOOD_CPU = bloodCpu;
   BLOOD_OFFLINE = "1";
-
-  # A fully offline sandbox build needs a fixed-output store path holding the
-  # result of `blood pkg fetch` for package.lock. Its hash is not pinned yet;
-  # builds fail before fetching instead of assuming network access.
 
   # Nix store paths are read-only inputs owned by another UID; Blood rejects a
   # package cache it does not own, so preBuild copies it into $TMPDIR.
   preBuild = ''
     export HOME="$TMPDIR"
     export BLOOD_CACHE_DIR="$TMPDIR/blood-cache"
-    if [ -z "''${BLOOD_PKG_CACHE:-}" ]; then
-      echo "error: Blood's package cache is not pinned as a fixed-output derivation." >&2
-      echo "Pass bloodPackageCache = <BLOOD_PKG_CACHE directory from 'blood pkg fetch'>." >&2
+    # Setup hooks append store include dirs after the staged headers; drop them so
+    # Blood only sees headers inside the staged prefix and the Clang resource dir.
+    export NIX_CFLAGS_COMPILE=${lib.escapeShellArg compileFlags}
+
+    header_count=0
+    while IFS= read -r -d "" header; do
+      rel="''${header#third_party/ffmpeg/include/}"
+      if ! cmp -s -- "$header" "${ffmpegLgpl}/include/$rel"; then
+        echo "error: vendored FFmpeg header $header differs from ${ffmpegLgpl}/include/$rel" >&2
+        exit 1
+      fi
+      header_count=$((header_count + 1))
+    done < <(find third_party/ffmpeg/include -type f -print0 | sort -z)
+    if [ "$header_count" -eq 0 ]; then
+      echo "error: no vendored FFmpeg headers found" >&2
       exit 1
     fi
+
     pkg_cache_copy="$TMPDIR/blood-pkg-cache"
     rm -rf -- "$pkg_cache_copy"
     mkdir -p -- "$pkg_cache_copy"
-    cp -R --no-preserve=mode -- "$BLOOD_PKG_CACHE/." "$pkg_cache_copy/"
+    cp -R --no-preserve=mode -- "${effectivePackageCache}/." "$pkg_cache_copy/"
     chmod -R u+w -- "$pkg_cache_copy"
     export BLOOD_PKG_CACHE="$pkg_cache_copy"
   '';
-  BLOOD_PKG_CACHE = if bloodPackageCache == null then "" else toString bloodPackageCache;
 
   buildPhase = ''
     runHook preBuild
-    "$BLOOD_BIN" pkg fetch --offline
+
+    icd_dir="${mesa}/share/vulkan/icd.d"
+    icd="$(find "$icd_dir" -maxdepth 1 -type f \
+      \( -name 'lvp_icd*.json' -o -name '*lavapipe*.json' \) 2>/dev/null \
+      | sort | head -n 1 || true)"
+    if [ -z "$icd" ]; then
+      echo "error: no Mesa lavapipe Vulkan ICD found in $icd_dir" >&2
+      exit 1
+    fi
+    export VK_ICD_FILENAMES="$icd"
+    export VK_DRIVER_FILES="$icd"
+
+    export BOBINE_FFMPEG_LIB_DIR="${ffmpegLgpl}/lib"
+
+    "$BLOOD_BIN" --frozen pkg fetch
+    "$BLOOD_BIN" --frozen pkg lock
     "$BLOOD_BIN" test
     "$BLOOD_BIN" check
     "$BLOOD_BIN" lint
     "$BLOOD_BIN" build
+
+    ./bobine --pattern-check
+    env -u BOBINE_FFMPEG_LIB_DIR ./bobine --decode-check fixtures/reference-h264-aac.mkv
+
+    readelf -d ./bobine > "$TMPDIR/bobine.dynamic"
+    grep -q 'libwgpu_native\.so' "$TMPDIR/bobine.dynamic"
+    for forbidden in libavcodec libavutil libx264 libx265 libfdk-aac libavformat libavfilter libswscale libswresample libpostproc; do
+      if grep -Eq "\(NEEDED\).*$forbidden" "$TMPDIR/bobine.dynamic"; then
+        echo "error: bobine must not link $forbidden" >&2
+        exit 1
+      fi
+    done
+
     runHook postBuild
   '';
 
@@ -210,8 +556,14 @@ stdenv.mkDerivation {
     runHook preInstall
     install -Dm755 bobine "$out/bin/bobine"
     install -Dm644 LICENSE "$out/share/licenses/bobine/LICENSE"
+    install -Dm644 third_party/ffmpeg/COPYING.LGPLv2.1 "$out/share/licenses/bobine/COPYING.LGPLv2.1"
     runHook postInstall
   '';
+
+  passthru = {
+    ffmpegLgpl = ffmpegLgpl;
+    bloodPackageCache = defaultBloodPackageCache;
+  };
 
   meta = {
     description = "Offline-first desktop media player written in Blood";
