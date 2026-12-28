@@ -23,9 +23,11 @@ Building and running the desktop window requires:
   `wayland-client`, `xcb`, `xcb-randr`, `xkbcommon`, `freetype2`, `harfbuzz`,
   `fontconfig`, `vulkan`, `alsa`, and `dbus-1`.
 
-Note on codecs: system `libavcodec` on Arch Linux is built with GPLv3 enabled.
-Do not link it into Bobine. Native decoding requires a separate pinned LGPL
-FFmpeg build.
+Note on codecs: system `libavcodec` on Arch Linux is built with GPLv3 enabled
+and a different major version. Do not link it into Bobine. Native decoding
+uses the pinned LGPL FFmpeg `8.0.1` build loaded through the explicit-path
+`dlopen` adapter in `codec/ffmpeg/codec_ffmpeg.c`; see
+`third_party/ffmpeg/README.md` and decision `0006`.
 
 CI evaluates the Nix flake with `nix flake check --no-build`. A full offline
 Nix sandbox build needs Blood's package cache pinned as a fixed-output
@@ -53,12 +55,36 @@ point.
   ALSA C shim).
 - `main.blood`: owns the desktop `ui.app.Runner` event loop, keyboard
   bindings, pattern image upload and replacement, raw-byte CLI parsing, and the
-  pattern-check, window-demo, tone, sync-demo, ffv1-demo, and probe-mkv
-  commands.
+  pattern-check, window-demo, tone, sync-demo, ffv1-demo, probe-mkv, and
+  decode-check commands.
 - `main_tests.blood`: runs the `ui.app.Runner` lifecycle headlessly through
   `Runner.open_headless`, including image upload, replacement, pixel readback,
   release, quit teardown, sync-demo and ffv1-demo CLI parsing, raw-byte
-  probe-mkv path parsing, and missing-file probe errors.
+  probe-mkv and decode-check path parsing, `--ffmpeg-lib-dir` parsing, parse
+  conflict rejection, and missing-file probe and decode-check errors.
+- `codec/decoder.blood`: typed decoder errors and outcomes, configuration and
+  frame metadata, deterministic fake `VideoDecoder` and `AudioDecoder` layers,
+  LGPL license and disallowed-path validation, and the zero-allocation
+  interleaved stereo trim helper.
+- `codec/ffmpeg.blood`: raw FFmpeg `extern service` bindings with explicit C
+  struct layouts, `probe_ffmpeg_runtime`, and `VideoDecoder.Ffmpeg` /
+  `AudioDecoder.Ffmpeg` layers with EAGAIN output handling, drain, discard, and
+  frame-size retry.
+- `codec/ffmpeg/codec_ffmpeg.c` / `codec/ffmpeg/codec_ffmpeg.h`: explicit-path
+  `dlopen` adapter (`RTLD_NOW | RTLD_LOCAL`) with explicit `dlsym` symbol
+  resolution, LGPL 2.1 license and major-version auditing, canonical-path checks
+  confined to the requested directory, and H.264/AAC decode entry points.
+- `codec/decoder_tests.blood`: pure ABI, license/path, trim, fake-decoder, and
+  negative `/usr/lib` tests that run without FFmpeg; live fixture tests for
+  runtime audit, 300-frame H.264 decode with flash markers and B-frame drain,
+  480,000-sample trimmed AAC decode with tone bursts, corrupt-packet and seek
+  recovery, and truncated-tail EOF handling. Live tests fail when
+  `BOBINE_FFMPEG_LIB_DIR` is set and probing fails.
+- `fixtures/reference-h264-aac.mkv` and `scripts/gen-reference-mkv.sh`: the
+  deterministic CC0 reference film used by the decoder and compatibility
+  checks.
+- `COMPATIBILITY.md`: the compatibility status ladder, fixture matrix, and
+  measured decode and demux verification records.
 - `io/media_file.blood` / `io/media_file_tests.blood`: lossless `OsPath` local
   path validation with generic `scheme://` and known schemeless URI rejection,
   `open_os` plus `stat_fd` regular-file gate, resumable file identity,
@@ -124,12 +150,17 @@ point.
   ALSA C shim, `AudioOutput.Alsa` layer, and `run_alsa_tone`.
 - `docs/decisions/`: numbered architecture decision records
   (`NNNN-short-title.md`).
-- `third_party/ffmpeg/README.md` and `scripts/build-ffmpeg-lgpl.sh`: pinned
-  LGPL FFmpeg 8.0.1 source details and the build/audit script.
+- `third_party/ffmpeg/README.md`, `third_party/ffmpeg/include/`,
+  `third_party/ffmpeg/COPYING.LGPLv2.1`, and `scripts/build-ffmpeg-lgpl.sh`:
+  pinned LGPL FFmpeg 8.0.1 source details, the 29 vendored unmodified headers,
+  the LGPL-2.1 text, and the build/audit/header-verification script.
 - `flake.nix` / `packaging/nix/package.nix`: Nix flake and package definition
   for sandbox builds; the package expects a pinned Blood package cache.
-- `.github/workflows/ci.yml`: Linux tests, lint, build, Vulkan pattern-render
-  check, and Nix flake evaluation.
+- `.github/workflows/ci.yml`: Linux tests, lint, build, FFmpeg prefix cache and
+  audit with vendored-header verification, Vulkan pattern-render check,
+  `--probe-mkv` and `--decode-check` checks, non-UTF-8 `--decode-check` path
+  check, negative `/usr/lib` rejection, LGPL library-swap check, shellcheck,
+  and Nix flake evaluation.
 
 ## Diagnostic commands
 
@@ -184,6 +215,19 @@ Run from the repository root after `blood build`:
   the first packet's track, timestamp, and byte count, and exercises
   `seek_to(0)` when cues exist. Missing paths, non-regular files, and malformed
   containers print a typed diagnostic to stderr and exit 1.
+- `./bobine --decode-check <path> [--ffmpeg-lib-dir DIR]` probes the FFmpeg
+  runtime (using the optional explicit library directory, otherwise
+  `BOBINE_FFMPEG_LIB_DIR` and the normal executable-relative search), opens the
+  file through `MediaFile`, `MediaReader.File`, and `MkvDemuxer`, and decodes
+  every H.264 video frame and AAC audio frame through the FFmpeg layers,
+  retrying `NeedOutput` sends before draining both decoders to `.Eof`. It
+  checks that video PTS values are strictly increasing and that video frames,
+  audio frames, and a consistent audio sample rate are present when the file
+  has an audio track. On success it prints one line with the path, avcodec and
+  avutil versions, canonical library paths, avcodec license, video frame count,
+  audio frame count, and sample rate. Invalid or rejected libraries (including
+  `/usr/lib`), missing paths, demux errors, and decoder errors print a typed
+  diagnostic to stderr and exit 1.
 - `./bobine --ffv1-demo [--width W] [--height H] [--duration-ms N] [--pause-at-ms N] [--pause-ms N] [--device NAME] [--headless] [--corrupt-once]`
   plays generated 60 fps frames through FFV1 v3 4:2:0 encode and decode,
   `f32x8` SIMD YUV420p-to-RGBA8 conversion, and `Window.upload_image` /
@@ -215,7 +259,9 @@ Run from the repository root after `blood build`:
   RSS, and the 40 ms sync verdict. `--headless` uses an offscreen window and
   real-time-paced fake audio; the visible path uses ALSA.
 - `./scripts/build-ffmpeg-lgpl.sh --help` lists the FFmpeg download, build,
-  and audit options documented in `third_party/ffmpeg/README.md`.
+  audit, and `--verify-headers DIR` options documented in
+  `third_party/ffmpeg/README.md`. `--verify-headers` fails on a missing or
+  byte-different vendored header in the installed prefix include directory.
 - `nix flake check --no-build` evaluates `flake.nix` and
   `packaging/nix/package.nix`; a full build needs the pinned Blood package
   cache.

@@ -1,0 +1,740 @@
+namespace bobine.codec
+
+priv const FFMPEG_OK: i32 = 0i32
+priv const FFMPEG_AGAIN: i32 = 1i32
+priv const FFMPEG_EOF: i32 = 2i32
+priv const FFMPEG_ERR_NOT_LOADED: i32 = 3i32
+priv const FFMPEG_ERR_LICENSE: i32 = 4i32
+priv const FFMPEG_ERR_VERSION: i32 = 5i32
+priv const FFMPEG_ERR_INVALID: i32 = 6i32
+priv const FFMPEG_ERR_UNSUPPORTED: i32 = 7i32
+priv const FFMPEG_ERR_CORRUPT: i32 = 8i32
+priv const FFMPEG_ERR_BUF_SMALL: i32 = 9i32
+
+priv const FFMPEG_CODEC_H264: u32 = 0u32
+priv const FFMPEG_CODEC_AAC: u32 = 1u32
+priv const FFMPEG_INITIAL_STR_CAP: u64 = 512u64
+
+@repr(transparent)
+@derive(Copy)
+priv struct FfmpegHandle {
+    priv raw: u64
+}
+
+@repr(C)
+@derive(abi.C, Copy)
+priv struct FfmpegVideoInfoRaw {
+    priv pts: i64 = 0i64
+    priv width: u32 = 0u32
+    priv height: u32 = 0u32
+    priv y_bytes: u32 = 0u32
+    priv u_bytes: u32 = 0u32
+    priv v_bytes: u32 = 0u32
+    priv has_pts: u8 = 0u8
+    priv matrix: u8 = 0u8
+    priv range: u8 = 0u8
+    priv chroma: u8 = 0u8
+}
+
+@repr(C)
+@derive(abi.C, Copy)
+priv struct FfmpegAudioInfoRaw {
+    priv pts: i64 = 0i64
+    priv sample_rate: u32 = 0u32
+    priv frames: u32 = 0u32
+    priv src_channels: u16 = 0u16
+    priv has_pts: u8 = 0u8
+    priv reserved: u8 = 0u8
+    priv reserved2: u32 = 0u32
+}
+
+@repr(C)
+@derive(abi.C, Copy)
+priv struct FfmpegRuntimeMetaRaw {
+    priv avcodec_version: u32 = 0u32
+    priv avutil_version: u32 = 0u32
+    priv avcodec_path_len: u32 = 0u32
+    priv avutil_path_len: u32 = 0u32
+    priv avcodec_license_len: u32 = 0u32
+    priv avutil_license_len: u32 = 0u32
+}
+
+pub extern service FfmpegRaw {
+    fn probe_runtime(
+        lib_dir: [u8],
+        mut avc_path: [u8],
+        mut avu_path: [u8],
+        mut avc_license: [u8],
+        mut avu_license: [u8],
+        mut meta: FfmpegRuntimeMetaRaw,
+    ) -> i32 = "bobine_ffmpeg_probe_runtime"
+
+    fn open(
+        codec_kind: u32,
+        extradata: [u8],
+        width: u32,
+        height: u32,
+        tb_num: i32,
+        tb_den: i32,
+        sample_rate: u32,
+        channels: u32,
+        lib_dir: [u8],
+        mut status: i32,
+    ) -> Option<FfmpegHandle> = "bobine_ffmpeg_open"
+
+    fn send_packet(
+        handle: FfmpegHandle,
+        data: [u8],
+        pts: i64,
+        dts: i64,
+        has_pts: u8,
+        has_dts: u8,
+        is_keyframe: u8,
+    ) -> i32 = "bobine_ffmpeg_send_packet"
+
+    fn send_drain(handle: FfmpegHandle) -> i32 = "bobine_ffmpeg_send_drain"
+
+    fn receive_video(
+        handle: FfmpegHandle,
+        mut y: [u8],
+        mut u: [u8],
+        mut v: [u8],
+        mut info: FfmpegVideoInfoRaw,
+    ) -> i32 = "bobine_ffmpeg_receive_video"
+
+    fn receive_audio_f32(
+        handle: FfmpegHandle,
+        mut pcm: [f32],
+        mut info: FfmpegAudioInfoRaw,
+    ) -> i32 = "bobine_ffmpeg_receive_audio_f32"
+
+    fn flush(handle: FfmpegHandle) -> i32 = "bobine_ffmpeg_flush"
+
+    fn close(handle: FfmpegHandle) = "bobine_ffmpeg_close"
+}
+
+priv struct FfmpegVideoSession {
+    priv handle: Option<FfmpegHandle> = .None
+    priv drain_pending: bool = false
+    priv container_matrix: Option<u64> = .None
+    priv container_range: Option<u64> = .None
+    priv container_chroma_horz: Option<u64> = .None
+    priv container_chroma_vert: Option<u64> = .None
+    priv initial_extradata: Vec<u8> = []
+    priv tracker: H264ChromaTracker = H264ChromaTracker.from_avcc([])
+}
+
+@derive(Copy)
+priv struct FfmpegAudioSession {
+    priv handle: Option<FfmpegHandle> = .None
+    priv drain_pending: bool = false
+}
+
+priv fn release_ffmpeg_video_session(move state: std.sync.Shared<std.sync.Mutex<FfmpegVideoSession>>) {
+    std.sync.Shared.release_mutex<FfmpegVideoSession>(move state)
+}
+
+priv fn release_ffmpeg_audio_session(move state: std.sync.Shared<std.sync.Mutex<FfmpegAudioSession>>) {
+    std.sync.Shared.release_mutex<FfmpegAudioSession>(move state)
+}
+
+priv fn ffmpeg_status_error(code: i32) -> DecoderError {
+    if code == FFMPEG_ERR_NOT_LOADED {
+        .NotLoaded
+    } else if code == FFMPEG_ERR_LICENSE {
+        .LicenseRejected
+    } else if code == FFMPEG_ERR_VERSION {
+        .VersionMismatch
+    } else if code == FFMPEG_ERR_INVALID {
+        .InvalidConfig
+    } else if code == FFMPEG_ERR_UNSUPPORTED {
+        .UnsupportedFormat
+    } else if code == FFMPEG_ERR_CORRUPT {
+        .CorruptPacket
+    } else if code == FFMPEG_ERR_BUF_SMALL {
+        .BufferTooSmall
+    } else {
+        .Internal
+    }
+}
+
+priv fn ffmpeg_raw_string(buf: [u8], len: u32) -> str fails { DecoderError } {
+    let n: u64 = len.to_u64()
+    if n == 0u64 || n > buf.len() || buf[n - 1u64] != 0u8 {
+        fail .Internal
+    }
+    let result: Result<str, std.Malformed> = try std.text.from_utf8_slice(buf[0u64..n - 1u64])
+    match result {
+        .Ok(value) => value
+        .Err(_) => fail .Internal
+    }
+}
+
+pub fn probe_ffmpeg_runtime(lib_dir: str) -> FfmpegRuntimeInfo needs { FfmpegRaw } fails { DecoderError } {
+    let lib_bytes: [u8] = lib_dir
+    let avc_path: Vec<u8> = Vec.filled(FFMPEG_INITIAL_STR_CAP, 0u8)
+    let avu_path: Vec<u8> = Vec.filled(FFMPEG_INITIAL_STR_CAP, 0u8)
+    let avc_lic: Vec<u8> = Vec.filled(FFMPEG_INITIAL_STR_CAP, 0u8)
+    let avu_lic: Vec<u8> = Vec.filled(FFMPEG_INITIAL_STR_CAP, 0u8)
+    let meta = FfmpegRuntimeMetaRaw {}
+    let cap: u64 = FFMPEG_INITIAL_STR_CAP
+
+    let rc: i32 = FfmpegRaw.probe_runtime(
+        lib_bytes,
+        mut avc_path.slice_mut(0u64, cap),
+        mut avu_path.slice_mut(0u64, cap),
+        mut avc_lic.slice_mut(0u64, cap),
+        mut avu_lic.slice_mut(0u64, cap),
+        mut meta,
+    )
+    if rc == FFMPEG_ERR_BUF_SMALL {
+        let avc_path_len: u64 = meta.avcodec_path_len.to_u64()
+        let avu_path_len: u64 = meta.avutil_path_len.to_u64()
+        let avc_lic_len: u64 = meta.avcodec_license_len.to_u64()
+        let avu_lic_len: u64 = meta.avutil_license_len.to_u64()
+        if avc_path_len == 0u64 || avu_path_len == 0u64 || avc_lic_len == 0u64 || avu_lic_len == 0u64 {
+            fail .Internal
+        }
+        avc_path.resize_u8(avc_path_len, 0u8)
+        avu_path.resize_u8(avu_path_len, 0u8)
+        avc_lic.resize_u8(avc_lic_len, 0u8)
+        avu_lic.resize_u8(avu_lic_len, 0u8)
+        let p1: u64 = avc_path.len()
+        let p2: u64 = avu_path.len()
+        let l1: u64 = avc_lic.len()
+        let l2: u64 = avu_lic.len()
+        rc = FfmpegRaw.probe_runtime(
+            lib_bytes,
+            mut avc_path.slice_mut(0u64, p1),
+            mut avu_path.slice_mut(0u64, p2),
+            mut avc_lic.slice_mut(0u64, l1),
+            mut avu_lic.slice_mut(0u64, l2),
+            mut meta,
+        )
+    }
+    if rc != FFMPEG_OK {
+        fail ffmpeg_status_error(rc)
+    }
+
+    let avc_path_str = ffmpeg_raw_string(avc_path.view_of(), meta.avcodec_path_len)?
+    let avu_path_str = ffmpeg_raw_string(avu_path.view_of(), meta.avutil_path_len)?
+    let avc_lic_str = ffmpeg_raw_string(avc_lic.view_of(), meta.avcodec_license_len)?
+    let avu_lic_str = ffmpeg_raw_string(avu_lic.view_of(), meta.avutil_license_len)?
+
+    validate_ffmpeg_license_and_path(avc_lic_str, avu_lic_str, avc_path_str, avu_path_str)?
+
+    FfmpegRuntimeInfo {
+        avcodec_major: meta.avcodec_version >> 16u32,
+        avcodec_minor: (meta.avcodec_version >> 8u32) & 255u32,
+        avcodec_micro: meta.avcodec_version & 255u32,
+        avutil_major: meta.avutil_version >> 16u32,
+        avutil_minor: (meta.avutil_version >> 8u32) & 255u32,
+        avutil_micro: meta.avutil_version & 255u32,
+        avcodec_path: avc_path_str,
+        avutil_path: avu_path_str,
+        avcodec_license: avc_lic_str,
+        avutil_license: avu_lic_str,
+    }
+}
+
+priv fn video_matrix_from_raw(code: u8) -> Option<bobine.video.ColorMatrix> {
+    match code {
+        2u8 => .Some(.Bt709),
+        1u8 => .Some(.Bt601),
+        _ => .None,
+    }
+}
+
+priv fn video_range_from_raw(code: u8) -> Option<bobine.video.ColorRange> {
+    match code {
+        2u8 => .Some(.Full),
+        1u8 => .Some(.Limited),
+        _ => .None,
+    }
+}
+
+priv fn bitstream_chroma_from_tracked(
+    tracked: TrackedChroma,
+    raw_code: u8,
+) -> Option<bobine.video.ChromaLocation> {
+    match tracked {
+        .Explicit { value } => .Some(value),
+        .Absent => .None,
+        .Unknown => match raw_code {
+            2u8 => .Some(.Center),
+            _ => .None,
+        },
+    }
+}
+
+priv fn video_frame_info_from_raw(
+    raw: FfmpegVideoInfoRaw,
+    container_matrix: Option<u64>,
+    container_range: Option<u64>,
+    container_chroma_horz: Option<u64>,
+    container_chroma_vert: Option<u64>,
+    bitstream_chroma: Option<bobine.video.ChromaLocation>,
+) -> VideoFrameInfo {
+    let pts_ns: Option<i64> = if raw.has_pts != 0u8 { .Some(raw.pts) } else { .None }
+    let container = bobine.demux.ColourInfo {
+        matrix_coefficients: container_matrix
+        range: container_range
+        chroma_siting_horz: container_chroma_horz
+        chroma_siting_vert: container_chroma_vert
+    }
+    let (matrix, range, chroma) = resolve_video_color(
+        video_matrix_from_raw(raw.matrix),
+        video_range_from_raw(raw.range),
+        bitstream_chroma,
+        container,
+        raw.height,
+    )
+    VideoFrameInfo {
+        pts_ns,
+        width: raw.width,
+        height: raw.height,
+        matrix,
+        range,
+        chroma,
+    }
+}
+
+priv fn audio_frame_info_from_raw(raw: FfmpegAudioInfoRaw) -> AudioFrameInfo {
+    let pts_ns: Option<i64> = if raw.has_pts != 0u8 { .Some(raw.pts) } else { .None }
+    AudioFrameInfo {
+        pts_ns,
+        sample_rate: raw.sample_rate,
+        frames: raw.frames,
+        src_channels: raw.src_channels,
+    }
+}
+
+pub layer VideoDecoder.Ffmpeg: VideoDecoder needs { FfmpegRaw } {
+    let state: std.sync.Shared<std.sync.Mutex<FfmpegVideoSession>> =
+        std.sync.Shared.new_mutex<FfmpegVideoSession>(FfmpegVideoSession {})
+    defer release_ffmpeg_video_session(move state)
+
+    fn open(cfg: VideoDecoderConfig) fails { DecoderError } {
+        let err_out: Option<DecoderError> = .None
+        std.sync.Shared.with_mutex<FfmpegVideoSession, ()>(state, |mut s: FfmpegVideoSession| {
+            if s.handle.is_some() {
+                err_out = .Some(.InvalidConfig)
+                return
+            }
+            let initial_extradata: Vec<u8> = cfg.extradata.clone()
+            let extradata: [u8] = initial_extradata.view_of()
+            let tracker = H264ChromaTracker.from_avcc(extradata)
+            let lib_dir: [u8] = cfg.lib_dir
+            let status: i32 = 0i32
+            let opened = FfmpegRaw.open(
+                FFMPEG_CODEC_H264,
+                extradata,
+                cfg.width,
+                cfg.height,
+                cfg.timebase_num,
+                cfg.timebase_den,
+                0u32,
+                0u32,
+                lib_dir,
+                mut status,
+            )
+            let handle = match opened {
+                .Some(value) => value,
+                .None => {
+                    err_out = .Some(ffmpeg_status_error(status))
+                    return
+                }
+            }
+            s.handle = .Some(handle)
+            s.drain_pending = false
+            s.container_matrix = cfg.container_colour.matrix_coefficients
+            s.container_range = cfg.container_colour.range
+            s.container_chroma_horz = cfg.container_colour.chroma_siting_horz
+            s.container_chroma_vert = cfg.container_colour.chroma_siting_vert
+            s.initial_extradata = initial_extradata
+            s.tracker = tracker
+        })
+        if err_out is .Some(err) {
+            fail err
+        }
+    }
+
+    fn send(data: [u8], meta: PacketMeta) -> SendOutcome fails { DecoderError } {
+        let err_out: Option<DecoderError> = .None
+        let outcome: SendOutcome = .Accepted
+        let pts: i64 = meta.pts_ns ?? 0i64
+        let dts: i64 = meta.dts_ns ?? 0i64
+        let has_pts: u8 = if meta.pts_ns.is_some() { 1u8 } else { 0u8 }
+        let has_dts: u8 = if meta.dts_ns.is_some() { 1u8 } else { 0u8 }
+        let is_key: u8 = if meta.keyframe { 1u8 } else { 0u8 }
+        std.sync.Shared.with_mutex<FfmpegVideoSession, ()>(state, |mut s: FfmpegVideoSession| {
+            let handle = match s.handle {
+                .Some(value) => value,
+                .None => {
+                    err_out = .Some(.Closed)
+                    return
+                }
+            }
+            let rc = FfmpegRaw.send_packet(handle, data, pts, dts, has_pts, has_dts, is_key)
+            if rc == FFMPEG_OK {
+                outcome = .Accepted
+                H264ChromaTracker.observe_packet(mut s.tracker, data, meta.pts_ns)
+            } else if rc == FFMPEG_AGAIN {
+                outcome = .NeedOutput
+            } else if rc == FFMPEG_EOF {
+                outcome = .Eof
+            } else {
+                err_out = .Some(ffmpeg_status_error(rc))
+            }
+        })
+        if err_out is .Some(err) {
+            fail err
+        }
+        outcome
+    }
+
+    fn receive(mut y: Vec<u8>, mut u: Vec<u8>, mut v: Vec<u8>) -> ReceiveOutcome<VideoFrameInfo> fails { DecoderError } {
+        let err_out: Option<DecoderError> = .None
+        let outcome: ReceiveOutcome<VideoFrameInfo> = .NeedInput
+        std.sync.Shared.with_mutex<FfmpegVideoSession, ()>(state, |mut s: FfmpegVideoSession| {
+            let handle = match s.handle {
+                .Some(value) => value,
+                .None => {
+                    err_out = .Some(.Closed)
+                    return
+                }
+            }
+            if s.drain_pending {
+                let drc = FfmpegRaw.send_drain(handle)
+                if drc == FFMPEG_OK || drc == FFMPEG_EOF {
+                    s.drain_pending = false
+                } else if drc != FFMPEG_AGAIN {
+                    err_out = .Some(ffmpeg_status_error(drc))
+                    return
+                }
+            }
+
+            let raw = FfmpegVideoInfoRaw {}
+            let y_len: u64 = y.len()
+            let u_len: u64 = u.len()
+            let v_len: u64 = v.len()
+            let rc: i32 = FfmpegRaw.receive_video(
+                handle,
+                mut y.slice_mut(0u64, y_len),
+                mut u.slice_mut(0u64, u_len),
+                mut v.slice_mut(0u64, v_len),
+                mut raw,
+            )
+            if rc == FFMPEG_ERR_BUF_SMALL {
+                let w: u32 = raw.width
+                let hh: u32 = raw.height
+                if w == 0u32 || w > 8192u32 || hh == 0u32 || hh > 8192u32 {
+                    err_out = .Some(.Internal)
+                    return
+                }
+                let w64: u64 = w.to_u64()
+                let h64: u64 = hh.to_u64()
+                let cw: u64 = (w64 + 1u64) / 2u64
+                let ch: u64 = (h64 + 1u64) / 2u64
+                let y_need: u64 = raw.y_bytes.to_u64()
+                let u_need: u64 = raw.u_bytes.to_u64()
+                let v_need: u64 = raw.v_bytes.to_u64()
+                if y_need != w64 * h64 || u_need != cw * ch || v_need != cw * ch {
+                    err_out = .Some(.Internal)
+                    return
+                }
+                y.resize_u8(y_need, 0u8)
+                u.resize_u8(u_need, 0u8)
+                v.resize_u8(v_need, 0u8)
+                let y_new: u64 = y.len()
+                let u_new: u64 = u.len()
+                let v_new: u64 = v.len()
+                rc = FfmpegRaw.receive_video(
+                    handle,
+                    mut y.slice_mut(0u64, y_new),
+                    mut u.slice_mut(0u64, u_new),
+                    mut v.slice_mut(0u64, v_new),
+                    mut raw,
+                )
+            }
+            if rc == FFMPEG_OK {
+                let frame_pts: Option<i64> = if raw.has_pts != 0u8 { .Some(raw.pts) } else { .None }
+                let tracked = H264ChromaTracker.take_for_frame(mut s.tracker, frame_pts)
+                let bitstream_chroma = bitstream_chroma_from_tracked(tracked, raw.chroma)
+                outcome = .Frame {
+                    value: video_frame_info_from_raw(
+                        raw,
+                        s.container_matrix,
+                        s.container_range,
+                        s.container_chroma_horz,
+                        s.container_chroma_vert,
+                        bitstream_chroma,
+                    ),
+                }
+            } else if rc == FFMPEG_AGAIN {
+                outcome = .NeedInput
+            } else if rc == FFMPEG_EOF {
+                outcome = .Eof
+            } else {
+                err_out = .Some(ffmpeg_status_error(rc))
+            }
+        })
+        if err_out is .Some(err) {
+            fail err
+        }
+        outcome
+    }
+
+    fn drain() fails { DecoderError } {
+        let err_out: Option<DecoderError> = .None
+        std.sync.Shared.with_mutex<FfmpegVideoSession, ()>(state, |mut s: FfmpegVideoSession| {
+            let handle = match s.handle {
+                .Some(value) => value,
+                .None => {
+                    err_out = .Some(.Closed)
+                    return
+                }
+            }
+            let rc = FfmpegRaw.send_drain(handle)
+            if rc == FFMPEG_OK || rc == FFMPEG_EOF {
+                s.drain_pending = false
+            } else if rc == FFMPEG_AGAIN {
+                s.drain_pending = true
+            } else {
+                err_out = .Some(ffmpeg_status_error(rc))
+            }
+        })
+        if err_out is .Some(err) {
+            fail err
+        }
+    }
+
+    fn discard() fails { DecoderError } {
+        let err_out: Option<DecoderError> = .None
+        std.sync.Shared.with_mutex<FfmpegVideoSession, ()>(state, |mut s: FfmpegVideoSession| {
+            let handle = match s.handle {
+                .Some(value) => value,
+                .None => {
+                    err_out = .Some(.Closed)
+                    return
+                }
+            }
+            let rc = FfmpegRaw.flush(handle)
+            if rc == FFMPEG_OK {
+                s.drain_pending = false
+                let restored = H264ChromaTracker.from_avcc(s.initial_extradata.view_of())
+                s.tracker = restored
+            } else {
+                err_out = .Some(ffmpeg_status_error(rc))
+            }
+        })
+        if err_out is .Some(err) {
+            fail err
+        }
+    }
+
+    fn close() {
+        std.sync.Shared.with_mutex<FfmpegVideoSession, ()>(state, |mut s: FfmpegVideoSession| {
+            let handle = s.handle
+            s.handle = .None
+            s.drain_pending = false
+            s.initial_extradata.clear()
+            s.tracker = H264ChromaTracker.from_avcc([])
+            if handle is .Some(h) {
+                FfmpegRaw.close(h)
+            }
+        })
+    }
+}
+
+pub layer AudioDecoder.Ffmpeg: AudioDecoder needs { FfmpegRaw } {
+    let state: std.sync.Shared<std.sync.Mutex<FfmpegAudioSession>> =
+        std.sync.Shared.new_mutex<FfmpegAudioSession>(FfmpegAudioSession {})
+    defer release_ffmpeg_audio_session(move state)
+
+    fn open(cfg: AudioDecoderConfig) fails { DecoderError } {
+        let err_out: Option<DecoderError> = .None
+        std.sync.Shared.with_mutex<FfmpegAudioSession, ()>(state, |mut s: FfmpegAudioSession| {
+            if s.handle.is_some() {
+                err_out = .Some(.InvalidConfig)
+                return
+            }
+            let extradata: [u8] = cfg.extradata.view_of()
+            let lib_dir: [u8] = cfg.lib_dir
+            let status: i32 = 0i32
+            let opened = FfmpegRaw.open(
+                FFMPEG_CODEC_AAC,
+                extradata,
+                0u32,
+                0u32,
+                cfg.timebase_num,
+                cfg.timebase_den,
+                cfg.sample_rate,
+                cfg.channels,
+                lib_dir,
+                mut status,
+            )
+            let handle = match opened {
+                .Some(value) => value,
+                .None => {
+                    err_out = .Some(ffmpeg_status_error(status))
+                    return
+                }
+            }
+            s.handle = .Some(handle)
+            s.drain_pending = false
+        })
+        if err_out is .Some(err) {
+            fail err
+        }
+    }
+
+    fn send(data: [u8], meta: PacketMeta) -> SendOutcome fails { DecoderError } {
+        let err_out: Option<DecoderError> = .None
+        let outcome: SendOutcome = .Accepted
+        let pts: i64 = meta.pts_ns ?? 0i64
+        let dts: i64 = meta.dts_ns ?? 0i64
+        let has_pts: u8 = if meta.pts_ns.is_some() { 1u8 } else { 0u8 }
+        let has_dts: u8 = if meta.dts_ns.is_some() { 1u8 } else { 0u8 }
+        let is_key: u8 = if meta.keyframe { 1u8 } else { 0u8 }
+        std.sync.Shared.with_mutex<FfmpegAudioSession, ()>(state, |mut s: FfmpegAudioSession| {
+            let handle = match s.handle {
+                .Some(value) => value,
+                .None => {
+                    err_out = .Some(.Closed)
+                    return
+                }
+            }
+            let rc = FfmpegRaw.send_packet(handle, data, pts, dts, has_pts, has_dts, is_key)
+            if rc == FFMPEG_OK {
+                outcome = .Accepted
+            } else if rc == FFMPEG_AGAIN {
+                outcome = .NeedOutput
+            } else if rc == FFMPEG_EOF {
+                outcome = .Eof
+            } else {
+                err_out = .Some(ffmpeg_status_error(rc))
+            }
+        })
+        if err_out is .Some(err) {
+            fail err
+        }
+        outcome
+    }
+
+    fn receive(mut pcm: Vec<f32>) -> ReceiveOutcome<AudioFrameInfo> fails { DecoderError } {
+        let err_out: Option<DecoderError> = .None
+        let outcome: ReceiveOutcome<AudioFrameInfo> = .NeedInput
+        std.sync.Shared.with_mutex<FfmpegAudioSession, ()>(state, |mut s: FfmpegAudioSession| {
+            let handle = match s.handle {
+                .Some(value) => value,
+                .None => {
+                    err_out = .Some(.Closed)
+                    return
+                }
+            }
+            if s.drain_pending {
+                let drc = FfmpegRaw.send_drain(handle)
+                if drc == FFMPEG_OK || drc == FFMPEG_EOF {
+                    s.drain_pending = false
+                } else if drc != FFMPEG_AGAIN {
+                    err_out = .Some(ffmpeg_status_error(drc))
+                    return
+                }
+            }
+
+            let raw = FfmpegAudioInfoRaw {}
+            let pcm_len: u64 = pcm.len()
+            let rc: i32 = FfmpegRaw.receive_audio_f32(
+                handle,
+                mut pcm.slice_mut(0u64, pcm_len),
+                mut raw,
+            )
+            if rc == FFMPEG_ERR_BUF_SMALL {
+                let frames: u64 = raw.frames.to_u64()
+                if frames > std.u64.MAX / 2u64 {
+                    err_out = .Some(.Internal)
+                    return
+                }
+                let needed: u64 = frames * 2u64
+                pcm = Vec.filled(needed, 0.0f32)
+                let pcm_new: u64 = pcm.len()
+                rc = FfmpegRaw.receive_audio_f32(
+                    handle,
+                    mut pcm.slice_mut(0u64, pcm_new),
+                    mut raw,
+                )
+            }
+            if rc == FFMPEG_OK {
+                outcome = .Frame { value: audio_frame_info_from_raw(raw) }
+            } else if rc == FFMPEG_AGAIN {
+                outcome = .NeedInput
+            } else if rc == FFMPEG_EOF {
+                outcome = .Eof
+            } else {
+                err_out = .Some(ffmpeg_status_error(rc))
+            }
+        })
+        if err_out is .Some(err) {
+            fail err
+        }
+        outcome
+    }
+
+    fn drain() fails { DecoderError } {
+        let err_out: Option<DecoderError> = .None
+        std.sync.Shared.with_mutex<FfmpegAudioSession, ()>(state, |mut s: FfmpegAudioSession| {
+            let handle = match s.handle {
+                .Some(value) => value,
+                .None => {
+                    err_out = .Some(.Closed)
+                    return
+                }
+            }
+            let rc = FfmpegRaw.send_drain(handle)
+            if rc == FFMPEG_OK || rc == FFMPEG_EOF {
+                s.drain_pending = false
+            } else if rc == FFMPEG_AGAIN {
+                s.drain_pending = true
+            } else {
+                err_out = .Some(ffmpeg_status_error(rc))
+            }
+        })
+        if err_out is .Some(err) {
+            fail err
+        }
+    }
+
+    fn discard() fails { DecoderError } {
+        let err_out: Option<DecoderError> = .None
+        std.sync.Shared.with_mutex<FfmpegAudioSession, ()>(state, |mut s: FfmpegAudioSession| {
+            let handle = match s.handle {
+                .Some(value) => value,
+                .None => {
+                    err_out = .Some(.Closed)
+                    return
+                }
+            }
+            let rc = FfmpegRaw.flush(handle)
+            if rc == FFMPEG_OK {
+                s.drain_pending = false
+            } else {
+                err_out = .Some(ffmpeg_status_error(rc))
+            }
+        })
+        if err_out is .Some(err) {
+            fail err
+        }
+    }
+
+    fn close() {
+        std.sync.Shared.with_mutex<FfmpegAudioSession, ()>(state, |mut s: FfmpegAudioSession| {
+            let handle = s.handle
+            s.handle = .None
+            s.drain_pending = false
+            if handle is .Some(h) {
+                FfmpegRaw.close(h)
+            }
+        })
+    }
+}

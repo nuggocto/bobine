@@ -226,3 +226,163 @@ test "run_probe_mkv reports missing files without trapping" {
         assert run_probe_mkv(path) == 1u8
     }
 }
+
+test "parse_cli accepts decode-check raw non-UTF-8 path and ffmpeg-lib-dir" {
+    provide { std.sys.Stdio.Null } {
+        let raw_args: Vec<std.bytes.Bytes> = []
+        let flag = std.bytes.Bytes.new()
+        flag.push_str("--decode-check")
+        raw_args.push(move flag)
+        let path_bytes: [u8] = [0x2Fu8, 0x66u8, 0x69u8, 0xFFu8, 0x2Eu8, 0x6Du8, 0x6Bu8, 0x76u8]
+        let path_arg = std.bytes.Bytes.new()
+        path_arg.push_bytes(path_bytes)
+        raw_args.push(move path_arg)
+        let dir_flag = std.bytes.Bytes.new()
+        dir_flag.push_str("--ffmpeg-lib-dir")
+        raw_args.push(move dir_flag)
+        let dir_arg = std.bytes.Bytes.new()
+        dir_arg.push_str("/tmp/ffmpeg/lib")
+        raw_args.push(move dir_arg)
+
+        let parsed = parse_cli(raw_args)
+        let opts = parsed ?? CliOptions {}
+        assert opts.mode is .DecodeCheck
+        assert opts.ffmpeg_lib_dir == "/tmp/ffmpeg/lib"
+        let raw_match = match opts.decode_path {
+            .Some(path) => {
+                let raw = path.view_of()
+                raw.len() == path_bytes.len() && raw[3u64] == 0xFFu8
+            }
+            .None => false,
+        }
+        assert raw_match
+
+        let dash_opts = parse_cli(cli_args(["--decode-check", "--clip.mkv"])) ?? CliOptions {}
+        assert dash_opts.mode is .DecodeCheck
+        let dash_match = match dash_opts.decode_path {
+            .Some(path) => path.display_safe() == "--clip.mkv"
+            .None => false,
+        }
+        assert dash_match
+
+        let reversed_opts = parse_cli(cli_args([
+            "--ffmpeg-lib-dir",
+            "/opt/ff/lib",
+            "--decode-check",
+            "a.mkv",
+        ])) ?? CliOptions {}
+        assert reversed_opts.mode is .DecodeCheck
+        assert reversed_opts.ffmpeg_lib_dir == "/opt/ff/lib"
+    }
+}
+
+test "parse_cli rejects missing decode-check args mode conflicts and foreign options" {
+    provide { std.sys.Stdio.Null } {
+        assert parse_cli(cli_args(["--decode-check"])).is_none()
+        assert parse_cli(cli_args(["--decode-check", "a.mkv", "--ffmpeg-lib-dir"])).is_none()
+        assert parse_cli(cli_args(["--decode-check", "film.mkv", "--ffmpeg-lib-dir", ""])).is_none()
+        assert parse_cli(cli_args(["--ffmpeg-lib-dir", "/tmp/lib"])).is_none()
+        assert parse_cli(cli_args(["--probe-mkv", "a.mkv", "--ffmpeg-lib-dir", "/tmp/lib"])).is_none()
+        assert parse_cli(cli_args(["--decode-check", "a.mkv", "--ffmpeg-lib-dir", "/tmp/lib", "--tone"])).is_none()
+        assert parse_cli(cli_args(["--decode-check", "a.mkv", "--probe-mkv", "b.mkv"])).is_none()
+        assert parse_cli(cli_args(["--decode-check", "a.mkv", "--window-demo"])).is_none()
+        assert parse_cli(cli_args(["--decode-check", "a.mkv", "--sync-demo"])).is_none()
+        assert parse_cli(cli_args(["--decode-check", "a.mkv", "--width", "640"])).is_none()
+        assert parse_cli(cli_args(["--decode-check", "a.mkv", "--height", "360"])).is_none()
+        assert parse_cli(cli_args(["--decode-check", "a.mkv", "--pattern", "a"])).is_none()
+        assert parse_cli(cli_args(["--decode-check", "a.mkv", "--ms", "100"])).is_none()
+        assert parse_cli(cli_args(["--decode-check", "a.mkv", "--hz", "440"])).is_none()
+        assert parse_cli(cli_args(["--decode-check", "a.mkv", "--device", "null"])).is_none()
+        assert parse_cli(cli_args(["--decode-check", "a.mkv", "--duration-ms", "100"])).is_none()
+        assert parse_cli(cli_args(["--decode-check", "a.mkv", "--pause-at-ms", "50"])).is_none()
+        assert parse_cli(cli_args(["--decode-check", "a.mkv", "--pause-ms", "50"])).is_none()
+        assert parse_cli(cli_args(["--decode-check", "a.mkv", "--headless"])).is_none()
+        assert parse_cli(cli_args(["--decode-check", "a.mkv", "--corrupt-once"])).is_none()
+
+        let raw_args: Vec<std.bytes.Bytes> = []
+        let flag = std.bytes.Bytes.new()
+        flag.push_str("--decode-check")
+        raw_args.push(move flag)
+        let path_arg = std.bytes.Bytes.new()
+        path_arg.push_str("a.mkv")
+        raw_args.push(move path_arg)
+        let dir_flag = std.bytes.Bytes.new()
+        dir_flag.push_str("--ffmpeg-lib-dir")
+        raw_args.push(move dir_flag)
+        let dir_arg = std.bytes.Bytes.new()
+        dir_arg.push_bytes([0x2Fu8, 0xFFu8])
+        raw_args.push(move dir_arg)
+        assert parse_cli(raw_args).is_none()
+    }
+}
+
+test "run_decode_check reports missing files without trapping" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, bobine.codec.FfmpegRaw } {
+        let path = std.path.OsPath.from_str("/missing.mkv")
+        assert run_decode_check(path, "") == 1u8
+    }
+}
+
+test "decode_check_find_configs propagates ffmpeg_lib_dir to video and audio configs" {
+    let tracks: Vec<bobine.demux.TrackInfo> = []
+    tracks.push(bobine.demux.TrackInfo {
+        track_number: 1u64
+        kind: .Video
+        codec_id: .H264
+        codec_id_str: "V_MPEG4/ISO/AVC"
+        codec_private: []
+        video: .Some(bobine.demux.VideoTrackInfo {
+            pixel_width: 320u32
+            pixel_height: 180u32
+            colour: bobine.demux.ColourInfo {
+                matrix_coefficients: .Some(1u64)
+                range: .Some(2u64)
+                chroma_siting_horz: .Some(2u64)
+            }
+        })
+    })
+    tracks.push(bobine.demux.TrackInfo {
+        track_number: 2u64
+        kind: .Audio
+        codec_id: .Aac
+        codec_id_str: "A_AAC"
+        codec_private: []
+        codec_delay_ns: 1_234_567u64
+        audio: .Some(bobine.demux.AudioTrackInfo {
+            sample_rate: 48_000.0f64
+            channels: 2u32
+        })
+    })
+
+    let selected = decode_check_find_configs(
+        tracks.view_of(),
+        1u64,
+        .Some(2u64),
+        "/tmp/bobine-swap",
+    )
+    let chosen: (
+        bobine.codec.VideoDecoderConfig,
+        Option<(u64, bobine.codec.AudioDecoderConfig, u64)>,
+    ) = match selected {
+        .Some(value) => value
+        .None => {
+            assert false
+            (
+                bobine.codec.VideoDecoderConfig {},
+                Option<(u64, bobine.codec.AudioDecoderConfig, u64)>.None,
+            )
+        }
+    }
+    assert chosen.0.lib_dir == "/tmp/bobine-swap"
+    assert chosen.0.container_colour.matrix_coefficients == .Some(1u64)
+    assert chosen.0.container_colour.range == .Some(2u64)
+    assert chosen.0.container_colour.chroma_siting_horz == .Some(2u64)
+    let audio = match chosen.1 {
+        .Some(entry) => entry.1
+        .None => {
+            assert false
+            bobine.codec.AudioDecoderConfig {}
+        }
+    }
+    assert audio.lib_dir == "/tmp/bobine-swap"
+}

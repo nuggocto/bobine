@@ -1,10 +1,23 @@
 # FFmpeg LGPL build
 
-Bobine plans to link a pinned build of FFmpeg for H.264 and AAC software
-decoding once native decoders are integrated. The current executable does not
-link FFmpeg yet. Because the system FFmpeg on Arch Linux reports GPLv3 or
-later, future builds that enable native decoding will ship their own
-LGPL-2.1-or-later libraries.
+Bobine decodes H.264 and AAC with a pinned LGPL-2.1-or-later FFmpeg `8.0.1`
+build. It does not link `libavcodec` or `libavutil` into the executable.
+`codec/ffmpeg/codec_ffmpeg.c` compiles against the 29 unmodified headers
+vendored in [`include/`](include/) and loads `libavutil.so.60` and
+`libavcodec.so.62` at runtime with an explicit-path
+`dlopen(..., RTLD_NOW | RTLD_LOCAL)`. `readelf -d ./bobine` has no
+`libavcodec` or `libavutil` `NEEDED` entry.
+
+The adapter resolves each symbol through `dlsym`, requires runtime major
+versions 60 and 62, requires an approved LGPL 2.1 license string from both
+libraries, and verifies the canonical loaded paths. It rejects `/usr/lib`,
+`/usr/lib64`, `/lib`, `/lib64`, and any path outside the requested library
+directory. The system FFmpeg on Arch Linux reports GPLv3 or later and a
+different major version, so loading it fails closed.
+
+The full rationale lives in
+[`docs/decisions/0006-lgpl-ffmpeg-dlopen-adapter.md`](../../docs/decisions/0006-lgpl-ffmpeg-dlopen-adapter.md).
+The LGPL-2.1 text ships as [`COPYING.LGPLv2.1`](COPYING.LGPLv2.1).
 
 ## Pinned source
 
@@ -30,6 +43,14 @@ The build disables x86 assembly when `nasm` and `yasm` are missing. FFmpeg 8
 removed `libpostproc`; the script passes `--disable-postproc` only when the
 configure script still accepts it.
 
+## Vendored headers
+
+`third_party/ffmpeg/include/` holds the subset of FFmpeg `8.0.1` public headers
+the C adapter compiles against. They are unmodified copies from the pinned
+tarball. CI runs `--verify-headers` on every run, so a header whose installed
+copy differs from the vendored file fails the build instead of drifting from
+the shared libraries the adapter loads.
+
 ## Run the script
 
 [`scripts/build-ffmpeg-lgpl.sh`](../../scripts/build-ffmpeg-lgpl.sh) accepts
@@ -39,10 +60,15 @@ these options:
 ./scripts/build-ffmpeg-lgpl.sh --prefix "$PWD/build/ffmpeg" --work-dir "$PWD/build/ffmpeg-src"
 ./scripts/build-ffmpeg-lgpl.sh --download-only --work-dir "$PWD/build/ffmpeg-src"
 ./scripts/build-ffmpeg-lgpl.sh --audit-only "$PWD/build/ffmpeg" --work-dir "$PWD/build/ffmpeg-src"
+./scripts/build-ffmpeg-lgpl.sh --audit-only "$PWD/build/ffmpeg" --work-dir "$PWD/build/ffmpeg-src" --verify-headers third_party/ffmpeg/include
+./scripts/build-ffmpeg-lgpl.sh --prefix "$PWD/build/ffmpeg" --verify-headers third_party/ffmpeg/include
 ```
 
 `--audit-only` needs the build tree from `--work-dir` so it can inspect
-`ffbuild/config.mak` alongside the installed libraries.
+`ffbuild/config.mak` alongside the installed libraries. `--verify-headers DIR`
+walks every file under `DIR` and requires the same relative path in
+`<prefix>/include` with identical bytes. It works with `--audit-only` or as a
+standalone check with `--prefix`.
 
 The script extracts FFmpeg into `$work_dir/ffmpeg-8.0.1` and writes
 `.bobine-ffmpeg-managed` inside that directory. If the directory already exists
@@ -62,18 +88,52 @@ output does not depend on the host locale, and fails closed on:
   `libm`, `libpthread` and `libdl`
 - `libavcodec.so` not listing `libavutil.so*` in its `NEEDED` entries
 - a `pkg-config` prefix that is `/usr` or does not match the requested prefix
+- a vendored header that is missing from `<prefix>/include` or differs from the
+  installed copy
+
+## Load and swap the libraries
+
+`BOBINE_FFMPEG_LIB_DIR` overrides the library search directory for one process.
+An explicit directory argument or environment value fails closed when it is
+invalid, `/usr/lib`, or outside the approved license/version checks; it does
+not fall back to the libraries beside the executable.
+
+```sh
+export BOBINE_FFMPEG_LIB_DIR="$PWD/build/ffmpeg/lib"
+./bobine --decode-check fixtures/reference-h264-aac.mkv
+```
+
+To test a library swap, copy `libavutil.so.60` and `libavcodec.so.62` with
+their targets into another directory and point `--ffmpeg-lib-dir` at it. The
+report prints the canonical paths of both loaded libraries, which must resolve
+inside that directory:
+
+```sh
+swap="$PWD/build/ffmpeg-swap/lib"
+mkdir -p "$swap"
+cp -a "$PWD/build/ffmpeg/lib"/libav*.so* "$swap/"
+./bobine --decode-check fixtures/reference-h264-aac.mkv --ffmpeg-lib-dir "$swap"
+```
+
+Running `blood test` with `BOBINE_FFMPEG_LIB_DIR` set runs the live H.264/AAC
+integration tests against `fixtures/reference-h264-aac.mkv`; when the variable
+is set and probing fails, those tests fail instead of skipping. Without the
+variable the pure tests still run and pass.
 
 ## LGPL-2.1-or-later obligations
 
 Keep these with every distributed build:
 
-- Link `libavcodec.so` and `libavutil.so` dynamically. Never link the static
+- Load `libavcodec.so` and `libavutil.so` dynamically. Never link the static
   archives into Bobine.
-- Ship the LGPL-2.1 text and the FFmpeg copyright and licence notices.
+- Ship the LGPL-2.1 text (`COPYING.LGPLv2.1`) and the FFmpeg copyright and
+  licence notices.
 - Publish the corresponding source for the exact installed library build: the
   pinned tarball, the build script, the `./configure` flags and any patches.
 - Make the libraries replaceable by users and test a library swap: replace
   `libavcodec.so.*` and `libavutil.so.*` with another compatible LGPL build,
-  then start Bobine and decode H.264/AAC files. Verify that loading resolves to
-  the replacement and that playback still works.
+  then start Bobine and run
+  `./bobine --decode-check fixtures/reference-h264-aac.mkv --ffmpeg-lib-dir <dir>`.
+  Verify that `avcodec_path=` and `avutil_path=` in the report resolve inside
+  that directory and that decoding still succeeds.
 - Check codec patent rules separately for each distribution country.

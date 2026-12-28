@@ -42,6 +42,7 @@ priv enum CliMode {
     SyncDemo
     Ffv1Demo
     ProbeMkv
+    DecodeCheck
 }
 
 priv struct CliOptions {
@@ -62,6 +63,8 @@ priv struct CliOptions {
     sync_headless: bool = false
     ffv1_corrupt_once: bool = false
     probe_path: Option<std.path.OsPath> = .None
+    decode_path: Option<std.path.OsPath> = .None
+    ffmpeg_lib_dir: str = ""
 }
 
 priv fn other_pattern(kind: PatternKind) -> PatternKind {
@@ -542,7 +545,7 @@ priv fn argv_display(raw: [u8]) -> str {
 }
 
 priv fn print_usage() needs { std.sys.Stdio } {
-    std.sys.Stdio.eprintln("usage: bobine [--pattern-check | --window-demo [--pattern a|b] [--switch-ms N] [--exit-ms N] [--width W] [--height H] | --tone [--ms N] [--hz F] [--device NAME] | --sync-demo [--width W] [--height H] [--duration-ms N] [--pause-at-ms N] [--pause-ms N] [--device NAME] [--headless] | --ffv1-demo [--width W] [--height H] [--duration-ms N] [--pause-at-ms N] [--pause-ms N] [--device NAME] [--headless] [--corrupt-once] | --probe-mkv <path>]")
+    std.sys.Stdio.eprintln("usage: bobine [--pattern-check | --window-demo [--pattern a|b] [--switch-ms N] [--exit-ms N] [--width W] [--height H] | --tone [--ms N] [--hz F] [--device NAME] | --sync-demo [--width W] [--height H] [--duration-ms N] [--pause-at-ms N] [--pause-ms N] [--device NAME] [--headless] | --ffv1-demo [--width W] [--height H] [--duration-ms N] [--pause-at-ms N] [--pause-ms N] [--device NAME] [--headless] [--corrupt-once] | --probe-mkv <path> | --decode-check <path> [--ffmpeg-lib-dir DIR]]")
 }
 
 priv fn usage_error(msg: str) -> Option<CliOptions> needs { std.sys.Stdio } {
@@ -560,6 +563,7 @@ priv fn parse_cli(args: Vec<std.bytes.Bytes>) -> Option<CliOptions> needs { std.
     let saw_device_option = false
     let saw_sync_option = false
     let saw_ffv1_option = false
+    let saw_ffmpeg_lib_dir = false
     let i: u64 = 0u64
     while i < args.len() {
         let arg = args[i].clone()
@@ -605,6 +609,30 @@ priv fn parse_cli(args: Vec<std.bytes.Bytes>) -> Option<CliOptions> needs { std.
             opts.mode = .ProbeMkv
             opts.probe_path = .Some(std.path.OsPath.from_bytes(args[i].view_of()))
             saw_mode = true
+        } else if argv_eq(raw, "--decode-check") {
+            if saw_mode {
+                return usage_error("specify only one mode")
+            }
+            i += 1u64
+            if i >= args.len() {
+                return usage_error("--decode-check needs a path")
+            }
+            opts.mode = .DecodeCheck
+            opts.decode_path = .Some(std.path.OsPath.from_bytes(args[i].view_of()))
+            saw_mode = true
+        } else if argv_eq(raw, "--ffmpeg-lib-dir") {
+            i += 1u64
+            if i >= args.len() {
+                return usage_error("--ffmpeg-lib-dir needs a directory")
+            }
+            opts.ffmpeg_lib_dir = match argv_str(args[i].view_of()) {
+                .Some(value) => value
+                .None => return usage_error("--ffmpeg-lib-dir needs a directory"),
+            }
+            if opts.ffmpeg_lib_dir.len() == 0u64 {
+                return usage_error("--ffmpeg-lib-dir must not be empty")
+            }
+            saw_ffmpeg_lib_dir = true
         } else if argv_eq(raw, "--pattern") {
             i += 1u64
             if i >= args.len() {
@@ -796,6 +824,11 @@ priv fn parse_cli(args: Vec<std.bytes.Bytes>) -> Option<CliOptions> needs { std.
         i += 1u64
     }
 
+    let decode_check_mode: bool = opts.mode is .DecodeCheck
+    if saw_ffmpeg_lib_dir && !decode_check_mode {
+        return usage_error("--ffmpeg-lib-dir requires --decode-check")
+    }
+
     match opts.mode {
         .Tone => {
             if saw_window_option || saw_dimension_option {
@@ -866,6 +899,20 @@ priv fn parse_cli(args: Vec<std.bytes.Bytes>) -> Option<CliOptions> needs { std.
             }
         }
         .ProbeMkv => {
+            if saw_window_option || saw_dimension_option {
+                return usage_error("window options require a window mode")
+            }
+            if saw_tone_option {
+                return usage_error("tone options require --tone")
+            }
+            if saw_device_option || saw_sync_option {
+                return usage_error("playback options require a playback demo mode")
+            }
+            if saw_ffv1_option {
+                return usage_error("--corrupt-once requires --ffv1-demo")
+            }
+        }
+        .DecodeCheck => {
             if saw_window_option || saw_dimension_option {
                 return usage_error("window options require a window mode")
             }
@@ -1086,6 +1133,554 @@ priv fn run_probe_mkv(path: std.path.OsPath) -> u8 needs {
     }
 }
 
+@derive(Copy)
+priv struct DecodeCheckVideoStats {
+    frames: u64 = 0u64
+    last_pts: Option<i64> = .None
+    monotonic: bool = true
+    saw_eof: bool = false
+}
+
+@derive(Copy)
+priv struct DecodeCheckAudioStats {
+    frames: u64 = 0u64
+    sample_rate: u32 = 0u32
+    rate_consistent: bool = true
+    saw_eof: bool = false
+}
+
+priv fn decode_check_receive_video(
+    mut y: Vec<u8>,
+    mut u: Vec<u8>,
+    mut v: Vec<u8>,
+    mut stats: DecodeCheckVideoStats,
+) -> Result<(), bobine.codec.DecoderError> needs { bobine.codec.VideoDecoder } {
+    let running: bool = true
+    let failure: Option<bobine.codec.DecoderError> = .None
+    while running {
+        let outcome: Result<bobine.codec.ReceiveOutcome<bobine.codec.VideoFrameInfo>, bobine.codec.DecoderError> =
+            try bobine.codec.VideoDecoder.receive(mut y, mut u, mut v)
+        match outcome {
+            .Ok(.Frame { value: info }) => {
+                stats.frames += 1u64
+                match info.pts_ns {
+                    .Some(pts) => {
+                        if stats.last_pts is .Some(previous) {
+                            if pts <= previous {
+                                stats.monotonic = false
+                            }
+                        }
+                        stats.last_pts = .Some(pts)
+                    }
+                    .None => {
+                        stats.monotonic = false
+                    },
+                }
+            }
+            .Ok(.NeedInput) => {
+                running = false
+            }
+            .Ok(.Eof) => {
+                stats.saw_eof = true
+                running = false
+            }
+            .Err(err) => {
+                failure = .Some(err)
+                running = false
+            }
+        }
+    }
+    match failure {
+        .Some(err) => .Err(err)
+        .None => .Ok(())
+    }
+}
+
+priv fn decode_check_send_video(
+    data: [u8],
+    meta: bobine.codec.PacketMeta,
+    mut y: Vec<u8>,
+    mut u: Vec<u8>,
+    mut v: Vec<u8>,
+    mut stats: DecodeCheckVideoStats,
+) -> Result<(), bobine.codec.DecoderError> needs { bobine.codec.VideoDecoder } {
+    let accepted: bool = false
+    let running: bool = true
+    let failure: Option<bobine.codec.DecoderError> = .None
+    while running {
+        let sent: Result<bobine.codec.SendOutcome, bobine.codec.DecoderError> =
+            try bobine.codec.VideoDecoder.send(data, meta)
+        match sent {
+            .Ok(.Accepted) => {
+                accepted = true
+                running = false
+            }
+            .Ok(.NeedOutput) => {
+                let drained: Result<(), bobine.codec.DecoderError> =
+                    decode_check_receive_video(mut y, mut u, mut v, mut stats)
+                match drained {
+                    .Ok(()) => {}
+                    .Err(err) => {
+                        failure = .Some(err)
+                        running = false
+                    }
+                }
+            }
+            .Ok(.Eof) => {
+                running = false
+            }
+            .Err(err) => {
+                failure = .Some(err)
+                running = false
+            }
+        }
+    }
+    if failure is .Some(err) {
+        return .Err(err)
+    }
+    if accepted {
+        return decode_check_receive_video(mut y, mut u, mut v, mut stats)
+    }
+    .Ok(())
+}
+
+priv fn decode_check_drain_video(
+    mut y: Vec<u8>,
+    mut u: Vec<u8>,
+    mut v: Vec<u8>,
+    mut stats: DecodeCheckVideoStats,
+) -> Result<(), bobine.codec.DecoderError> needs { bobine.codec.VideoDecoder } {
+    let drained: Result<(), bobine.codec.DecoderError> = try bobine.codec.VideoDecoder.drain()
+    match drained {
+        .Err(err) => .Err(err)
+        .Ok(()) => {
+            let running: bool = true
+            let failure: Option<bobine.codec.DecoderError> = .None
+            let rounds: u64 = 0u64
+            while running && rounds < 1024u64 {
+                let step: Result<(), bobine.codec.DecoderError> =
+                    decode_check_receive_video(mut y, mut u, mut v, mut stats)
+                match step {
+                    .Err(err) => {
+                        failure = .Some(err)
+                        running = false
+                    }
+                    .Ok(()) => {
+                        if stats.saw_eof {
+                            running = false
+                        }
+                    }
+                }
+                rounds += 1u64
+            }
+            match failure {
+                .Some(err) => .Err(err)
+                .None => .Ok(())
+            }
+        }
+    }
+}
+
+priv fn decode_check_receive_audio(
+    mut pcm: Vec<f32>,
+    mut trim: bobine.codec.AudioTrimCounter,
+    mut stats: DecodeCheckAudioStats,
+) -> Result<(), bobine.codec.DecoderError> needs { bobine.codec.AudioDecoder } {
+    let running: bool = true
+    let failure: Option<bobine.codec.DecoderError> = .None
+    while running {
+        let outcome: Result<bobine.codec.ReceiveOutcome<bobine.codec.AudioFrameInfo>, bobine.codec.DecoderError> =
+            try bobine.codec.AudioDecoder.receive(mut pcm)
+        match outcome {
+            .Ok(.Frame { value: info }) => {
+                if info.sample_rate == 0u32 {
+                    stats.rate_consistent = false
+                } else if stats.sample_rate == 0u32 {
+                    stats.sample_rate = info.sample_rate
+                } else if info.sample_rate != stats.sample_rate {
+                    stats.rate_consistent = false
+                }
+                stats.frames += info.frames.to_u64()
+                if info.sample_rate != 0u32 {
+                    trim = bobine.codec.audio_trim_set_sample_rate(trim, info.sample_rate)
+                }
+                trim = bobine.codec.audio_trim_add_frames(trim, info.frames.to_u64())
+            }
+            .Ok(.NeedInput) => {
+                running = false
+            }
+            .Ok(.Eof) => {
+                stats.saw_eof = true
+                running = false
+            }
+            .Err(err) => {
+                failure = .Some(err)
+                running = false
+            }
+        }
+    }
+    match failure {
+        .Some(err) => .Err(err)
+        .None => .Ok(())
+    }
+}
+
+priv fn decode_check_send_audio(
+    data: [u8],
+    meta: bobine.codec.PacketMeta,
+    mut pcm: Vec<f32>,
+    mut trim: bobine.codec.AudioTrimCounter,
+    mut stats: DecodeCheckAudioStats,
+) -> Result<(), bobine.codec.DecoderError> needs { bobine.codec.AudioDecoder } {
+    let accepted: bool = false
+    let running: bool = true
+    let failure: Option<bobine.codec.DecoderError> = .None
+    while running {
+        let sent: Result<bobine.codec.SendOutcome, bobine.codec.DecoderError> =
+            try bobine.codec.AudioDecoder.send(data, meta)
+        match sent {
+            .Ok(.Accepted) => {
+                accepted = true
+                running = false
+            }
+            .Ok(.NeedOutput) => {
+                let drained: Result<(), bobine.codec.DecoderError> =
+                    decode_check_receive_audio(mut pcm, mut trim, mut stats)
+                match drained {
+                    .Ok(()) => {}
+                    .Err(err) => {
+                        failure = .Some(err)
+                        running = false
+                    }
+                }
+            }
+            .Ok(.Eof) => {
+                running = false
+            }
+            .Err(err) => {
+                failure = .Some(err)
+                running = false
+            }
+        }
+    }
+    if failure is .Some(err) {
+        return .Err(err)
+    }
+    if accepted {
+        return decode_check_receive_audio(mut pcm, mut trim, mut stats)
+    }
+    .Ok(())
+}
+
+priv fn decode_check_drain_audio(
+    mut pcm: Vec<f32>,
+    mut trim: bobine.codec.AudioTrimCounter,
+    mut stats: DecodeCheckAudioStats,
+) -> Result<(), bobine.codec.DecoderError> needs { bobine.codec.AudioDecoder } {
+    let drained: Result<(), bobine.codec.DecoderError> = try bobine.codec.AudioDecoder.drain()
+    match drained {
+        .Err(err) => .Err(err)
+        .Ok(()) => {
+            let running: bool = true
+            let failure: Option<bobine.codec.DecoderError> = .None
+            let rounds: u64 = 0u64
+            while running && rounds < 1024u64 {
+                let step: Result<(), bobine.codec.DecoderError> =
+                    decode_check_receive_audio(mut pcm, mut trim, mut stats)
+                match step {
+                    .Err(err) => {
+                        failure = .Some(err)
+                        running = false
+                    }
+                    .Ok(()) => {
+                        if stats.saw_eof {
+                            running = false
+                        }
+                    }
+                }
+                rounds += 1u64
+            }
+            match failure {
+                .Some(err) => .Err(err)
+                .None => .Ok(())
+            }
+        }
+    }
+}
+
+priv fn decode_check_find_configs(
+    tracks: [bobine.demux.TrackInfo],
+    video_track_number: u64,
+    audio_track_number: Option<u64>,
+    ffmpeg_lib_dir: str,
+) -> Option<(bobine.codec.VideoDecoderConfig, Option<(u64, bobine.codec.AudioDecoderConfig, u64)>)> {
+    let video_cfg: Option<bobine.codec.VideoDecoderConfig> = .None
+    let audio_entry: Option<(u64, bobine.codec.AudioDecoderConfig, u64)> = .None
+    for track in tracks {
+        if track.track_number == video_track_number && track.kind is .Video && track.codec_id is .H264 {
+            if track.video is .Some(info) {
+                video_cfg = .Some(bobine.codec.VideoDecoderConfig {
+                    width: info.pixel_width
+                    height: info.pixel_height
+                    timebase_num: 1i32
+                    timebase_den: 1_000_000_000i32
+                    extradata: track.codec_private.clone()
+                    lib_dir: ffmpeg_lib_dir.clone()
+                    container_colour: bobine.demux.ColourInfo {
+                        matrix_coefficients: info.colour.matrix_coefficients
+                        transfer_characteristics: info.colour.transfer_characteristics
+                        primaries: info.colour.primaries
+                        range: info.colour.range
+                        chroma_siting_horz: info.colour.chroma_siting_horz
+                        chroma_siting_vert: info.colour.chroma_siting_vert
+                    }
+                })
+            }
+        }
+        if audio_track_number is .Some(number) {
+            if track.track_number == number && track.kind is .Audio && track.codec_id is .Aac {
+                if track.audio is .Some(info) {
+                    audio_entry = .Some((number, bobine.codec.AudioDecoderConfig {
+                        sample_rate: info.sample_rate.to_u32()
+                        channels: info.channels
+                        timebase_num: 1i32
+                        timebase_den: 1_000_000_000i32
+                        extradata: track.codec_private.clone()
+                        lib_dir: ffmpeg_lib_dir.clone()
+                    }, track.codec_delay_ns))
+                }
+            }
+        }
+    }
+    match video_cfg {
+        .Some(cfg) => .Some((cfg, audio_entry))
+        .None => .None,
+    }
+}
+
+priv fn run_decode_check(path: std.path.OsPath, ffmpeg_lib_dir: str) -> u8 needs {
+    std.sys.Fs,
+    std.sys.Stdio,
+    bobine.codec.FfmpegRaw,
+} {
+    let runtime_result: Result<bobine.codec.FfmpegRuntimeInfo, bobine.codec.DecoderError> =
+        try bobine.codec.probe_ffmpeg_runtime(ffmpeg_lib_dir)
+    let runtime = match runtime_result {
+        .Ok(value) => value
+        .Err(err) => {
+            std.sys.Stdio.eprintln("bobine --decode-check: ${bobine.codec.decoder_error_message(err)}")
+            return 1u8
+        }
+    }
+
+    let open_result: Result<bobine.io.MediaFile, bobine.io.MediaIoError> =
+        try bobine.io.MediaFile.open(path)
+    let file = match open_result {
+        .Ok(value) => value
+        .Err(err) => {
+            std.sys.Stdio.eprintln("bobine --decode-check: ${media_io_error_message(err)}")
+            return 1u8
+        }
+    }
+    let display_path = file.display_path()
+
+    provide { bobine.io.MediaReader.File(move file) } {
+        let open_demux_result: Result<bobine.demux.MkvDemuxer, bobine.demux.DemuxError> =
+            try bobine.demux.MkvDemuxer.open(bobine.demux.DemuxLimits {})
+        let demuxer = match open_demux_result {
+            .Ok(value) => value
+            .Err(err) => {
+                std.sys.Stdio.eprintln("bobine --decode-check: ${bobine.demux.demux_error_message(err)}")
+                return 1u8
+            }
+        }
+
+        let primary_video = bobine.demux.primary_video_track(demuxer)
+        let primary_audio = bobine.demux.primary_audio_track(demuxer)
+        let configs = bobine.demux.tracks(demuxer)
+        let selected: Option<(bobine.codec.VideoDecoderConfig, Option<(u64, bobine.codec.AudioDecoderConfig, u64)>)> =
+            if primary_video is .Some(video_number) {
+                decode_check_find_configs(configs, video_number, primary_audio, ffmpeg_lib_dir)
+            } else {
+                .None
+            }
+        let (video_cfg, audio_entry) = match selected {
+            .Some(value) => value
+            .None => {
+                std.sys.Stdio.eprintln("bobine --decode-check: no H.264 video track found")
+                return 1u8
+            }
+        }
+
+        provide { bobine.codec.VideoDecoder.Ffmpeg } {
+            let video_open: Result<(), bobine.codec.DecoderError> =
+                try bobine.codec.VideoDecoder.open(video_cfg)
+            if video_open is .Err(err) {
+                std.sys.Stdio.eprintln("bobine --decode-check: video decoder: ${bobine.codec.decoder_error_message(err)}")
+                return 1u8
+            }
+
+            provide { bobine.codec.AudioDecoder.Ffmpeg } {
+                let audio_track_number: u64 = 0u64
+                let audio_trim: bobine.codec.AudioTrimCounter = bobine.codec.audio_trim_counter_new()
+                let audio_open: Result<(), bobine.codec.DecoderError> =
+                    if audio_entry is .Some(entry) {
+                        audio_track_number = entry.0
+                        audio_trim = bobine.codec.audio_trim_add_codec_delay(audio_trim, entry.2)
+                        try bobine.codec.AudioDecoder.open(entry.1)
+                    } else {
+                        .Ok(())
+                    }
+                if audio_open is .Err(err) {
+                    bobine.codec.VideoDecoder.close()
+                    std.sys.Stdio.eprintln("bobine --decode-check: audio decoder: ${bobine.codec.decoder_error_message(err)}")
+                    return 1u8
+                }
+                defer bobine.codec.VideoDecoder.close()
+                defer bobine.codec.AudioDecoder.close()
+
+                let has_audio: bool = audio_track_number != 0u64
+                let y: Vec<u8> = []
+                let u: Vec<u8> = []
+                let v: Vec<u8> = []
+                let pcm: Vec<f32> = []
+                let video_stats = DecodeCheckVideoStats {}
+                let audio_stats = DecodeCheckAudioStats {}
+                let video_track_number: u64 = match primary_video {
+                    .Some(value) => value
+                    .None => 0u64,
+                }
+
+                let running: bool = true
+                let demux_failure: Option<bobine.demux.DemuxError> = .None
+                let decoder_failure: Option<bobine.codec.DecoderError> = .None
+                while running {
+                    let packet_result: Result<Option<bobine.demux.DemuxPacket>, bobine.demux.DemuxError> =
+                        try bobine.demux.next_packet(mut demuxer)
+                    match packet_result {
+                        .Err(err) => {
+                            demux_failure = .Some(err)
+                            running = false
+                        }
+                        .Ok(.None) => {
+                            running = false
+                        }
+                        .Ok(.Some(packet)) => {
+                            let meta = bobine.codec.PacketMeta {
+                                pts_ns: packet.pts_ns
+                                dts_ns: .None
+                                keyframe: packet.keyframe
+                            }
+                            if packet.track_number == video_track_number {
+                                let step: Result<(), bobine.codec.DecoderError> =
+                                    decode_check_send_video(
+                                        packet.data.view_of(),
+                                        meta,
+                                        mut y,
+                                        mut u,
+                                        mut v,
+                                        mut video_stats,
+                                    )
+                                if step is .Err(err) {
+                                    decoder_failure = .Some(err)
+                                    running = false
+                                }
+                            } else if has_audio && packet.track_number == audio_track_number {
+                                if packet.discard_padding_ns != 0i64 {
+                                    audio_trim = bobine.codec.audio_trim_add_discard_padding(
+                                        audio_trim,
+                                        packet.discard_padding_ns,
+                                        audio_stats.sample_rate,
+                                    )
+                                }
+                                let step: Result<(), bobine.codec.DecoderError> =
+                                    decode_check_send_audio(
+                                        packet.data.view_of(),
+                                        meta,
+                                        mut pcm,
+                                        mut audio_trim,
+                                        mut audio_stats,
+                                    )
+                                if step is .Err(err) {
+                                    decoder_failure = .Some(err)
+                                    running = false
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if demux_failure is .Some(err) {
+                    std.sys.Stdio.eprintln("bobine --decode-check: ${bobine.demux.demux_error_message(err)}")
+                    return 1u8
+                }
+                if decoder_failure is .Some(err) {
+                    std.sys.Stdio.eprintln("bobine --decode-check: ${bobine.codec.decoder_error_message(err)}")
+                    return 1u8
+                }
+
+                let video_drain: Result<(), bobine.codec.DecoderError> =
+                    decode_check_drain_video(mut y, mut u, mut v, mut video_stats)
+                if video_drain is .Err(err) {
+                    std.sys.Stdio.eprintln("bobine --decode-check: video drain: ${bobine.codec.decoder_error_message(err)}")
+                    return 1u8
+                }
+                if has_audio {
+                    let audio_drain: Result<(), bobine.codec.DecoderError> =
+                        decode_check_drain_audio(mut pcm, mut audio_trim, mut audio_stats)
+                    if audio_drain is .Err(err) {
+                        std.sys.Stdio.eprintln("bobine --decode-check: audio drain: ${bobine.codec.decoder_error_message(err)}")
+                        return 1u8
+                    }
+                }
+
+                if video_stats.frames == 0u64 {
+                    std.sys.Stdio.eprintln("bobine --decode-check: no video frames decoded")
+                    return 1u8
+                }
+                if !video_stats.monotonic {
+                    std.sys.Stdio.eprintln("bobine --decode-check: video PTS was not strictly increasing")
+                    return 1u8
+                }
+                if !video_stats.saw_eof {
+                    std.sys.Stdio.eprintln("bobine --decode-check: video decoder did not reach EOF after drain")
+                    return 1u8
+                }
+                let audio_frames: u64 = if has_audio {
+                    if audio_stats.frames == 0u64 {
+                        std.sys.Stdio.eprintln("bobine --decode-check: no audio frames decoded")
+                        return 1u8
+                    }
+                    if audio_stats.sample_rate == 0u32 || !audio_stats.rate_consistent {
+                        std.sys.Stdio.eprintln("bobine --decode-check: audio sample rate was missing or inconsistent")
+                        return 1u8
+                    }
+                    if !audio_stats.saw_eof {
+                        std.sys.Stdio.eprintln("bobine --decode-check: audio decoder did not reach EOF after drain")
+                        return 1u8
+                    }
+                    let kept: u64 =
+                        bobine.codec.audio_trim_kept_frames(audio_trim, audio_stats.sample_rate)
+                    if kept == 0u64 {
+                        std.sys.Stdio.eprintln("bobine --decode-check: audio tracks trimmed to zero frames")
+                        return 1u8
+                    }
+                    kept
+                } else {
+                    0u64
+                }
+
+                let summary = "decode-check ok: path=$display_path avcodec_version=${runtime.avcodec_major}.${runtime.avcodec_minor}.${runtime.avcodec_micro} avutil_version=${runtime.avutil_major}.${runtime.avutil_minor}.${runtime.avutil_micro} avcodec_path=${runtime.avcodec_path} avutil_path=${runtime.avutil_path} avcodec_license=\"${runtime.avcodec_license}\" video_frames=${video_stats.frames} audio_frames=$audio_frames sample_rate=${audio_stats.sample_rate}"
+                if !write_stdout(summary) {
+                    std.sys.Stdio.eprintln("bobine --decode-check: failed to write the report")
+                    return 1u8
+                }
+                0u8
+            }
+        }
+    }
+}
+
 priv fn run_cli() -> u8 needs {
     std.sys.Env,
     std.sys.Fs,
@@ -1093,6 +1688,7 @@ priv fn run_cli() -> u8 needs {
     ui.WindowHost,
     bobine.audio.AlsaRaw,
     bobine.audio.AlsaWake,
+    bobine.codec.FfmpegRaw,
     std.tasks.Tasks,
     std.sys.HostTelemetry,
 } {
@@ -1112,6 +1708,10 @@ priv fn run_cli() -> u8 needs {
             .Some(path) => run_probe_mkv(path)
             .None => return 2u8,
         }
+        .DecodeCheck => match opts.decode_path {
+            .Some(path) => run_decode_check(path, opts.ffmpeg_lib_dir)
+            .None => return 2u8,
+        }
     }
 }
 
@@ -1123,6 +1723,7 @@ pub fn main() -> u8 {
         ui.WindowHost,
         bobine.audio.AlsaRaw,
         bobine.audio.AlsaWake,
+        bobine.codec.FfmpegRaw,
     } {
         run_cli()
     }
