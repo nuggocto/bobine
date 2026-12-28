@@ -1,0 +1,360 @@
+namespace bobine.video
+
+pub const MAX_VIDEO_DIM: u64 = 8192
+
+@derive(Copy, Eq, Show)
+pub enum ColorMatrix {
+    Bt601
+    Bt709
+}
+
+@derive(Copy, Eq, Show)
+pub enum ColorRange {
+    Limited
+    Full
+}
+
+@derive(Copy, Eq, Show)
+pub enum ChromaLocation {
+    Left
+    Center
+}
+
+@derive(Copy, Eq, Show)
+pub enum YuvError {
+    InvalidDimensions
+    InvalidStride
+    BufferTooSmall
+}
+
+@derive(Copy, Eq)
+pub struct Yuv420Layout {
+    pub width: u64
+    pub height: u64
+    pub y_stride: u64
+    pub u_stride: u64
+    pub v_stride: u64
+    pub matrix: ColorMatrix = .Bt709
+    pub range: ColorRange = .Limited
+    pub chroma: ChromaLocation = .Left
+}
+
+@derive(Copy)
+priv struct ColorCoefficients {
+    y_off: i64
+    y_scale_q16: i64
+    c_scale_q16: i64
+    r_cr_q16: i64
+    g_cb_q16: i64
+    g_cr_q16: i64
+    b_cb_q16: i64
+}
+
+pub fn tight_yuv420_layout(
+    width: u64,
+    height: u64,
+    matrix: ColorMatrix,
+    range: ColorRange,
+    chroma: ChromaLocation,
+) -> Yuv420Layout fails { YuvError } {
+    if width == 0u64 || width > MAX_VIDEO_DIM || height == 0u64 || height > MAX_VIDEO_DIM {
+        fail .InvalidDimensions
+    }
+    let cw: u64 = (width + 1u64) / 2u64
+    Yuv420Layout {
+        width,
+        height,
+        y_stride: width,
+        u_stride: cw,
+        v_stride: cw,
+        matrix,
+        range,
+        chroma,
+    }
+}
+
+pub fn validate_yuv420_planes(
+    layout: Yuv420Layout,
+    y: [u8],
+    u: [u8],
+    v: [u8],
+    dst_rgba: [u8],
+) fails { YuvError } {
+    if layout.width == 0u64
+        || layout.width > MAX_VIDEO_DIM
+        || layout.height == 0u64
+        || layout.height > MAX_VIDEO_DIM
+    {
+        fail .InvalidDimensions
+    }
+    let cw: u64 = (layout.width + 1u64) / 2u64
+    let ch: u64 = (layout.height + 1u64) / 2u64
+    if layout.y_stride < layout.width || layout.u_stride < cw || layout.v_stride < cw {
+        fail .InvalidStride
+    }
+    if !plane_fits(y.len(), layout.height, layout.y_stride, layout.width) {
+        fail .BufferTooSmall
+    }
+    if !plane_fits(u.len(), ch, layout.u_stride, cw) {
+        fail .BufferTooSmall
+    }
+    if !plane_fits(v.len(), ch, layout.v_stride, cw) {
+        fail .BufferTooSmall
+    }
+    if dst_rgba.len() < layout.width * layout.height * 4u64 {
+        fail .BufferTooSmall
+    }
+}
+
+priv fn plane_fits(buf_len: u64, rows: u64, stride: u64, row_len: u64) -> bool {
+    if rows == 0u64 || stride < row_len {
+        return false
+    }
+    let tail: u64 = rows - 1u64
+    if tail != 0u64 && stride > (std.u64.MAX - row_len) / tail {
+        return false
+    }
+    let needed: u64 = tail * stride + row_len
+    needed <= buf_len
+}
+
+priv fn round_div(num: i64, den: i64) -> i64 {
+    (num + den / 2i64) / den
+}
+
+priv fn color_coefficients(matrix: ColorMatrix, range: ColorRange) -> ColorCoefficients {
+    let unit: i64 = 1_000_000i64
+    let (kr, kb): (i64, i64) = match matrix {
+        .Bt601 => (299_000i64, 114_000i64),
+        .Bt709 => (212_600i64, 72_200i64),
+    }
+    let kg: i64 = unit - kr - kb
+    let (y_off, y_scale_q16, c_scale_q16): (i64, i64, i64) = match range {
+        .Limited => (
+            16i64,
+            round_div(255i64 * 65536i64, 219i64),
+            round_div(255i64 * 65536i64, 224i64),
+        ),
+        .Full => (0i64, 65536i64, 65536i64),
+    }
+    ColorCoefficients {
+        y_off,
+        y_scale_q16,
+        c_scale_q16,
+        r_cr_q16: round_div(2i64 * (unit - kr) * c_scale_q16, unit),
+        g_cb_q16: -round_div(2i64 * kb * (unit - kb) * c_scale_q16, unit * kg),
+        g_cr_q16: -round_div(2i64 * kr * (unit - kr) * c_scale_q16, unit * kg),
+        b_cb_q16: round_div(2i64 * (unit - kb) * c_scale_q16, unit),
+    }
+}
+
+priv fn chroma_row_pair(py: u64, ch: u64) -> (u64, u64) {
+    if py == 0u64 {
+        return (0u64, 0u64)
+    }
+    let a: u64 = py / 2u64
+    if py % 2u64 == 0u64 {
+        return (a, a - 1u64)
+    }
+    (a, std.num.min(a + 1u64, ch - 1u64))
+}
+
+priv fn vert_sample(plane: [u8], row_a: u64, row_b: u64, cx: u64) -> u32 {
+    let a: u32 = plane[row_a + cx].to_u32()
+    let b: u32 = plane[row_b + cx].to_u32()
+    (3u32 * a + b + 2u32) / 4u32
+}
+
+priv fn sample_chroma(
+    plane: [u8],
+    row_a: u64,
+    row_b: u64,
+    cw: u64,
+    px: u64,
+    chroma: ChromaLocation,
+) -> u32 {
+    let cx: u64 = px / 2u64
+    if chroma is .Left {
+        if px % 2u64 == 0u64 {
+            return vert_sample(plane, row_a, row_b, cx)
+        }
+        let next: u64 = std.num.min(cx + 1u64, cw - 1u64)
+        return (vert_sample(plane, row_a, row_b, cx) + vert_sample(plane, row_a, row_b, next) + 1u32) / 2u32
+    }
+    if px == 0u64 {
+        return vert_sample(plane, row_a, row_b, 0u64)
+    }
+    if px % 2u64 == 0u64 {
+        let prev: u64 = cx - 1u64
+        return (3u32 * vert_sample(plane, row_a, row_b, cx) + vert_sample(plane, row_a, row_b, prev) + 2u32) / 4u32
+    }
+    let next: u64 = std.num.min(cx + 1u64, cw - 1u64)
+    (3u32 * vert_sample(plane, row_a, row_b, cx) + vert_sample(plane, row_a, row_b, next) + 2u32) / 4u32
+}
+
+priv fn clamp_i64_u8(v: i64) -> u8 {
+    if v < 0i64 {
+        return 0u8
+    }
+    if v > 255i64 {
+        return 255u8
+    }
+    v.to_u8()
+}
+
+priv fn store_pixel_scalar(
+    mut dst: [u8],
+    off: u64,
+    y_val: u32,
+    u_val: u32,
+    v_val: u32,
+    coeff: ColorCoefficients,
+) {
+    let y_adj: i64 = y_val.to_i64() - coeff.y_off
+    let cb: i64 = u_val.to_i64() - 128i64
+    let cr: i64 = v_val.to_i64() - 128i64
+    let y_term: i64 = coeff.y_scale_q16 * y_adj
+    let r: i64 = (y_term + coeff.r_cr_q16 * cr + 32768i64) >> 16i64
+    let g: i64 = (y_term + coeff.g_cb_q16 * cb + coeff.g_cr_q16 * cr + 32768i64) >> 16i64
+    let b: i64 = (y_term + coeff.b_cb_q16 * cb + 32768i64) >> 16i64
+    dst[off] = clamp_i64_u8(r)
+    dst[off + 1u64] = clamp_i64_u8(g)
+    dst[off + 2u64] = clamp_i64_u8(b)
+    dst[off + 3u64] = 255u8
+}
+
+pub fn yuv420p_to_rgba8_scalar(
+    layout: Yuv420Layout,
+    y: [u8],
+    u: [u8],
+    v: [u8],
+    mut dst_rgba: [u8],
+) fails { YuvError } {
+    validate_yuv420_planes(layout, y, u, v, dst_rgba)?
+    let coeff = color_coefficients(layout.matrix, layout.range)
+    let cw: u64 = (layout.width + 1u64) / 2u64
+    let ch: u64 = (layout.height + 1u64) / 2u64
+
+    for py in 0..layout.height {
+        let (cy_a, cy_b) = chroma_row_pair(py, ch)
+        let u_row_a: u64 = cy_a * layout.u_stride
+        let u_row_b: u64 = cy_b * layout.u_stride
+        let v_row_a: u64 = cy_a * layout.v_stride
+        let v_row_b: u64 = cy_b * layout.v_stride
+        let y_row: u64 = py * layout.y_stride
+        let dst_row: u64 = py * layout.width * 4u64
+
+        for px in 0..layout.width {
+            let y_val: u32 = y[y_row + px].to_u32()
+            let u_val: u32 = sample_chroma(u, u_row_a, u_row_b, cw, px, layout.chroma)
+            let v_val: u32 = sample_chroma(v, v_row_a, v_row_b, cw, px, layout.chroma)
+            store_pixel_scalar(mut dst_rgba, dst_row + px * 4u64, y_val, u_val, v_val, coeff)
+        }
+    }
+}
+
+priv fn q16_to_f32(q: i64) -> f32 {
+    q.to_f32() / 65536.0f32
+}
+
+pub fn yuv420p_to_rgba8_simd(
+    layout: Yuv420Layout,
+    y: [u8],
+    u: [u8],
+    v: [u8],
+    mut dst_rgba: [u8],
+) fails { YuvError } {
+    validate_yuv420_planes(layout, y, u, v, dst_rgba)?
+    let coeff = color_coefficients(layout.matrix, layout.range)
+    let cw: u64 = (layout.width + 1u64) / 2u64
+    let ch: u64 = (layout.height + 1u64) / 2u64
+
+    let y_off_f: f32 = coeff.y_off.to_f32()
+    let y_scale_f: f32 = q16_to_f32(coeff.y_scale_q16)
+    let r_cr_vec = std.simd.f32x8.splat(q16_to_f32(coeff.r_cr_q16))
+    let g_cb_vec = std.simd.f32x8.splat(q16_to_f32(coeff.g_cb_q16))
+    let g_cr_vec = std.simd.f32x8.splat(q16_to_f32(coeff.g_cr_q16))
+    let b_cb_vec = std.simd.f32x8.splat(q16_to_f32(coeff.b_cb_q16))
+    let half_vec = std.simd.f32x8.splat(0.5f32)
+
+    for py in 0..layout.height {
+        let (cy_a, cy_b) = chroma_row_pair(py, ch)
+        let u_row_a: u64 = cy_a * layout.u_stride
+        let u_row_b: u64 = cy_b * layout.u_stride
+        let v_row_a: u64 = cy_a * layout.v_stride
+        let v_row_b: u64 = cy_b * layout.v_stride
+        let y_row: u64 = py * layout.y_stride
+        let dst_row: u64 = py * layout.width * 4u64
+        let px: u64 = 0u64
+
+        while px + 8u64 <= layout.width {
+            let y_arr: [f32; 8] = [0.0f32; 8]
+            let cb_arr: [f32; 8] = [0.0f32; 8]
+            let cr_arr: [f32; 8] = [0.0f32; 8]
+            for lane in 0..8u64 {
+                let x: u64 = px + lane
+                let y_f: f32 = y[y_row + x].to_f32()
+                let u_val: u32 = sample_chroma(u, u_row_a, u_row_b, cw, x, layout.chroma)
+                let v_val: u32 = sample_chroma(v, v_row_a, v_row_b, cw, x, layout.chroma)
+                y_arr[lane] = (y_f - y_off_f) * y_scale_f
+                cb_arr[lane] = u_val.to_f32() - 128.0f32
+                cr_arr[lane] = v_val.to_f32() - 128.0f32
+            }
+
+            let y_vec = std.simd.f32x8.from_array(y_arr)
+            let cb_vec = std.simd.f32x8.from_array(cb_arr)
+            let cr_vec = std.simd.f32x8.from_array(cr_arr)
+            let r_raw = std.simd.f32x8.fma(cr_vec, r_cr_vec, y_vec)
+            let g_mid = std.simd.f32x8.fma(cb_vec, g_cb_vec, y_vec)
+            let g_raw = std.simd.f32x8.fma(cr_vec, g_cr_vec, g_mid)
+            let b_raw = std.simd.f32x8.fma(cb_vec, b_cb_vec, y_vec)
+
+            let r_clamped = std.simd.f32x8.clamp(std.simd.f32x8.add(r_raw, half_vec), 0.0f32, 255.0f32)
+            let g_clamped = std.simd.f32x8.clamp(std.simd.f32x8.add(g_raw, half_vec), 0.0f32, 255.0f32)
+            let b_clamped = std.simd.f32x8.clamp(std.simd.f32x8.add(b_raw, half_vec), 0.0f32, 255.0f32)
+            let r_bytes = std.simd.i32x8.to_array(std.simd.f32x8.to_i32(r_clamped))
+            let g_bytes = std.simd.i32x8.to_array(std.simd.f32x8.to_i32(g_clamped))
+            let b_bytes = std.simd.i32x8.to_array(std.simd.f32x8.to_i32(b_clamped))
+
+            for lane in 0..8u64 {
+                let off: u64 = dst_row + (px + lane) * 4u64
+                dst_rgba[off] = r_bytes[lane].to_u8()
+                dst_rgba[off + 1u64] = g_bytes[lane].to_u8()
+                dst_rgba[off + 2u64] = b_bytes[lane].to_u8()
+                dst_rgba[off + 3u64] = 255u8
+            }
+            px += 8u64
+        }
+
+        while px < layout.width {
+            let y_val: u32 = y[y_row + px].to_u32()
+            let u_val: u32 = sample_chroma(u, u_row_a, u_row_b, cw, px, layout.chroma)
+            let v_val: u32 = sample_chroma(v, v_row_a, v_row_b, cw, px, layout.chroma)
+            store_pixel_scalar(mut dst_rgba, dst_row + px * 4u64, y_val, u_val, v_val, coeff)
+            px += 1u64
+        }
+    }
+}
+
+pub fn yuv420p_packed_to_rgba8_simd(
+    width: u64,
+    height: u64,
+    yuv: [u8],
+    matrix: ColorMatrix,
+    range: ColorRange,
+    chroma: ChromaLocation,
+    mut dst_rgba: [u8],
+) fails { YuvError } {
+    let layout = tight_yuv420_layout(width, height, matrix, range, chroma)?
+    let cw: u64 = (width + 1u64) / 2u64
+    let ch: u64 = (height + 1u64) / 2u64
+    let y_len: u64 = width * height
+    let chroma_len: u64 = cw * ch
+    if yuv.len() < y_len + 2u64 * chroma_len {
+        fail .BufferTooSmall
+    }
+    let y_plane = yuv[0u64..y_len]
+    let u_plane = yuv[y_len..y_len + chroma_len]
+    let v_plane = yuv[y_len + chroma_len..y_len + 2u64 * chroma_len]
+    yuv420p_to_rgba8_simd(layout, y_plane, u_plane, v_plane, mut dst_rgba)?
+}

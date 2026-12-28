@@ -1,0 +1,194 @@
+namespace bobine.resample
+
+pub const MAX_RESAMPLE_RATE: u32 = 768_000u32
+pub const DEFAULT_SCRATCH_FRAMES: u64 = 4_096u64
+
+@derive(Copy, Eq, Show)
+pub enum ResampleError {
+    InvalidSampleRate
+    InvalidStereoSlice
+    ChannelDesync
+}
+
+@derive(Copy, Eq, Show)
+pub struct StereoCounts {
+    pub frames_consumed: u64
+    pub frames_produced: u64
+}
+
+/// Synchronized stereo streaming resampler backed by one [[audio.MonoResampler]] per channel.
+/// Scratch buffers are allocated once in [[StereoResampler.new]] so processing stays heap-free.
+pub struct StereoResampler {
+    priv left: audio.MonoResampler
+    priv right: audio.MonoResampler
+
+    priv scratch_in_l: Vec<f32>
+    priv scratch_in_r: Vec<f32>
+    priv scratch_out_l: Vec<f32>
+    priv scratch_out_r: Vec<f32>
+
+    priv total_in_frames: u64 = 0
+    priv total_out_frames: u64 = 0
+}
+
+pub fn StereoResampler.new(input_sr: u32, output_sr: u32) -> StereoResampler fails { ResampleError } {
+    if input_sr == 0u32 || input_sr > MAX_RESAMPLE_RATE
+        || output_sr == 0u32 || output_sr > MAX_RESAMPLE_RATE {
+        fail .InvalidSampleRate
+    }
+
+    let left = audio.MonoResampler.new(input_sr, output_sr)
+    let right = audio.MonoResampler.new(input_sr, output_sr)
+    if left.latency_samples() != right.latency_samples() {
+        fail .ChannelDesync
+    }
+
+    StereoResampler {
+        left: left
+        right: right
+        scratch_in_l: Vec.filled(DEFAULT_SCRATCH_FRAMES, 0.0f32)
+        scratch_in_r: Vec.filled(DEFAULT_SCRATCH_FRAMES, 0.0f32)
+        scratch_out_l: Vec.filled(DEFAULT_SCRATCH_FRAMES, 0.0f32)
+        scratch_out_r: Vec.filled(DEFAULT_SCRATCH_FRAMES, 0.0f32)
+    }
+}
+
+/// True when the input and output rates differ and both channels are resampling.
+priv fn stereo_is_active(r: StereoResampler) -> bool {
+    r.left.is_active()
+        && r.right.is_active()
+        && r.left.input_rate() != r.left.output_rate()
+}
+
+pub fn StereoResampler.input_rate(r: StereoResampler) -> u32 {
+    r.left.input_rate()
+}
+
+pub fn StereoResampler.output_rate(r: StereoResampler) -> u32 {
+    r.left.output_rate()
+}
+
+/// Lookahead latency in input frames, matching the underlying mono filter.
+pub fn StereoResampler.latency_frames(r: StereoResampler) -> u64 {
+    r.left.latency_samples()
+}
+
+pub fn StereoResampler.total_in_frames(r: StereoResampler) -> u64 {
+    r.total_in_frames
+}
+
+pub fn StereoResampler.total_out_frames(r: StereoResampler) -> u64 {
+    r.total_out_frames
+}
+
+priv fn stereo_reset(mut r: StereoResampler) {
+    r.left.reset()
+    r.right.reset()
+    r.total_in_frames = 0
+    r.total_out_frames = 0
+}
+
+pub fn StereoResampler.reset(mut r: StereoResampler) {
+    stereo_reset(mut r)
+}
+
+/// Processes interleaved stereo `f32` frames from `input` into `output`.
+/// Both slices hold an even number of samples and are processed in bounded scratch chunks.
+pub fn StereoResampler.process_interleaved(
+    mut r: StereoResampler,
+    input: [f32],
+    mut output: [f32],
+) -> StereoCounts fails { ResampleError } {
+    if input.len() % 2u64 != 0u64 || output.len() % 2u64 != 0u64 {
+        fail .InvalidStereoSlice
+    }
+
+    let in_frames = input.len() / 2u64
+    let out_frames = output.len() / 2u64
+    let in_pos: u64 = 0
+    let out_pos: u64 = 0
+
+    while out_pos < out_frames {
+        let in_chunk = std.num.min(in_frames - in_pos, r.scratch_in_l.len())
+        let out_chunk = std.num.min(out_frames - out_pos, r.scratch_out_l.len())
+
+        let in_base = in_pos * 2u64
+        for i in 0..in_chunk {
+            let src = in_base + i * 2u64
+            r.scratch_in_l[i] = input[src]
+            r.scratch_in_r[i] = input[src + 1u64]
+        }
+
+        let in_l: [f32] = r.scratch_in_l.view_of()[0u64..in_chunk]
+        let in_r: [f32] = r.scratch_in_r.view_of()[0u64..in_chunk]
+        let out_l: [f32] = r.scratch_out_l.slice_mut(0u64, out_chunk)
+        let out_r: [f32] = r.scratch_out_r.slice_mut(0u64, out_chunk)
+
+        let left = r.left.process(in_l, mut out_l)
+        let right = r.right.process(in_r, mut out_r)
+        if left.consumed != right.consumed || left.written != right.written {
+            fail .ChannelDesync
+        }
+
+        let out_base = out_pos * 2u64
+        for i in 0..left.written {
+            let dst = out_base + i * 2u64
+            output[dst] = out_l[i]
+            output[dst + 1u64] = out_r[i]
+        }
+
+        in_pos += left.consumed
+        out_pos += left.written
+        if left.consumed == 0u64 && left.written == 0u64 {
+            break
+        }
+    }
+
+    r.total_in_frames += in_pos
+    r.total_out_frames += out_pos
+    StereoCounts { frames_consumed: in_pos, frames_produced: out_pos }
+}
+
+/// Drains the filter tail for both channels into interleaved stereo `output`.
+/// Returns the number of stereo frames flushed; call repeatedly until it returns `0`.
+pub fn StereoResampler.flush_interleaved(
+    mut r: StereoResampler,
+    mut output: [f32],
+) -> u64 fails { ResampleError } {
+    if output.len() % 2u64 != 0u64 {
+        fail .InvalidStereoSlice
+    }
+
+    let out_frames = output.len() / 2u64
+    let out_pos: u64 = 0
+
+    while out_pos < out_frames {
+        let out_chunk = std.num.min(out_frames - out_pos, r.scratch_out_l.len())
+
+        let out_l: [f32] = r.scratch_out_l.slice_mut(0u64, out_chunk)
+        let out_r: [f32] = r.scratch_out_r.slice_mut(0u64, out_chunk)
+        let left = r.left.flush(mut out_l)
+        let right = r.right.flush(mut out_r)
+        if left != right {
+            fail .ChannelDesync
+        }
+        if left == 0u64 {
+            break
+        }
+
+        let out_base = out_pos * 2u64
+        for i in 0..left {
+            let dst = out_base + i * 2u64
+            output[dst] = out_l[i]
+            output[dst + 1u64] = out_r[i]
+        }
+
+        out_pos += left
+        r.total_out_frames += left
+        if left < out_chunk {
+            break
+        }
+    }
+
+    out_pos
+}

@@ -1,0 +1,675 @@
+namespace bobine.pipeline
+
+priv const CORRUPT_BYTE: u8 = 0xFFu8
+priv const DECODE_WIDTH: u64 = 4u64
+priv const DECODE_HEIGHT: u64 = 4u64
+priv const DECODE_PICTURE_BYTES: u64 = DECODE_WIDTH * DECODE_HEIGHT * 4u64
+
+@derive(Copy, Eq, Show)
+priv struct DecodeReport {
+    decoded: u64 = 0u64
+    corrupt: u64 = 0u64
+    send_failed: u64 = 0u64
+}
+
+priv fn config_rejected(max_items: u64, max_bytes: u64, max_item_bytes: u64) -> bool {
+    let outcome = try BoundedQueue.new<u64>(max_items, max_bytes, max_item_bytes)
+    match outcome {
+        .Ok(q) => {
+            BoundedQueue.release(move q)
+            false
+        }
+        .Err(.InvalidCapacity) => true
+    }
+}
+
+priv fn picture_config_rejected(max_bytes: u64) -> bool {
+    let outcome = try picture_queue(max_bytes)
+    match outcome {
+        .Ok(q) => {
+            BoundedQueue.release(move q)
+            false
+        }
+        .Err(.InvalidCapacity) => true
+    }
+}
+
+priv fn pcm_config_rejected(sample_rate: u32, channels: u16) -> bool {
+    let outcome = try pcm_queue(sample_rate, channels)
+    match outcome {
+        .Ok(q) => {
+            BoundedQueue.release(move q)
+            false
+        }
+        .Err(.InvalidCapacity) => true
+    }
+}
+
+priv fn sample_packet(generation: u64, frame_index: u64) -> CompressedPacket {
+    let fill: u8 = (frame_index % 200u64 + 1u64).to_u8()
+    CompressedPacket {
+        generation: generation
+        frame_index: frame_index
+        pts_ns: frame_index.to_i64() * 1_000_000i64
+        data: Vec.filled(4u64, fill)
+    }
+}
+
+priv fn corrupt_sample_packet(generation: u64, frame_index: u64) -> CompressedPacket {
+    CompressedPacket {
+        generation: generation
+        frame_index: frame_index
+        pts_ns: frame_index.to_i64() * 1_000_000i64
+        data: Vec.filled(4u64, CORRUPT_BYTE)
+    }
+}
+
+priv fn sample_picture(generation: u64, frame_index: u64) -> ReadyPicture {
+    let fill: u8 = (frame_index % 200u64 + 1u64).to_u8()
+    ReadyPicture {
+        generation: generation
+        frame_index: frame_index
+        pts_ns: frame_index.to_i64() * 1_000_000i64
+        width: 2u64
+        height: 2u64
+        rgba: Vec.filled(16u64, fill)
+    }
+}
+
+priv fn sample_pcm_chunk(sample_rate: u32, start_frame: u64, frames: u64) -> PcmChunk {
+    PcmChunk {
+        generation: 1u64
+        start_frame: start_frame
+        sample_rate: sample_rate
+        samples: Vec.filled(frames * 2u64, 0.0f32)
+    }
+}
+
+priv fn decode_worker(
+    move packet_q: BoundedQueue<CompressedPacket>,
+    move picture_q: BoundedQueue<ReadyPicture>,
+) -> DecodeReport {
+    let decoded: u64 = 0u64
+    let corrupt: u64 = 0u64
+    let send_failed: u64 = 0u64
+    let running: bool = true
+
+    while running {
+        match packet_q.recv() {
+            .Err(_) => {
+                running = false
+            }
+            .Ok(packet) => {
+                let is_corrupt: bool = !packet.data.is_empty() && packet.data[0] == CORRUPT_BYTE
+                if is_corrupt {
+                    corrupt += 1u64
+                } else {
+                    let fill: u8 = if packet.data.is_empty() { 0u8 } else { packet.data[0] }
+                    let picture = ReadyPicture {
+                        generation: packet.generation
+                        frame_index: packet.frame_index
+                        pts_ns: packet.pts_ns
+                        width: DECODE_WIDTH
+                        height: DECODE_HEIGHT
+                        rgba: Vec.filled(DECODE_PICTURE_BYTES, fill)
+                    }
+                    match picture_q.send(move picture, DECODE_PICTURE_BYTES) {
+                        .Ok(_) => {
+                            decoded += 1u64
+                        }
+                        .Err(_) => {
+                            send_failed += 1u64
+                            running = false
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    BoundedQueue.release(move packet_q)
+    BoundedQueue.release(move picture_q)
+    DecodeReport {
+        decoded: decoded
+        corrupt: corrupt
+        send_failed: send_failed
+    }
+}
+
+test "bounded queue enforces count byte and preset limits" {
+    assert config_rejected(0u64, 100u64, 50u64)
+    assert config_rejected(10u64, 0u64, 0u64)
+    assert config_rejected(10u64, 100u64, 0u64)
+    assert config_rejected(10u64, 100u64, 101u64)
+    assert !config_rejected(64u64, 64u64, 64u64)
+    assert picture_config_rejected(0u64)
+    assert pcm_config_rejected(0u32, 2u16)
+    assert pcm_config_rejected(48_000u32, 0u16)
+
+    let packets = packet_queue()?
+    defer BoundedQueue.release(move packets)
+    let packet_stats_empty = packets.stats()
+    assert packet_stats_empty.items == 0u64 && packet_stats_empty.bytes == 0u64
+    assert packet_stats_empty.max_items == MAX_PACKETS_PER_TRACK
+    assert packet_stats_empty.max_bytes == MAX_COMPRESSED_BYTES
+    assert MAX_PACKETS_PER_TRACK == 64u64
+    assert MAX_COMPRESSED_BYTES == 67_108_864u64
+    assert MAX_SINGLE_PACKET_BYTES == 33_554_432u64
+
+    let fill_size: u64 = 8u64
+    for i in 0..MAX_PACKETS_PER_TRACK {
+        let packet = sample_packet(1u64, i)
+        assert packets.try_send(move packet, fill_size) is .Ok(_)
+    }
+    let overflow_packet = sample_packet(1u64, 64u64)
+    assert packets.try_send(move overflow_packet, fill_size) is .Err(.Full)
+    let full_stats = packets.stats()
+    assert full_stats.items == MAX_PACKETS_PER_TRACK
+    assert full_stats.bytes == MAX_PACKETS_PER_TRACK * fill_size
+    assert !full_stats.closed
+    assert full_stats.dropped_on_close == 0u64
+    assert full_stats.dropped_bytes_on_close == 0u64
+
+    let budget_packets = packet_queue()?
+    defer BoundedQueue.release(move budget_packets)
+    let oversized_packet = sample_packet(1u64, 0u64)
+    assert budget_packets.try_send(move oversized_packet, MAX_SINGLE_PACKET_BYTES + 1u64) is .Err(.Oversized)
+    assert budget_packets.stats().items == 0u64
+    let first_big = sample_packet(1u64, 0u64)
+    let second_big = sample_packet(1u64, 1u64)
+    let third_big = sample_packet(1u64, 2u64)
+    assert budget_packets.try_send(move first_big, MAX_SINGLE_PACKET_BYTES) is .Ok(_)
+    assert budget_packets.try_send(move second_big, MAX_SINGLE_PACKET_BYTES) is .Ok(_)
+    assert budget_packets.try_send(move third_big, MAX_SINGLE_PACKET_BYTES) is .Err(.Full)
+    let budget_stats = budget_packets.stats()
+    assert budget_stats.items == 2u64
+    assert budget_stats.bytes == MAX_COMPRESSED_BYTES
+    let blocked_oversized = sample_packet(1u64, 3u64)
+    assert budget_packets.send(move blocked_oversized, MAX_SINGLE_PACKET_BYTES + 1u64) is .Err(.Oversized)
+
+    let byte_q = BoundedQueue.new<u64>(64u64, 4096u64, 2048u64)?
+    defer BoundedQueue.release(move byte_q)
+    assert byte_q.try_send(1u64, 2048u64) is .Ok(_)
+    assert byte_q.try_send(2u64, 2048u64) is .Ok(_)
+    assert byte_q.try_send(3u64, 1u64) is .Err(.Full)
+    assert byte_q.try_send(4u64, 2049u64) is .Err(.Oversized)
+    let byte_stats = byte_q.stats()
+    assert byte_stats.items == 2u64
+    assert byte_stats.bytes == 4096u64
+    assert match move byte_q.try_recv() {
+        .Ok(value) => value == 1u64
+        .Err(_) => false
+    }
+    assert byte_q.try_send(5u64, 2048u64) is .Ok(_)
+    assert match move byte_q.try_recv() {
+        .Ok(value) => value == 2u64
+        .Err(_) => false
+    }
+    assert match move byte_q.try_recv() {
+        .Ok(value) => value == 5u64
+        .Err(_) => false
+    }
+    assert byte_q.try_recv() is .Err(.Empty)
+
+    let total_cap_q = BoundedQueue.new<u64>(8u64, 100u64, 100u64)?
+    defer BoundedQueue.release(move total_cap_q)
+    assert total_cap_q.try_send(1u64, 101u64) is .Err(.Oversized)
+    assert total_cap_q.try_send(2u64, 100u64) is .Ok(_)
+    assert total_cap_q.try_send(3u64, 1u64) is .Err(.Full)
+
+    let pictures = picture_queue(4096u64)?
+    defer BoundedQueue.release(move pictures)
+    let picture_stats = pictures.stats()
+    assert picture_stats.max_items == MAX_READY_PICTURES
+    assert MAX_READY_PICTURES == 3u64
+    assert picture_stats.max_bytes == 4096u64
+    for i in 0..MAX_READY_PICTURES {
+        let picture = sample_picture(2u64, i)
+        assert pictures.try_send(move picture, 16u64) is .Ok(_)
+    }
+    let extra_picture = sample_picture(2u64, 3u64)
+    assert pictures.try_send(move extra_picture, 16u64) is .Err(.Full)
+    assert pictures.stats().items == 3u64
+
+    let pcm = pcm_queue(48_000u32, 2u16)?
+    defer BoundedQueue.release(move pcm)
+    let pcm_stats = pcm.stats()
+    assert MAX_QUEUED_PCM_MS == 250u64
+    let pcm_frames: u64 = (48_000u64 * MAX_QUEUED_PCM_MS) / 1_000u64
+    assert pcm_frames == 12_000u64
+    let pcm_bytes: u64 = pcm_frames * 2u64 * 4u64
+    assert pcm_bytes == 96_000u64
+    assert pcm_stats.max_bytes == pcm_bytes
+    let full_chunk = sample_pcm_chunk(48_000u32, 0u64, pcm_frames)
+    assert pcm.try_send(move full_chunk, pcm_bytes) is .Ok(_)
+    let extra_chunk = sample_pcm_chunk(48_000u32, pcm_frames, 1u64)
+    assert pcm.try_send(move extra_chunk, 8u64) is .Err(.Full)
+    let pcm_full_stats = pcm.stats()
+    assert pcm_full_stats.items == 1u64
+    assert pcm_full_stats.bytes == 96_000u64
+
+    let mono_pcm = pcm_queue(44_100u32, 1u16)?
+    defer BoundedQueue.release(move mono_pcm)
+    assert mono_pcm.stats().max_bytes == 44_100u64
+}
+
+@timeout(ms: 3000)
+test "close wakes blocked sender and receiver and drains queued items" {
+    provide { std.tasks.PoolTasks } {
+        let full_q = BoundedQueue.new<u64>(2u64, 1024u64, 1024u64)?
+        defer BoundedQueue.release(move full_q)
+        let empty_q = BoundedQueue.new<u64>(2u64, 1024u64, 1024u64)?
+        defer BoundedQueue.release(move empty_q)
+        assert full_q.try_send(1u64, 8u64) is .Ok(_)
+        assert full_q.try_send(2u64, 8u64) is .Ok(_)
+
+        let send_result: Result<(), QueueSendError> = .Ok(())
+        let recv_result: Result<u64, QueueRecvError> = .Ok(0u64)
+
+        scope {
+            let sender = fork {
+                let local = full_q.share()
+                let result = local.send(3u64, 8u64)
+                BoundedQueue.release(move local)
+                result
+            }
+            let receiver = fork {
+                let local = empty_q.share()
+                let result = local.recv()
+                BoundedQueue.release(move local)
+                result
+            }
+
+            assert wait_for_blocked_sender(full_q, 2_000u32)
+            assert wait_for_blocked_receiver(empty_q, 2_000u32)
+
+            BoundedQueue.close(full_q)
+            BoundedQueue.close(empty_q)
+
+            send_result = std.tasks.Task.join_ok(move sender)
+            recv_result = std.tasks.Task.join_ok(move receiver)
+        }
+
+        assert send_result is .Err(.Closed)
+        assert recv_result is .Err(.Closed)
+
+        let full_stats = full_q.stats()
+        assert full_stats.closed
+        assert full_stats.items == 0u64
+        assert full_stats.bytes == 0u64
+        assert full_stats.dropped_on_close == 2u64
+        assert full_stats.dropped_bytes_on_close == 16u64
+
+        let empty_stats = empty_q.stats()
+        assert empty_stats.closed
+        assert empty_stats.items == 0u64
+        assert empty_stats.dropped_on_close == 0u64
+
+        assert full_q.try_send(4u64, 8u64) is .Err(.Closed)
+        assert full_q.send(4u64, 8u64) is .Err(.Closed)
+        assert empty_q.try_recv() is .Err(.Closed)
+        assert empty_q.recv() is .Err(.Closed)
+
+        BoundedQueue.close(full_q)
+        BoundedQueue.close(empty_q)
+        assert full_q.stats().dropped_on_close == 2u64
+    }
+}
+
+@timeout(ms: 3000)
+test "saturated packet queue applies backpressure and preserves fifo bytes" {
+    provide { std.tasks.PoolTasks } {
+        let q = BoundedQueue.new<CompressedPacket>(4u64, 4096u64, 512u64)?
+        let gate = std.sync.Shared.new<std.sync.WaitFlag>(std.sync.WaitFlag.new())
+        let produced: u64 = 0u64
+        let consumed: u64 = 0u64
+        let order_ok: bool = true
+        let budget_ok: bool = true
+
+        scope {
+            let producer = fork {
+                let local = q.share()
+                let sent: u64 = 0u64
+                let ok: bool = true
+                let i: u64 = 0u64
+                while i < 128u64 && ok {
+                    let packet = CompressedPacket {
+                        generation: 7u64
+                        frame_index: i
+                        pts_ns: i.to_i64() * 1_000_000i64
+                        data: Vec.filled(64u64, (i % 200u64).to_u8())
+                    }
+                    match local.send(move packet, 64u64) {
+                        .Ok(_) => {
+                            sent += 1u64
+                            let snap = local.stats()
+                            if snap.items > 4u64 || snap.bytes > 4096u64 {
+                                ok = false
+                            }
+                        }
+                        .Err(_) => {
+                            ok = false
+                        }
+                    }
+                    i += 1u64
+                }
+                BoundedQueue.release(move local)
+                sent
+            }
+
+            let consumer = fork {
+                let local = q.share()
+                let gate_local = gate.share()
+                let _ = gate_local.with { f => f.wait_timeout(2_000_000_000u64) }
+                std.sync.Shared.release<std.sync.WaitFlag>(move gate_local)
+                let got: u64 = 0u64
+                let fifo: bool = true
+                let bounded: bool = true
+                let done: bool = false
+                while !done {
+                    match local.recv() {
+                        .Ok(packet) => {
+                            let fill: u8 = (got % 200u64).to_u8()
+                            if packet.frame_index != got || packet.generation != 7u64
+                                || packet.data.len() != 64u64 || packet.data[0] != fill {
+                                fifo = false
+                            }
+                            got += 1u64
+                            let snap = local.stats()
+                            if snap.items > 4u64 || snap.bytes > 4096u64 {
+                                bounded = false
+                            }
+                            if got >= 128u64 {
+                                done = true
+                            }
+                        }
+                        .Err(_) => {
+                            done = true
+                        }
+                    }
+                }
+                BoundedQueue.release(move local)
+                (got, fifo, bounded)
+            }
+
+            assert wait_for_blocked_sender(q, 2_000u32)
+            let saturated = q.stats()
+            assert saturated.items == 4u64
+            assert saturated.bytes == 256u64
+            gate.with { f => f.notify_all() }
+
+            produced = std.tasks.Task.join_ok(move producer)
+            let report = std.tasks.Task.join_ok(move consumer)
+            consumed = report.0
+            order_ok = report.1
+            budget_ok = report.2
+        }
+
+        assert produced == 128u64
+        assert consumed == 128u64
+        assert order_ok
+        assert budget_ok
+        let final_stats = q.stats()
+        assert final_stats.items == 0u64
+        assert final_stats.bytes == 0u64
+        assert !final_stats.closed
+        BoundedQueue.close(q)
+        assert q.stats().dropped_on_close == 0u64
+        BoundedQueue.release(move q)
+        std.sync.Shared.release<std.sync.WaitFlag>(move gate)
+    }
+}
+
+priv fn phase_queues() -> (BoundedQueue<CompressedPacket>, BoundedQueue<ReadyPicture>)
+    fails { QueueConfigError } {
+    let packet_q = packet_queue()?
+    let picture_q = picture_queue(4096u64) catch {
+        QueueConfigError.InvalidCapacity => {
+            BoundedQueue.release(move packet_q)
+            fail .InvalidCapacity
+        }
+    }
+    (packet_q, picture_q)
+}
+
+priv fn corrupt_decode_phase() -> DecodeReport needs { std.tasks.Tasks } fails { QueueConfigError } {
+    let (packet_q, picture_q) = phase_queues()?
+    defer BoundedQueue.release(move packet_q)
+    defer BoundedQueue.release(move picture_q)
+    let report = DecodeReport {}
+
+    scope {
+        let decoder = fork {
+            let packet_local = packet_q.share()
+            let picture_local = picture_q.share()
+            decode_worker(move packet_local, move picture_local)
+        }
+
+        assert packet_q.try_send(sample_packet(1u64, 0u64), 4u64) is .Ok(_)
+        assert packet_q.try_send(corrupt_sample_packet(1u64, 1u64), 4u64) is .Ok(_)
+        assert packet_q.try_send(sample_packet(1u64, 2u64), 4u64) is .Ok(_)
+        assert wait_for_blocked_receiver(packet_q, 2_000u32)
+
+        BoundedQueue.close(packet_q)
+        report = std.tasks.Task.join_ok(move decoder)
+    }
+
+    assert report.decoded == 2u64
+    assert report.corrupt == 1u64
+    assert report.send_failed == 0u64
+
+    let first_picture = picture_q.try_recv()
+    assert match move first_picture {
+        .Ok(picture) => picture.generation == 1u64 && picture.frame_index == 0u64
+            && picture.rgba.len() == DECODE_PICTURE_BYTES && picture.rgba[0] == 1u8
+        .Err(_) => false
+    }
+    let second_picture = picture_q.try_recv()
+    assert match move second_picture {
+        .Ok(picture) => picture.generation == 1u64 && picture.frame_index == 2u64
+            && picture.rgba.len() == DECODE_PICTURE_BYTES && picture.rgba[0] == 3u8
+        .Err(_) => false
+    }
+    assert picture_q.try_recv() is .Err(.Empty)
+    BoundedQueue.close(picture_q)
+    assert picture_q.stats().dropped_on_close == 0u64
+    report
+}
+
+priv fn seek_teardown_phase() -> DecodeReport needs { std.tasks.Tasks } fails { QueueConfigError } {
+    let (packet_q, picture_q) = phase_queues()?
+    defer BoundedQueue.release(move packet_q)
+    defer BoundedQueue.release(move picture_q)
+    let report = DecodeReport {}
+
+    scope {
+        let decoder = fork {
+            let packet_local = packet_q.share()
+            let picture_local = picture_q.share()
+            decode_worker(move packet_local, move picture_local)
+        }
+
+        for i in 0..4u64 {
+            assert packet_q.try_send(sample_packet(2u64, 10u64 + i), 4u64) is .Ok(_)
+        }
+        assert wait_for_blocked_sender(picture_q, 2_000u32)
+        let saturated = picture_q.stats()
+        assert saturated.items == MAX_READY_PICTURES
+        assert saturated.bytes == MAX_READY_PICTURES * DECODE_PICTURE_BYTES
+
+        BoundedQueue.close(packet_q)
+        BoundedQueue.close(picture_q)
+        report = std.tasks.Task.join_ok(move decoder)
+    }
+
+    assert report.decoded == 3u64
+    assert report.corrupt == 0u64
+    assert report.send_failed == 1u64
+    let dropped_stats = picture_q.stats()
+    assert dropped_stats.closed
+    assert dropped_stats.items == 0u64
+    assert dropped_stats.bytes == 0u64
+    assert dropped_stats.dropped_on_close == 3u64
+    assert dropped_stats.dropped_bytes_on_close == 3u64 * DECODE_PICTURE_BYTES
+    report
+}
+
+priv fn fresh_generation_phase() -> DecodeReport needs { std.tasks.Tasks } fails { QueueConfigError } {
+    let (packet_q, picture_q) = phase_queues()?
+    defer BoundedQueue.release(move packet_q)
+    defer BoundedQueue.release(move picture_q)
+    let report = DecodeReport {}
+
+    scope {
+        let decoder = fork {
+            let packet_local = packet_q.share()
+            let picture_local = picture_q.share()
+            decode_worker(move packet_local, move picture_local)
+        }
+
+        assert packet_q.try_send(sample_packet(3u64, 0u64), 4u64) is .Ok(_)
+        assert packet_q.try_send(sample_packet(3u64, 1u64), 4u64) is .Ok(_)
+        assert wait_for_blocked_receiver(packet_q, 2_000u32)
+
+        BoundedQueue.close(packet_q)
+        report = std.tasks.Task.join_ok(move decoder)
+    }
+
+    assert report.decoded == 2u64
+    assert report.corrupt == 0u64
+    assert report.send_failed == 0u64
+
+    for expected in 0..2u64 {
+        let picture = picture_q.try_recv()
+        assert match move picture {
+            .Ok(value) => value.generation == 3u64 && value.frame_index == expected
+                && value.rgba.len() == DECODE_PICTURE_BYTES
+            .Err(_) => false
+        }
+    }
+    assert picture_q.try_recv() is .Err(.Empty)
+    BoundedQueue.close(picture_q)
+    assert picture_q.stats().dropped_on_close == 0u64
+    report
+}
+
+test "picture peek and due receive keep future pictures queued" {
+    let q = picture_queue_capped(4u64, 64u64, 16u64)?
+    defer BoundedQueue.release(move q)
+
+    assert peek_picture_pts(q) is .Err(.Empty)
+    assert q.try_send(sample_picture(1u64, 0u64), 16u64) is .Ok(_)
+    assert q.try_send(sample_picture(1u64, 1u64), 16u64) is .Ok(_)
+    assert q.try_send(sample_picture(1u64, 2u64), 16u64) is .Ok(_)
+    assert q.try_send(sample_picture(1u64, 3u64), 16u64) is .Ok(_)
+
+    let before_peek = q.stats()
+    assert peek_picture_pts(q) is .Ok(0i64)
+    let after_peek = q.stats()
+    assert after_peek.items == before_peek.items
+    assert after_peek.bytes == before_peek.bytes
+    assert after_peek.items == 4u64
+    assert after_peek.bytes == 64u64
+
+    let future = try_recv_due_picture(q, -1i64)
+    assert future is .Err(.Empty)
+    assert q.stats().items == 4u64
+    assert peek_picture_pts(q) is .Ok(0i64)
+
+    let due = try_recv_due_picture(q, 2_500_000i64)
+    assert match move due {
+        .Ok(entry) => entry.1 == 2u64 && entry.0.frame_index == 2u64
+        .Err(_) => false
+    }
+    let remaining = q.stats()
+    assert remaining.items == 1u64
+    assert remaining.bytes == 16u64
+    assert peek_picture_pts(q) is .Ok(3_000_000i64)
+
+    let last = try_recv_due_picture(q, 3_000_000i64)
+    assert match move last {
+        .Ok(entry) => entry.1 == 0u64 && entry.0.frame_index == 3u64
+        .Err(_) => false
+    }
+    assert q.stats().items == 0u64
+    assert q.stats().bytes == 0u64
+}
+
+@timeout(ms: 3000)
+test "capacity one picture queue admits one next picture during upload" {
+    provide { std.tasks.PoolTasks } {
+        let q = picture_queue_capped(1u64, 16u64, 16u64)?
+        defer BoundedQueue.release(move q)
+        assert q.try_send(sample_picture(1u64, 0u64), 16u64) is .Ok(_)
+
+        let held_pic: Option<ReadyPicture> = match move try_recv_due_picture(q, 0i64) {
+            .Ok(entry) => {
+                assert entry.1 == 0u64
+                assert entry.0.frame_index == 0u64
+                .Some(entry.0)
+            }
+            .Err(_) => .None
+        }
+        assert held_pic is .Some(_)
+        assert q.stats().items == 0u64
+
+        let decoded: u64 = 0u64
+        let send_ok: bool = true
+        scope {
+            let decoder = fork {
+                let local = q.share()
+                let ok = true
+                let first = sample_picture(1u64, 1u64)
+                if local.send(move first, 16u64) is .Err(_) {
+                    ok = false
+                }
+                let second = sample_picture(1u64, 2u64)
+                if local.send(move second, 16u64) is .Err(_) {
+                    ok = false
+                }
+                BoundedQueue.release(move local)
+                (2u64, ok)
+            }
+
+            assert wait_for_blocked_sender(q, 2_000u32)
+            let full = q.stats()
+            assert full.items == 1u64
+            assert full.bytes == 16u64
+            assert held_pic is .Some(_)
+            match move held_pic {
+                .Some(pic) => assert pic.frame_index == 0u64
+                .None => assert false
+            }
+
+            let next = try_recv_due_picture(q, 1_000_000i64)
+            assert match move next {
+                .Ok(entry) => entry.1 == 0u64 && entry.0.frame_index == 1u64
+                .Err(_) => false
+            }
+            let result = std.tasks.Task.join_ok(move decoder)
+            decoded = result.0
+            send_ok = result.1
+        }
+
+        assert decoded == 2u64
+        assert send_ok
+        let after = q.stats()
+        assert after.items == 1u64
+        assert after.bytes == 16u64
+        assert peek_picture_pts(q) is .Ok(2_000_000i64)
+    }
+}
+
+@timeout(ms: 3000)
+test "corrupt packets and seek during decode tear down cleanly" {
+    provide { std.tasks.PoolTasks } {
+        let report1 = corrupt_decode_phase()?
+        assert report1.decoded == 2u64 && report1.corrupt == 1u64 && report1.send_failed == 0u64
+
+        let report2 = seek_teardown_phase()?
+        assert report2.decoded == 3u64 && report2.corrupt == 0u64 && report2.send_failed == 1u64
+
+        let report3 = fresh_generation_phase()?
+        assert report3.decoded == 2u64 && report3.corrupt == 0u64 && report3.send_failed == 0u64
+    }
+}

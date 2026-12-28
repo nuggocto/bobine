@@ -1,0 +1,387 @@
+namespace bobine.video
+
+priv fn assert_bytes_equal(a: [u8], b: [u8]) {
+    assert a.len() == b.len()
+    for i in 0..a.len() {
+        assert a[i] == b[i]
+    }
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn fill_sync_yuv_warm(
+    mut dst: [u8],
+    width: u64,
+    height: u64,
+    frame_index: u64,
+) -> u64 {
+    let ok: bool = true
+    fill_sync_frame_yuv420p(mut dst, width, height, frame_index) catch {
+        Ffv1Error.InvalidProfileSize | Ffv1Error.InvalidBuffer | Ffv1Error.ChecksumMismatch | Ffv1Error.Truncated | Ffv1Error.Malformed | Ffv1Error.Unsupported => {
+            ok = false
+            ()
+        }
+    }
+    if ok { dst.len() } else { 0u64 }
+}
+
+test "fill_sync_frame_yuv420p stays zero-allocation and fills rich chroma slices" {
+    let width: u64 = 64u64
+    let height: u64 = 64u64
+    let byte_len = ffv1_yuv420p_byte_len(width, height)?
+    let buf: Vec<u8> = Vec.filled(byte_len, 0u8)
+
+    let first = fill_sync_yuv_warm(mut buf.slice_mut(0u64, byte_len), width, height, 2u64)
+    let second = fill_sync_yuv_warm(mut buf.slice_mut(0u64, byte_len), width, height, 3u64)
+    assert first == byte_len && second == byte_len
+
+    fill_sync_frame_yuv420p(mut buf.slice_mut(0u64, byte_len), width, height, 2u64)?
+    let y_len: u64 = width * height
+    let cw: u64 = width / 2u64
+    let ch: u64 = height / 2u64
+    let chroma_len: u64 = cw * ch
+    let u_base: u64 = y_len
+    let v_base: u64 = y_len + chroma_len
+
+    let quadrant_bytes = 4u64
+    let counts: [u64; 4] = [0u64, 0u64, 0u64, 0u64]
+    for cy in 0..ch {
+        for cx in 0..cw {
+            let idx: u64 = cy * cw + cx
+            let qx: u64 = if cx < cw / 2u64 { 0u64 } else { 1u64 }
+            let qy: u64 = if cy < ch / 2u64 { 0u64 } else { 2u64 }
+            let q: u64 = qx + qy
+            if buf[u_base + idx] != 128u8 || buf[v_base + idx] != 128u8 {
+                counts[q] += 1u64
+            }
+        }
+    }
+    for q in 0..quadrant_bytes {
+        assert counts[q] > 0u64
+    }
+
+    fill_sync_frame_yuv420p(mut buf.slice_mut(0u64, byte_len), width, height, 60u64)?
+    assert buf[0u64] == 235u8
+    fill_sync_frame_yuv420p(mut buf.slice_mut(0u64, byte_len), width, height, 61u64)?
+    assert buf[0u64] != 235u8
+}
+
+priv fn validate_error_code(width: u64, height: u64) -> u8 {
+    let _size = validate_ffv1_size(width, height) catch {
+        Ffv1Error.InvalidProfileSize => return 1u8,
+        Ffv1Error.InvalidBuffer | Ffv1Error.ChecksumMismatch | Ffv1Error.Truncated | Ffv1Error.Malformed | Ffv1Error.Unsupported => return 2u8,
+    }
+    0u8
+}
+
+test "ffv1 profile validation rejects bad sizes" {
+    assert validate_error_code(12u64, 16u64) == 1u8
+    assert validate_error_code(18u64, 16u64) == 1u8
+    assert validate_error_code(16u64, 18u64) == 1u8
+    assert validate_error_code(4100u64, 16u64) == 1u8
+    assert validate_error_code(16u64, 4100u64) == 1u8
+    assert validate_error_code(0u64, 16u64) == 1u8
+    assert validate_error_code(16u64, 16u64) == 0u8
+    assert validate_error_code(4096u64, 4096u64) == 0u8
+}
+
+priv fn check_direct_roundtrip(width: u64, height: u64) fails { Ffv1Error, ffv1.Error } {
+    let size = validate_ffv1_size(width, height)?
+    let byte_len = ffv1_yuv420p_byte_len(width, height)?
+    let record = ffv1.configuration()
+    let decoder = ffv1.Decoder.new(size, record.view_of())?
+    let source: Vec<u8> = Vec.filled(byte_len, 0u8)
+    let decoded: Vec<u8> = Vec.filled(byte_len, 0u8)
+    let frames: [u64; 6] = [0u64, 1u64, 2u64, 59u64, 60u64, 61u64]
+
+    for frame_index in frames {
+        fill_sync_frame_yuv420p(mut source.slice_mut(0u64, byte_len), width, height, frame_index)?
+        let packet = ffv1.encode(size, source.view_of())?
+        ffv1.Decoder.decode_into(
+            mut decoder,
+            packet.view_of(),
+            mut decoded.slice_mut(0u64, byte_len),
+        )?
+        assert_bytes_equal(source.view_of(), decoded.view_of())
+    }
+}
+
+priv fn check_stream_roundtrip(width: u64, height: u64) fails { Ffv1Error } {
+    let byte_len = ffv1_yuv420p_byte_len(width, height)?
+    let encoder = Ffv1StreamEncoder.new(width, height)?
+    assert encoder.width == width && encoder.height == height
+    assert Ffv1StreamEncoder.frame_bytes(encoder) == byte_len
+    let record = Ffv1StreamEncoder.configuration(encoder)
+    let decoder = Ffv1StreamDecoder.new(width, height, record.view_of())?
+    assert decoder.width == width && decoder.height == height
+    assert Ffv1StreamDecoder.frame_bytes(decoder) == byte_len
+
+    let source: Vec<u8> = Vec.filled(byte_len, 0u8)
+    let decoded: Vec<u8> = Vec.filled(byte_len, 0u8)
+    let packet: Vec<u8> = []
+    let frames: [u64; 6] = [0u64, 1u64, 2u64, 59u64, 60u64, 61u64]
+
+    for frame_index in frames {
+        fill_sync_frame_yuv420p(mut source.slice_mut(0u64, byte_len), width, height, frame_index)?
+        Ffv1StreamEncoder.encode_into(mut encoder, source.view_of(), mut packet)?
+        assert !packet.is_empty()
+        Ffv1StreamDecoder.decode_into(
+            mut decoder,
+            packet.view_of(),
+            mut decoded.slice_mut(0u64, byte_len),
+        )?
+        assert_bytes_equal(source.view_of(), decoded.view_of())
+    }
+
+    fill_sync_frame_yuv420p(mut source.slice_mut(0u64, byte_len), width, height, 7u64)?
+    let single = Ffv1StreamEncoder.encode(mut encoder, source.view_of())?
+    Ffv1StreamDecoder.decode_into(
+        mut decoder,
+        single.view_of(),
+        mut decoded.slice_mut(0u64, byte_len),
+    )?
+    assert_bytes_equal(source.view_of(), decoded.view_of())
+}
+
+test "ffv1 multi-frame roundtrip matches byte for byte at profile sizes" {
+    check_direct_roundtrip(16u64, 16u64)?
+    check_direct_roundtrip(64u64, 64u64)?
+    check_direct_roundtrip(320u64, 180u64)?
+
+    check_stream_roundtrip(16u64, 16u64)?
+    check_stream_roundtrip(64u64, 64u64)?
+    check_stream_roundtrip(320u64, 180u64)?
+}
+
+test "ffv1 wrapper rejects wrong frame buffer sizes" {
+    let width: u64 = 16u64
+    let height: u64 = 16u64
+    let byte_len = ffv1_yuv420p_byte_len(width, height)?
+    let encoder = Ffv1StreamEncoder.new(width, height)?
+    let record = Ffv1StreamEncoder.configuration(encoder)
+    let decoder = Ffv1StreamDecoder.new(width, height, record.view_of())?
+    let source: Vec<u8> = Vec.filled(byte_len, 0u8)
+    fill_sync_frame_yuv420p(mut source.slice_mut(0u64, byte_len), width, height, 2u64)?
+    let packet: Vec<u8> = []
+    Ffv1StreamEncoder.encode_into(mut encoder, source.view_of(), mut packet)?
+
+    let short: Vec<u8> = Vec.filled(byte_len - 1u64, 0u8)
+    let decode_code: u8 = 0u8
+    Ffv1StreamDecoder.decode_into(
+        mut decoder,
+        packet.view_of(),
+        mut short.slice_mut(0u64, byte_len - 1u64),
+    ) catch {
+        Ffv1Error.InvalidBuffer => {
+            decode_code = 1u8
+            ()
+        }
+        Ffv1Error.InvalidProfileSize | Ffv1Error.ChecksumMismatch | Ffv1Error.Truncated | Ffv1Error.Malformed | Ffv1Error.Unsupported => {
+            decode_code = 2u8
+            ()
+        }
+    }
+    assert decode_code == 1u8
+
+    let long: Vec<u8> = Vec.filled(byte_len + 4u64, 0u8)
+    let long_code: u8 = 0u8
+    Ffv1StreamDecoder.decode_into(
+        mut decoder,
+        packet.view_of(),
+        mut long.slice_mut(0u64, byte_len + 4u64),
+    ) catch {
+        Ffv1Error.InvalidBuffer => {
+            long_code = 1u8
+            ()
+        }
+        Ffv1Error.InvalidProfileSize | Ffv1Error.ChecksumMismatch | Ffv1Error.Truncated | Ffv1Error.Malformed | Ffv1Error.Unsupported => {
+            long_code = 2u8
+            ()
+        }
+    }
+    assert long_code == 1u8
+
+    let encode_code: u8 = 0u8
+    Ffv1StreamEncoder.encode_into(mut encoder, short.view_of(), mut packet) catch {
+        Ffv1Error.InvalidBuffer => {
+            encode_code = 1u8
+            ()
+        }
+        Ffv1Error.InvalidProfileSize | Ffv1Error.ChecksumMismatch | Ffv1Error.Truncated | Ffv1Error.Malformed | Ffv1Error.Unsupported => {
+            encode_code = 2u8
+            ()
+        }
+    }
+    assert encode_code == 1u8
+
+    let fill_code: u8 = 0u8
+    fill_sync_frame_yuv420p(mut short.slice_mut(0u64, byte_len - 1u64), width, height, 2u64) catch {
+        Ffv1Error.InvalidBuffer => {
+            fill_code = 1u8
+            ()
+        }
+        Ffv1Error.InvalidProfileSize | Ffv1Error.ChecksumMismatch | Ffv1Error.Truncated | Ffv1Error.Malformed | Ffv1Error.Unsupported => {
+            fill_code = 2u8
+            ()
+        }
+    }
+    assert fill_code == 1u8
+}
+
+test "ffv1 decoder resumes cleanly after corrupt and truncated packets" {
+    let width: u64 = 64u64
+    let height: u64 = 64u64
+    let byte_len = ffv1_yuv420p_byte_len(width, height)?
+    let encoder = Ffv1StreamEncoder.new(width, height)?
+    let record = Ffv1StreamEncoder.configuration(encoder)
+    let decoder = Ffv1StreamDecoder.new(width, height, record.view_of())?
+    let source: Vec<u8> = Vec.filled(byte_len, 0u8)
+    let decoded: Vec<u8> = Vec.filled(byte_len, 0u8)
+
+    fill_sync_frame_yuv420p(mut source.slice_mut(0u64, byte_len), width, height, 2u64)?
+    let packet_a: Vec<u8> = []
+    Ffv1StreamEncoder.encode_into(mut encoder, source.view_of(), mut packet_a)?
+    Ffv1StreamDecoder.decode_into(
+        mut decoder,
+        packet_a.view_of(),
+        mut decoded.slice_mut(0u64, byte_len),
+    )?
+    assert_bytes_equal(source.view_of(), decoded.view_of())
+
+    let corrupt: Vec<u8> = []
+    for b in packet_a.view_of() {
+        corrupt.push(b)
+    }
+    let mid: u64 = corrupt.len() / 2u64
+    corrupt[mid] = corrupt[mid] ^ 0xFFu8
+    let corrupt_code: u8 = 0u8
+    Ffv1StreamDecoder.decode_into(
+        mut decoder,
+        corrupt.view_of(),
+        mut decoded.slice_mut(0u64, byte_len),
+    ) catch {
+        Ffv1Error.ChecksumMismatch | Ffv1Error.Malformed => {
+            corrupt_code = 1u8
+            ()
+        }
+        Ffv1Error.InvalidProfileSize | Ffv1Error.InvalidBuffer | Ffv1Error.Truncated | Ffv1Error.Unsupported => {
+            corrupt_code = 9u8
+            ()
+        }
+    }
+    assert corrupt_code == 1u8
+
+    Ffv1StreamDecoder.reset(mut decoder)
+    fill_sync_frame_yuv420p(mut source.slice_mut(0u64, byte_len), width, height, 3u64)?
+    let packet_b: Vec<u8> = []
+    Ffv1StreamEncoder.encode_into(mut encoder, source.view_of(), mut packet_b)?
+    Ffv1StreamDecoder.decode_into(
+        mut decoder,
+        packet_b.view_of(),
+        mut decoded.slice_mut(0u64, byte_len),
+    )?
+    assert_bytes_equal(source.view_of(), decoded.view_of())
+
+    let half: u64 = std.num.max(1u64, packet_b.len() / 2u64)
+    let trunc_code: u8 = 0u8
+    Ffv1StreamDecoder.decode_into(
+        mut decoder,
+        packet_b.view_of()[0u64..half],
+        mut decoded.slice_mut(0u64, byte_len),
+    ) catch {
+        Ffv1Error.Truncated | Ffv1Error.Malformed => {
+            trunc_code = 1u8
+            ()
+        }
+        Ffv1Error.InvalidProfileSize | Ffv1Error.InvalidBuffer | Ffv1Error.ChecksumMismatch | Ffv1Error.Unsupported => {
+            trunc_code = 9u8
+            ()
+        }
+    }
+    assert trunc_code == 1u8
+}
+
+priv fn assert_frame_rgba_close(a: [u8], b: [u8], pixels: u64) {
+    for p in 0..pixels {
+        let off: u64 = p * 4u64
+        for channel in 0..3u64 {
+            let d: i32 = a[off + channel].to_i32() - b[off + channel].to_i32()
+            let abs_d: i32 = if d < 0i32 { -d } else { d }
+            assert abs_d <= 1i32
+        }
+        assert a[off + 3u64] == 255u8 && b[off + 3u64] == 255u8
+    }
+}
+
+test "ffv1 roundtrip feeds simd conversion matching scalar reference" {
+    let width: u64 = 320u64
+    let height: u64 = 180u64
+    let pixels: u64 = width * height
+    let byte_len = ffv1_yuv420p_byte_len(width, height)?
+    let cw: u64 = width / 2u64
+    let ch: u64 = height / 2u64
+    let chroma_len: u64 = cw * ch
+    let rgba_len: u64 = pixels * 4u64
+    let layout = tight_yuv420_layout(width, height, .Bt709, .Limited, .Left)?
+
+    let encoder = Ffv1StreamEncoder.new(width, height)?
+    let record = Ffv1StreamEncoder.configuration(encoder)
+    let decoder = Ffv1StreamDecoder.new(width, height, record.view_of())?
+    let source: Vec<u8> = Vec.filled(byte_len, 0u8)
+    let decoded: Vec<u8> = Vec.filled(byte_len, 0u8)
+    let rgba_simd: Vec<u8> = Vec.filled(rgba_len, 0u8)
+    let rgba_scalar: Vec<u8> = Vec.filled(rgba_len, 0u8)
+    let frames: [u64; 2] = [7u64, 60u64]
+
+    for frame_index in frames {
+        fill_sync_frame_yuv420p(mut source.slice_mut(0u64, byte_len), width, height, frame_index)?
+        let packet = Ffv1StreamEncoder.encode(mut encoder, source.view_of())?
+        Ffv1StreamDecoder.decode_into(
+            mut decoder,
+            packet.view_of(),
+            mut decoded.slice_mut(0u64, byte_len),
+        )?
+        assert_bytes_equal(source.view_of(), decoded.view_of())
+
+        yuv420p_packed_to_rgba8_simd(
+            width,
+            height,
+            decoded.view_of(),
+            .Bt709,
+            .Limited,
+            .Left,
+            mut rgba_simd.slice_mut(0u64, rgba_len),
+        )?
+        let y_plane = decoded.view_of()[0u64..pixels]
+        let u_plane = decoded.view_of()[pixels..pixels + chroma_len]
+        let v_plane = decoded.view_of()[pixels + chroma_len..pixels + 2u64 * chroma_len]
+        yuv420p_to_rgba8_scalar(
+            layout,
+            y_plane,
+            u_plane,
+            v_plane,
+            mut rgba_scalar.slice_mut(0u64, rgba_len),
+        )?
+        assert_frame_rgba_close(rgba_simd.view_of(), rgba_scalar.view_of(), pixels)
+    }
+}
+
+test "ffv1 stream decoder rejects configurations outside the pinned profile" {
+    let size = ffv1.Size { width: 32u64, height: 32u64 }
+    let variants: [ffv1.EncoderOptions; 3] = [
+        ffv1.EncoderOptions { format: .Yuv420p, cols: 2u64, rows: 2u64, crc: false, gop: 1u64 },
+        ffv1.EncoderOptions { format: .Yuv420p, cols: 4u64, rows: 2u64, crc: true, gop: 1u64 },
+        ffv1.EncoderOptions { format: .Yuv420p, cols: 2u64, rows: 2u64, crc: true, gop: 4u64 },
+    ]
+    for opts in variants {
+        let enc = ffv1.Encoder.new(size, opts)?
+        let rec = ffv1.Encoder.configuration(enc)
+        let rejected_unsupported: bool = try {
+            let _d = Ffv1StreamDecoder.new(32u64, 32u64, rec.view_of())?
+            false
+        } catch {
+            Ffv1Error.Unsupported => true
+            Ffv1Error.InvalidProfileSize | Ffv1Error.InvalidBuffer | Ffv1Error.ChecksumMismatch | Ffv1Error.Truncated | Ffv1Error.Malformed => false
+        }
+        assert rejected_unsupported
+    }
+}
