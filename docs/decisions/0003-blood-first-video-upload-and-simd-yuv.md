@@ -25,10 +25,12 @@ fallback. Chroma upsampling (vertical 3:1 filtering plus the `.Left` and
 `.Center` horizontal placements) uses shared integer helpers so both converters
 see identical chroma samples.
 
-The SIMD converter reads the same chroma samples and computes the RGB matrix
-with `f32x8` `splat`, `from_array`, `fma`, `clamp`, and `to_i32`, with a scalar
-tail for the last `width % 8` pixels. Both paths write straight into a reusable
-RGBA8 slice and validate padded strides and buffer bounds before touching
+The SIMD converter hoists chroma location checks and vertical chroma filtering
+per 8-pixel interior block, folds Y scaling and rounding into one `f32x8.fma`,
+computes the RGB matrix with `fma`, `clamp`, and `to_i32`, and stores 8 RGBA
+pixels at once through `u8x32.store`. Boundary and trailing pixels fall back
+to the shared scalar path so odd widths, narrow frames, and padded strides
+stay exact. Both converters validate strides and buffer bounds before touching
 pixels.
 
 The scalar and SIMD converters write into caller-supplied RGBA8 slices with

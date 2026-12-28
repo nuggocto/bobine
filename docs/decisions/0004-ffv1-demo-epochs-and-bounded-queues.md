@@ -14,10 +14,13 @@ and new streams, and the UI thread must never block on a worker.
 
 Each generation epoch owns fresh bounded packet and picture queues, a command
 and reply channel pair, an audio bridge, and three scoped `PoolTasks` workers.
-The encoder blocks on a full packet queue, the decoder blocks on a full picture
-queue, and the UI only uses non-blocking receives. The UI peeks the front
-picture PTS with `peek_picture_pts` and pops due frames with
-`try_recv_due_picture`, leaving future pictures inside the queue so no UI
+The encoder blocks on a full packet queue and sleeps in 10 ms slices while
+paused after producing the initial frame so it does not keep filling the
+packet queue. Short pauses still include in-flight worker settle time, while
+the 1% idle CPU target is measured over a 60-second average. The decoder
+blocks on a full picture queue, and the UI only uses non-blocking receives.
+The UI peeks the front picture PTS with `peek_picture_pts` and pops due frames
+with `try_recv_due_picture`, leaving future pictures inside the queue so no UI
 lookahead buffer exists outside it. Picture queue capacity is derived from the
 frame size so two worker YUV buffers, one decoder RGBA buffer, one UI RGBA
 buffer, and every queued RGBA picture stay within the 256 MiB video memory

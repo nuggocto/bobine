@@ -692,6 +692,115 @@ test "ffv1 demo teardown closes device under saturated queues" {
     }
 }
 
+@timeout(ms: 8000)
+test "encode worker pauses between frames and resumes cleanly" {
+    provide {
+        std.tasks.PoolTasks,
+    } {
+        let pkt_q = packet_queue()?
+        let bridge = std.sync.Shared.new_mutex<Ffv1AudioBridge>(Ffv1AudioBridge {
+            audio_init_done: true
+        })
+        let workers_done = std.sync.Shared.new_mutex<Ffv1EpochWorkersDone>(
+            Ffv1EpochWorkersDone { encode_paused: true },
+        )
+        let summary = Ffv1EncodeSummary {}
+        scope {
+            let task = fork {
+                ffv1_encode_worker(
+                    pkt_q.share(),
+                    64u64,
+                    64u64,
+                    0u64,
+                    1u64,
+                    false,
+                    bridge.share(),
+                    workers_done.share(),
+                )
+            }
+
+            let waited: u32 = 0u32
+            while pkt_q.stats().items < 1u64 && waited < 4_000u32 {
+                ffv1_test_sleep_ms(1u64)
+                waited += 1u32
+            }
+            assert pkt_q.stats().items >= 1u64
+            ffv1_test_sleep_ms(40u64)
+            assert pkt_q.stats().items == 1u64
+
+            ffv1_workers_set_encode_paused(workers_done, false)
+            let resumed: u32 = 0u32
+            while pkt_q.stats().items < 2u64 && resumed < 4_000u32 {
+                ffv1_test_sleep_ms(1u64)
+                resumed += 1u32
+            }
+            assert pkt_q.stats().items >= 2u64
+
+            BoundedQueue.close(pkt_q)
+            summary = std.tasks.Task.join_ok(move task)
+        }
+        BoundedQueue.release(move pkt_q)
+        ffv1_release_bridge(move bridge)
+        ffv1_release_workers_done(move workers_done)
+        assert summary.encoded >= 2u64
+        assert !summary.corrupt_injected
+    }
+}
+
+@timeout(ms: 8000)
+test "encode worker queues exact-sized packet buffers" {
+    provide {
+        std.tasks.PoolTasks,
+    } {
+        let pkt_q = packet_queue()?
+        let bridge = std.sync.Shared.new_mutex<Ffv1AudioBridge>(Ffv1AudioBridge {
+            audio_init_done: true
+        })
+        let workers_done = std.sync.Shared.new_mutex<Ffv1EpochWorkersDone>(Ffv1EpochWorkersDone {})
+        let summary = Ffv1EncodeSummary {}
+        scope {
+            let task = fork {
+                ffv1_encode_worker(
+                    pkt_q.share(),
+                    1024u64,
+                    1024u64,
+                    0u64,
+                    1u64,
+                    false,
+                    bridge.share(),
+                    workers_done.share(),
+                )
+            }
+
+            let received: u64 = 0u64
+            let waited: u32 = 0u32
+            while received < 2u64 && waited < 4_000u32 {
+                match pkt_q.try_recv() {
+                    .Ok(packet) => {
+                        assert packet.data.len() > 0u64
+                        assert std.Vec.cap(packet.data) == packet.data.len()
+                        received += 1u64
+                    }
+                    .Err(.Empty) => {
+                        ffv1_test_sleep_ms(1u64)
+                        waited += 1u32
+                    }
+                    .Err(.Closed) => break
+                }
+            }
+            assert received == 2u64
+
+            BoundedQueue.close(pkt_q)
+            summary = std.tasks.Task.join_ok(move task)
+        }
+        BoundedQueue.release(move pkt_q)
+        ffv1_release_bridge(move bridge)
+        ffv1_release_workers_done(move workers_done)
+        assert summary.encoded >= 2u64
+        assert !summary.corrupt_injected
+    }
+}
+
 priv fn ffv1_assert_video_memory_budget(width: u64, height: u64) {
     let capacity = ffv1_picture_queue_capacity(width, height)
     let pair = match capacity {
@@ -739,13 +848,13 @@ test "ffv1 clock advances one second per 48000 frames at startup and after seek"
     let rate: u32 = 48_000u32
     let start_now: u64 = 1_000_000_000u64
     let start_clock = ffv1_make_media_clock(rate, start_now)
-    let sample0 = ffv1_clock_sample(0u64, rate)
+    let sample0 = ffv1_make_clock_sample(0u64, rate)
     assert sample0.resampler_delay_frames == 0u64
 
     let start_update: Result<i64, bobine.playback.ClockError> =
         try bobine.playback.update_audio(
             mut start_clock,
-            ffv1_clock_sample(48_000u64, rate),
+            ffv1_make_clock_sample(48_000u64, rate),
             std.u64.saturating_add(start_now, 1_000_000_000u64),
         )
     let start_media_ns: i64 = match start_update {
@@ -767,7 +876,7 @@ test "ffv1 clock advances one second per 48000 frames at startup and after seek"
     let seek_update: Result<i64, bobine.playback.ClockError> =
         try bobine.playback.update_audio(
             mut seek_clock,
-            ffv1_clock_sample(start_frame + 48_000u64, rate),
+            ffv1_make_clock_sample(start_frame + 48_000u64, rate),
             std.u64.saturating_add(start_now, 3_000_000_000u64),
         )
     let seek_media_ns: i64 = match seek_update {
