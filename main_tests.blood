@@ -67,10 +67,12 @@ test "headless runner opens main window uploads and replaces image and tears dow
     }
 }
 
-priv fn cli_args(parts: [str]) -> Vec<str> {
-    let out: Vec<str> = []
+priv fn cli_args(parts: [str]) -> Vec<std.bytes.Bytes> {
+    let out: Vec<std.bytes.Bytes> = []
     for part in parts {
-        out.push(part.clone())
+        let token = std.bytes.Bytes.new()
+        token.push_str(part)
+        out.push(move token)
     }
     out
 }
@@ -171,5 +173,56 @@ test "parse_cli rejects invalid sync-demo dimensions and values" {
         assert parse_cli(cli_args(["--sync-demo", "--pattern", "a"])).is_none()
         assert parse_cli(cli_args(["--window-demo", "--headless"])).is_none()
         assert parse_cli(cli_args(["--tone", "--duration-ms", "100"])).is_none()
+    }
+}
+
+test "parse_cli accepts probe-mkv raw non-UTF-8 and leading-dash paths" {
+    provide { std.sys.Stdio.Null } {
+        let raw_args: Vec<std.bytes.Bytes> = []
+        let flag = std.bytes.Bytes.new()
+        flag.push_str("--probe-mkv")
+        raw_args.push(move flag)
+        let path_bytes: [u8] = [0x2Fu8, 0x66u8, 0x69u8, 0xFFu8, 0x2Eu8, 0x6Du8, 0x6Bu8, 0x76u8]
+        let path_arg = std.bytes.Bytes.new()
+        path_arg.push_bytes(path_bytes)
+        raw_args.push(move path_arg)
+
+        let parsed = parse_cli(raw_args)
+        let opts = parsed ?? CliOptions {}
+        assert opts.mode is .ProbeMkv
+        let raw_match = match opts.probe_path {
+            .Some(path) => {
+                let raw = path.view_of()
+                raw.len() == path_bytes.len() && raw[3u64] == 0xFFu8
+            }
+            .None => false,
+        }
+        assert raw_match
+
+        let dash_opts = parse_cli(cli_args(["--probe-mkv", "--clip.mkv"])) ?? CliOptions {}
+        assert dash_opts.mode is .ProbeMkv
+        let dash_match = match dash_opts.probe_path {
+            .Some(path) => path.display_safe() == "--clip.mkv"
+            .None => false,
+        }
+        assert dash_match
+    }
+}
+
+test "parse_cli rejects missing probe path and conflicting modes or options" {
+    provide { std.sys.Stdio.Null } {
+        assert parse_cli(cli_args(["--probe-mkv"])).is_none()
+        assert parse_cli(cli_args(["--probe-mkv", "a.mkv", "--tone"])).is_none()
+        assert parse_cli(cli_args(["--sync-demo", "--probe-mkv", "a.mkv"])).is_none()
+        assert parse_cli(cli_args(["--probe-mkv", "a.mkv", "--width", "640"])).is_none()
+        assert parse_cli(cli_args(["--probe-mkv", "a.mkv", "--headless"])).is_none()
+        assert parse_cli(cli_args(["--probe-mkv", "a.mkv", "--corrupt-once"])).is_none()
+    }
+}
+
+test "run_probe_mkv reports missing files without trapping" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        let path = std.path.OsPath.from_str("/missing.mkv")
+        assert run_probe_mkv(path) == 1u8
     }
 }

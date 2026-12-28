@@ -1,0 +1,371 @@
+namespace bobine.demux
+
+priv fn ebml_id_err(bytes: [u8]) -> Option<EbmlError> {
+    let res: Result<VintId, EbmlError> = try parse_vint_id(bytes)
+    match res {
+        .Ok(_) => .None,
+        .Err(err) => .Some(err),
+    }
+}
+
+priv fn ebml_size_err(bytes: [u8]) -> Option<EbmlError> {
+    let res: Result<VintSize, EbmlError> = try parse_vint_size(bytes)
+    match res {
+        .Ok(_) => .None,
+        .Err(err) => .Some(err),
+    }
+}
+
+priv fn ebml_vint_u64_err(bytes: [u8]) -> Option<EbmlError> {
+    let res: Result<VintU64, EbmlError> = try parse_vint_u64(bytes)
+    match res {
+        .Ok(_) => .None,
+        .Err(err) => .Some(err),
+    }
+}
+
+priv fn ebml_signed_err(bytes: [u8]) -> Option<EbmlError> {
+    let res: Result<SignedVint, EbmlError> = try parse_signed_vint(bytes)
+    match res {
+        .Ok(_) => .None,
+        .Err(err) => .Some(err),
+    }
+}
+
+priv fn ebml_uint_err(bytes: [u8]) -> Option<EbmlError> {
+    let res: Result<u64, EbmlError> = try decode_uint_be(bytes)
+    match res {
+        .Ok(_) => .None,
+        .Err(err) => .Some(err),
+    }
+}
+
+priv fn ebml_sint_err(bytes: [u8]) -> Option<EbmlError> {
+    let res: Result<i64, EbmlError> = try decode_sint_be(bytes)
+    match res {
+        .Ok(_) => .None,
+        .Err(err) => .Some(err),
+    }
+}
+
+priv fn ebml_float_err(bytes: [u8]) -> Option<EbmlError> {
+    let res: Result<f64, EbmlError> = try decode_float_be(bytes)
+    match res {
+        .Ok(_) => .None,
+        .Err(err) => .Some(err),
+    }
+}
+
+priv fn ebml_utf8_err(bytes: [u8]) -> Option<EbmlError> {
+    let _text: str = decode_utf8_trimmed(bytes) catch {
+        err => return .Some(err)
+    }
+    return .None
+}
+
+priv fn ebml_scale_err(ticks: i64, scale_ns: u64) -> Option<EbmlError> {
+    let res: Result<i64, EbmlError> = try checked_scale_ticks_ns(ticks, scale_ns)
+    match res {
+        .Ok(_) => .None,
+        .Err(err) => .Some(err),
+    }
+}
+
+test "parse_vint_id decodes Matroska element IDs and rejects reserved or malformed vints" {
+    assert parse_vint_id([0x80u8])? == VintId { id: 0x80u32, len: 1u8 }
+    assert parse_vint_id([0x81u8])? == VintId { id: 0x81u32, len: 1u8 }
+    assert parse_vint_id([0xA3u8])? == VintId { id: 0xA3u32, len: 1u8 }
+    assert parse_vint_id([0xECu8])? == VintId { id: 0xECu32, len: 1u8 }
+    assert parse_vint_id([0xFEu8])? == VintId { id: 0xFEu32, len: 1u8 }
+
+    assert parse_vint_id([0x42u8, 0x82u8])? == VintId { id: 0x4282u32, len: 2u8 }
+    assert parse_vint_id([0x40u8, 0x7Fu8])? == VintId { id: 0x407Fu32, len: 2u8 }
+    assert parse_vint_id([0x7Fu8, 0xFEu8])? == VintId { id: 0x7FFEu32, len: 2u8 }
+
+    assert parse_vint_id([0x2Au8, 0xD7u8, 0xB1u8])?
+        == VintId { id: 0x2AD7B1u32, len: 3u8 }
+
+    assert parse_vint_id([0x1Au8, 0x45u8, 0xDFu8, 0xA3u8])?
+        == VintId { id: 0x1A45DFA3u32, len: 4u8 }
+    assert parse_vint_id([0x18u8, 0x53u8, 0x80u8, 0x67u8])?
+        == VintId { id: 0x18538067u32, len: 4u8 }
+    assert parse_vint_id([0x1Fu8, 0xFFu8, 0xFFu8, 0xFEu8])?
+        == VintId { id: 0x1FFFFFFEu32, len: 4u8 }
+
+    assert parse_vint_id([0xA3u8, 0xFFu8, 0xFFu8])? == VintId { id: 0xA3u32, len: 1u8 }
+
+    assert ebml_id_err(b"") == .Some(.Truncated)
+    assert ebml_id_err([0x42u8]) == .Some(.Truncated)
+    assert ebml_id_err([0x1Au8, 0x45u8, 0xDFu8]) == .Some(.Truncated)
+
+    assert ebml_id_err([0x00u8]) == .Some(.InvalidVint)
+    assert ebml_id_err([0x00u8, 0x00u8]) == .Some(.InvalidVint)
+
+    assert ebml_id_err([0x08u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8]) == .Some(.IdTooLong)
+    assert ebml_id_err([0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8])
+        == .Some(.IdTooLong)
+
+    assert ebml_id_err([0x40u8, 0x01u8]) == .Some(.ReservedVint)
+    assert ebml_id_err([0x40u8, 0x00u8]) == .Some(.ReservedVint)
+    assert ebml_id_err([0x20u8, 0x00u8, 0x00u8]) == .Some(.ReservedVint)
+    assert ebml_id_err([0x20u8, 0x3Fu8, 0xFEu8]) == .Some(.ReservedVint)
+    assert ebml_id_err([0x10u8, 0x00u8, 0x00u8, 0x00u8]) == .Some(.ReservedVint)
+    assert ebml_id_err([0x10u8, 0x1Fu8, 0xFFu8, 0xFEu8]) == .Some(.ReservedVint)
+    assert parse_vint_id([0x20u8, 0x3Fu8, 0xFFu8])?
+        == VintId { id: 0x203FFFu32, len: 3u8 }
+    assert parse_vint_id([0x10u8, 0x1Fu8, 0xFFu8, 0xFFu8])?
+        == VintId { id: 0x101FFFFFu32, len: 4u8 }
+
+    assert ebml_id_err([0xFFu8]) == .Some(.ReservedVint)
+    assert ebml_id_err([0x7Fu8, 0xFFu8]) == .Some(.ReservedVint)
+    assert ebml_id_err([0x3Fu8, 0xFFu8, 0xFFu8]) == .Some(.ReservedVint)
+    assert ebml_id_err([0x1Fu8, 0xFFu8, 0xFFu8, 0xFFu8]) == .Some(.ReservedVint)
+}
+
+test "parse_vint_size decodes widths 1 through 8 and unknown sizes" {
+    assert parse_vint_size([0x80u8])? == VintSize { value: .Some(0u64), len: 1u8 }
+    assert parse_vint_size([0x81u8])? == VintSize { value: .Some(1u64), len: 1u8 }
+    assert parse_vint_size([0xFEu8])? == VintSize { value: .Some(126u64), len: 1u8 }
+    assert parse_vint_size([0xFFu8])? == VintSize { value: .None, len: 1u8 }
+
+    assert parse_vint_size([0x40u8, 0x00u8])? == VintSize { value: .Some(0u64), len: 2u8 }
+    assert parse_vint_size([0x41u8, 0x00u8])?
+        == VintSize { value: .Some(256u64), len: 2u8 }
+    assert parse_vint_size([0x7Fu8, 0xFEu8])?
+        == VintSize { value: .Some(16_382u64), len: 2u8 }
+    assert parse_vint_size([0x7Fu8, 0xFFu8])? == VintSize { value: .None, len: 2u8 }
+
+    assert parse_vint_size([0x20u8, 0x00u8, 0x00u8])?
+        == VintSize { value: .Some(0u64), len: 3u8 }
+    assert parse_vint_size([0x21u8, 0x00u8, 0x00u8])?
+        == VintSize { value: .Some(65_536u64), len: 3u8 }
+    assert parse_vint_size([0x3Fu8, 0xFFu8, 0xFEu8])?
+        == VintSize { value: .Some(2_097_150u64), len: 3u8 }
+    assert parse_vint_size([0x3Fu8, 0xFFu8, 0xFFu8])?
+        == VintSize { value: .None, len: 3u8 }
+
+    assert parse_vint_size([0x10u8, 0x00u8, 0x00u8, 0x00u8])?
+        == VintSize { value: .Some(0u64), len: 4u8 }
+    assert parse_vint_size([0x11u8, 0x00u8, 0x00u8, 0x00u8])?
+        == VintSize { value: .Some(16_777_216u64), len: 4u8 }
+    assert parse_vint_size([0x1Fu8, 0xFFu8, 0xFFu8, 0xFEu8])?
+        == VintSize { value: .Some(268_435_454u64), len: 4u8 }
+    assert parse_vint_size([0x1Fu8, 0xFFu8, 0xFFu8, 0xFFu8])?
+        == VintSize { value: .None, len: 4u8 }
+
+    assert parse_vint_size([0x08u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8])?
+        == VintSize { value: .Some(1u64), len: 5u8 }
+    assert parse_vint_size([0x0Fu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8])?
+        == VintSize { value: .None, len: 5u8 }
+
+    assert parse_vint_size([0x04u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8])?
+        == VintSize { value: .Some(1u64), len: 6u8 }
+    assert parse_vint_size([0x07u8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8])?
+        == VintSize { value: .None, len: 6u8 }
+
+    assert parse_vint_size([0x02u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8])?
+        == VintSize { value: .Some(1u64), len: 7u8 }
+    assert parse_vint_size([0x03u8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8])?
+        == VintSize { value: .None, len: 7u8 }
+
+    assert parse_vint_size([0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8])?
+        == VintSize { value: .Some(1u64), len: 8u8 }
+    assert parse_vint_size(
+        [0x01u8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFEu8],
+    )? == VintSize { value: .Some(72_057_594_037_927_934u64), len: 8u8 }
+    assert parse_vint_size(
+        [0x01u8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8],
+    )? == VintSize { value: .None, len: 8u8 }
+
+    assert ebml_size_err(b"") == .Some(.Truncated)
+    assert ebml_size_err([0x40u8]) == .Some(.Truncated)
+    assert ebml_size_err([0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8])
+        == .Some(.Truncated)
+    assert ebml_size_err([0x00u8]) == .Some(.InvalidVint)
+    assert ebml_size_err([0x00u8, 0x00u8]) == .Some(.InvalidVint)
+}
+
+test "parse_vint_u64 decodes all-ones payloads as numeric values" {
+    assert parse_vint_u64([0x81u8])? == VintU64 { value: 1u64, len: 1u8 }
+    assert parse_vint_u64([0x41u8, 0x00u8])? == VintU64 { value: 256u64, len: 2u8 }
+    assert parse_vint_u64([0xFFu8])? == VintU64 { value: 127u64, len: 1u8 }
+    assert parse_vint_u64([0x7Fu8, 0xFFu8])? == VintU64 { value: 16_383u64, len: 2u8 }
+    assert parse_vint_u64(
+        [0x01u8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFEu8],
+    )? == VintU64 { value: 72_057_594_037_927_934u64, len: 8u8 }
+    assert parse_vint_u64(
+        [0x01u8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8],
+    )? == VintU64 { value: 72_057_594_037_927_935u64, len: 8u8 }
+
+    assert ebml_vint_u64_err(b"") == .Some(.Truncated)
+    assert ebml_vint_u64_err([0x00u8]) == .Some(.InvalidVint)
+}
+
+test "parse_signed_vint decodes biased EBML lacing deltas" {
+    assert parse_signed_vint([0x80u8])? == SignedVint { value: -63i64, len: 1u8 }
+    assert parse_signed_vint([0xBEu8])? == SignedVint { value: -1i64, len: 1u8 }
+    assert parse_signed_vint([0xBFu8])? == SignedVint { value: 0i64, len: 1u8 }
+    assert parse_signed_vint([0xC0u8])? == SignedVint { value: 1i64, len: 1u8 }
+    assert parse_signed_vint([0xFEu8])? == SignedVint { value: 63i64, len: 1u8 }
+    assert parse_signed_vint([0xFFu8])? == SignedVint { value: 64i64, len: 1u8 }
+
+    assert parse_signed_vint([0x40u8, 0x00u8])?
+        == SignedVint { value: -8_191i64, len: 2u8 }
+    assert parse_signed_vint([0x5Fu8, 0xFFu8])?
+        == SignedVint { value: 0i64, len: 2u8 }
+    assert parse_signed_vint([0x60u8, 0x00u8])?
+        == SignedVint { value: 1i64, len: 2u8 }
+    assert parse_signed_vint([0x7Fu8, 0xFEu8])?
+        == SignedVint { value: 8_191i64, len: 2u8 }
+    assert parse_signed_vint([0x7Fu8, 0xFFu8])?
+        == SignedVint { value: 8_192i64, len: 2u8 }
+
+    assert parse_signed_vint([0x20u8, 0x00u8, 0x00u8])?
+        == SignedVint { value: -1_048_575i64, len: 3u8 }
+    assert parse_signed_vint([0x2Fu8, 0xFFu8, 0xFFu8])?
+        == SignedVint { value: 0i64, len: 3u8 }
+    assert parse_signed_vint([0x3Fu8, 0xFFu8, 0xFEu8])?
+        == SignedVint { value: 1_048_575i64, len: 3u8 }
+
+    assert parse_signed_vint([0x10u8, 0x00u8, 0x00u8, 0x00u8])?
+        == SignedVint { value: -134_217_727i64, len: 4u8 }
+    assert parse_signed_vint([0x17u8, 0xFFu8, 0xFFu8, 0xFFu8])?
+        == SignedVint { value: 0i64, len: 4u8 }
+    assert parse_signed_vint([0x1Fu8, 0xFFu8, 0xFFu8, 0xFEu8])?
+        == SignedVint { value: 134_217_727i64, len: 4u8 }
+
+    assert parse_signed_vint([0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8])?
+        == SignedVint { value: -36_028_797_018_963_967i64, len: 8u8 }
+    assert parse_signed_vint([0x01u8, 0x7Fu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8])?
+        == SignedVint { value: 0i64, len: 8u8 }
+    assert parse_signed_vint([0x01u8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFEu8])?
+        == SignedVint { value: 36_028_797_018_963_967i64, len: 8u8 }
+    assert parse_signed_vint([0x01u8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8])?
+        == SignedVint { value: 36_028_797_018_963_968i64, len: 8u8 }
+
+    assert ebml_signed_err(b"") == .Some(.Truncated)
+    assert ebml_signed_err([0x40u8]) == .Some(.Truncated)
+    assert ebml_signed_err([0x00u8]) == .Some(.InvalidVint)
+}
+
+test "decode_uint_be and decode_sint_be decode big-endian EBML integers" {
+    assert decode_uint_be(b"")? == 0u64
+    assert decode_uint_be([0x00u8])? == 0u64
+    assert decode_uint_be([0x01u8])? == 1u64
+    assert decode_uint_be([0xFFu8])? == 255u64
+    assert decode_uint_be([0x01u8, 0x02u8, 0x03u8, 0x04u8])? == 16_909_060u64
+    assert decode_uint_be([0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8])?
+        == 72_057_594_037_927_936u64
+    assert decode_uint_be([0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8])?
+        == std.u64.MAX
+    assert decode_uint_be([0x00u8, 0x00u8, 0x01u8])? == 1u64
+    assert ebml_uint_err([0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8])
+        == .Some(.IntegerOverflow)
+
+    assert decode_sint_be(b"")? == 0i64
+    assert decode_sint_be([0x00u8])? == 0i64
+    assert decode_sint_be([0x01u8])? == 1i64
+    assert decode_sint_be([0x7Fu8])? == 127i64
+    assert decode_sint_be([0xFFu8])? == -1i64
+    assert decode_sint_be([0xFEu8])? == -2i64
+    assert decode_sint_be([0x80u8])? == -128i64
+    assert decode_sint_be([0x00u8, 0xFFu8])? == 255i64
+    assert decode_sint_be([0x7Fu8, 0xFFu8])? == 32_767i64
+    assert decode_sint_be([0x80u8, 0x00u8])? == -32_768i64
+    assert decode_sint_be([0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8])?
+        == -1i64
+    assert decode_sint_be([0x80u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8])?
+        == std.i64.MIN
+    assert decode_sint_be([0x7Fu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8])?
+        == std.i64.MAX
+    assert ebml_sint_err([0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8])
+        == .Some(.IntegerOverflow)
+}
+
+test "decode_float_be decodes 0, 4, and 8 byte finite floats" {
+    assert decode_float_be(b"")? == 0.0f64
+    assert decode_float_be([0x00u8, 0x00u8, 0x00u8, 0x00u8])? == 0.0f64
+    assert decode_float_be([0x3Fu8, 0x80u8, 0x00u8, 0x00u8])? == 1.0f64
+    assert decode_float_be([0x40u8, 0x20u8, 0x00u8, 0x00u8])? == 2.5f64
+    assert decode_float_be([0xBFu8, 0x80u8, 0x00u8, 0x00u8])? == -1.0f64
+
+    assert decode_float_be([0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8])?
+        == 0.0f64
+    assert decode_float_be([0x3Fu8, 0xF8u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8])?
+        == 1.5f64
+    assert decode_float_be([0xBFu8, 0xF0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8])?
+        == -1.0f64
+
+    assert ebml_float_err([0x7Fu8, 0xC0u8, 0x00u8, 0x00u8]) == .Some(.InvalidFloat)
+    assert ebml_float_err([0x7Fu8, 0x80u8, 0x00u8, 0x00u8]) == .Some(.InvalidFloat)
+    assert ebml_float_err([0xFFu8, 0x80u8, 0x00u8, 0x00u8]) == .Some(.InvalidFloat)
+    assert ebml_float_err([0x7Fu8, 0xF8u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8])
+        == .Some(.InvalidFloat)
+    assert ebml_float_err([0x7Fu8, 0xF0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8])
+        == .Some(.InvalidFloat)
+    assert ebml_float_err([0xFFu8, 0xF0u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8])
+        == .Some(.InvalidFloat)
+
+    assert ebml_float_err([0x00u8, 0x00u8]) == .Some(.InvalidFloat)
+    assert ebml_float_err([0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8]) == .Some(.InvalidFloat)
+    assert ebml_float_err([0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8])
+        == .Some(.InvalidFloat)
+}
+
+test "decode_utf8_trimmed stops at NUL and validates UTF-8" {
+    assert decode_utf8_trimmed(b"matroska")? == "matroska"
+    assert decode_utf8_trimmed([0x63u8, 0x61u8, 0x66u8, 0xC3u8, 0xA9u8])? == "café"
+    assert decode_utf8_trimmed(b"")? == ""
+    assert decode_utf8_trimmed([0x77u8, 0x65u8, 0x62u8, 0x6Du8, 0x00u8, 0x00u8, 0x00u8])?
+        == "webm"
+    assert decode_utf8_trimmed([0x61u8, 0x00u8, 0x62u8])? == "a"
+    assert decode_utf8_trimmed([0x61u8, 0x00u8, 0xFFu8, 0xFEu8])? == "a"
+    assert decode_utf8_trimmed([0x00u8, 0x61u8])? == ""
+
+    assert ebml_utf8_err([0xFFu8]) == .Some(.InvalidUtf8)
+    assert ebml_utf8_err([0xC3u8]) == .Some(.InvalidUtf8)
+    assert ebml_utf8_err([0xC0u8, 0xAFu8]) == .Some(.InvalidUtf8)
+    assert ebml_utf8_err([0xEDu8, 0xA0u8, 0x80u8]) == .Some(.InvalidUtf8)
+}
+
+test "checked_scale_ticks_ns multiplies safely" {
+    assert checked_scale_ticks_ns(1_000i64, 1_000_000u64)? == 1_000_000_000i64
+    assert checked_scale_ticks_ns(0i64, 1_000_000u64)? == 0i64
+    assert checked_scale_ticks_ns(-3i64, 1_000_000u64)? == -3_000_000i64
+    assert checked_scale_ticks_ns(-1i64, 2u64)? == -2i64
+    assert checked_scale_ticks_ns(std.i64.MIN, 1u64)? == std.i64.MIN
+    assert checked_scale_ticks_ns(std.i64.MAX, 1u64)? == std.i64.MAX
+    assert checked_scale_ticks_ns(1i64, std.i64.MAX.to_u64())? == std.i64.MAX
+    assert checked_scale_ticks_ns(-1i64, std.i64.MAX.to_u64())? == -std.i64.MAX
+
+    assert ebml_scale_err(1i64, 0u64) == .Some(.IntegerOverflow)
+    assert ebml_scale_err(0i64, 0u64) == .Some(.IntegerOverflow)
+    assert ebml_scale_err(1i64, std.i64.MAX.to_u64() + 1u64) == .Some(.IntegerOverflow)
+    assert ebml_scale_err(1i64, std.u64.MAX) == .Some(.IntegerOverflow)
+    assert ebml_scale_err(std.i64.MAX, 2u64) == .Some(.IntegerOverflow)
+    assert ebml_scale_err(std.i64.MIN, 2u64) == .Some(.IntegerOverflow)
+    assert ebml_scale_err(2i64, std.i64.MAX.to_u64()) == .Some(.IntegerOverflow)
+    assert ebml_scale_err(-2i64, std.i64.MAX.to_u64()) == .Some(.IntegerOverflow)
+}
+
+test "VINT and scalar parsing stay zero-allocation" {
+    let first = ebml_parse_warm(
+        [0x1Au8, 0x45u8, 0xDFu8, 0xA3u8],
+        [0x84u8],
+        [0xBFu8],
+        [0x01u8, 0x02u8],
+        [0x3Fu8, 0x80u8, 0x00u8, 0x00u8],
+        [0x77u8, 0x65u8, 0x62u8, 0x6Du8],
+        1_000_000u64,
+    )?
+    let second = ebml_parse_warm(
+        [0x18u8, 0x53u8, 0x80u8, 0x67u8],
+        [0x84u8],
+        [0xFEu8],
+        [0x01u8, 0x02u8],
+        [0x3Fu8, 0x80u8, 0x00u8, 0x00u8],
+        [0x77u8, 0x65u8, 0x62u8, 0x6Du8],
+        1_000_000u64,
+    )?
+    assert first > 0u64 && second > 0u64 && first != second
+}
