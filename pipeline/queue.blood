@@ -32,6 +32,35 @@ pub struct PcmChunk {
     pub samples: Vec<f32>
 }
 
+pub enum PlayerPacketItem {
+    Packet {
+        generation: u64
+        pts_ns: Option<i64>
+        discard_padding_ns: i64
+        keyframe: bool
+        data: Vec<u8>
+    }
+    Eof { generation: u64 }
+}
+
+pub enum PlayerPictureItem {
+    Picture {
+        generation: u64
+        frame_index: u64
+        pts_ns: i64
+        width: u64
+        height: u64
+        rgba: Vec<u8>
+    }
+    Eof { generation: u64 }
+}
+
+@derive(Copy, Eq, Show)
+pub enum PlayerPictureFront {
+    Picture { generation: u64, pts_ns: i64 }
+    Eof { generation: u64 }
+}
+
 @derive(Copy, Eq, Show)
 pub enum QueueConfigError {
     InvalidCapacity
@@ -381,6 +410,121 @@ pub fn try_recv_due_picture(
             match move chosen {
                 .Some(pic) => .Ok((pic, dropped))
                 .None => .Err(.Empty)
+            }
+        },
+    )
+}
+
+priv fn queue_front_player_picture_locked(
+    mut st: QueueInner<PlayerPictureItem>,
+) -> Option<PlayerPictureFront> {
+    queue_prepare_front_locked(mut st)
+    if st.len == 0u64 {
+        return .None
+    }
+    match st.out_stack.get_view(st.out_stack.len() - 1u64) {
+        .Some(entry) => match entry.0 {
+            .Picture { generation, pts_ns, .. } => .Some(.Picture {
+                generation: generation
+                pts_ns: pts_ns
+            })
+            .Eof { generation } => .Some(.Eof { generation: generation })
+        }
+        .None => .None
+    }
+}
+
+/// Reports the front tagged picture item without removing it, including an EOF marker.
+priv fn peek_player_picture_front(
+    q: BoundedQueue<PlayerPictureItem>,
+) -> Result<PlayerPictureFront, QueueRecvError> {
+    std.sync.Shared.with_mutex<QueueInner<PlayerPictureItem>, Result<PlayerPictureFront, QueueRecvError>>(
+        q.state,
+        |mut st: QueueInner<PlayerPictureItem>| -> Result<PlayerPictureFront, QueueRecvError> {
+            if st.closed {
+                return .Err(.Closed)
+            }
+            match queue_front_player_picture_locked(mut st) {
+                .Some(front) => .Ok(front)
+                .None => .Err(.Empty)
+            }
+        },
+    )
+}
+
+priv fn try_recv_due_player_picture(
+    q: BoundedQueue<PlayerPictureItem>,
+    media_ns: i64,
+) -> Result<(PlayerPictureItem, u64), QueueRecvError> {
+    std.sync.Shared.with_mutex<
+        QueueInner<PlayerPictureItem>,
+        Result<(PlayerPictureItem, u64), QueueRecvError>,
+    >(
+        q.state,
+        |mut st: QueueInner<PlayerPictureItem>| -> Result<(PlayerPictureItem, u64), QueueRecvError> {
+            if st.closed {
+                return .Err(.Closed)
+            }
+            let front_pts: i64 = match queue_front_player_picture_locked(mut st) {
+                .Some(.Picture { pts_ns, .. }) => pts_ns,
+                .Some(.Eof { .. }) => return .Err(.Empty),
+                .None => return .Err(.Empty),
+            }
+            if front_pts > media_ns {
+                return .Err(.Empty)
+            }
+
+            let chosen: Option<PlayerPictureItem> = queue_pop_locked(mut st)
+            let dropped: u64 = 0u64
+            let scanning: bool = true
+            while scanning && st.len > 0u64 {
+                match queue_front_player_picture_locked(mut st) {
+                    .Some(.Picture { pts_ns: next_pts, .. }) => {
+                        if next_pts > media_ns {
+                            scanning = false
+                        } else {
+                            // Drop the older due buffer before popping the newer one.
+                            chosen = .None
+                            match move queue_pop_locked(mut st) {
+                                .Some(next) => {
+                                    dropped += 1u64
+                                    chosen = .Some(next)
+                                }
+                                .None => scanning = false
+                            }
+                        }
+                    }
+                    .Some(.Eof { .. }) => scanning = false,
+                    .None => scanning = false,
+                }
+            }
+            queue_notify_not_full(mut st)
+            match move chosen {
+                .Some(pic) => .Ok((pic, dropped)),
+                .None => .Err(.Empty)
+            }
+        },
+    )
+}
+
+/// Consumes a front EOF marker only after every preceding picture was popped or presented.
+priv fn try_recv_player_picture_eof(
+    q: BoundedQueue<PlayerPictureItem>,
+) -> Result<u64, QueueRecvError> {
+    std.sync.Shared.with_mutex<QueueInner<PlayerPictureItem>, Result<u64, QueueRecvError>>(
+        q.state,
+        |mut st: QueueInner<PlayerPictureItem>| -> Result<u64, QueueRecvError> {
+            if st.closed {
+                return .Err(.Closed)
+            }
+            match queue_front_player_picture_locked(mut st) {
+                .Some(.Eof { generation }) => {
+                    let _ = queue_pop_locked(mut st)
+                    queue_notify_not_full(mut st)
+                    .Ok(generation)
+                }
+                .Some(.Picture { .. }) => .Err(.Empty),
+                .None => .Err(.Empty),
             }
         },
     )

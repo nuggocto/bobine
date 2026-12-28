@@ -1,0 +1,210 @@
+namespace bobine.audio
+
+test "VolumeControl clamps and steps percent" {
+    assert VOLUME_MIN_PERCENT == 0u8
+    assert VOLUME_MAX_PERCENT == 100u8
+    assert VOLUME_STEP_PERCENT == 5u8
+
+    let high = VolumeControl.new(200u8, false)
+    assert high.percent == 100u8
+    assert !high.muted
+
+    let low = VolumeControl.new(0u8, true)
+    assert low.percent == 0u8
+    assert low.muted
+
+    let up = low.step_up()
+    assert up.percent == 5u8
+    assert up.muted
+
+    let capped = VolumeControl.new(97u8, false)
+    assert capped.step_up().percent == 100u8
+
+    let down = VolumeControl.new(7u8, false).step_down()
+    assert down.percent == 2u8
+
+    let floored = VolumeControl.new(3u8, false).step_down()
+    assert floored.percent == 0u8
+    assert VolumeControl.new(5u8, false).step_down().percent == 0u8
+}
+
+test "toggle_mute flips muted and preserves percent" {
+    let base = VolumeControl.new(60u8, false)
+    let muted = base.toggle_mute()
+    assert muted.muted && muted.percent == 60u8
+    assert muted.muted
+    let unmuted = muted.toggle_mute()
+    assert !unmuted.muted
+    assert unmuted.percent == 60u8
+}
+
+test "target_gain follows the perceptual squared curve" {
+    assert VolumeControl.new(0u8, false).target_gain() == 0.0f32
+    assert VolumeControl.new(50u8, false).target_gain() == 0.25f32
+    assert VolumeControl.new(100u8, false).target_gain() == 1.0f32
+    assert VolumeControl.new(50u8, true).target_gain() == 0.0f32
+    assert VolumeControl.new(100u8, true).target_gain() == 0.0f32
+    assert VolumeControl.new(0u8, true).target_gain() == 0.0f32
+}
+
+test "GainRamper clamps initial gain and snaps" {
+    assert GainRamper.new(2.0f32).current() == 1.0f32
+    assert GainRamper.new(-1.0f32).current() == 0.0f32
+    assert GainRamper.new(std.f32.NAN).current() == 0.0f32
+
+    let r = GainRamper.new(0.5f32)
+    r.set_target(1.0f32, VOLUME_RAMP_FRAMES)
+    assert r.current() == 0.5f32
+    r.snap(0.25f32)
+    assert r.current() == 0.25f32
+}
+
+test "GainRamper ramp is monotonic and arrives exactly at target" {
+    let r = GainRamper.new(0.0f32)
+    r.set_target(1.0f32, VOLUME_RAMP_FRAMES)
+
+    let pcm: Vec<f32> = Vec.filled(256u64, 1.0f32)
+    let dst: [f32] = std.Vec.view_of_mut(mut pcm)
+    r.apply_interleaved_stereo_f32(mut dst)
+
+    let prev: f32 = 0.0f32
+    for frame in 0..128u64 {
+        let left: f32 = pcm[frame * 2u64]
+        let right: f32 = pcm[frame * 2u64 + 1u64]
+        assert left == right
+        assert left >= prev
+        prev = left
+    }
+    assert prev == 1.0f32
+    assert pcm[254u64] == 1.0f32
+    assert pcm[255u64] == 1.0f32
+    assert r.current() == 1.0f32
+}
+
+test "GainRamper keeps L and R phase-locked through a ramp" {
+    let r = GainRamper.new(0.0f32)
+    r.set_target(1.0f32, VOLUME_RAMP_FRAMES)
+
+    let pcm: Vec<f32> = Vec.filled(256u64, 0.0f32)
+    for frame in 0..128u64 {
+        pcm[frame * 2u64] = 1.0f32
+        pcm[frame * 2u64 + 1u64] = 2.0f32
+    }
+    let dst: [f32] = std.Vec.view_of_mut(mut pcm)
+    r.apply_interleaved_stereo_f32(mut dst)
+
+    for frame in 0..128u64 {
+        let left: f32 = pcm[frame * 2u64]
+        let right: f32 = pcm[frame * 2u64 + 1u64]
+        let diff: f32 = if right > left * 2.0f32 { right - left * 2.0f32 } else { left * 2.0f32 - right }
+        assert diff < 0.0001f32
+        assert left > 0.0f32
+    }
+}
+
+test "GainRamper chunk-split matches one call" {
+    let full: Vec<f32> = Vec.filled(512u64, 1.0f32)
+    let full_dst: [f32] = std.Vec.view_of_mut(mut full)
+    let single = GainRamper.new(0.0f32)
+    single.set_target(1.0f32, VOLUME_RAMP_FRAMES)
+    single.apply_interleaved_stereo_f32(mut full_dst)
+
+    let first: Vec<f32> = Vec.filled(256u64, 1.0f32)
+    let second: Vec<f32> = Vec.filled(256u64, 1.0f32)
+    let first_dst: [f32] = std.Vec.view_of_mut(mut first)
+    let second_dst: [f32] = std.Vec.view_of_mut(mut second)
+    let split = GainRamper.new(0.0f32)
+    split.set_target(1.0f32, VOLUME_RAMP_FRAMES)
+    split.apply_interleaved_stereo_f32(mut first_dst)
+    split.apply_interleaved_stereo_f32(mut second_dst)
+
+    for i in 0..256u64 {
+        assert first[i] == full[i]
+        assert second[i] == full[256u64 + i]
+    }
+    assert split.current() == single.current()
+
+    let head: Vec<f32> = Vec.filled(128u64, 1.0f32)
+    let tail: Vec<f32> = Vec.filled(384u64, 1.0f32)
+    let head_dst: [f32] = std.Vec.view_of_mut(mut head)
+    let tail_dst: [f32] = std.Vec.view_of_mut(mut tail)
+    let uneven = GainRamper.new(0.0f32)
+    uneven.set_target(1.0f32, VOLUME_RAMP_FRAMES)
+    uneven.apply_interleaved_stereo_f32(mut head_dst)
+    uneven.apply_interleaved_stereo_f32(mut tail_dst)
+
+    for i in 0..128u64 {
+        assert head[i] == full[i]
+    }
+    for i in 0..384u64 {
+        assert tail[i] == full[128u64 + i]
+    }
+}
+
+test "GainRamper snap cancels a pending ramp" {
+    let r = GainRamper.new(0.0f32)
+    r.set_target(1.0f32, VOLUME_RAMP_FRAMES)
+
+    let partial: Vec<f32> = Vec.filled(64u64, 1.0f32)
+    let partial_dst: [f32] = std.Vec.view_of_mut(mut partial)
+    r.apply_interleaved_stereo_f32(mut partial_dst)
+    assert r.current() > 0.0f32 && r.current() < 1.0f32
+
+    r.snap(0.5f32)
+    assert r.current() == 0.5f32
+
+    let after: Vec<f32> = Vec.filled(16u64, 1.0f32)
+    let after_dst: [f32] = std.Vec.view_of_mut(mut after)
+    r.apply_interleaved_stereo_f32(mut after_dst)
+    for i in 0..16u64 {
+        assert after[i] == 0.5f32
+    }
+}
+
+test "GainRamper fast paths for unity and mute" {
+    let unity_pcm: Vec<f32> = Vec.filled(8u64, 0.75f32)
+    let unity_dst: [f32] = std.Vec.view_of_mut(mut unity_pcm)
+    let unity = GainRamper.new(1.0f32)
+    unity.apply_interleaved_stereo_f32(mut unity_dst)
+    for i in 0..8u64 {
+        assert unity_pcm[i] == 0.75f32
+    }
+
+    let mute_pcm: Vec<f32> = Vec.filled(8u64, 0.75f32)
+    let mute_dst: [f32] = std.Vec.view_of_mut(mut mute_pcm)
+    let muted = GainRamper.new(0.0f32)
+    muted.apply_interleaved_stereo_f32(mut mute_dst)
+    for i in 0..8u64 {
+        assert mute_pcm[i] == 0.0f32
+    }
+
+    let half_pcm: Vec<f32> = Vec.filled(8u64, 0.5f32)
+    let half_dst: [f32] = std.Vec.view_of_mut(mut half_pcm)
+    let half = GainRamper.new(0.5f32)
+    half.apply_interleaved_stereo_f32(mut half_dst)
+    for i in 0..8u64 {
+        assert half_pcm[i] == 0.25f32
+    }
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn volume_apply_warm(mut r: GainRamper, mut pcm: [f32]) -> f32 {
+    r.apply_interleaved_stereo_f32(mut pcm)
+    r.current()
+}
+
+test "apply_interleaved_stereo_f32 stays zero-allocation" {
+    let pcm: Vec<f32> = Vec.filled(512u64, 1.0f32)
+    let dst: [f32] = std.Vec.view_of_mut(mut pcm)
+    let r = GainRamper.new(0.0f32)
+    r.set_target(1.0f32, VOLUME_RAMP_FRAMES)
+    let gain = volume_apply_warm(mut r, mut dst)
+    assert gain == 1.0f32
+
+    let steer: Vec<f32> = Vec.filled(16u64, 0.5f32)
+    let steer_dst: [f32] = std.Vec.view_of_mut(mut steer)
+    let steady = GainRamper.new(0.5f32)
+    let steady_gain = volume_apply_warm(mut steady, mut steer_dst)
+    assert steady_gain == 0.5f32
+    assert steer[0u64] == 0.25f32
+}
