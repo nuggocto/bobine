@@ -482,12 +482,17 @@ static bool try_explicit_dir(
     char *avc_path_out,
     char *avu_path_out,
     int32_t *out_status) {
+    // Reject system library directories before realpath so absent paths still fail as license errors.
+    if (is_disallowed_system_path(dir_raw)) {
+        *out_status = BOBINE_FFMPEG_ERR_LICENSE;
+        return false;
+    }
     char canonical[BOBINE_FFMPEG_PATH_MAX];
     if (realpath(dir_raw, canonical) == nullptr) {
         *out_status = BOBINE_FFMPEG_ERR_NOT_LOADED;
         return false;
     }
-    // Reject system library directories before opening so a mismatched major still fails closed.
+    // Also reject system paths reached through symlinks before opening.
     if (is_disallowed_system_path(canonical)) {
         *out_status = BOBINE_FFMPEG_ERR_LICENSE;
         return false;
