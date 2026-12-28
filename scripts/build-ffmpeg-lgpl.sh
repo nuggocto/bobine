@@ -14,6 +14,7 @@ work_dir="${TMPDIR:-/tmp}/bobine-ffmpeg-lgpl"
 prefix="${TMPDIR:-/tmp}/bobine-ffmpeg-lgpl-prefix"
 download_only=0
 audit_only=0
+verify_headers_dir=""
 
 die() {
     printf 'error: %s\n' "$*" >&2
@@ -34,6 +35,8 @@ Options:
   --prefix DIR          install prefix (default: $TMPDIR/bobine-ffmpeg-lgpl-prefix)
   --work-dir DIR        download and build directory (default: $TMPDIR/bobine-ffmpeg-lgpl)
   --audit-only PREFIX   audit an installed prefix instead of building
+  --verify-headers DIR  verify vendored headers match <prefix>/include byte-for-byte
+                        (works with --audit-only or standalone with --prefix)
   --download-only       download and verify the FFmpeg tarball only
   -h, --help            show this help
 EOF
@@ -179,6 +182,32 @@ audit_install() {
     done
 }
 
+verify_headers() {
+    local headers_dir="$1"
+    local target_prefix="$2"
+    local include_dir="$target_prefix/include"
+    local header_file
+    local rel
+    local installed
+    local count=0
+
+    [[ -d "$headers_dir" ]] || die "header directory does not exist: $headers_dir"
+    [[ -d "$include_dir" ]] || die "installed header directory does not exist: $include_dir"
+
+    while IFS= read -r -d '' header_file; do
+        rel="${header_file#"$headers_dir"/}"
+        installed="$include_dir/$rel"
+        if [[ ! -f "$installed" ]]; then
+            die "installed FFmpeg header is missing: $installed (expected from $header_file)"
+        fi
+        if ! cmp -s -- "$header_file" "$installed"; then
+            die "FFmpeg header drift: $header_file differs from $installed"
+        fi
+        count=$((count + 1))
+    done < <(find "$headers_dir" -type f -print0 | sort -z)
+    (( count > 0 )) || die "no headers found under $headers_dir"
+}
+
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --prefix)
@@ -197,6 +226,11 @@ while [[ $# -gt 0 ]]; do
             audit_only=1
             shift 2
             ;;
+        --verify-headers)
+            [[ $# -ge 2 ]] || die "--verify-headers requires a directory"
+            verify_headers_dir="$2"
+            shift 2
+            ;;
         --download-only)
             download_only=1
             shift
@@ -212,6 +246,9 @@ while [[ $# -gt 0 ]]; do
 done
 
 (( download_only && audit_only )) && die "--download-only and --audit-only cannot be combined"
+if [[ -n "$verify_headers_dir" ]] && (( download_only )); then
+    die "--verify-headers and --download-only cannot be combined"
+fi
 
 work_dir="$(abspath "$work_dir")"
 [[ "$work_dir" != "/" ]] || die "work directory cannot be /"
@@ -219,6 +256,10 @@ work_dir="$(abspath "$work_dir")"
 if (( ! download_only )); then
     prefix="$(abspath "$prefix")"
     [[ "$prefix" != "/usr" ]] || die "refusing a prefix of /usr"
+fi
+
+if [[ -n "$verify_headers_dir" ]]; then
+    verify_headers_dir="$(abspath "$verify_headers_dir")"
 fi
 
 if (( download_only )); then
@@ -232,7 +273,19 @@ source_dir="$work_dir/ffmpeg-${FFMPEG_VERSION}"
 if (( audit_only )); then
     log "auditing $prefix"
     audit_install "$prefix" "$source_dir/ffbuild/config.mak"
+    if [[ -n "$verify_headers_dir" ]]; then
+        log "verifying vendored headers against $prefix/include"
+        verify_headers "$verify_headers_dir" "$prefix"
+        log "headers match $prefix/include"
+    fi
     log "audit passed for $prefix"
+    exit 0
+fi
+
+if [[ -n "$verify_headers_dir" ]]; then
+    log "verifying vendored headers against $prefix/include"
+    verify_headers "$verify_headers_dir" "$prefix"
+    log "headers match $prefix/include"
     exit 0
 fi
 
