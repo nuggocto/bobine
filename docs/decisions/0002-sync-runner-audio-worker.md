@@ -40,11 +40,11 @@ The bridge tracks two separate counters: `frames_played` on the media timeline
 for the clock, and `device_frames_consumed` for real device progress from the
 current worker. Seek targets and silent fallback never inflate device progress,
 and `last_update_mono_ns` advances only when device frames advance or audio
-starts or resumes, so a stalled device keeps accreting elapsed time. A/V offset
-samples are recorded only for live audio with real device progress and never
-during silent fallback. The sync report requires rendered frames, real device
-progress, and at least one valid A/V sample before claiming a verdict of
-`within 40 ms` or `over 40 ms`; otherwise it reports `unmeasured`.
+starts or resumes, so a stalled device keeps accumulating elapsed time. The
+runner records A/V offset samples only for live audio with real device progress
+and skips silent fallback intervals. The sync report requires rendered frames,
+real device progress, and at least one valid A/V sample before claiming a
+verdict of `within 40 ms` or `over 40 ms`; otherwise it reports `unmeasured`.
 
 Underrun errors from writes, position queries, and pause or resume immediately
 mark a new underrun epoch and count before any follow-up query, so a transient

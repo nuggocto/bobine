@@ -257,6 +257,126 @@ priv fn q16_to_f32(q: i64) -> f32 {
     q.to_f32() / 65536.0f32
 }
 
+priv struct YuvSimdConstants {
+    y_scale: simd<f32, 8>
+    y_bias: simd<f32, 8>
+    c128: simd<f32, 8>
+    r_cr: simd<f32, 8>
+    g_cb: simd<f32, 8>
+    g_cr: simd<f32, 8>
+    b_cb: simd<f32, 8>
+}
+
+priv fn yuv_simd_constants(coeff: ColorCoefficients) -> YuvSimdConstants {
+    let y_off_f: f32 = coeff.y_off.to_f32()
+    let y_scale_f: f32 = q16_to_f32(coeff.y_scale_q16)
+
+    YuvSimdConstants {
+        y_scale: std.simd.f32x8.splat(y_scale_f)
+        y_bias: std.simd.f32x8.splat(0.5f32 - y_off_f * y_scale_f)
+        c128: std.simd.f32x8.splat(128.0f32)
+        r_cr: std.simd.f32x8.splat(q16_to_f32(coeff.r_cr_q16))
+        g_cb: std.simd.f32x8.splat(q16_to_f32(coeff.g_cb_q16))
+        g_cr: std.simd.f32x8.splat(q16_to_f32(coeff.g_cr_q16))
+        b_cb: std.simd.f32x8.splat(q16_to_f32(coeff.b_cb_q16))
+    }
+}
+
+@inline
+priv fn load_y8_f32(y: [u8], at: u64) -> simd<f32, 8> {
+    std.simd.f32x8.from_array([
+        y[at].to_f32(),
+        y[at + 1u64].to_f32(),
+        y[at + 2u64].to_f32(),
+        y[at + 3u64].to_f32(),
+        y[at + 4u64].to_f32(),
+        y[at + 5u64].to_f32(),
+        y[at + 6u64].to_f32(),
+        y[at + 7u64].to_f32(),
+    ])
+}
+
+@inline
+priv fn left_chroma_octet(
+    s0: u32,
+    s1: u32,
+    s2: u32,
+    s3: u32,
+    s4: u32,
+) -> simd<f32, 8> {
+    std.simd.f32x8.from_array([
+        s0.to_f32(),
+        ((s0 + s1 + 1u32) / 2u32).to_f32(),
+        s1.to_f32(),
+        ((s1 + s2 + 1u32) / 2u32).to_f32(),
+        s2.to_f32(),
+        ((s2 + s3 + 1u32) / 2u32).to_f32(),
+        s3.to_f32(),
+        ((s3 + s4 + 1u32) / 2u32).to_f32(),
+    ])
+}
+
+@inline
+priv fn center_chroma_octet(
+    prev: u32,
+    s0: u32,
+    s1: u32,
+    s2: u32,
+    s3: u32,
+    s4: u32,
+) -> simd<f32, 8> {
+    std.simd.f32x8.from_array([
+        ((3u32 * s0 + prev + 2u32) / 4u32).to_f32(),
+        ((3u32 * s0 + s1 + 2u32) / 4u32).to_f32(),
+        ((3u32 * s1 + s0 + 2u32) / 4u32).to_f32(),
+        ((3u32 * s1 + s2 + 2u32) / 4u32).to_f32(),
+        ((3u32 * s2 + s1 + 2u32) / 4u32).to_f32(),
+        ((3u32 * s2 + s3 + 2u32) / 4u32).to_f32(),
+        ((3u32 * s3 + s2 + 2u32) / 4u32).to_f32(),
+        ((3u32 * s3 + s4 + 2u32) / 4u32).to_f32(),
+    ])
+}
+
+@inline
+priv fn simd_convert_store_8(
+    mut dst: [u8],
+    off: u64,
+    y_vec: simd<f32, 8>,
+    u_vec: simd<f32, 8>,
+    v_vec: simd<f32, 8>,
+    c: YuvSimdConstants,
+) {
+    let y_term = std.simd.f32x8.fma(y_vec, c.y_scale, c.y_bias)
+    let cb = std.simd.f32x8.sub(u_vec, c.c128)
+    let cr = std.simd.f32x8.sub(v_vec, c.c128)
+    let r_raw = std.simd.f32x8.fma(cr, c.r_cr, y_term)
+    let g_mid = std.simd.f32x8.fma(cb, c.g_cb, y_term)
+    let g_raw = std.simd.f32x8.fma(cr, c.g_cr, g_mid)
+    let b_raw = std.simd.f32x8.fma(cb, c.b_cb, y_term)
+
+    let r_bytes = std.simd.i32x8.to_array(
+        std.simd.f32x8.to_i32(std.simd.f32x8.clamp(r_raw, 0.0f32, 255.0f32)),
+    )
+    let g_bytes = std.simd.i32x8.to_array(
+        std.simd.f32x8.to_i32(std.simd.f32x8.clamp(g_raw, 0.0f32, 255.0f32)),
+    )
+    let b_bytes = std.simd.i32x8.to_array(
+        std.simd.f32x8.to_i32(std.simd.f32x8.clamp(b_raw, 0.0f32, 255.0f32)),
+    )
+
+    let packed: [u8; 32] = [
+        r_bytes[0u64].to_u8(), g_bytes[0u64].to_u8(), b_bytes[0u64].to_u8(), 255u8,
+        r_bytes[1u64].to_u8(), g_bytes[1u64].to_u8(), b_bytes[1u64].to_u8(), 255u8,
+        r_bytes[2u64].to_u8(), g_bytes[2u64].to_u8(), b_bytes[2u64].to_u8(), 255u8,
+        r_bytes[3u64].to_u8(), g_bytes[3u64].to_u8(), b_bytes[3u64].to_u8(), 255u8,
+        r_bytes[4u64].to_u8(), g_bytes[4u64].to_u8(), b_bytes[4u64].to_u8(), 255u8,
+        r_bytes[5u64].to_u8(), g_bytes[5u64].to_u8(), b_bytes[5u64].to_u8(), 255u8,
+        r_bytes[6u64].to_u8(), g_bytes[6u64].to_u8(), b_bytes[6u64].to_u8(), 255u8,
+        r_bytes[7u64].to_u8(), g_bytes[7u64].to_u8(), b_bytes[7u64].to_u8(), 255u8,
+    ]
+    std.simd.u8x32.from_array(packed).store(mut dst, off)
+}
+
 pub fn yuv420p_to_rgba8_simd(
     layout: Yuv420Layout,
     y: [u8],
@@ -266,16 +386,9 @@ pub fn yuv420p_to_rgba8_simd(
 ) fails { YuvError } {
     validate_yuv420_planes(layout, y, u, v, dst_rgba)?
     let coeff = color_coefficients(layout.matrix, layout.range)
+    let simd_const = yuv_simd_constants(coeff)
     let cw: u64 = (layout.width + 1u64) / 2u64
     let ch: u64 = (layout.height + 1u64) / 2u64
-
-    let y_off_f: f32 = coeff.y_off.to_f32()
-    let y_scale_f: f32 = q16_to_f32(coeff.y_scale_q16)
-    let r_cr_vec = std.simd.f32x8.splat(q16_to_f32(coeff.r_cr_q16))
-    let g_cb_vec = std.simd.f32x8.splat(q16_to_f32(coeff.g_cb_q16))
-    let g_cr_vec = std.simd.f32x8.splat(q16_to_f32(coeff.g_cr_q16))
-    let b_cb_vec = std.simd.f32x8.splat(q16_to_f32(coeff.b_cb_q16))
-    let half_vec = std.simd.f32x8.splat(0.5f32)
 
     for py in 0..layout.height {
         let (cy_a, cy_b) = chroma_row_pair(py, ch)
@@ -287,43 +400,69 @@ pub fn yuv420p_to_rgba8_simd(
         let dst_row: u64 = py * layout.width * 4u64
         let px: u64 = 0u64
 
-        while px + 8u64 <= layout.width {
-            let y_arr: [f32; 8] = [0.0f32; 8]
-            let cb_arr: [f32; 8] = [0.0f32; 8]
-            let cr_arr: [f32; 8] = [0.0f32; 8]
-            for lane in 0..8u64 {
-                let x: u64 = px + lane
-                let y_f: f32 = y[y_row + x].to_f32()
-                let u_val: u32 = sample_chroma(u, u_row_a, u_row_b, cw, x, layout.chroma)
-                let v_val: u32 = sample_chroma(v, v_row_a, v_row_b, cw, x, layout.chroma)
-                y_arr[lane] = (y_f - y_off_f) * y_scale_f
-                cb_arr[lane] = u_val.to_f32() - 128.0f32
-                cr_arr[lane] = v_val.to_f32() - 128.0f32
+        if layout.chroma is .Left {
+            while px + 8u64 <= layout.width && (px / 2u64) + 4u64 < cw {
+                let cx: u64 = px / 2u64
+                let u_vec = left_chroma_octet(
+                    vert_sample(u, u_row_a, u_row_b, cx),
+                    vert_sample(u, u_row_a, u_row_b, cx + 1u64),
+                    vert_sample(u, u_row_a, u_row_b, cx + 2u64),
+                    vert_sample(u, u_row_a, u_row_b, cx + 3u64),
+                    vert_sample(u, u_row_a, u_row_b, cx + 4u64),
+                )
+                let v_vec = left_chroma_octet(
+                    vert_sample(v, v_row_a, v_row_b, cx),
+                    vert_sample(v, v_row_a, v_row_b, cx + 1u64),
+                    vert_sample(v, v_row_a, v_row_b, cx + 2u64),
+                    vert_sample(v, v_row_a, v_row_b, cx + 3u64),
+                    vert_sample(v, v_row_a, v_row_b, cx + 4u64),
+                )
+                simd_convert_store_8(
+                    mut dst_rgba,
+                    dst_row + px * 4u64,
+                    load_y8_f32(y, y_row + px),
+                    u_vec,
+                    v_vec,
+                    simd_const,
+                )
+                px += 8u64
             }
-
-            let y_vec = std.simd.f32x8.from_array(y_arr)
-            let cb_vec = std.simd.f32x8.from_array(cb_arr)
-            let cr_vec = std.simd.f32x8.from_array(cr_arr)
-            let r_raw = std.simd.f32x8.fma(cr_vec, r_cr_vec, y_vec)
-            let g_mid = std.simd.f32x8.fma(cb_vec, g_cb_vec, y_vec)
-            let g_raw = std.simd.f32x8.fma(cr_vec, g_cr_vec, g_mid)
-            let b_raw = std.simd.f32x8.fma(cb_vec, b_cb_vec, y_vec)
-
-            let r_clamped = std.simd.f32x8.clamp(std.simd.f32x8.add(r_raw, half_vec), 0.0f32, 255.0f32)
-            let g_clamped = std.simd.f32x8.clamp(std.simd.f32x8.add(g_raw, half_vec), 0.0f32, 255.0f32)
-            let b_clamped = std.simd.f32x8.clamp(std.simd.f32x8.add(b_raw, half_vec), 0.0f32, 255.0f32)
-            let r_bytes = std.simd.i32x8.to_array(std.simd.f32x8.to_i32(r_clamped))
-            let g_bytes = std.simd.i32x8.to_array(std.simd.f32x8.to_i32(g_clamped))
-            let b_bytes = std.simd.i32x8.to_array(std.simd.f32x8.to_i32(b_clamped))
-
-            for lane in 0..8u64 {
-                let off: u64 = dst_row + (px + lane) * 4u64
-                dst_rgba[off] = r_bytes[lane].to_u8()
-                dst_rgba[off + 1u64] = g_bytes[lane].to_u8()
-                dst_rgba[off + 2u64] = b_bytes[lane].to_u8()
-                dst_rgba[off + 3u64] = 255u8
+        } else {
+            while px < 2u64 && px < layout.width {
+                let y_val: u32 = y[y_row + px].to_u32()
+                let u_val: u32 = sample_chroma(u, u_row_a, u_row_b, cw, px, layout.chroma)
+                let v_val: u32 = sample_chroma(v, v_row_a, v_row_b, cw, px, layout.chroma)
+                store_pixel_scalar(mut dst_rgba, dst_row + px * 4u64, y_val, u_val, v_val, coeff)
+                px += 1u64
             }
-            px += 8u64
+            while px + 8u64 <= layout.width && (px / 2u64) + 4u64 < cw {
+                let cx: u64 = px / 2u64
+                let u_vec = center_chroma_octet(
+                    vert_sample(u, u_row_a, u_row_b, cx - 1u64),
+                    vert_sample(u, u_row_a, u_row_b, cx),
+                    vert_sample(u, u_row_a, u_row_b, cx + 1u64),
+                    vert_sample(u, u_row_a, u_row_b, cx + 2u64),
+                    vert_sample(u, u_row_a, u_row_b, cx + 3u64),
+                    vert_sample(u, u_row_a, u_row_b, cx + 4u64),
+                )
+                let v_vec = center_chroma_octet(
+                    vert_sample(v, v_row_a, v_row_b, cx - 1u64),
+                    vert_sample(v, v_row_a, v_row_b, cx),
+                    vert_sample(v, v_row_a, v_row_b, cx + 1u64),
+                    vert_sample(v, v_row_a, v_row_b, cx + 2u64),
+                    vert_sample(v, v_row_a, v_row_b, cx + 3u64),
+                    vert_sample(v, v_row_a, v_row_b, cx + 4u64),
+                )
+                simd_convert_store_8(
+                    mut dst_rgba,
+                    dst_row + px * 4u64,
+                    load_y8_f32(y, y_row + px),
+                    u_vec,
+                    v_vec,
+                    simd_const,
+                )
+                px += 8u64
+            }
         }
 
         while px < layout.width {

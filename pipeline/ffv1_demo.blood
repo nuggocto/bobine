@@ -12,6 +12,7 @@ priv const FFV1_AUDIO_SUSPEND_MAX_SLICES: u32 = 50u32
 priv const FFV1_FRAME_RETRY_NS: u64 = 2_000_000u64
 priv const FFV1_TARGET_PICTURE_TIMEOUT_NS: u64 = 2_000_000_000u64
 priv const FFV1_TARGET_PICTURE_SLICE_NS: u64 = 2_000_000u64
+priv const FFV1_ENCODE_PAUSE_SLICE_NS: u64 = 10_000_000u64
 
 // An epoch runs UI, audio, encode, and decode actors at once.
 priv const FFV1_CONSTRAINED_POOL_WIDTH: u64 = 3u64
@@ -192,6 +193,7 @@ priv struct Ffv1EpochWorkersDone {
     audio_done: bool = false
     encode_done: bool = false
     decode_done: bool = false
+    encode_paused: bool = false
 }
 
 @derive(Copy)
@@ -639,7 +641,7 @@ priv fn ffv1_decoder_opt(width: u64, height: u64) -> Option<bobine.video.Ffv1Str
 }
 
 priv fn ffv1_copy_bytes(src: [u8]) -> Vec<u8> {
-    let out: Vec<u8> = []
+    let out: Vec<u8> = std.Vec.with_capacity(src.len())
     for b in src {
         out.push(b)
     }
@@ -677,6 +679,15 @@ priv fn ffv1_encode_worker(
             let running: bool = true
 
             while running {
+                if encoded >= 1u64 {
+                    while ffv1_workers_encode_paused(workers_done) && !pkt_q.stats().closed {
+                        ffv1_sleep_ns(FFV1_ENCODE_PAUSE_SLICE_NS)
+                    }
+                    if pkt_q.stats().closed {
+                        break
+                    }
+                }
+
                 let fill_ok: bool = true
                 bobine.video.fill_sync_frame_yuv420p(
                     mut yuv.slice_mut(0u64, yuv_len),
@@ -939,6 +950,26 @@ priv fn ffv1_workers_all_done(
         workers_done,
         |mut w: Ffv1EpochWorkersDone| -> bool {
             w.audio_done && w.encode_done && w.decode_done
+        },
+    )
+}
+
+priv fn ffv1_workers_set_encode_paused(
+    workers_done: std.sync.Shared<std.sync.Mutex<Ffv1EpochWorkersDone>>,
+    paused: bool,
+) {
+    std.sync.Shared.with_mutex<Ffv1EpochWorkersDone, ()>(workers_done, |mut w: Ffv1EpochWorkersDone| {
+        w.encode_paused = paused
+    })
+}
+
+priv fn ffv1_workers_encode_paused(
+    workers_done: std.sync.Shared<std.sync.Mutex<Ffv1EpochWorkersDone>>,
+) -> bool {
+    std.sync.Shared.with_mutex<Ffv1EpochWorkersDone, bool>(
+        workers_done,
+        |mut w: Ffv1EpochWorkersDone| -> bool {
+            w.encode_paused
         },
     )
 }
@@ -1956,13 +1987,6 @@ priv fn ffv1_make_clock_sample(
     }
 }
 
-priv fn ffv1_clock_sample(
-    frames_played: u64,
-    sample_rate: u32,
-) -> bobine.playback.AudioClockSample {
-    ffv1_make_clock_sample(frames_played, sample_rate)
-}
-
 priv fn ffv1_clock_sample_rate(snapshot: Ffv1AudioBridge, fallback: u32) -> u32 {
     if snapshot.sample_rate > 0u32 {
         snapshot.sample_rate
@@ -2019,7 +2043,7 @@ priv fn ffv1_apply_audio_after_start(
         } else {
             std.perf.now_ns()
         }
-        let sample = ffv1_clock_sample(snap.frames_played, sample_rate)
+        let sample = ffv1_make_clock_sample(snap.frames_played, sample_rate)
         let upd: Result<i64, bobine.playback.ClockError> =
             try bobine.playback.update_audio(mut clk, sample, sample_mono)
         match upd {
@@ -2062,7 +2086,7 @@ priv fn ffv1_update_clock_from_bridge(
     if active_audio && snapshot.opened && !snapshot.device_lost
         && snapshot.generation == expected_generation {
         let sr: u32 = ffv1_clock_sample_rate(snapshot, c.sample_rate)
-        let sample = ffv1_clock_sample(snapshot.frames_played, sr)
+        let sample = ffv1_make_clock_sample(snapshot.frames_played, sr)
         let sample_mono: u64 = if snapshot.last_update_mono_ns != 0u64 {
             snapshot.last_update_mono_ns
         } else {
@@ -2817,7 +2841,7 @@ priv fn ffv1_present_due_picture(
 
                 if audio_active {
                     let sr: u32 = ffv1_clock_sample_rate(fresh_snap, clk_post.sample_rate)
-                    let sample = ffv1_clock_sample(fresh_snap.frames_played, sr)
+                    let sample = ffv1_make_clock_sample(fresh_snap.frames_played, sr)
                     let sample_mono: u64 = if fresh_snap.last_update_mono_ns != 0u64 {
                         fresh_snap.last_update_mono_ns
                     } else {
@@ -3144,7 +3168,7 @@ priv fn ffv1_playback_step(
         state.audio_interrupted = true
         let gen: u64 = state.session.generation
         let sr: u32 = ffv1_clock_sample_rate(snap, state.clock.sample_rate)
-        let sample = ffv1_clock_sample(snap.frames_played, sr)
+        let sample = ffv1_make_clock_sample(snap.frames_played, sr)
         let sample_mono: u64 = if snap.last_update_mono_ns != 0u64 {
             snap.last_update_mono_ns
         } else {
@@ -3421,7 +3445,7 @@ priv fn ffv1_poll_audio_pending(
                                             } else {
                                                 let clk_play = state.clock
                                                 if clk_play.paused {
-                                                    let sample = ffv1_clock_sample(
+                                                    let sample = ffv1_make_clock_sample(
                                                         state.audio_frames_played,
                                                         sample_rate,
                                                     )
@@ -3501,7 +3525,7 @@ priv fn ffv1_poll_audio_pending(
                                             let pause_ns: u64 = std.perf.now_ns()
                                             ffv1_note_audio_underruns(mut state, underruns)
                                             let clk = state.clock
-                                            let sample = ffv1_clock_sample(frames_played, sample_rate)
+                                            let sample = ffv1_make_clock_sample(frames_played, sample_rate)
                                             let upd: Result<i64, bobine.playback.ClockError> =
                                                 try bobine.playback.update_audio(
                                                     mut clk,
@@ -3617,7 +3641,7 @@ priv fn ffv1_poll_audio_pending(
                                             let resume_ns: u64 = std.perf.now_ns()
                                             ffv1_note_audio_underruns(mut state, underruns)
                                             let clk = state.clock
-                                            let sample = ffv1_clock_sample(frames_played, sample_rate)
+                                            let sample = ffv1_make_clock_sample(frames_played, sample_rate)
                                             if clk.paused {
                                                 let res: Result<(), bobine.playback.ClockError> =
                                                     try bobine.playback.MediaClock.resume(
@@ -3756,15 +3780,19 @@ priv fn ffv1_step(
     }
 }
 
+priv fn ffv1_sleep_ns(ns: u64) needs { std.tasks.Tasks } {
+    let slept: Result<(), std.tasks.Cancelled> =
+        try std.tasks.sleep(std.time.nanos(ns))
+    match slept {
+        .Ok(_) => ()
+        .Err(_) => ()
+    }
+}
+
 // Host poll sleeps in FFI without lending the pool token, so constrained pools need an explicit yield.
 priv fn ffv1_yield_pool_token() needs { std.tasks.Tasks } {
     if std.tasks.Tasks.width() <= FFV1_CONSTRAINED_POOL_WIDTH {
-        let slept: Result<(), std.tasks.Cancelled> =
-            try std.tasks.sleep(std.time.nanos(1_000_000u64))
-        match slept {
-            .Ok(_) => ()
-            .Err(_) => ()
-        }
+        ffv1_sleep_ns(1_000_000u64)
     }
 }
 
@@ -3838,8 +3866,13 @@ priv fn ffv1_event_loop(
     let seeking: bool = false
     let teardown_outcome: Option<Ffv1LoopOutcome> = .None
 
+    ffv1_workers_set_encode_paused(workers_done, state.phase_paused && !state.tearing_down)
     runner.wake_now()
     while runner.next(mut state, ffv1_declare_shell, ffv1_draw_window, ffv1_handle_msg) {
+        ffv1_workers_set_encode_paused(
+            workers_done,
+            state.phase_paused && !state.tearing_down && !state.quitting,
+        )
         if state.quitting {
             if state.tearing_down {
                 state.tearing_down = false
@@ -3965,11 +3998,16 @@ priv fn ffv1_event_loop(
                 ))
             }
         }
+        ffv1_workers_set_encode_paused(
+            workers_done,
+            state.phase_paused && !state.tearing_down && !state.quitting,
+        )
         if state.quitting {
             break
         }
         ffv1_yield_pool_token()
     }
+    ffv1_workers_set_encode_paused(workers_done, false)
     if failed is .None && !seeking && !state.window_opened && !state.quitting {
         failed = .Some(.WindowOpenFailed)
     }
@@ -4071,7 +4109,9 @@ priv fn ffv1_run_epoch(
         }
     }
 
-    let workers_done = std.sync.Shared.new_mutex<Ffv1EpochWorkersDone>(Ffv1EpochWorkersDone {})
+    let workers_done = std.sync.Shared.new_mutex<Ffv1EpochWorkersDone>(
+        Ffv1EpochWorkersDone { encode_paused: start_paused },
+    )
     let start_frame_index: u64 = ffv1_frame_index_for_ns(target_media_ns)
     let worker_gen: u64 = if state.session.state is .Opening {
         state.session.generation + 1u64
@@ -4193,6 +4233,7 @@ priv fn ffv1_run_epoch(
         }
 
         if run_loop {
+            ffv1_workers_set_encode_paused(workers_done, state.phase_paused)
             outcome = ffv1_event_loop(
                 mut runner,
                 mut state,
@@ -4220,6 +4261,7 @@ priv fn ffv1_run_epoch(
         }
         ffv1_telemetry_accumulate(mut state, end_now)
 
+        ffv1_workers_set_encode_paused(workers_done, false)
         BoundedQueue.close(pkt_q)
         BoundedQueue.close(pic_q)
         ffv1_stop_audio_worker(bridge, cmd_ch)
@@ -4313,7 +4355,10 @@ priv fn ffv1_run_silent_epoch(
     }
 
     let workers_done = std.sync.Shared.new_mutex<Ffv1EpochWorkersDone>(
-        Ffv1EpochWorkersDone { audio_done: true },
+        Ffv1EpochWorkersDone {
+            audio_done: true
+            encode_paused: state.phase_paused
+        },
     )
     let target_ns: i64 = state.session.position_ns
     let start_frame_index: u64 = ffv1_frame_index_for_ns(target_ns)
@@ -4369,6 +4414,7 @@ priv fn ffv1_run_silent_epoch(
         run_loop = true
 
         if run_loop {
+            ffv1_workers_set_encode_paused(workers_done, state.phase_paused)
             outcome = ffv1_event_loop(
                 mut runner,
                 mut state,
@@ -4388,6 +4434,7 @@ priv fn ffv1_run_silent_epoch(
         state.playback_end_ns = end_now
         ffv1_telemetry_accumulate(mut state, end_now)
 
+        ffv1_workers_set_encode_paused(workers_done, false)
         BoundedQueue.close(pkt_q)
         BoundedQueue.close(pic_q)
 
