@@ -1,0 +1,240 @@
+namespace bobine.demux
+
+@derive(std.Eq, std.Show, Copy)
+pub enum EbmlError {
+    Truncated
+    InvalidVint
+    IdTooLong
+    ReservedVint
+    InvalidFloat
+    IntegerOverflow
+    InvalidUtf8
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub struct VintId {
+    pub id: u32
+    pub len: u8
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub struct VintSize {
+    pub value: Option<u64>
+    pub len: u8
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub struct VintU64 {
+    pub value: u64
+    pub len: u8
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub struct SignedVint {
+    pub value: i64
+    pub len: u8
+}
+
+/// Parses an EBML element ID and keeps its leading marker bit, as Matroska IDs are matched with it.
+pub fn parse_vint_id(buf: [u8]) -> VintId fails { EbmlError } {
+    if buf.len() == 0u64 {
+        fail .Truncated
+    }
+
+    let first: u8 = buf[0]
+    if first == 0u8 {
+        fail .InvalidVint
+    }
+
+    let width: u8 = 1u8 + std.u8.leading_zeros(first)
+    if width > 4u8 {
+        fail .IdTooLong
+    }
+
+    let width_u64: u64 = width.to_u64()
+    if buf.len() < width_u64 {
+        fail .Truncated
+    }
+
+    let id: u32 = 0u32
+    for i in 0..width_u64 {
+        id = (id << 8u32) | buf[i].to_u32()
+    }
+
+    let data_bits: u32 = 7u32 * width.to_u32()
+    let value_mask: u32 = (1u32 << data_bits) - 1u32
+    let value: u32 = id & value_mask
+    if width == 1u8 {
+        // Width 1 allows 0x80 (Matroska ChapterDisplay); only all-ones is reserved.
+        if value == 0x7Fu32 {
+            fail .ReservedVint
+        }
+        return VintId { id: id, len: width }
+    }
+
+    let min_canonical: u32 = (1u32 << (data_bits - 7u32)) - 1u32
+    if value < min_canonical || value == value_mask {
+        fail .ReservedVint
+    }
+
+    VintId { id: id, len: width }
+}
+
+/// Decodes the 1..8 byte unsigned VINT payload without assigning unknown-size meaning.
+priv fn parse_vint_raw(buf: [u8]) -> VintU64 fails { EbmlError } {
+    if buf.len() == 0u64 {
+        fail .Truncated
+    }
+
+    let first: u8 = buf[0]
+    if first == 0u8 {
+        fail .InvalidVint
+    }
+
+    let width: u8 = 1u8 + std.u8.leading_zeros(first)
+    let width_u64: u64 = width.to_u64()
+    if buf.len() < width_u64 {
+        fail .Truncated
+    }
+
+    let first_data: u8 = first & (0x7Fu8 >> (width - 1u8))
+    let raw: u64 = first_data.to_u64()
+    for i in 1..width_u64 {
+        raw = (raw << 8u64) | buf[i].to_u64()
+    }
+    VintU64 { value: raw, len: width }
+}
+
+/// Parses an EBML size VINT; an all-ones payload is the RFC 8794 unknown-size marker.
+pub fn parse_vint_size(buf: [u8]) -> VintSize fails { EbmlError } {
+    let raw = parse_vint_raw(buf)?
+    let width_u64: u64 = raw.len.to_u64()
+    let all_ones: u64 = (1u64 << (7u64 * width_u64)) - 1u64
+    if raw.value == all_ones {
+        VintSize { value: .None, len: raw.len }
+    } else {
+        VintSize { value: .Some(raw.value), len: raw.len }
+    }
+}
+
+pub fn parse_vint_u64(buf: [u8]) -> VintU64 fails { EbmlError } {
+    let parsed = parse_vint_raw(buf)?
+    parsed
+}
+
+/// Decodes an EBML lacing signed VINT; all-ones is a numeric value, not unknown size.
+pub fn parse_signed_vint(buf: [u8]) -> SignedVint fails { EbmlError } {
+    let parsed = parse_vint_raw(buf)?
+    let width: u64 = parsed.len.to_u64()
+    let bias: u64 = (1u64 << (7u64 * width - 1u64)) - 1u64
+    let value: i64 = parsed.value.to_i64() - bias.to_i64()
+    SignedVint { value: value, len: parsed.len }
+}
+
+pub fn decode_uint_be(buf: [u8]) -> u64 fails { EbmlError } {
+    if buf.len() > 8u64 {
+        fail .IntegerOverflow
+    }
+
+    let value: u64 = 0u64
+    for i in 0..buf.len() {
+        value = (value << 8u64) | buf[i].to_u64()
+    }
+    value
+}
+
+pub fn decode_sint_be(buf: [u8]) -> i64 fails { EbmlError } {
+    if buf.len() > 8u64 {
+        fail .IntegerOverflow
+    }
+    if buf.len() == 0u64 {
+        return 0i64
+    }
+
+    let raw: u64 = decode_uint_be(buf)?
+    if buf.len() == 8u64 {
+        return std.u64.cast_signed(raw)
+    }
+    if (buf[0] & 0x80u8) != 0u8 {
+        let sign_extension: u64 = std.u64.MAX << (buf.len() * 8u64)
+        return std.u64.cast_signed(raw | sign_extension)
+    }
+    raw.to_i64()
+}
+
+pub fn decode_float_be(buf: [u8]) -> f64 fails { EbmlError } {
+    if buf.len() == 0u64 {
+        return 0.0f64
+    }
+    if buf.len() == 4u64 {
+        let bits: u32 = decode_uint_be(buf)?.to_u32()
+        let value: f32 = std.f32.from_bits(bits)
+        if !value.is_finite() {
+            fail .InvalidFloat
+        }
+        return value.to_f64()
+    }
+    if buf.len() == 8u64 {
+        let bits: u64 = decode_uint_be(buf)?
+        let value: f64 = std.f64.from_bits(bits)
+        if !value.is_finite() {
+            fail .InvalidFloat
+        }
+        return value
+    }
+    fail .InvalidFloat
+}
+
+/// Decodes EBML UTF-8 text, dropping padding from the first NUL onward per RFC 8794.
+pub fn decode_utf8_trimmed(buf: [u8]) -> str fails { EbmlError } {
+    let end: u64 = buf.len()
+    for i in 0..buf.len() {
+        if buf[i] == 0u8 {
+            end = i
+            break
+        }
+    }
+
+    std.text.from_utf8_slice(buf[0u64..end]) catch {
+        std.Malformed { .. } => fail .InvalidUtf8,
+    }
+}
+
+pub fn checked_scale_ticks_ns(ticks: i64, scale_ns: u64) -> i64 fails { EbmlError } {
+    if scale_ns == 0u64 || scale_ns > std.i64.MAX.to_u64() {
+        fail .IntegerOverflow
+    }
+    std.i64.checked_mul(ticks, scale_ns.to_i64()) catch {
+        _err => fail .IntegerOverflow,
+    }
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn ebml_parse_warm(
+    id_bytes: [u8],
+    size_bytes: [u8],
+    signed_bytes: [u8],
+    int_bytes: [u8],
+    float_bytes: [u8],
+    text_bytes: [u8],
+    scale_ns: u64,
+) -> u64 fails { EbmlError } {
+    let id = parse_vint_id(id_bytes)?
+    let size = parse_vint_size(size_bytes)?
+    let u64_vint = parse_vint_u64(size_bytes)?
+    let signed = parse_signed_vint(signed_bytes)?
+    let uint = decode_uint_be(int_bytes)?
+    let sint = decode_sint_be(int_bytes)?
+    let float = decode_float_be(float_bytes)?
+    let text = decode_utf8_trimmed(text_bytes)?
+    let scaled = checked_scale_ticks_ns(sint, scale_ns)?
+    id.id.to_u64()
+        + size.len.to_u64()
+        + u64_vint.value
+        + signed.len.to_u64()
+        + uint
+        + sint.to_u64()
+        + float.to_u64()
+        + text.len()
+        + scaled.to_u64()
+}

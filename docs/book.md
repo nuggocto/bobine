@@ -52,11 +52,29 @@ point.
   lockfile (`ui`, `ui.app`, `audio`, and `ffv1` from Blood `v0.0.25`, plus the
   ALSA C shim).
 - `main.blood`: owns the desktop `ui.app.Runner` event loop, keyboard
-  bindings, pattern image upload and replacement, CLI parsing, and the
-  pattern-check, window-demo, tone, sync-demo, and ffv1-demo commands.
+  bindings, pattern image upload and replacement, raw-byte CLI parsing, and the
+  pattern-check, window-demo, tone, sync-demo, ffv1-demo, and probe-mkv
+  commands.
 - `main_tests.blood`: runs the `ui.app.Runner` lifecycle headlessly through
   `Runner.open_headless`, including image upload, replacement, pixel readback,
-  release, quit teardown, and sync-demo and ffv1-demo CLI parsing.
+  release, quit teardown, sync-demo and ffv1-demo CLI parsing, raw-byte
+  probe-mkv path parsing, and missing-file probe errors.
+- `io/media_file.blood` / `io/media_file_tests.blood`: lossless `OsPath` local
+  path validation with generic `scheme://` and known schemeless URI rejection,
+  `open_os` plus `stat_fd` regular-file gate, resumable file identity,
+  positional reads, and the `MediaReader` memory and file layers.
+- `demux/ebml.blood` / `demux/ebml_tests.blood`: canonical EBML VINT IDs
+  (including Matroska `0x80`), sizes, signed lacing VINTs, scalar decoders,
+  UTF-8 trimming, and checked timestamp scaling.
+- `demux/mkv_types.blood`: demux limits and errors, track, colour, video, and
+  audio metadata, cue entries, and demux packets.
+- `demux/mkv.blood` / `demux/mkv_tests.blood`: bounded pull-based Matroska
+  demuxer with `EBMLReadVersion` validation, graph-checked `SeekHead` chains,
+  info/tracks/cues validation, `FlagLacing` and block-flag validation,
+  `CodecDelay` timestamp shifting, RFC 9559 laced packet timing and discard
+  padding placement, zero-allocation pre-built cue index binary search,
+  synthetic container encoder fixtures, error cases, and a deterministic
+  mutation sweep.
 - `fit.blood` / `fit_tests.blood`: zero-allocation aspect-ratio fit for
   letterbox, pillarbox, non-square SAR, and rotation.
 - `pattern.blood` / `pattern_tests.blood`: zero-allocation RGBA8 quadrant
@@ -160,6 +178,12 @@ Run from the repository root after `blood build`:
   verifies the played position and underruns before each write; the UI thread
   joins the worker before releasing channels or shared state, and seek-timeout
   fallback finalizes after that join.
+- `./bobine --probe-mkv <path>` opens one local regular file from raw
+  `OsPath` bytes, including leading-dash names and non-UTF-8 bytes, prints the
+  display-safe path, length, identity, duration, track summary, cue count, and
+  the first packet's track, timestamp, and byte count, and exercises
+  `seek_to(0)` when cues exist. Missing paths, non-regular files, and malformed
+  containers print a typed diagnostic to stderr and exit 1.
 - `./bobine --ffv1-demo [--width W] [--height H] [--duration-ms N] [--pause-at-ms N] [--pause-ms N] [--device NAME] [--headless] [--corrupt-once]`
   plays generated 60 fps frames through FFV1 v3 4:2:0 encode and decode,
   `f32x8` SIMD YUV420p-to-RGBA8 conversion, and `Window.upload_image` /

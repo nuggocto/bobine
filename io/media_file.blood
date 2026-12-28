@@ -1,0 +1,252 @@
+namespace bobine.io
+
+@derive(std.Eq, std.Show, Copy)
+pub enum MediaIoError {
+    InvalidPath
+    NotRegularFile { kind: std.sys.FileKind }
+    Io { kind: std.sys.IoKind }
+    UnexpectedEof
+    OutOfBounds
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub struct FileIdentity {
+    pub dev: u64
+    pub inode: u64
+    pub inode_hi: u64
+    pub len: u64
+    pub modified_sec: i64
+    pub modified_nsec: i32
+}
+
+/// Extracts the resumable identity fields from an open descriptor's metadata.
+pub fn FileIdentity.from_stat(st: std.sys.Stat) -> FileIdentity {
+    let ns: i64 = st.modified.ns
+    let raw_sec: i64 = ns / 1_000_000_000i64
+    let raw_nsec: i64 = ns % 1_000_000_000i64
+    let negative: bool = raw_nsec < 0i64
+    let modified_sec: i64 = if negative { raw_sec - 1i64 } else { raw_sec }
+    let modified_nsec: i32 = if negative {
+        (raw_nsec + 1_000_000_000i64).to_i32()
+    } else {
+        raw_nsec.to_i32()
+    }
+
+    FileIdentity {
+        dev: st.dev
+        inode: st.inode
+        inode_hi: st.inode_hi
+        len: st.len
+        modified_sec: modified_sec
+        modified_nsec: modified_nsec
+    }
+}
+
+priv fn scheme_prefix(raw: [u8], scheme: str) -> bool {
+    let len: u64 = scheme.len()
+    if raw.len() < len {
+        return false
+    }
+    std.bytes.eq_ignore_ascii_case(raw, 0u64, len, scheme)
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 0x41u8 && b <= 0x5Au8) || (b >= 0x61u8 && b <= 0x7Au8)
+}
+
+priv fn is_scheme_char(b: u8) -> bool {
+    is_ascii_alpha(b) || (b >= 0x30u8 && b <= 0x39u8) || b == 0x2Bu8 || b == 0x2Du8
+        || b == 0x2Eu8
+}
+
+pub fn validate_local_path(path: std.path.OsPath) fails { MediaIoError } {
+    if path.is_empty() || path.has_nul() {
+        fail .InvalidPath
+    }
+
+    let raw: [u8] = path.view_of()
+    if raw.len() > 0u64 && is_ascii_alpha(raw[0u64]) {
+        let scheme_end: u64 = 1u64
+        while scheme_end < raw.len() && is_scheme_char(raw[scheme_end]) {
+            scheme_end += 1u64
+        }
+        if scheme_end < raw.len() && raw[scheme_end] == 0x3Au8 {
+            let slash: u64 = scheme_end + 1u64
+            if slash + 1u64 < raw.len() && raw[slash] == 0x2Fu8
+                && raw[slash + 1u64] == 0x2Fu8 {
+                fail .InvalidPath
+            }
+        }
+    }
+
+    let schemeless: [str; 6] = [
+        "file:",
+        "pipe:",
+        "fd:",
+        "data:",
+        "urn:",
+        "mailto:",
+    ]
+    for scheme in schemeless {
+        if scheme_prefix(raw, scheme) {
+            fail .InvalidPath
+        }
+    }
+}
+
+pub struct MediaFile {
+    priv fd: std.os.Fd
+    priv len: u64
+    priv identity: FileIdentity
+    priv path: std.path.OsPath
+}
+
+pub fn MediaFile.open(
+    path: std.path.OsPath,
+) -> MediaFile needs { std.sys.Fs } fails { MediaIoError } {
+    validate_local_path(path)?
+
+    // stat_fd on the open descriptor closes the race between path inspection and open.
+    let fd = std.sys.Fs.open_os(path, .ReadNonBlock) catch {
+        std.sys.IoError { kind, .. } => fail .Io { kind: kind },
+    }
+    let st = std.sys.Fs.stat_fd(fd) catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Fs.close_quiet(move fd)
+            fail .Io { kind: kind }
+        }
+    }
+    if st.kind != .File {
+        std.sys.Fs.close_quiet(move fd)
+        fail .NotRegularFile { kind: st.kind }
+    }
+    if st.len > std.sys.MAX_FILE_LEN {
+        std.sys.Fs.close_quiet(move fd)
+        fail .OutOfBounds
+    }
+
+    MediaFile {
+        fd: fd
+        len: st.len
+        identity: FileIdentity.from_stat(st)
+        path: path.clone()
+    }
+}
+
+pub fn MediaFile.len(f: MediaFile) -> u64 {
+    f.len
+}
+
+pub fn MediaFile.identity(f: MediaFile) -> FileIdentity {
+    f.identity
+}
+
+pub fn MediaFile.display_path(f: MediaFile) -> str {
+    f.path.display_safe()
+}
+
+priv fn clamped_read_len(at: u64, want: u64, len: u64) -> u64 fails { MediaIoError } {
+    if at > len {
+        fail .OutOfBounds
+    }
+    let available: u64 = len - at
+    if want > available { available } else { want }
+}
+
+pub fn MediaFile.read_at(
+    f: MediaFile,
+    at: u64,
+    want: u64,
+    mut into: std.bytes.Bytes,
+) -> u64 needs { std.sys.Fs } fails { MediaIoError } {
+    into.clear()
+    let target: u64 = clamped_read_len(at, want, f.len)?
+
+    let got: u64 = 0u64
+    while got < target {
+        let remaining: u64 = target - got
+        let count: u64 = std.sys.Fs.read_at(f.fd, at + got, remaining, mut into) catch {
+            std.sys.IoError { kind, .. } => fail .Io { kind: kind },
+        }
+        if count == 0u64 {
+            break
+        }
+        got += count
+    }
+    got
+}
+
+pub fn MediaFile.read_exact_at(
+    f: MediaFile,
+    at: u64,
+    want: u64,
+    mut into: std.bytes.Bytes,
+) needs { std.sys.Fs } fails { MediaIoError } {
+    let got: u64 = f.read_at(at, want, mut into)?
+    if got < want {
+        fail .UnexpectedEof
+    }
+}
+
+pub fn MediaFile.close(move f: MediaFile) needs { std.sys.Fs } {
+    let MediaFile { fd, .. } = move f
+    std.sys.Fs.close_quiet(move fd)
+}
+
+pub service MediaReader {
+    fn file_len() -> u64
+    fn read_at(at: u64, want: u64, mut dst: std.bytes.Bytes) -> u64 fails { MediaIoError }
+}
+
+priv fn memory_read_at(
+    data: Vec<u8>,
+    at: u64,
+    want: u64,
+    mut dst: std.bytes.Bytes,
+) -> u64 fails { MediaIoError } {
+    dst.clear()
+    let len: u64 = data.len()
+    let target: u64 = clamped_read_len(at, want, len)?
+    if target > 0u64 {
+        dst.push_bytes(data.view_of()[at..at + target])
+    }
+    target
+}
+
+pub layer MediaReader.Memory(data: Vec<u8>): MediaReader {
+    fn file_len() -> u64 {
+        data.len()
+    }
+
+    fn read_at(at: u64, want: u64, mut dst: std.bytes.Bytes) -> u64 fails { MediaIoError } {
+        memory_read_at(data, at, want, mut dst)?
+    }
+}
+
+pub layer MediaReader.File(move file: MediaFile): MediaReader needs { std.sys.Fs } {
+    defer MediaFile.close(move file)
+
+    fn file_len() -> u64 {
+        file.len()
+    }
+
+    fn read_at(at: u64, want: u64, mut dst: std.bytes.Bytes) -> u64 fails { MediaIoError } {
+        file.read_at(at, want, mut dst)?
+    }
+}
+
+pub fn read_exact(
+    at: u64,
+    want: u64,
+    mut dst: std.bytes.Bytes,
+) needs { MediaReader } fails { MediaIoError } {
+    dst.clear()
+    let len: u64 = MediaReader.file_len()
+    if at > len {
+        fail .OutOfBounds
+    }
+    let got: u64 = MediaReader.read_at(at, want, mut dst)?
+    if got < want {
+        fail .UnexpectedEof
+    }
+}

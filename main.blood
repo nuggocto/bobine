@@ -41,6 +41,7 @@ priv enum CliMode {
     Tone
     SyncDemo
     Ffv1Demo
+    ProbeMkv
 }
 
 priv struct CliOptions {
@@ -60,6 +61,7 @@ priv struct CliOptions {
     sync_pause_ms: u64 = 0
     sync_headless: bool = false
     ffv1_corrupt_once: bool = false
+    probe_path: Option<std.path.OsPath> = .None
 }
 
 priv fn other_pattern(kind: PatternKind) -> PatternKind {
@@ -512,8 +514,35 @@ priv fn parse_f64_opt(s: str) -> Option<f64> {
     }
 }
 
+priv fn argv_eq(raw: [u8], literal: str) -> bool {
+    if raw.len() != literal.len() {
+        return false
+    }
+    for i in 0..raw.len() {
+        if raw[i] != literal.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn argv_str(raw: [u8]) -> Option<str> {
+    let result: Result<str, std.Malformed> = try std.bytes.to_str(raw)
+    match result {
+        .Ok(value) => .Some(value)
+        .Err(_) => .None,
+    }
+}
+
+priv fn argv_display(raw: [u8]) -> str {
+    match argv_str(raw) {
+        .Some(value) => value
+        .None => "<non-UTF-8>",
+    }
+}
+
 priv fn print_usage() needs { std.sys.Stdio } {
-    std.sys.Stdio.eprintln("usage: bobine [--pattern-check | --window-demo [--pattern a|b] [--switch-ms N] [--exit-ms N] [--width W] [--height H] | --tone [--ms N] [--hz F] [--device NAME] | --sync-demo [--width W] [--height H] [--duration-ms N] [--pause-at-ms N] [--pause-ms N] [--device NAME] [--headless] | --ffv1-demo [--width W] [--height H] [--duration-ms N] [--pause-at-ms N] [--pause-ms N] [--device NAME] [--headless] [--corrupt-once]]")
+    std.sys.Stdio.eprintln("usage: bobine [--pattern-check | --window-demo [--pattern a|b] [--switch-ms N] [--exit-ms N] [--width W] [--height H] | --tone [--ms N] [--hz F] [--device NAME] | --sync-demo [--width W] [--height H] [--duration-ms N] [--pause-at-ms N] [--pause-ms N] [--device NAME] [--headless] | --ffv1-demo [--width W] [--height H] [--duration-ms N] [--pause-at-ms N] [--pause-ms N] [--device NAME] [--headless] [--corrupt-once] | --probe-mkv <path>]")
 }
 
 priv fn usage_error(msg: str) -> Option<CliOptions> needs { std.sys.Stdio } {
@@ -522,7 +551,7 @@ priv fn usage_error(msg: str) -> Option<CliOptions> needs { std.sys.Stdio } {
     .None
 }
 
-priv fn parse_cli(args: Vec<str>) -> Option<CliOptions> needs { std.sys.Stdio } {
+priv fn parse_cli(args: Vec<std.bytes.Bytes>) -> Option<CliOptions> needs { std.sys.Stdio } {
     let opts = CliOptions {}
     let saw_mode = false
     let saw_window_option = false
@@ -533,43 +562,58 @@ priv fn parse_cli(args: Vec<str>) -> Option<CliOptions> needs { std.sys.Stdio } 
     let saw_ffv1_option = false
     let i: u64 = 0u64
     while i < args.len() {
-        let arg: str = args[i].clone()
-        if arg == "--pattern-check" {
+        let arg = args[i].clone()
+        let raw = arg.view_of()
+        if argv_eq(raw, "--pattern-check") {
             if saw_mode {
                 return usage_error("specify only one mode")
             }
             opts.mode = .PatternCheck
             saw_mode = true
-        } else if arg == "--window-demo" {
+        } else if argv_eq(raw, "--window-demo") {
             if saw_mode {
                 return usage_error("specify only one mode")
             }
             opts.mode = .WindowDemo
             saw_mode = true
-        } else if arg == "--tone" {
+        } else if argv_eq(raw, "--tone") {
             if saw_mode {
                 return usage_error("specify only one mode")
             }
             opts.mode = .Tone
             saw_mode = true
-        } else if arg == "--sync-demo" {
+        } else if argv_eq(raw, "--sync-demo") {
             if saw_mode {
                 return usage_error("specify only one mode")
             }
             opts.mode = .SyncDemo
             saw_mode = true
-        } else if arg == "--ffv1-demo" {
+        } else if argv_eq(raw, "--ffv1-demo") {
             if saw_mode {
                 return usage_error("specify only one mode")
             }
             opts.mode = .Ffv1Demo
             saw_mode = true
-        } else if arg == "--pattern" {
+        } else if argv_eq(raw, "--probe-mkv") {
+            if saw_mode {
+                return usage_error("specify only one mode")
+            }
+            i += 1u64
+            if i >= args.len() {
+                return usage_error("--probe-mkv needs a path")
+            }
+            opts.mode = .ProbeMkv
+            opts.probe_path = .Some(std.path.OsPath.from_bytes(args[i].view_of()))
+            saw_mode = true
+        } else if argv_eq(raw, "--pattern") {
             i += 1u64
             if i >= args.len() {
                 return usage_error("--pattern needs a or b")
             }
-            let val: str = args[i].clone()
+            let val = match argv_str(args[i].view_of()) {
+                .Some(value) => value
+                .None => return usage_error("--pattern needs a or b"),
+            }
             if val == "a" {
                 opts.pattern = .PatternA
             } else if val == "b" {
@@ -578,36 +622,45 @@ priv fn parse_cli(args: Vec<str>) -> Option<CliOptions> needs { std.sys.Stdio } 
                 return usage_error("--pattern accepts a or b")
             }
             saw_window_option = true
-        } else if arg == "--switch-ms" {
+        } else if argv_eq(raw, "--switch-ms") {
             i += 1u64
             if i >= args.len() {
                 return usage_error("--switch-ms needs a millisecond count")
             }
-            let val: str = args[i].clone()
+            let val = match argv_str(args[i].view_of()) {
+                .Some(value) => value
+                .None => return usage_error("--switch-ms needs a millisecond count"),
+            }
             let parsed = parse_u64_opt(val)
             opts.switch_ms = match parsed {
                 .Some(n) => n
                 .None => return usage_error("--switch-ms expects a non-negative integer")
             }
             saw_window_option = true
-        } else if arg == "--exit-ms" {
+        } else if argv_eq(raw, "--exit-ms") {
             i += 1u64
             if i >= args.len() {
                 return usage_error("--exit-ms needs a millisecond count")
             }
-            let val: str = args[i].clone()
+            let val = match argv_str(args[i].view_of()) {
+                .Some(value) => value
+                .None => return usage_error("--exit-ms needs a millisecond count"),
+            }
             let parsed = parse_u64_opt(val)
             opts.exit_ms = match parsed {
                 .Some(n) => n
                 .None => return usage_error("--exit-ms expects a non-negative integer")
             }
             saw_window_option = true
-        } else if arg == "--width" {
+        } else if argv_eq(raw, "--width") {
             i += 1u64
             if i >= args.len() {
                 return usage_error("--width needs a pixel count")
             }
-            let val: str = args[i].clone()
+            let val = match argv_str(args[i].view_of()) {
+                .Some(value) => value
+                .None => return usage_error("--width needs a pixel count"),
+            }
             let parsed = parse_u64_opt(val)
             match parsed {
                 .Some(n) => {
@@ -620,12 +673,15 @@ priv fn parse_cli(args: Vec<str>) -> Option<CliOptions> needs { std.sys.Stdio } 
                 .None => return usage_error("--width expects a positive integer")
             }
             saw_dimension_option = true
-        } else if arg == "--height" {
+        } else if argv_eq(raw, "--height") {
             i += 1u64
             if i >= args.len() {
                 return usage_error("--height needs a pixel count")
             }
-            let val: str = args[i].clone()
+            let val = match argv_str(args[i].view_of()) {
+                .Some(value) => value
+                .None => return usage_error("--height needs a pixel count"),
+            }
             let parsed = parse_u64_opt(val)
             match parsed {
                 .Some(n) => {
@@ -638,24 +694,30 @@ priv fn parse_cli(args: Vec<str>) -> Option<CliOptions> needs { std.sys.Stdio } 
                 .None => return usage_error("--height expects a positive integer")
             }
             saw_dimension_option = true
-        } else if arg == "--ms" {
+        } else if argv_eq(raw, "--ms") {
             i += 1u64
             if i >= args.len() {
                 return usage_error("--ms needs a millisecond count")
             }
-            let val: str = args[i].clone()
+            let val = match argv_str(args[i].view_of()) {
+                .Some(value) => value
+                .None => return usage_error("--ms needs a millisecond count"),
+            }
             let parsed = parse_u64_opt(val)
             opts.tone_ms = match parsed {
                 .Some(n) => n
                 .None => return usage_error("--ms expects a non-negative integer")
             }
             saw_tone_option = true
-        } else if arg == "--hz" {
+        } else if argv_eq(raw, "--hz") {
             i += 1u64
             if i >= args.len() {
                 return usage_error("--hz needs a frequency")
             }
-            let val: str = args[i].clone()
+            let val = match argv_str(args[i].view_of()) {
+                .Some(value) => value
+                .None => return usage_error("--hz needs a frequency"),
+            }
             let parsed = parse_f64_opt(val)
             match parsed {
                 .Some(hz) => {
@@ -667,57 +729,69 @@ priv fn parse_cli(args: Vec<str>) -> Option<CliOptions> needs { std.sys.Stdio } 
                 .None => return usage_error("--hz expects a number")
             }
             saw_tone_option = true
-        } else if arg == "--duration-ms" {
+        } else if argv_eq(raw, "--duration-ms") {
             i += 1u64
             if i >= args.len() {
                 return usage_error("--duration-ms needs a millisecond count")
             }
-            let val: str = args[i].clone()
+            let val = match argv_str(args[i].view_of()) {
+                .Some(value) => value
+                .None => return usage_error("--duration-ms needs a millisecond count"),
+            }
             let parsed = parse_u64_opt(val)
             opts.sync_duration_ms = match parsed {
                 .Some(n) => n
                 .None => return usage_error("--duration-ms expects a non-negative integer")
             }
             saw_sync_option = true
-        } else if arg == "--pause-at-ms" {
+        } else if argv_eq(raw, "--pause-at-ms") {
             i += 1u64
             if i >= args.len() {
                 return usage_error("--pause-at-ms needs a millisecond count")
             }
-            let val: str = args[i].clone()
+            let val = match argv_str(args[i].view_of()) {
+                .Some(value) => value
+                .None => return usage_error("--pause-at-ms needs a millisecond count"),
+            }
             let parsed = parse_u64_opt(val)
             opts.sync_pause_at_ms = match parsed {
                 .Some(n) => n
                 .None => return usage_error("--pause-at-ms expects a non-negative integer")
             }
             saw_sync_option = true
-        } else if arg == "--pause-ms" {
+        } else if argv_eq(raw, "--pause-ms") {
             i += 1u64
             if i >= args.len() {
                 return usage_error("--pause-ms needs a millisecond count")
             }
-            let val: str = args[i].clone()
+            let val = match argv_str(args[i].view_of()) {
+                .Some(value) => value
+                .None => return usage_error("--pause-ms needs a millisecond count"),
+            }
             let parsed = parse_u64_opt(val)
             opts.sync_pause_ms = match parsed {
                 .Some(n) => n
                 .None => return usage_error("--pause-ms expects a non-negative integer")
             }
             saw_sync_option = true
-        } else if arg == "--headless" {
+        } else if argv_eq(raw, "--headless") {
             opts.sync_headless = true
             saw_sync_option = true
-        } else if arg == "--corrupt-once" {
+        } else if argv_eq(raw, "--corrupt-once") {
             opts.ffv1_corrupt_once = true
             saw_ffv1_option = true
-        } else if arg == "--device" {
+        } else if argv_eq(raw, "--device") {
             i += 1u64
             if i >= args.len() {
                 return usage_error("--device needs a name")
             }
-            opts.device = args[i].clone()
+            opts.device = match argv_str(args[i].view_of()) {
+                .Some(value) => value
+                .None => return usage_error("--device needs a name"),
+            }
             saw_device_option = true
         } else {
-            return usage_error("unknown argument \"$arg\"")
+            return usage_error("unknown argument \"${argv_display(raw)}\"")
         }
         i += 1u64
     }
@@ -789,6 +863,20 @@ priv fn parse_cli(args: Vec<str>) -> Option<CliOptions> needs { std.sys.Stdio } 
                 | bobine.video.Ffv1Error.Truncated
                 | bobine.video.Ffv1Error.Malformed
                 | bobine.video.Ffv1Error.Unsupported => return usage_error("--width and --height must be between 16 and 4096 and divisible by 4")
+            }
+        }
+        .ProbeMkv => {
+            if saw_window_option || saw_dimension_option {
+                return usage_error("window options require a window mode")
+            }
+            if saw_tone_option {
+                return usage_error("tone options require --tone")
+            }
+            if saw_device_option || saw_sync_option {
+                return usage_error("playback options require a playback demo mode")
+            }
+            if saw_ffv1_option {
+                return usage_error("--corrupt-once requires --ffv1-demo")
             }
         }
     }
@@ -880,8 +968,127 @@ priv fn run_ffv1_demo_cli(opts: CliOptions) -> u8 needs {
     }
 }
 
+priv fn media_io_error_message(err: bobine.io.MediaIoError) -> str {
+    match err {
+        .InvalidPath => "invalid local media path"
+        .NotRegularFile { kind } => match kind {
+            .File => "path is not a regular file"
+            .Dir => "path is a directory, not a regular file"
+            .Symlink => "path is a symlink, not a regular file"
+            .Other => "path is a device, pipe, or other special file",
+        }
+        .Io { kind } => std.sys.IoKind.message(kind)
+        .UnexpectedEof => "unexpected end of file"
+        .OutOfBounds => "file offset lies outside the file"
+    }
+}
+
+priv fn run_probe_mkv(path: std.path.OsPath) -> u8 needs {
+    std.sys.Fs,
+    std.sys.Stdio,
+} {
+    let open_result: Result<bobine.io.MediaFile, bobine.io.MediaIoError> = try bobine.io.MediaFile.open(path)
+    let file = match open_result {
+        .Ok(value) => value
+        .Err(err) => {
+            std.sys.Stdio.eprintln("bobine --probe-mkv: ${media_io_error_message(err)}")
+            return 1u8
+        }
+    }
+    let length = file.len()
+    let identity = file.identity()
+    let display_path = file.display_path()
+
+    let magic_result: Result<(), bobine.io.MediaIoError> = if length >= 4u64 {
+        let magic = std.bytes.Bytes.new()
+        try file.read_exact_at(0u64, 4u64, mut magic)
+    } else {
+        .Ok(())
+    }
+    if magic_result is .Err(err) {
+        bobine.io.MediaFile.close(move file)
+        std.sys.Stdio.eprintln("bobine --probe-mkv: ${media_io_error_message(err)}")
+        return 1u8
+    }
+
+    provide { bobine.io.MediaReader.File(move file) } {
+        let service_magic_result: Result<(), bobine.io.MediaIoError> = if length >= 4u64 {
+            let magic = std.bytes.Bytes.new()
+            try bobine.io.read_exact(0u64, 4u64, mut magic)
+        } else {
+            .Ok(())
+        }
+        if service_magic_result is .Err(err) {
+            std.sys.Stdio.eprintln("bobine --probe-mkv: ${media_io_error_message(err)}")
+            return 1u8
+        }
+
+        let open_demux_result: Result<bobine.demux.MkvDemuxer, bobine.demux.DemuxError> = try bobine.demux.MkvDemuxer.open(bobine.demux.DemuxLimits {})
+        let demuxer = match open_demux_result {
+            .Ok(value) => value
+            .Err(err) => {
+                std.sys.Stdio.eprintln("bobine --probe-mkv: ${bobine.demux.demux_error_message(err)}")
+                return 1u8
+            }
+        }
+        let meta = bobine.demux.info(demuxer)
+        let all_tracks = bobine.demux.tracks(demuxer)
+        let track_total = bobine.demux.track_count(demuxer)
+        let reported_tracks = all_tracks.len()
+        let primary_video = bobine.demux.primary_video_track(demuxer) ?? 0u64
+        let primary_audio = bobine.demux.primary_audio_track(demuxer) ?? 0u64
+        let cues = bobine.demux.cue_count(demuxer)
+        let first_cue = bobine.demux.cue_at(demuxer, 0u64)
+        let first_cue_ns: i64 = match first_cue {
+            .Some(entry) => entry.time_ns
+            .None => -1i64,
+        }
+        let duration_ns = meta.duration_ns ?? 0u64
+
+        let packet_result: Result<Option<bobine.demux.DemuxPacket>, bobine.demux.DemuxError> = try bobine.demux.next_packet(mut demuxer)
+        let packet = match packet_result {
+            .Ok(.Some(value)) => value
+            .Ok(.None) => {
+                std.sys.Stdio.eprintln("bobine --probe-mkv: no media packets found")
+                return 1u8
+            }
+            .Err(err) => {
+                std.sys.Stdio.eprintln("bobine --probe-mkv: ${bobine.demux.demux_error_message(err)}")
+                return 1u8
+            }
+        }
+        let first_track = packet.track_number
+        let first_pts = match packet.pts_ns {
+            .Some(value) => "${value}"
+            .None => "none"
+        }
+        let first_bytes = packet.data.len()
+
+        let seek_ns: i64 = -1i64
+        if cues > 0u64 {
+            let seek_result: Result<bobine.demux.CueEntry, bobine.demux.DemuxError> = try bobine.demux.seek_to(mut demuxer, 0i64)
+            let entry = match seek_result {
+                .Ok(value) => value
+                .Err(err) => {
+                    std.sys.Stdio.eprintln("bobine --probe-mkv: ${bobine.demux.demux_error_message(err)}")
+                    return 1u8
+                }
+            }
+            seek_ns = entry.time_ns
+        }
+
+        let summary = "probe-mkv ok: path=$display_path bytes=$length dev=${identity.dev} inode=${identity.inode} inode_hi=${identity.inode_hi} modified=${identity.modified_sec}.${identity.modified_nsec} duration_ns=$duration_ns tracks=$track_total/$reported_tracks primary_video=$primary_video primary_audio=$primary_audio cues=$cues first_cue_ns=$first_cue_ns seek_ns=$seek_ns first_track=$first_track first_pts_ns=$first_pts first_bytes=$first_bytes"
+        if !write_stdout(summary) {
+            std.sys.Stdio.eprintln("bobine --probe-mkv: failed to write the report")
+            return 1u8
+        }
+        0u8
+    }
+}
+
 priv fn run_cli() -> u8 needs {
     std.sys.Env,
+    std.sys.Fs,
     std.sys.Stdio,
     ui.WindowHost,
     bobine.audio.AlsaRaw,
@@ -889,7 +1096,7 @@ priv fn run_cli() -> u8 needs {
     std.tasks.Tasks,
     std.sys.HostTelemetry,
 } {
-    let args = std.os.args()
+    let args = std.os.args_bytes()
     let opts = match parse_cli(args) {
         .Some(value) => value
         .None => return 2u8
@@ -901,6 +1108,10 @@ priv fn run_cli() -> u8 needs {
         .WindowDemo => run_visible_window(opts, true)
         .SyncDemo => run_sync_demo_cli(opts)
         .Ffv1Demo => run_ffv1_demo_cli(opts)
+        .ProbeMkv => match opts.probe_path {
+            .Some(path) => run_probe_mkv(path)
+            .None => return 2u8,
+        }
     }
 }
 
