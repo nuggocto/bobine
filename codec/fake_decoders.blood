@@ -1,0 +1,552 @@
+namespace bobine.codec
+
+@derive(Copy, Eq, Show)
+pub struct FakeVideoConfig {
+    pub reorder_delay: u32 = 0
+    pub eagain_every: u32 = 0
+    pub matrix: bobine.video.ColorMatrix = .Bt709
+    pub range: bobine.video.ColorRange = .Limited
+    pub chroma: bobine.video.ChromaLocation = .Left
+}
+
+@derive(Copy, Eq, Show)
+pub struct FakeAudioConfig {
+    pub reorder_delay: u32 = 0
+    pub eagain_every: u32 = 0
+    pub frames_per_packet: u32 = 1024
+}
+
+@derive(Copy, Eq)
+priv struct FakeQueuedVideo {
+    priv seq: u64 = 0
+    priv width: u32 = 0
+    priv height: u32 = 0
+    priv pts_ns: Option<i64> = .None
+}
+
+@derive(Copy, Eq)
+priv struct FakeQueuedAudio {
+    priv seq: u64 = 0
+    priv sample_rate: u32 = 0
+    priv frames: u32 = 0
+    priv src_channels: u16 = 2
+    priv pts_ns: Option<i64> = .None
+}
+
+priv struct FakeVideoRuntime {
+    priv cfg: FakeVideoConfig = FakeVideoConfig {}
+    priv active: bool = false
+    priv closed: bool = false
+    priv draining: bool = false
+    priv blocked_on_output: bool = false
+    priv accepted_since_block: u32 = 0
+    priv next_seq: u64 = 0
+    priv width: u32 = 0
+    priv height: u32 = 0
+    priv ready: Vec<FakeQueuedVideo> = []
+    priv reorder: Vec<FakeQueuedVideo> = []
+}
+
+priv struct FakeAudioRuntime {
+    priv cfg: FakeAudioConfig = FakeAudioConfig {}
+    priv active: bool = false
+    priv closed: bool = false
+    priv draining: bool = false
+    priv blocked_on_output: bool = false
+    priv accepted_since_block: u32 = 0
+    priv next_seq: u64 = 0
+    priv sample_rate: u32 = 0
+    priv channels: u32 = 0
+    priv ready: Vec<FakeQueuedAudio> = []
+    priv reorder: Vec<FakeQueuedAudio> = []
+}
+
+priv fn fake_video_state_new(
+    move cfg: FakeVideoConfig,
+) -> std.sync.Shared<std.sync.Mutex<FakeVideoRuntime>> {
+    std.sync.Shared.new_mutex<FakeVideoRuntime>(FakeVideoRuntime { cfg })
+}
+
+priv fn fake_audio_state_new(
+    move cfg: FakeAudioConfig,
+) -> std.sync.Shared<std.sync.Mutex<FakeAudioRuntime>> {
+    std.sync.Shared.new_mutex<FakeAudioRuntime>(FakeAudioRuntime { cfg })
+}
+
+priv fn release_fake_video_state(move state: std.sync.Shared<std.sync.Mutex<FakeVideoRuntime>>) {
+    std.sync.Shared.release_mutex<FakeVideoRuntime>(move state)
+}
+
+priv fn release_fake_audio_state(move state: std.sync.Shared<std.sync.Mutex<FakeAudioRuntime>>) {
+    std.sync.Shared.release_mutex<FakeAudioRuntime>(move state)
+}
+
+priv fn fake_video_before(a: FakeQueuedVideo, b: FakeQueuedVideo) -> bool {
+    match (a.pts_ns, b.pts_ns) {
+        (.Some(ap), .Some(bp)) => ap < bp || (ap == bp && a.seq < b.seq),
+        (.Some(_), .None) => true,
+        (.None, .Some(_)) => false,
+        (.None, .None) => a.seq < b.seq,
+    }
+}
+
+priv fn fake_audio_before(a: FakeQueuedAudio, b: FakeQueuedAudio) -> bool {
+    match (a.pts_ns, b.pts_ns) {
+        (.Some(ap), .Some(bp)) => ap < bp || (ap == bp && a.seq < b.seq),
+        (.Some(_), .None) => true,
+        (.None, .Some(_)) => false,
+        (.None, .None) => a.seq < b.seq,
+    }
+}
+
+priv fn fake_video_emit_next(mut rt: FakeVideoRuntime) {
+    if rt.reorder.len() <= rt.cfg.reorder_delay.to_u64() {
+        return
+    }
+    let best: u64 = 0u64
+    let i: u64 = 1u64
+    while i < rt.reorder.len() {
+        if fake_video_before(rt.reorder[i], rt.reorder[best]) {
+            best = i
+        }
+        i += 1u64
+    }
+    match try rt.reorder.remove_copy(best) {
+        .Ok(frame) => rt.ready.push(frame),
+        .Err(_) => {}
+    }
+}
+
+priv fn fake_video_flush_reorder(mut rt: FakeVideoRuntime) {
+    while rt.reorder.len() > 0u64 {
+        let best: u64 = 0u64
+        let i: u64 = 1u64
+        while i < rt.reorder.len() {
+            if fake_video_before(rt.reorder[i], rt.reorder[best]) {
+                best = i
+            }
+            i += 1u64
+        }
+        match try rt.reorder.remove_copy(best) {
+            .Ok(frame) => rt.ready.push(frame),
+            .Err(_) => break
+        }
+    }
+}
+
+priv fn fake_audio_emit_next(mut rt: FakeAudioRuntime) {
+    if rt.reorder.len() <= rt.cfg.reorder_delay.to_u64() {
+        return
+    }
+    let best: u64 = 0u64
+    let i: u64 = 1u64
+    while i < rt.reorder.len() {
+        if fake_audio_before(rt.reorder[i], rt.reorder[best]) {
+            best = i
+        }
+        i += 1u64
+    }
+    match try rt.reorder.remove_copy(best) {
+        .Ok(frame) => rt.ready.push(frame),
+        .Err(_) => {}
+    }
+}
+
+priv fn fake_audio_flush_reorder(mut rt: FakeAudioRuntime) {
+    while rt.reorder.len() > 0u64 {
+        let best: u64 = 0u64
+        let i: u64 = 1u64
+        while i < rt.reorder.len() {
+            if fake_audio_before(rt.reorder[i], rt.reorder[best]) {
+                best = i
+            }
+            i += 1u64
+        }
+        match try rt.reorder.remove_copy(best) {
+            .Ok(frame) => rt.ready.push(frame),
+            .Err(_) => break
+        }
+    }
+}
+
+pub layer VideoDecoder.Fake(move cfg: FakeVideoConfig): VideoDecoder {
+    let state: std.sync.Shared<std.sync.Mutex<FakeVideoRuntime>> = fake_video_state_new(move cfg)
+    defer release_fake_video_state(move state)
+
+    fn open(config: VideoDecoderConfig) fails { DecoderError } {
+        let err_out: Option<DecoderError> = .None
+        std.sync.Shared.with_mutex<FakeVideoRuntime, ()>(state, |mut rt: FakeVideoRuntime| {
+            if rt.active {
+                err_out = .Some(.InvalidConfig)
+                return
+            }
+            if config.width == 0u32 || config.width > 8192u32
+                || config.height == 0u32 || config.height > 8192u32
+                || config.timebase_num <= 0i32 || config.timebase_den <= 0i32
+                || config.extradata.len() > 16_777_216u64 {
+                err_out = .Some(.InvalidConfig)
+                return
+            }
+            rt.active = true
+            rt.closed = false
+            rt.draining = false
+            rt.blocked_on_output = false
+            rt.accepted_since_block = 0u32
+            rt.next_seq = 0u64
+            rt.width = config.width
+            rt.height = config.height
+            rt.ready.clear()
+            rt.reorder.clear()
+        })
+        if err_out is .Some(err) {
+            fail err
+        }
+    }
+
+    fn send(data: [u8], meta: PacketMeta) -> SendOutcome fails { DecoderError } {
+        if data.len() > 33_554_432u64 {
+            fail .InvalidConfig
+        }
+        let err_out: Option<DecoderError> = .None
+        let outcome: SendOutcome = .Accepted
+        std.sync.Shared.with_mutex<FakeVideoRuntime, ()>(state, |mut rt: FakeVideoRuntime| {
+            if !rt.active || rt.closed {
+                err_out = .Some(.Closed)
+                return
+            }
+            if rt.draining {
+                outcome = .Eof
+                return
+            }
+            if rt.blocked_on_output {
+                outcome = .NeedOutput
+                return
+            }
+            let every: u32 = rt.cfg.eagain_every
+            if every > 0u32 && rt.accepted_since_block >= every {
+                rt.blocked_on_output = true
+                outcome = .NeedOutput
+                return
+            }
+            let seq: u64 = rt.next_seq
+            rt.next_seq += 1u64
+            let frame = FakeQueuedVideo {
+                seq,
+                width: rt.width,
+                height: rt.height,
+                pts_ns: meta.pts_ns,
+            }
+            rt.accepted_since_block += 1u32
+            if rt.cfg.reorder_delay == 0u32 {
+                rt.ready.push(frame)
+            } else {
+                rt.reorder.push(frame)
+                fake_video_emit_next(mut rt)
+            }
+            outcome = .Accepted
+        })
+        if err_out is .Some(err) {
+            fail err
+        }
+        outcome
+    }
+
+    fn receive(mut y: Vec<u8>, mut u: Vec<u8>, mut v: Vec<u8>) -> ReceiveOutcome<VideoFrameInfo> fails { DecoderError } {
+        let err_out: Option<DecoderError> = .None
+        let outcome: ReceiveOutcome<VideoFrameInfo> = .NeedInput
+        std.sync.Shared.with_mutex<FakeVideoRuntime, ()>(state, |mut rt: FakeVideoRuntime| {
+            if !rt.active || rt.closed {
+                err_out = .Some(.Closed)
+                return
+            }
+            if rt.blocked_on_output {
+                rt.blocked_on_output = false
+                rt.accepted_since_block = 0u32
+            }
+            if rt.ready.is_empty() {
+                if rt.draining {
+                    outcome = .Eof
+                } else {
+                    outcome = .NeedInput
+                }
+                return
+            }
+            let frame = match try rt.ready.remove_copy(0u64) {
+                .Ok(value) => value,
+                .Err(_) => {
+                    outcome = .NeedInput
+                    return
+                }
+            }
+            let w: u64 = frame.width.to_u64()
+            let hh: u64 = frame.height.to_u64()
+            let cw: u64 = (w + 1u64) / 2u64
+            let ch: u64 = (hh + 1u64) / 2u64
+            let y_bytes: u64 = w * hh
+            let c_bytes: u64 = cw * ch
+            y.resize_u8(y_bytes, 0u8)
+            u.resize_u8(c_bytes, 0u8)
+            v.resize_u8(c_bytes, 0u8)
+            let y_seed: u64 = (frame.seq % 256u64) * 17u64
+            for i in 0..y_bytes {
+                y[i] = ((y_seed + (i % 256u64)) % 256u64).to_u8()
+            }
+            let u_seed: u64 = (frame.seq % 251u64) * 7u64
+            for i in 0..c_bytes {
+                u[i] = ((u_seed + (i % 241u64)) % 256u64).to_u8()
+            }
+            let v_seed: u64 = (frame.seq % 241u64) * 11u64
+            for i in 0..c_bytes {
+                v[i] = ((v_seed + (i % 251u64)) % 256u64).to_u8()
+            }
+            outcome = .Frame {
+                value: VideoFrameInfo {
+                    pts_ns: frame.pts_ns,
+                    width: frame.width,
+                    height: frame.height,
+                    matrix: rt.cfg.matrix,
+                    range: rt.cfg.range,
+                    chroma: rt.cfg.chroma,
+                },
+            }
+        })
+        if err_out is .Some(err) {
+            fail err
+        }
+        outcome
+    }
+
+    fn drain() fails { DecoderError } {
+        let err_out: Option<DecoderError> = .None
+        std.sync.Shared.with_mutex<FakeVideoRuntime, ()>(state, |mut rt: FakeVideoRuntime| {
+            if !rt.active || rt.closed {
+                err_out = .Some(.Closed)
+                return
+            }
+            rt.blocked_on_output = false
+            rt.draining = true
+            fake_video_flush_reorder(mut rt)
+        })
+        if err_out is .Some(err) {
+            fail err
+        }
+    }
+
+    fn discard() fails { DecoderError } {
+        let err_out: Option<DecoderError> = .None
+        std.sync.Shared.with_mutex<FakeVideoRuntime, ()>(state, |mut rt: FakeVideoRuntime| {
+            if !rt.active || rt.closed {
+                err_out = .Some(.Closed)
+                return
+            }
+            rt.ready.clear()
+            rt.reorder.clear()
+            rt.draining = false
+            rt.blocked_on_output = false
+            rt.accepted_since_block = 0u32
+        })
+        if err_out is .Some(err) {
+            fail err
+        }
+    }
+
+    fn close() {
+        std.sync.Shared.with_mutex<FakeVideoRuntime, ()>(state, |mut rt: FakeVideoRuntime| {
+            rt.active = false
+            rt.closed = true
+            rt.draining = false
+            rt.blocked_on_output = false
+            rt.accepted_since_block = 0u32
+            rt.ready.clear()
+            rt.reorder.clear()
+        })
+    }
+}
+
+pub layer AudioDecoder.Fake(move cfg: FakeAudioConfig): AudioDecoder {
+    let state: std.sync.Shared<std.sync.Mutex<FakeAudioRuntime>> = fake_audio_state_new(move cfg)
+    defer release_fake_audio_state(move state)
+
+    fn open(config: AudioDecoderConfig) fails { DecoderError } {
+        let err_out: Option<DecoderError> = .None
+        std.sync.Shared.with_mutex<FakeAudioRuntime, ()>(state, |mut rt: FakeAudioRuntime| {
+            if rt.active {
+                err_out = .Some(.InvalidConfig)
+                return
+            }
+            if config.sample_rate == 0u32 || config.sample_rate > 768_000u32
+                || config.channels > 64u32
+                || config.timebase_num <= 0i32 || config.timebase_den <= 0i32
+                || config.extradata.len() > 16_777_216u64
+                || rt.cfg.frames_per_packet == 0u32 || rt.cfg.frames_per_packet > 65_536u32 {
+                err_out = .Some(.InvalidConfig)
+                return
+            }
+            rt.active = true
+            rt.closed = false
+            rt.draining = false
+            rt.blocked_on_output = false
+            rt.accepted_since_block = 0u32
+            rt.next_seq = 0u64
+            rt.sample_rate = config.sample_rate
+            rt.channels = config.channels
+            rt.ready.clear()
+            rt.reorder.clear()
+        })
+        if err_out is .Some(err) {
+            fail err
+        }
+    }
+
+    fn send(data: [u8], meta: PacketMeta) -> SendOutcome fails { DecoderError } {
+        if data.len() > 33_554_432u64 {
+            fail .InvalidConfig
+        }
+        let err_out: Option<DecoderError> = .None
+        let outcome: SendOutcome = .Accepted
+        std.sync.Shared.with_mutex<FakeAudioRuntime, ()>(state, |mut rt: FakeAudioRuntime| {
+            if !rt.active || rt.closed {
+                err_out = .Some(.Closed)
+                return
+            }
+            if rt.draining {
+                outcome = .Eof
+                return
+            }
+            if rt.blocked_on_output {
+                outcome = .NeedOutput
+                return
+            }
+            let every: u32 = rt.cfg.eagain_every
+            if every > 0u32 && rt.accepted_since_block >= every {
+                rt.blocked_on_output = true
+                outcome = .NeedOutput
+                return
+            }
+            let seq: u64 = rt.next_seq
+            rt.next_seq += 1u64
+            let channels: u16 = if rt.channels == 1u32 { 1u16 } else { 2u16 }
+            let frame = FakeQueuedAudio {
+                seq,
+                sample_rate: rt.sample_rate,
+                frames: rt.cfg.frames_per_packet,
+                src_channels: channels,
+                pts_ns: meta.pts_ns,
+            }
+            rt.accepted_since_block += 1u32
+            if rt.cfg.reorder_delay == 0u32 {
+                rt.ready.push(frame)
+            } else {
+                rt.reorder.push(frame)
+                fake_audio_emit_next(mut rt)
+            }
+            outcome = .Accepted
+        })
+        if err_out is .Some(err) {
+            fail err
+        }
+        outcome
+    }
+
+    fn receive(mut pcm: Vec<f32>) -> ReceiveOutcome<AudioFrameInfo> fails { DecoderError } {
+        let err_out: Option<DecoderError> = .None
+        let outcome: ReceiveOutcome<AudioFrameInfo> = .NeedInput
+        std.sync.Shared.with_mutex<FakeAudioRuntime, ()>(state, |mut rt: FakeAudioRuntime| {
+            if !rt.active || rt.closed {
+                err_out = .Some(.Closed)
+                return
+            }
+            if rt.channels > 2u32 {
+                err_out = .Some(.UnsupportedFormat)
+                return
+            }
+            if rt.blocked_on_output {
+                rt.blocked_on_output = false
+                rt.accepted_since_block = 0u32
+            }
+            if rt.ready.is_empty() {
+                if rt.draining {
+                    outcome = .Eof
+                } else {
+                    outcome = .NeedInput
+                }
+                return
+            }
+            let frame = match try rt.ready.remove_copy(0u64) {
+                .Ok(value) => value,
+                .Err(_) => {
+                    outcome = .NeedInput
+                    return
+                }
+            }
+            let frames: u64 = frame.frames.to_u64()
+            let needed: u64 = frames * 2u64
+            pcm = Vec.filled(needed, 0.0f32)
+            let seed: u64 = (frame.seq % 64u64) * 7u64
+            for i in 0..frames {
+                let l: f32 = (((seed + (i % 64u64)) % 64u64).to_f32() - 32.0f32) / 64.0f32
+                let r: f32 = if frame.src_channels == 1u16 { l } else { -l }
+                pcm[i * 2u64] = l
+                pcm[i * 2u64 + 1u64] = r
+            }
+            outcome = .Frame {
+                value: AudioFrameInfo {
+                    pts_ns: frame.pts_ns,
+                    sample_rate: frame.sample_rate,
+                    frames: frame.frames,
+                    src_channels: frame.src_channels,
+                },
+            }
+        })
+        if err_out is .Some(err) {
+            fail err
+        }
+        outcome
+    }
+
+    fn drain() fails { DecoderError } {
+        let err_out: Option<DecoderError> = .None
+        std.sync.Shared.with_mutex<FakeAudioRuntime, ()>(state, |mut rt: FakeAudioRuntime| {
+            if !rt.active || rt.closed {
+                err_out = .Some(.Closed)
+                return
+            }
+            rt.blocked_on_output = false
+            rt.draining = true
+            fake_audio_flush_reorder(mut rt)
+        })
+        if err_out is .Some(err) {
+            fail err
+        }
+    }
+
+    fn discard() fails { DecoderError } {
+        let err_out: Option<DecoderError> = .None
+        std.sync.Shared.with_mutex<FakeAudioRuntime, ()>(state, |mut rt: FakeAudioRuntime| {
+            if !rt.active || rt.closed {
+                err_out = .Some(.Closed)
+                return
+            }
+            rt.ready.clear()
+            rt.reorder.clear()
+            rt.draining = false
+            rt.blocked_on_output = false
+            rt.accepted_since_block = 0u32
+        })
+        if err_out is .Some(err) {
+            fail err
+        }
+    }
+
+    fn close() {
+        std.sync.Shared.with_mutex<FakeAudioRuntime, ()>(state, |mut rt: FakeAudioRuntime| {
+            rt.active = false
+            rt.closed = true
+            rt.draining = false
+            rt.blocked_on_output = false
+            rt.accepted_since_block = 0u32
+            rt.ready.clear()
+            rt.reorder.clear()
+        })
+    }
+}

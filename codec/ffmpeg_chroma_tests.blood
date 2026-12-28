@@ -1,0 +1,634 @@
+namespace bobine.codec
+
+test "FFmpeg keeps container chroma siting when H.264 SPS leaves chroma location unspecified" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, FfmpegRaw } {
+        let probe = check_runtime_for_test()
+        if probe is .Some(_) {
+            let file = bobine.io.MediaFile.open(std.path.OsPath.from_str(REFERENCE_FIXTURE))?
+            provide { bobine.io.MediaReader.File(move file) } {
+                let demuxer = bobine.demux.MkvDemuxer.open(bobine.demux.DemuxLimits {})?
+                let selected = fixture_configs(demuxer) ?? (0u64, VideoDecoderConfig {}, .None)
+                assert selected.0 == 1u64
+                let video_track: u64 = selected.0
+                let fixture_tracker = H264ChromaTracker.from_avcc(selected.1.extradata.view_of())
+                assert fixture_tracker.sps_chroma[0u64] is .Absent
+                let base = selected.1
+                let cfg = VideoDecoderConfig {
+                    width: base.width
+                    height: base.height
+                    timebase_num: base.timebase_num
+                    timebase_den: base.timebase_den
+                    extradata: base.extradata.clone()
+                    lib_dir: base.lib_dir.clone()
+                    container_colour: bobine.demux.ColourInfo {
+                        chroma_siting_horz: .Some(2u64)
+                        chroma_siting_vert: .Some(2u64)
+                    }
+                }
+                provide { VideoDecoder.Ffmpeg } {
+                    VideoDecoder.open(cfg)?
+                    let y: Vec<u8> = []
+                    let u: Vec<u8> = []
+                    let v: Vec<u8> = []
+                    let checked: bool = false
+                    let reading: bool = true
+                    while reading && !checked {
+                        let next = bobine.demux.next_packet(mut demuxer)?
+                        match next {
+                            .None => {
+                                reading = false
+                            }
+                            .Some(packet) => {
+                                if packet.track_number == video_track {
+                                    let meta = PacketMeta {
+                                        pts_ns: packet.pts_ns
+                                        dts_ns: .None
+                                        keyframe: packet.keyframe
+                                    }
+                                    let sent: bool = false
+                                    while !sent && reading {
+                                        match VideoDecoder.send(packet.data.view_of(), meta)? {
+                                            .Accepted => {
+                                                sent = true
+                                                let receiving: bool = true
+                                                while receiving && !checked {
+                                                    match VideoDecoder.receive(mut y, mut u, mut v)? {
+                                                        .Frame { value: info } => {
+                                                            assert info.chroma is .Center
+                                                            checked = true
+                                                        }
+                                                        .NeedInput => {
+                                                            receiving = false
+                                                        }
+                                                        .Eof => {
+                                                            receiving = false
+                                                            reading = false
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            .NeedOutput => {
+                                                let receiving: bool = true
+                                                while receiving && !checked {
+                                                    match VideoDecoder.receive(mut y, mut u, mut v)? {
+                                                        .Frame { value: info } => {
+                                                            assert info.chroma is .Center
+                                                            checked = true
+                                                        }
+                                                        .NeedInput => {
+                                                            receiving = false
+                                                        }
+                                                        .Eof => {
+                                                            receiving = false
+                                                            reading = false
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            .Eof => {
+                                                sent = true
+                                                reading = false
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    assert checked
+                    VideoDecoder.close()
+                }
+            }
+        }
+    }
+}
+
+priv fn first_video_chroma_with_prepend(
+    mut demuxer: bobine.demux.MkvDemuxer,
+    video_track: u64,
+    prepend_nal: [u8],
+) -> Option<bobine.video.ChromaLocation>
+    needs { bobine.io.MediaReader, VideoDecoder }
+    fails { bobine.demux.DemuxError, DecoderError } {
+    let y: Vec<u8> = []
+    let u: Vec<u8> = []
+    let v: Vec<u8> = []
+    let found: Option<bobine.video.ChromaLocation> = .None
+    let reading: bool = true
+    while reading && found is .None {
+        let next = bobine.demux.next_packet(mut demuxer)?
+        match next {
+            .None => {
+                reading = false
+            }
+            .Some(packet) => {
+                if packet.track_number == video_track {
+                    let data: Vec<u8> = []
+                    if prepend_nal.len() > 0u64 {
+                        push_test_nal(mut data, prepend_nal)
+                    }
+                    data.push_bytes(packet.data.view_of())
+                    let meta = PacketMeta {
+                        pts_ns: packet.pts_ns
+                        dts_ns: .None
+                        keyframe: packet.keyframe
+                    }
+                    let sent: bool = false
+                    while !sent && reading && found is .None {
+                        let outcome = VideoDecoder.send(data.view_of(), meta)?
+                        match outcome {
+                            .Accepted => {
+                                sent = true
+                                let receiving: bool = true
+                                while receiving && found is .None {
+                                    match VideoDecoder.receive(mut y, mut u, mut v)? {
+                                        .Frame { value: info } => {
+                                            found = .Some(info.chroma)
+                                        }
+                                        .NeedInput => {
+                                            receiving = false
+                                        }
+                                        .Eof => {
+                                            receiving = false
+                                            reading = false
+                                        }
+                                    }
+                                }
+                            }
+                            .NeedOutput => {
+                                let receiving: bool = true
+                                while receiving && found is .None {
+                                    match VideoDecoder.receive(mut y, mut u, mut v)? {
+                                        .Frame { value: info } => {
+                                            found = .Some(info.chroma)
+                                        }
+                                        .NeedInput => {
+                                            receiving = false
+                                        }
+                                        .Eof => {
+                                            receiving = false
+                                            reading = false
+                                        }
+                                    }
+                                }
+                            }
+                            .Eof => {
+                                sent = true
+                                reading = false
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    found
+}
+
+test "FFmpeg resolves H.264 chroma through active AVCC PPS and in-band SPS" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, FfmpegRaw } {
+        let probe = check_runtime_for_test()
+        if probe is .Some(_) {
+            let sps_left: [u8] = [
+                0x67u8, 0x64u8, 0x00u8, 0x1Eu8, 0xACu8, 0xD9u8, 0x41u8, 0x41u8, 0x9Fu8, 0x9Fu8,
+                0x01u8, 0x6Au8, 0x02u8, 0x02u8, 0x03u8, 0xE0u8, 0x00u8, 0x00u8, 0x03u8, 0x00u8,
+                0x20u8, 0x00u8, 0x00u8, 0x07u8, 0x81u8, 0xE2u8, 0xC5u8, 0xB2u8, 0xC0u8,
+            ]
+            let avcc_active_unspecified: [u8] = [
+                0x01u8, 0x64u8, 0x00u8, 0x1Eu8, 0xFFu8, 0xE2u8, 0x00u8, 0x1Du8, 0x67u8, 0x64u8,
+                0x00u8, 0x1Eu8, 0xACu8, 0xD9u8, 0x41u8, 0x41u8, 0x9Fu8, 0x9Fu8, 0x01u8, 0x6Au8,
+                0x02u8, 0x02u8, 0x03u8, 0xE0u8, 0x00u8, 0x00u8, 0x03u8, 0x00u8, 0x20u8, 0x00u8,
+                0x00u8, 0x07u8, 0x81u8, 0xE2u8, 0xC5u8, 0xB2u8, 0xC0u8, 0x00u8, 0x1Du8, 0x67u8,
+                0x64u8, 0x00u8, 0x1Eu8, 0x4Bu8, 0x36u8, 0x50u8, 0x50u8, 0x67u8, 0xE7u8, 0xC0u8,
+                0x5Au8, 0x80u8, 0x80u8, 0x80u8, 0xA0u8, 0x00u8, 0x00u8, 0x03u8, 0x00u8, 0x20u8,
+                0x00u8, 0x00u8, 0x07u8, 0x81u8, 0xE2u8, 0xC5u8, 0xB2u8, 0xC0u8, 0x01u8, 0x00u8,
+                0x06u8, 0x68u8, 0xAAu8, 0xFBu8, 0x2Cu8, 0x8Bu8, 0x00u8,
+            ]
+            let no_prepend: [u8] = []
+
+            let file_a = bobine.io.MediaFile.open(std.path.OsPath.from_str(REFERENCE_FIXTURE))?
+            provide { bobine.io.MediaReader.File(move file_a) } {
+                let demuxer_a = bobine.demux.MkvDemuxer.open(bobine.demux.DemuxLimits {})?
+                let selected_a = fixture_configs(demuxer_a) ?? (0u64, VideoDecoderConfig {}, .None)
+                assert selected_a.0 == 1u64
+                let base_a = selected_a.1
+                let extradata_a: Vec<u8> = []
+                extradata_a.push_bytes(avcc_active_unspecified)
+                let cfg_a = VideoDecoderConfig {
+                    width: base_a.width
+                    height: base_a.height
+                    timebase_num: base_a.timebase_num
+                    timebase_den: base_a.timebase_den
+                    extradata: extradata_a
+                    lib_dir: base_a.lib_dir.clone()
+                    container_colour: bobine.demux.ColourInfo {
+                        chroma_siting_horz: .Some(2u64)
+                        chroma_siting_vert: .Some(2u64)
+                    }
+                }
+                provide { VideoDecoder.Ffmpeg } {
+                    VideoDecoder.open(cfg_a)?
+                    let chroma_a = first_video_chroma_with_prepend(
+                        mut demuxer_a,
+                        selected_a.0,
+                        no_prepend,
+                    )?
+                    assert match chroma_a {
+                        .Some(.Center) => true
+                        _ => false,
+                    }
+                    VideoDecoder.close()
+                }
+            }
+
+            let file_b = bobine.io.MediaFile.open(std.path.OsPath.from_str(REFERENCE_FIXTURE))?
+            provide { bobine.io.MediaReader.File(move file_b) } {
+                let demuxer_b = bobine.demux.MkvDemuxer.open(bobine.demux.DemuxLimits {})?
+                let selected_b = fixture_configs(demuxer_b) ?? (0u64, VideoDecoderConfig {}, .None)
+                assert selected_b.0 == 1u64
+                let base_b = selected_b.1
+                let cfg_b = VideoDecoderConfig {
+                    width: base_b.width
+                    height: base_b.height
+                    timebase_num: base_b.timebase_num
+                    timebase_den: base_b.timebase_den
+                    extradata: base_b.extradata.clone()
+                    lib_dir: base_b.lib_dir.clone()
+                    container_colour: bobine.demux.ColourInfo {
+                        chroma_siting_horz: .Some(2u64)
+                        chroma_siting_vert: .Some(2u64)
+                    }
+                }
+                provide { VideoDecoder.Ffmpeg } {
+                    VideoDecoder.open(cfg_b)?
+                    let chroma_b = first_video_chroma_with_prepend(
+                        mut demuxer_b,
+                        selected_b.0,
+                        sps_left,
+                    )?
+                    assert match chroma_b {
+                        .Some(.Left) => true
+                        _ => false,
+                    }
+                    VideoDecoder.close()
+                }
+            }
+        }
+    }
+}
+
+@derive(Copy, Eq)
+priv struct TrackedFrameRecord {
+    pts_ns: i64 = 0i64
+    chroma: bobine.video.ChromaLocation = .Left
+}
+
+priv fn receive_tracked_video(
+    mut y: Vec<u8>,
+    mut u: Vec<u8>,
+    mut v: Vec<u8>,
+    mut frames: Vec<TrackedFrameRecord>,
+) -> u64 needs { VideoDecoder } fails { DecoderError } {
+    let received: u64 = 0u64
+    let running: bool = true
+    while running {
+        match VideoDecoder.receive(mut y, mut u, mut v)? {
+            .Frame { value: info } => {
+                let pts: i64 = info.pts_ns ?? 0i64
+                frames.push(TrackedFrameRecord { pts_ns: pts, chroma: info.chroma })
+                received += 1u64
+            }
+            .NeedInput => {
+                running = false
+            }
+            .Eof => {
+                running = false
+            }
+        }
+    }
+    received
+}
+
+priv fn send_tracked_video(
+    data: [u8],
+    meta: PacketMeta,
+    mut y: Vec<u8>,
+    mut u: Vec<u8>,
+    mut v: Vec<u8>,
+    mut frames: Vec<TrackedFrameRecord>,
+) -> SendOutcome needs { VideoDecoder } fails { DecoderError } {
+    let accepted: bool = false
+    let running: bool = true
+    let outcome_out: SendOutcome = .Accepted
+    while running {
+        let outcome = VideoDecoder.send(data, meta)?
+        match outcome {
+            .Accepted => {
+                accepted = true
+                outcome_out = .Accepted
+                running = false
+            }
+            .NeedOutput => {
+                let _ = receive_tracked_video(mut y, mut u, mut v, mut frames)?
+            }
+            .Eof => {
+                outcome_out = .Eof
+                running = false
+            }
+        }
+    }
+    if accepted {
+        let _ = receive_tracked_video(mut y, mut u, mut v, mut frames)?
+    }
+    outcome_out
+}
+
+priv fn tracked_chroma_at_pts(
+    frames: [TrackedFrameRecord],
+    pts_ns: i64,
+) -> Option<bobine.video.ChromaLocation> {
+    for frame in frames {
+        if frame.pts_ns == pts_ns {
+            return .Some(frame.chroma)
+        }
+    }
+    .None
+}
+
+priv fn tracked_frames_reach_pts(
+    frames: [TrackedFrameRecord],
+    pts_ns: i64,
+) -> bool {
+    for frame in frames {
+        if frame.pts_ns >= pts_ns {
+            return true
+        }
+    }
+    false
+}
+
+priv fn decode_fixture_video_until(
+    mut demuxer: bobine.demux.MkvDemuxer,
+    video_track: u64,
+    first_inject_pts_ns: Option<i64>,
+    first_inject_nal: [u8],
+    second_inject_pts_ns: Option<i64>,
+    second_inject_nal: [u8],
+    stop_pts_ns: i64,
+    mut frames: Vec<TrackedFrameRecord>,
+) -> bool
+    needs { bobine.io.MediaReader, VideoDecoder }
+    fails { bobine.demux.DemuxError, DecoderError } {
+    let y: Vec<u8> = []
+    let u: Vec<u8> = []
+    let v: Vec<u8> = []
+    let reading: bool = true
+    let first_injected: bool = false
+    let second_injected: bool = false
+    let stopped: bool = false
+    while reading && !stopped {
+        let next = bobine.demux.next_packet(mut demuxer)?
+        match next {
+            .None => {
+                reading = false
+            }
+            .Some(packet) => {
+                if packet.track_number == video_track {
+                    let packet_pts: i64 = packet.pts_ns ?? 0i64
+                    let data: Vec<u8> = []
+                    let inject_first = match first_inject_pts_ns {
+                        .Some(target) => !first_injected && packet_pts >= target
+                        .None => false
+                    }
+                    if inject_first && first_inject_nal.len() > 0u64 {
+                        push_test_nal(mut data, first_inject_nal)
+                        first_injected = true
+                    }
+                    let inject_second = match second_inject_pts_ns {
+                        .Some(target) => !second_injected && packet_pts >= target
+                        .None => false
+                    }
+                    if inject_second && second_inject_nal.len() > 0u64 {
+                        push_test_nal(mut data, second_inject_nal)
+                        second_injected = true
+                    }
+                    data.push_bytes(packet.data.view_of())
+                    let meta = PacketMeta {
+                        pts_ns: packet.pts_ns
+                        keyframe: packet.keyframe
+                    }
+                    let _ = send_tracked_video(
+                        data.view_of(),
+                        meta,
+                        mut y,
+                        mut u,
+                        mut v,
+                        mut frames,
+                    )?
+                    if tracked_frames_reach_pts(frames.view_of(), stop_pts_ns) {
+                        stopped = true
+                    }
+                }
+            }
+        }
+    }
+    stopped
+}
+
+test "FFmpeg keeps delayed B-frame chroma from its own SPS after newer in-band SPS" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, FfmpegRaw } {
+        let probe = check_runtime_for_test()
+        if probe is .Some(_) {
+            let sps_center: [u8] = [
+                0x67u8, 0x64u8, 0x00u8, 0x1Eu8, 0xACu8, 0xD9u8, 0x41u8, 0x41u8, 0x9Fu8, 0x9Fu8,
+                0x01u8, 0x6Au8, 0x02u8, 0x02u8, 0x03u8, 0x58u8, 0x00u8, 0x00u8, 0x03u8, 0x00u8,
+                0x08u8, 0x00u8, 0x00u8, 0x03u8, 0x01u8, 0xE0u8, 0x78u8, 0xB1u8, 0x6Cu8, 0xB0u8,
+                0x00u8,
+            ]
+            let no_nal: [u8] = []
+            let file = bobine.io.MediaFile.open(std.path.OsPath.from_str(REFERENCE_FIXTURE))?
+            provide { bobine.io.MediaReader.File(move file) } {
+                let demuxer = bobine.demux.MkvDemuxer.open(bobine.demux.DemuxLimits {})?
+                let selected = fixture_configs(demuxer) ?? (0u64, VideoDecoderConfig {}, .None)
+                assert selected.0 == 1u64
+                let base = selected.1
+                let cfg = VideoDecoderConfig {
+                    width: base.width
+                    height: base.height
+                    timebase_num: base.timebase_num
+                    timebase_den: base.timebase_den
+                    extradata: base.extradata.clone()
+                    lib_dir: base.lib_dir.clone()
+                    container_colour: bobine.demux.ColourInfo {
+                        chroma_siting_horz: .Some(1u64)
+                        chroma_siting_vert: .Some(1u64)
+                    }
+                }
+                provide { VideoDecoder.Ffmpeg } {
+                    VideoDecoder.open(cfg)?
+                    let frames: Vec<TrackedFrameRecord> = []
+                    let decoded = decode_fixture_video_until(
+                        mut demuxer,
+                        selected.0,
+                        .Some(1_000_000_000i64),
+                        sps_center,
+                        .None,
+                        no_nal,
+                        1_000_000_000i64,
+                        mut frames,
+                    )?
+                    assert decoded
+                    let delayed = tracked_chroma_at_pts(frames.view_of(), 967_000_000i64)
+                    assert match delayed {
+                        .Some(.Left) => true
+                        _ => false
+                    }
+                    let switched = tracked_chroma_at_pts(frames.view_of(), 1_000_000_000i64)
+                    assert match switched {
+                        .Some(.Center) => true
+                        _ => false
+                    }
+                    VideoDecoder.close()
+                }
+            }
+        }
+    }
+}
+
+test "FFmpeg applies in-band Center to Left SPS replacement without repeated PPS" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, FfmpegRaw } {
+        let probe = check_runtime_for_test()
+        if probe is .Some(_) {
+            let sps_center: [u8] = [
+                0x67u8, 0x64u8, 0x00u8, 0x1Eu8, 0xACu8, 0xD9u8, 0x41u8, 0x41u8, 0x9Fu8, 0x9Fu8,
+                0x01u8, 0x6Au8, 0x02u8, 0x02u8, 0x03u8, 0x58u8, 0x00u8, 0x00u8, 0x03u8, 0x00u8,
+                0x08u8, 0x00u8, 0x00u8, 0x03u8, 0x01u8, 0xE0u8, 0x78u8, 0xB1u8, 0x6Cu8, 0xB0u8,
+                0x00u8,
+            ]
+            let sps_left: [u8] = [
+                0x67u8, 0x64u8, 0x00u8, 0x1Eu8, 0xACu8, 0xD9u8, 0x41u8, 0x41u8, 0x9Fu8, 0x9Fu8,
+                0x01u8, 0x6Au8, 0x02u8, 0x02u8, 0x03u8, 0xE0u8, 0x00u8, 0x00u8, 0x03u8, 0x00u8,
+                0x20u8, 0x00u8, 0x00u8, 0x07u8, 0x81u8, 0xE2u8, 0xC5u8, 0xB2u8, 0xC0u8,
+            ]
+            let file = bobine.io.MediaFile.open(std.path.OsPath.from_str(REFERENCE_FIXTURE))?
+            provide { bobine.io.MediaReader.File(move file) } {
+                let demuxer = bobine.demux.MkvDemuxer.open(bobine.demux.DemuxLimits {})?
+                let selected = fixture_configs(demuxer) ?? (0u64, VideoDecoderConfig {}, .None)
+                assert selected.0 == 1u64
+                let base = selected.1
+                let cfg = VideoDecoderConfig {
+                    width: base.width
+                    height: base.height
+                    timebase_num: base.timebase_num
+                    timebase_den: base.timebase_den
+                    extradata: base.extradata.clone()
+                    lib_dir: base.lib_dir.clone()
+                    container_colour: bobine.demux.ColourInfo {
+                        chroma_siting_horz: .Some(2u64)
+                        chroma_siting_vert: .Some(2u64)
+                    }
+                }
+                provide { VideoDecoder.Ffmpeg } {
+                    VideoDecoder.open(cfg)?
+                    let frames: Vec<TrackedFrameRecord> = []
+                    let decoded = decode_fixture_video_until(
+                        mut demuxer,
+                        selected.0,
+                        .Some(0i64),
+                        sps_center,
+                        .Some(1_000_000_000i64),
+                        sps_left,
+                        1_000_000_000i64,
+                        mut frames,
+                    )?
+                    assert decoded
+                    let first = tracked_chroma_at_pts(frames.view_of(), 0i64)
+                    assert match first {
+                        .Some(.Center) => true
+                        _ => false
+                    }
+                    let switched = tracked_chroma_at_pts(frames.view_of(), 1_000_000_000i64)
+                    assert match switched {
+                        .Some(.Left) => true
+                        _ => false
+                    }
+                    VideoDecoder.close()
+                }
+            }
+        }
+    }
+}
+
+test "FFmpeg restores AVCC chroma after seek discard" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, FfmpegRaw } {
+        let probe = check_runtime_for_test()
+        if probe is .Some(_) {
+            let sps_left: [u8] = [
+                0x67u8, 0x64u8, 0x00u8, 0x1Eu8, 0xACu8, 0xD9u8, 0x41u8, 0x41u8, 0x9Fu8, 0x9Fu8,
+                0x01u8, 0x6Au8, 0x02u8, 0x02u8, 0x03u8, 0xE0u8, 0x00u8, 0x00u8, 0x03u8, 0x00u8,
+                0x20u8, 0x00u8, 0x00u8, 0x07u8, 0x81u8, 0xE2u8, 0xC5u8, 0xB2u8, 0xC0u8,
+            ]
+            let no_nal: [u8] = []
+            let file = bobine.io.MediaFile.open(std.path.OsPath.from_str(REFERENCE_FIXTURE))?
+            provide { bobine.io.MediaReader.File(move file) } {
+                let demuxer = bobine.demux.MkvDemuxer.open(bobine.demux.DemuxLimits {})?
+                let selected = fixture_configs(demuxer) ?? (0u64, VideoDecoderConfig {}, .None)
+                assert selected.0 == 1u64
+                let base = selected.1
+                let cfg = VideoDecoderConfig {
+                    width: base.width
+                    height: base.height
+                    timebase_num: base.timebase_num
+                    timebase_den: base.timebase_den
+                    extradata: base.extradata.clone()
+                    lib_dir: base.lib_dir.clone()
+                    container_colour: bobine.demux.ColourInfo {
+                        chroma_siting_horz: .Some(2u64)
+                        chroma_siting_vert: .Some(2u64)
+                    }
+                }
+                provide { VideoDecoder.Ffmpeg } {
+                    VideoDecoder.open(cfg)?
+                    let first_frames: Vec<TrackedFrameRecord> = []
+                    let decoded = decode_fixture_video_until(
+                        mut demuxer,
+                        selected.0,
+                        .Some(1_000_000_000i64),
+                        sps_left,
+                        .None,
+                        no_nal,
+                        1_000_000_000i64,
+                        mut first_frames,
+                    )?
+                    assert decoded
+                    let switched = tracked_chroma_at_pts(first_frames.view_of(), 1_000_000_000i64)
+                    assert match switched {
+                        .Some(.Left) => true
+                        _ => false
+                    }
+                    VideoDecoder.discard()?
+                    let cue = bobine.demux.seek_to(mut demuxer, 0i64)?
+                    assert cue.time_ns == 0i64
+                    let replay_frames: Vec<TrackedFrameRecord> = []
+                    let replayed = decode_fixture_video_until(
+                        mut demuxer,
+                        selected.0,
+                        .None,
+                        no_nal,
+                        .None,
+                        no_nal,
+                        100_000_000i64,
+                        mut replay_frames,
+                    )?
+                    assert replayed
+                    let first = tracked_chroma_at_pts(replay_frames.view_of(), 0i64)
+                    assert match first {
+                        .Some(.Center) => true
+                        _ => false
+                    }
+                    VideoDecoder.close()
+                }
+            }
+        }
+    }
+}

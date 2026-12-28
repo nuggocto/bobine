@@ -1,0 +1,606 @@
+namespace bobine.pipeline
+
+priv fn player_audio_take_padding(mut st: PlayerAudioState, pts_ns: Option<i64>) -> i64 {
+    let len: u64 = st.pending_paddings.len()
+    if len == 0u64 {
+        return 0i64
+    }
+    let found_index: Option<u64> = .None
+    match pts_ns {
+        .Some(pts) => {
+            let i: u64 = 0u64
+            while i < len {
+                match st.pending_paddings[i].pts_ns {
+                    .Some(entry_pts) => {
+                        if entry_pts == pts {
+                            found_index = .Some(i)
+                            break
+                        }
+                    }
+                    .None => ()
+                }
+                i += 1u64
+            }
+        }
+        .None => ()
+    }
+    let index: u64 = match found_index {
+        .Some(value) => value
+        .None => 0u64
+    }
+    let removed = st.pending_paddings.remove(index) catch {
+        std.NotFound { .. } => return 0i64
+    }
+    removed.padding_ns
+}
+
+priv fn player_audio_pending_frames(st: PlayerAudioState) -> u64 {
+    let total_frames: u64 = st.pending.len() / 2u64
+    std.u64.saturating_sub(total_frames, st.pending_head_frames)
+}
+
+priv fn player_audio_pending_append(mut st: PlayerAudioState, src: [f32]) {
+    let total_frames: u64 = st.pending.len() / 2u64
+    if st.pending_head_frames > 0u64 && st.pending_head_frames >= total_frames {
+        st.pending.clear()
+        st.pending_head_frames = 0u64
+    }
+    for value in src {
+        st.pending.push(value)
+    }
+}
+
+priv fn player_audio_ensure_rate(
+    mut st: PlayerAudioState,
+    mut out_buf: Vec<f32>,
+    decoded_rate: u32,
+) -> Result<(), PlayerError> {
+    if decoded_rate < PLAYER_MIN_DECODED_AUDIO_RATE
+        || decoded_rate > bobine.resample.MAX_RESAMPLE_RATE {
+        return .Err(.Decoder { err: .UnsupportedFormat })
+    }
+    let needs_resampler: bool = st.decoded_rate != decoded_rate || st.resampler is .None
+    if !needs_resampler {
+        return .Ok(())
+    }
+    let first_rate: bool = st.decoded_rate == 0u32
+    let resampler_opt = player_resampler_opt(decoded_rate, st.out_rate)
+    let resampler = match resampler_opt {
+        .Some(value) => value
+        .None => return .Err(.Decoder { err: .UnsupportedFormat })
+    }
+    st.resampler = .Some(resampler)
+    st.decoded_rate = decoded_rate
+    let out_cap: u64 = std.num.max(
+        16u64,
+        std.u64.saturating_add(
+            audio.resampled_frames(PLAYER_PCM_CHUNK_FRAMES, decoded_rate, st.out_rate),
+            PLAYER_OUT_MARGIN_FRAMES,
+        ),
+    )
+    st.out_cap_frames = out_cap
+    let buf_samples: u64 = out_cap * 2u64
+    if out_buf.len() != buf_samples {
+        out_buf = Vec.filled(buf_samples, 0.0f32)
+    }
+    let replay_cap: u64 = std.u64.saturating_add(
+        std.num.max(st.max_queued_frames, st.device_buffer_frames),
+        out_cap * 2u64,
+    )
+    if first_rate || st.ring.cap_frames < replay_cap {
+        st.ring = player_replay_ring_new(replay_cap)
+    }
+    .Ok(())
+}
+
+priv fn player_audio_consume_frame(
+    mut st: PlayerAudioState,
+    mut out_buf: Vec<f32>,
+    pcm: [f32],
+    info: bobine.codec.AudioFrameInfo,
+    bridge: std.sync.Shared<std.sync.Mutex<PlayerShared>>,
+) -> Result<bool, PlayerError> {
+    let total_available: u64 = pcm.len() / 2u64
+    let total_frames: u64 = std.num.min(info.frames.to_u64(), total_available)
+    if total_frames == 0u64 {
+        return .Ok(false)
+    }
+    let frame_rate: u32 = if info.sample_rate > 0u32 {
+        info.sample_rate
+    } else {
+        st.decoded_rate
+    }
+    let rate_outcome: Result<(), PlayerError> =
+        player_audio_ensure_rate(mut st, mut out_buf, frame_rate)
+    match rate_outcome {
+        .Ok(_) => ()
+        .Err(err) => return .Err(err)
+    }
+
+    let reported_pts: Option<i64> = info.pts_ns
+    let padding_ns: i64 = player_audio_take_padding(mut st, reported_pts)
+    let raw_pts_ns: i64 = match reported_pts {
+        .Some(value) => value
+        .None => {
+            if st.have_running_sample_pos {
+                st.expected_audio_ns
+            } else {
+                st.target_ns
+            }
+        }
+    }
+    let gap_detected: bool = if st.have_running_sample_pos {
+        std.i64.saturating_sub(raw_pts_ns, st.expected_audio_ns)
+            > PLAYER_AUDIO_GAP_THRESHOLD_NS
+    } else {
+        false
+    }
+    let raw_sample: i64 = player_signed_ns_to_samples_round(raw_pts_ns, frame_rate)
+    let frame_start_sample: i64 = if st.have_running_sample_pos && !gap_detected {
+        let diff: i64 = std.i64.saturating_sub(raw_pts_ns, st.expected_audio_ns)
+        if std.i64.unsigned_abs(diff) <= PLAYER_PTS_RESYNC_TOLERANCE_NS {
+            st.running_sample_pos
+        } else {
+            player_audio_snap_pts_sample(st, raw_sample, total_frames, frame_rate)
+        }
+    } else {
+        player_audio_snap_pts_sample(st, raw_sample, total_frames, frame_rate)
+    }
+    if !st.have_target_sample || st.target_sample_rate != frame_rate {
+        st.target_sample = player_signed_ns_to_samples_round(st.target_ns, frame_rate)
+        st.target_sample_rate = frame_rate
+        st.have_target_sample = true
+    }
+    let target_sample: i64 = st.target_sample
+
+    let front_padding: u64 = if padding_ns < 0i64 {
+        bobine.codec.ns_to_samples_round(std.i64.unsigned_abs(padding_ns), frame_rate)
+    } else {
+        0u64
+    }
+    let back_trim: u64 = if padding_ns > 0i64 {
+        bobine.codec.ns_to_samples_round(padding_ns.to_u64(), frame_rate)
+    } else {
+        0u64
+    }
+
+    let seek_drop: u64 = if target_sample <= frame_start_sample {
+        0u64
+    } else {
+        let diff: i64 = std.i64.saturating_sub(target_sample, frame_start_sample)
+        if diff <= 0i64 {
+            0u64
+        } else {
+            std.num.min(total_frames, diff.to_u64())
+        }
+    }
+    let total_front: u64 = std.num.min(total_frames, std.num.max(front_padding, seek_drop))
+    let remaining: u64 = total_frames - total_front
+    let back_drop: u64 = std.num.min(back_trim, remaining)
+    let kept: u64 = remaining - back_drop
+
+    let frame_count_i64: i64 = if total_frames > std.i64.MAX.to_u64() {
+        std.i64.MAX
+    } else {
+        total_frames.to_i64()
+    }
+    let frame_end_sample: i64 = std.i64.saturating_add(frame_start_sample, frame_count_i64)
+    st.running_sample_pos = frame_end_sample
+    st.have_running_sample_pos = true
+    st.expected_audio_ns = player_samples_to_ns(frame_end_sample, frame_rate)
+
+    if kept == 0u64 {
+        return .Ok(false)
+    }
+
+    let front_i64: i64 = if total_front > std.i64.MAX.to_u64() {
+        std.i64.MAX
+    } else {
+        total_front.to_i64()
+    }
+    let first_kept_sample: i64 = std.i64.saturating_add(frame_start_sample, front_i64)
+    let first_ts_ns: i64 = player_samples_to_ns(first_kept_sample, frame_rate)
+    let scale_tol_ns: i64 = if st.timestamp_scale_ns > std.i64.MAX.to_u64() {
+        std.i64.MAX
+    } else {
+        st.timestamp_scale_ns.to_i64()
+    }
+    let first_gap_tol_ns: i64 =
+        std.num.max(PLAYER_AUDIO_FIRST_GAP_TOL_NS, scale_tol_ns)
+    let first_gap_detected: bool = !st.have_retained_frame
+        && std.i64.saturating_sub(first_ts_ns, st.target_ns) > first_gap_tol_ns
+    st.have_retained_frame = true
+    let holding_gap: bool = (gap_detected || first_gap_detected)
+        && !st.gap_hold_active
+    if holding_gap {
+        st.gap_hold_active = true
+        st.gap_hold_pts_ns = first_ts_ns
+        st.gap_hold_resume_receive = true
+        st.gap_hold_out.clear()
+        st.waiting_for_packets = true
+        player_bridge_set_audio_waiting(bridge, true)
+    } else if !st.start_anchor_known {
+        st.start_media_ns = first_ts_ns
+        st.media_base_frame = player_media_ns_to_out_frames(first_ts_ns, st.out_rate)
+        st.start_anchor_known = true
+        st.last_media_frames = st.media_base_frame
+        player_bridge_note_start_anchor(bridge, first_ts_ns, st.media_base_frame)
+    }
+
+    let resampler = match std.mem.replace(mut st.resampler, .None) {
+        .Some(value) => value
+        .None => return .Err(.Decoder { err: .Internal })
+    }
+    let out_cap: u64 = st.out_cap_frames
+    let out_samples: u64 = out_cap * 2u64
+    let offset: u64 = 0u64
+    while offset < kept {
+        let chunk: u64 = std.num.min(kept - offset, PLAYER_PCM_CHUNK_FRAMES)
+        let sample_from: u64 = (total_front + offset) * 2u64
+        let sample_to: u64 = sample_from + chunk * 2u64
+        let input_slice: [f32] = pcm[sample_from..sample_to]
+        let process_result: Result<bobine.resample.StereoCounts, bobine.resample.ResampleError> =
+            try bobine.resample.StereoResampler.process_interleaved(
+                mut resampler,
+                input_slice,
+                mut out_buf.slice_mut(0u64, out_samples),
+            )
+        match process_result {
+            .Ok(counts) => {
+                if counts.frames_produced > 0u64 {
+                    let produced_len: u64 = counts.frames_produced * 2u64
+                    if holding_gap {
+                        for value in out_buf.view_of()[0u64..produced_len] {
+                            st.gap_hold_out.push(value)
+                        }
+                    } else {
+                        player_audio_pending_append(mut st, out_buf.view_of()[0u64..produced_len])
+                    }
+                }
+                if counts.frames_consumed == 0u64 {
+                    break
+                }
+                offset += counts.frames_consumed
+            }
+            .Err(_) => {
+                st.resampler = .Some(resampler)
+                return .Err(.Decoder { err: .Internal })
+            }
+        }
+    }
+    st.resampler = .Some(resampler)
+    .Ok(holding_gap)
+}
+
+priv fn player_audio_receive_frames(
+    mut st: PlayerAudioState,
+    mut out_buf: Vec<f32>,
+    mut pcm: Vec<f32>,
+    bridge: std.sync.Shared<std.sync.Mutex<PlayerShared>>,
+) -> Result<PlayerAudioRecvOutcome, PlayerError> needs {
+    bobine.codec.FfmpegRaw,
+} {
+    let running: bool = true
+    let outcome: PlayerAudioRecvOutcome = .NeedInput
+    while running {
+        let recv_result: Result<bobine.codec.ReceiveOutcome<bobine.codec.AudioFrameInfo>, bobine.codec.DecoderError> =
+            player_audio_decoder_receive(mut st, mut pcm)
+        match recv_result {
+            .Ok(.Frame { value: info }) => {
+                let frame_result: Result<bool, PlayerError> =
+                    player_audio_consume_frame(
+                        mut st,
+                        mut out_buf,
+                        pcm.view_of(),
+                        info,
+                        bridge,
+                    )
+                match frame_result {
+                    .Ok(gap_held) => {
+                        if gap_held {
+                            outcome = .NeedInput
+                            running = false
+                        }
+                    }
+                    .Err(err) => return .Err(err)
+                }
+            }
+            .Ok(.NeedInput) => {
+                outcome = .NeedInput
+                running = false
+            }
+            .Ok(.Eof) => {
+                outcome = .Eof
+                running = false
+            }
+            .Err(err) => return .Err(.Decoder { err: err })
+        }
+    }
+    .Ok(outcome)
+}
+
+priv fn player_audio_feed_packet(
+    mut st: PlayerAudioState,
+    mut out_buf: Vec<f32>,
+    mut pcm: Vec<f32>,
+    bridge: std.sync.Shared<std.sync.Mutex<PlayerShared>>,
+    data: [u8],
+    meta: bobine.codec.PacketMeta,
+    discard_padding_ns: i64,
+) -> Result<bool, PlayerError> needs {
+    bobine.codec.FfmpegRaw,
+    std.tasks.Tasks,
+} {
+    player_bridge_clear_audio_waiting(bridge)
+    st.waiting_for_packets = false
+    st.pending_paddings.push(PlayerPendingPadding {
+        pts_ns: meta.pts_ns
+        padding_ns: discard_padding_ns
+    })
+    let sent: bool = false
+    while !sent && !st.stop && !player_bridge_want_stop(bridge)
+        && !player_bridge_audio_stop(bridge) {
+        let send_result: Result<bobine.codec.SendOutcome, bobine.codec.DecoderError> =
+            player_audio_decoder_send(mut st, data, meta)
+        match send_result {
+            .Ok(.Accepted) => {
+                sent = true
+                let recv_result: Result<PlayerAudioRecvOutcome, PlayerError> =
+                    player_audio_receive_frames(
+                        mut st,
+                        mut out_buf,
+                        mut pcm,
+                        bridge,
+                    )
+                match recv_result {
+                    .Ok(.Stopped) => return .Ok(false)
+                    .Ok(_) => ()
+                    .Err(err) => return .Err(err)
+                }
+            }
+            .Ok(.NeedOutput) => {
+                let recv_result: Result<PlayerAudioRecvOutcome, PlayerError> =
+                    player_audio_receive_frames(
+                        mut st,
+                        mut out_buf,
+                        mut pcm,
+                        bridge,
+                    )
+                match recv_result {
+                    .Ok(.Stopped) => return .Ok(false)
+                    .Ok(_) => ()
+                    .Err(err) => return .Err(err)
+                }
+                player_yield_pool_token()
+            }
+            .Ok(.Eof) => {
+                sent = true
+            }
+            .Err(err) => return .Err(.Decoder { err: err })
+        }
+    }
+    .Ok(sent)
+}
+
+priv fn player_audio_drain_decoder(
+    mut st: PlayerAudioState,
+    mut out_buf: Vec<f32>,
+    mut pcm: Vec<f32>,
+    bridge: std.sync.Shared<std.sync.Mutex<PlayerShared>>,
+) -> Result<bool, PlayerError> needs {
+    bobine.codec.FfmpegRaw,
+    std.tasks.Tasks,
+} {
+    let drain_result: Result<(), bobine.codec.DecoderError> =
+        player_audio_decoder_drain(mut st)
+    match drain_result {
+        .Ok(_) => ()
+        .Err(err) => return .Err(.Decoder { err: err })
+    }
+    let saw_eof: bool = false
+    let stopped: bool = false
+    let rounds: u64 = 0u64
+    while !saw_eof && !stopped && rounds < 4_096u64 {
+        let recv_result: Result<PlayerAudioRecvOutcome, PlayerError> =
+            player_audio_receive_frames(
+                mut st,
+                mut out_buf,
+                mut pcm,
+                bridge,
+            )
+        match recv_result {
+            .Ok(.Eof) => {
+                saw_eof = true
+            }
+            .Ok(.NeedInput) => ()
+            .Ok(.Stopped) => {
+                stopped = true
+            }
+            .Err(err) => return .Err(err)
+        }
+        rounds += 1u64
+        player_yield_pool_token()
+    }
+    if stopped {
+        return .Ok(false)
+    }
+    if !saw_eof {
+        return .Err(.Decoder { err: .Internal })
+    }
+
+    if st.resampler is .None {
+        return .Ok(true)
+    }
+    let out_samples: u64 = st.out_cap_frames * 2u64
+    let resampler = match std.mem.replace(mut st.resampler, .None) {
+        .Some(value) => value
+        .None => return .Ok(true)
+    }
+    let flushing: bool = true
+    while flushing {
+        let flush_result: Result<u64, bobine.resample.ResampleError> =
+            try bobine.resample.StereoResampler.flush_interleaved(
+                mut resampler,
+                mut out_buf.slice_mut(0u64, out_samples),
+            )
+        match flush_result {
+            .Ok(flushed) => {
+                if flushed == 0u64 {
+                    flushing = false
+                } else {
+                    player_audio_pending_append(mut st, out_buf.view_of()[0u64..flushed * 2u64])
+                }
+            }
+            .Err(_) => {
+                st.resampler = .Some(resampler)
+                return .Err(.Decoder { err: .Internal })
+            }
+        }
+    }
+    st.resampler = .Some(resampler)
+    .Ok(true)
+}
+
+priv fn player_audio_write_gained(
+    mut ramper: bobine.audio.GainRamper,
+    mut gain_buf: Vec<f32>,
+    src: [f32],
+) -> Result<u64, bobine.audio.AudioError> needs { bobine.audio.AudioOutput } {
+    let frames: u64 = src.len() / 2u64
+    let samples: u64 = src.len()
+    let dst: [f32] = gain_buf.slice_mut(0u64, samples)
+    for i in 0..samples {
+        dst[i] = src[i]
+    }
+    let saved = ramper
+    ramper.apply_interleaved_stereo_f32(mut dst)
+    let write_result: Result<u64, bobine.audio.AudioError> =
+        try bobine.audio.AudioOutput.write_f32(dst)
+    match write_result {
+        .Ok(written_raw) => {
+            let written: u64 = std.num.min(written_raw, frames)
+            if written < frames {
+                // Partial writes must not consume ramp steps for samples the device did not take.
+                ramper = saved
+                if written > 0u64 {
+                    let partial: [f32] = gain_buf.slice_mut(0u64, written * 2u64)
+                    ramper.apply_interleaved_stereo_f32(mut partial)
+                }
+            }
+            .Ok(written)
+        }
+        .Err(err) => {
+            ramper = saved
+            .Err(err)
+        }
+    }
+}
+
+priv fn player_audio_refresh_played(
+    mut st: PlayerAudioState,
+    bridge: std.sync.Shared<std.sync.Mutex<PlayerShared>>,
+    reply_ch: std.sync.Channel<PlayerAudioReply>,
+    cmd_ch: std.sync.Channel<PlayerAudioCmd>,
+) needs { bobine.audio.AudioOutput } {
+    match player_audio_query_position(mut st, bridge, reply_ch, cmd_ch) {
+        .Some(pos) => {
+            player_replay_ring_discard_played(mut st.ring, pos.frames_played)
+            player_audio_apply_pending_replay(mut st)
+        }
+        .None => ()
+    }
+}
+
+priv fn player_audio_worker_cleanup(
+    move audio_pkt_q: Option<BoundedQueue<PlayerPacketItem>>,
+    move shared: std.sync.Shared<std.sync.Mutex<PlayerShared>>,
+    eof: bool,
+) needs {
+    bobine.audio.AudioOutput,
+} {
+    bobine.audio.AudioOutput.close()
+    player_bridge_note_audio_done(shared, eof)
+    player_release_optional_queue(move audio_pkt_q)
+    std.sync.Shared.release_mutex<PlayerShared>(move shared)
+}
+
+priv fn player_audio_after_write_error(
+    mut st: PlayerAudioState,
+    bridge: std.sync.Shared<std.sync.Mutex<PlayerShared>>,
+    reply_ch: std.sync.Channel<PlayerAudioReply>,
+    cmd_ch: std.sync.Channel<PlayerAudioCmd>,
+    err: bobine.audio.AudioError,
+) needs { bobine.audio.AudioOutput } {
+    match err {
+        .Underrun => {
+            player_audio_note_underrun(mut st, bridge)
+        }
+        .Timeout => {
+            if !player_audio_timeout_slice(mut st, bridge, reply_ch, cmd_ch, true) {
+                st.stop = true
+            }
+        }
+        .DeviceLost => {
+            player_bridge_mark_device_lost(bridge)
+            st.device_failed = true
+            st.stop = true
+        }
+        .Interrupted => {
+            let wait_ns: u64 = player_audio_wait_ns(st)
+            player_audio_wait_cmd(mut st, bridge, reply_ch, cmd_ch, wait_ns)
+        }
+        .Unavailable | .InvalidConfig => {
+            player_bridge_mark_device_lost(bridge)
+            st.device_failed = true
+            st.stop = true
+        }
+    }
+}
+
+priv fn player_audio_handle_eof(
+    mut st: PlayerAudioState,
+    mut out_buf: Vec<f32>,
+    mut pcm: Vec<f32>,
+    bridge: std.sync.Shared<std.sync.Mutex<PlayerShared>>,
+    reply_ch: std.sync.Channel<PlayerAudioReply>,
+) -> bool needs {
+    bobine.codec.FfmpegRaw,
+    std.tasks.Tasks,
+} {
+    let drain_out: Result<bool, PlayerError> =
+        player_audio_drain_decoder(
+            mut st,
+            mut out_buf,
+            mut pcm,
+            bridge,
+        )
+    match drain_out {
+        .Ok(ok) => {
+            if ok {
+                st.input_finished = true
+                st.waiting_for_packets = false
+                if !st.start_anchor_known {
+                    st.start_anchor_known = true
+                    st.last_media_frames = st.media_base_frame
+                    player_bridge_note_start_anchor(
+                        bridge,
+                        st.start_media_ns,
+                        st.media_base_frame,
+                    )
+                }
+                player_audio_flush_pending_replies(
+                    mut st,
+                    bridge,
+                    reply_ch,
+                )
+                true
+            } else {
+                false
+            }
+        }
+        .Err(err) => {
+            player_bridge_fatal(bridge, err)
+            false
+        }
+    }
+}

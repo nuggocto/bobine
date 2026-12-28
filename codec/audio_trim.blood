@@ -1,0 +1,265 @@
+namespace bobine.codec
+
+priv fn trim_interleaved_stereo_f32(
+    pcm: [f32],
+    trim_front_frames: u64,
+    trim_back_frames: u64,
+    mut out: Vec<f32>,
+) -> u64 {
+    out.clear()
+    let total_frames: u64 = pcm.len() / 2u64
+    if trim_front_frames >= total_frames {
+        return 0u64
+    }
+    let remaining: u64 = total_frames - trim_front_frames
+    let back: u64 = std.num.min(trim_back_frames, remaining)
+    let kept: u64 = remaining - back
+    if kept == 0u64 {
+        return 0u64
+    }
+    let start_sample: u64 = trim_front_frames * 2u64
+    let count_samples: u64 = kept * 2u64
+    out.reserve(count_samples)
+    for i in 0..count_samples {
+        out.push(pcm[start_sample + i])
+    }
+    kept
+}
+
+pub fn ns_to_samples_round(ns: u64, sample_rate: u32) -> u64 {
+    if ns == 0u64 || sample_rate == 0u32 {
+        return 0u64
+    }
+    let rate: u64 = sample_rate.to_u64()
+    let seconds: u64 = ns / 1_000_000_000u64
+    let remainder: u64 = ns % 1_000_000_000u64
+    let whole: u64 = std.u64.saturating_mul(seconds, rate)
+    // remainder < 1e9 and rate <= u32::MAX keep remainder * rate + 0.5e9 inside u64.
+    let fractional: u64 = (remainder * rate + 500_000_000u64) / 1_000_000_000u64
+    std.u64.saturating_add(whole, fractional)
+}
+
+@derive(std.Eq, std.Show)
+pub struct AudioTrimCounter {
+    pub codec_delay_ns: u64 = 0
+    pub front_trim_samples: u64 = 0
+    pub back_trim_samples: u64 = 0
+    pub decoded_frames: u64 = 0
+    pub sample_rate: u32 = 0
+    pub pending_paddings: Vec<i64> = []
+}
+
+pub fn audio_trim_counter_new() -> AudioTrimCounter {
+    AudioTrimCounter {}
+}
+
+pub fn audio_trim_add_codec_delay(counter: AudioTrimCounter, delay_ns: u64) -> AudioTrimCounter {
+    AudioTrimCounter {
+        codec_delay_ns: std.u64.saturating_add(counter.codec_delay_ns, delay_ns)
+        front_trim_samples: counter.front_trim_samples
+        back_trim_samples: counter.back_trim_samples
+        decoded_frames: counter.decoded_frames
+        sample_rate: counter.sample_rate
+        pending_paddings: counter.pending_paddings.clone()
+    }
+}
+
+priv fn audio_trim_apply_pending(
+    counter: AudioTrimCounter,
+    sample_rate: u32,
+) -> AudioTrimCounter {
+    let front: u64 = counter.front_trim_samples
+    let back: u64 = counter.back_trim_samples
+    let pending_len: u64 = counter.pending_paddings.len()
+    let i: u64 = 0u64
+    while i < pending_len {
+        let padding_ns: i64 = counter.pending_paddings[i]
+        if padding_ns < 0i64 {
+            let samples: u64 = ns_to_samples_round(std.i64.unsigned_abs(padding_ns), sample_rate)
+            front = std.u64.saturating_add(front, samples)
+        } else if padding_ns > 0i64 {
+            let samples: u64 = ns_to_samples_round(padding_ns.to_u64(), sample_rate)
+            back = std.u64.saturating_add(back, samples)
+        }
+        i += 1u64
+    }
+    AudioTrimCounter {
+        codec_delay_ns: counter.codec_delay_ns
+        front_trim_samples: front
+        back_trim_samples: back
+        decoded_frames: counter.decoded_frames
+        sample_rate: sample_rate
+        pending_paddings: []
+    }
+}
+
+pub fn audio_trim_set_sample_rate(
+    counter: AudioTrimCounter,
+    sample_rate: u32,
+) -> AudioTrimCounter {
+    if sample_rate == 0u32 {
+        return AudioTrimCounter {
+            codec_delay_ns: counter.codec_delay_ns
+            front_trim_samples: counter.front_trim_samples
+            back_trim_samples: counter.back_trim_samples
+            decoded_frames: counter.decoded_frames
+            sample_rate: counter.sample_rate
+            pending_paddings: counter.pending_paddings.clone()
+        }
+    }
+    let rate: u32 = if counter.sample_rate == 0u32 { sample_rate } else { counter.sample_rate }
+    audio_trim_apply_pending(counter, rate)
+}
+
+pub fn audio_trim_add_discard_padding(
+    counter: AudioTrimCounter,
+    padding_ns: i64,
+    sample_rate: u32,
+) -> AudioTrimCounter {
+    let rate: u32 = if sample_rate != 0u32 { sample_rate } else { counter.sample_rate }
+    if rate == 0u32 {
+        let pending: Vec<i64> = counter.pending_paddings.clone()
+        if padding_ns != 0i64 {
+            pending.push(padding_ns)
+        }
+        return AudioTrimCounter {
+            codec_delay_ns: counter.codec_delay_ns
+            front_trim_samples: counter.front_trim_samples
+            back_trim_samples: counter.back_trim_samples
+            decoded_frames: counter.decoded_frames
+            sample_rate: 0u32
+            pending_paddings: pending
+        }
+    }
+    let base: AudioTrimCounter = audio_trim_apply_pending(counter, rate)
+    if padding_ns == 0i64 {
+        return base
+    }
+    let front: u64 = base.front_trim_samples
+    let back: u64 = base.back_trim_samples
+    if padding_ns < 0i64 {
+        let samples: u64 = ns_to_samples_round(std.i64.unsigned_abs(padding_ns), rate)
+        front = std.u64.saturating_add(front, samples)
+    } else {
+        let samples: u64 = ns_to_samples_round(padding_ns.to_u64(), rate)
+        back = std.u64.saturating_add(back, samples)
+    }
+    AudioTrimCounter {
+        codec_delay_ns: base.codec_delay_ns
+        front_trim_samples: front
+        back_trim_samples: back
+        decoded_frames: base.decoded_frames
+        sample_rate: rate
+        pending_paddings: []
+    }
+}
+
+pub fn audio_trim_add_frames(counter: AudioTrimCounter, frames: u64) -> AudioTrimCounter {
+    AudioTrimCounter {
+        codec_delay_ns: counter.codec_delay_ns
+        front_trim_samples: counter.front_trim_samples
+        back_trim_samples: counter.back_trim_samples
+        decoded_frames: std.u64.saturating_add(counter.decoded_frames, frames)
+        sample_rate: counter.sample_rate
+        pending_paddings: counter.pending_paddings.clone()
+    }
+}
+
+priv fn audio_trim_pending_samples(
+    counter: AudioTrimCounter,
+    sample_rate: u32,
+) -> (u64, u64) {
+    let front: u64 = 0u64
+    let back: u64 = 0u64
+    if sample_rate == 0u32 {
+        return (front, back)
+    }
+    let pending_len: u64 = counter.pending_paddings.len()
+    let i: u64 = 0u64
+    while i < pending_len {
+        let padding_ns: i64 = counter.pending_paddings[i]
+        if padding_ns < 0i64 {
+            let samples: u64 = ns_to_samples_round(std.i64.unsigned_abs(padding_ns), sample_rate)
+            front = std.u64.saturating_add(front, samples)
+        } else if padding_ns > 0i64 {
+            let samples: u64 = ns_to_samples_round(padding_ns.to_u64(), sample_rate)
+            back = std.u64.saturating_add(back, samples)
+        }
+        i += 1u64
+    }
+    (front, back)
+}
+
+pub fn audio_trim_front_frames(counter: AudioTrimCounter, sample_rate: u32) -> u64 {
+    let delay_frames: u64 = ns_to_samples_round(counter.codec_delay_ns, sample_rate)
+    let (pending_front, _) = audio_trim_pending_samples(counter, sample_rate)
+    let padding_frames: u64 = std.u64.saturating_add(counter.front_trim_samples, pending_front)
+    std.u64.saturating_add(delay_frames, padding_frames)
+}
+
+pub fn audio_trim_back_frames(counter: AudioTrimCounter, sample_rate: u32) -> u64 {
+    let (_, pending_back) = audio_trim_pending_samples(counter, sample_rate)
+    std.u64.saturating_add(counter.back_trim_samples, pending_back)
+}
+
+pub fn audio_trim_kept_frames(counter: AudioTrimCounter, sample_rate: u32) -> u64 {
+    let front: u64 = audio_trim_front_frames(counter, sample_rate)
+    let back: u64 = audio_trim_back_frames(counter, sample_rate)
+    let after_front: u64 = std.u64.saturating_sub(counter.decoded_frames, front)
+    std.u64.saturating_sub(after_front, back)
+}
+
+pub fn resolve_video_color(
+    bitstream_matrix: Option<bobine.video.ColorMatrix>,
+    bitstream_range: Option<bobine.video.ColorRange>,
+    bitstream_chroma: Option<bobine.video.ChromaLocation>,
+    container: bobine.demux.ColourInfo,
+    height: u32,
+) -> (
+    bobine.video.ColorMatrix,
+    bobine.video.ColorRange,
+    bobine.video.ChromaLocation,
+) {
+    let container_matrix: Option<bobine.video.ColorMatrix> = match container.matrix_coefficients {
+        .Some(1u64) => .Some(.Bt709),
+        .Some(5u64) => .Some(.Bt601),
+        .Some(6u64) => .Some(.Bt601),
+        .Some(_) => .None,
+        .None => .None,
+    }
+    let container_range: Option<bobine.video.ColorRange> = match container.range {
+        .Some(1u64) => .Some(.Limited),
+        .Some(2u64) => .Some(.Full),
+        .Some(_) => .None,
+        .None => .None,
+    }
+    let container_chroma: Option<bobine.video.ChromaLocation> = match container.chroma_siting_horz {
+        .Some(1u64) => .Some(.Left),
+        .Some(2u64) => .Some(.Center),
+        .Some(_) => .None,
+        .None => .None,
+    }
+
+    let matrix: bobine.video.ColorMatrix = match bitstream_matrix {
+        .Some(value) => value,
+        .None => match container_matrix {
+            .Some(value) => value,
+            .None => if height >= 720u32 { .Bt709 } else { .Bt601 },
+        },
+    }
+    let range: bobine.video.ColorRange = match bitstream_range {
+        .Some(value) => value,
+        .None => match container_range {
+            .Some(value) => value,
+            .None => .Limited,
+        },
+    }
+    let chroma: bobine.video.ChromaLocation = match bitstream_chroma {
+        .Some(value) => value,
+        .None => match container_chroma {
+            .Some(value) => value,
+            .None => .Left,
+        },
+    }
+    (matrix, range, chroma)
+}

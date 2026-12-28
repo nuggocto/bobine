@@ -1,0 +1,517 @@
+namespace bobine.demux
+
+priv fn scan_segment_top_level(
+    mut d: MkvDemuxer,
+    mut state: OpenState,
+) -> () needs { bobine.io.MediaReader } fails { DemuxError } {
+    while d.pos < d.segment_end {
+        let item_offset: u64 = d.pos
+        let hdr = read_child_header(mut d, d.segment_end, 2u64)?
+        if hdr.id == ID_CLUSTER {
+            d.first_cluster_offset = .Some(item_offset)
+            d.pos = item_offset
+            break
+        } else if hdr.id == ID_SEEK_HEAD {
+            if state.heads.len() >= d.limits.max_seek_jumps {
+                fail .SeekLimitExceeded
+            }
+            charge_metadata(mut d, std.mem.size_of<SeekHeadNode>())?
+            let targets = parse_seek_head(mut d, hdr, d.segment_end, 2u64)?
+            state.heads.push(SeekHeadNode { offset: item_offset, targets: targets })
+        } else if hdr.id == ID_INFO {
+            if !state.info_present {
+                let parsed = parse_info(mut d, hdr, d.segment_end, 2u64)?
+                d.info = parsed
+                d.timestamp_scale_ns = parsed.timestamp_scale_ns
+                state.info_present = true
+            } else {
+                charge_metadata(mut d, hdr.header_len)?
+                skip_element(mut d, hdr, d.segment_end, 2u64)?
+            }
+        } else if hdr.id == ID_TRACKS {
+            if !state.tracks_present {
+                parse_tracks(mut d, hdr, d.segment_end, 2u64)?
+                state.tracks_present = true
+            } else {
+                charge_metadata(mut d, hdr.header_len)?
+                skip_element(mut d, hdr, d.segment_end, 2u64)?
+            }
+        } else if hdr.id == ID_CUES {
+            if !state.cues_present {
+                parse_cues(mut d, hdr, d.segment_end, 2u64)?
+                state.cues_present = true
+            } else {
+                charge_metadata(mut d, hdr.header_len)?
+                skip_element(mut d, hdr, d.segment_end, 2u64)?
+            }
+        } else if hdr.id == ID_TAGS || hdr.id == ID_CHAPTERS || hdr.id == ID_ATTACHMENTS
+            || hdr.id == ID_VOID || hdr.id == ID_CRC32 {
+            charge_metadata(mut d, hdr.header_len)?
+            skip_element(mut d, hdr, d.segment_end, 2u64)?
+        } else {
+            charge_metadata(mut d, hdr.header_len)?
+            skip_element(mut d, hdr, d.segment_end, 2u64)?
+        }
+    }
+}
+
+priv fn is_seekable_metadata_id(id: u32) -> bool {
+    id == ID_INFO || id == ID_TRACKS || id == ID_CUES
+}
+
+priv fn find_head_index(state: OpenState, offset: u64) -> Option<u64> {
+    let index: u64 = 0u64
+    while index < state.heads.len() {
+        if state.heads[index].offset == offset {
+            return .Some(index)
+        }
+        index += 1u64
+    }
+    .None
+}
+
+priv fn process_seek_targets(
+    mut d: MkvDemuxer,
+    mut state: OpenState,
+) -> () needs { bobine.io.MediaReader } fails { DemuxError } {
+    let root_index: u64 = 0u64
+    while root_index < state.heads.len() {
+        let root_offset: u64 = state.heads[root_index].offset
+        if state.completed_heads.contains(root_offset) {
+            root_index += 1u64
+            continue
+        }
+        state.active_path.push(root_offset)
+        let stack_nodes: Vec<u64> = []
+        stack_nodes.push(root_index)
+        let stack_next: Vec<u64> = []
+        stack_next.push(0u64)
+        while state.active_path.len() > 0u64 {
+            let top: u64 = state.active_path.len() - 1u64
+            let node_index: u64 = stack_nodes[top]
+            let next_target: u64 = stack_next[top]
+            if next_target >= state.heads[node_index].targets.len() {
+                let _ = state.active_path.pop() catch {
+                    std.NotFound { .. } => 0u64,
+                }
+                let _ = stack_nodes.pop() catch {
+                    std.NotFound { .. } => 0u64,
+                }
+                let _ = stack_next.pop() catch {
+                    std.NotFound { .. } => 0u64,
+                }
+                state.completed_heads.push(state.heads[node_index].offset)
+                continue
+            }
+            stack_next[top] = next_target + 1u64
+            let target = state.heads[node_index].targets[next_target]
+            if target.id != ID_SEEK_HEAD {
+                continue
+            }
+
+            let absolute = std.u64.checked_add(d.segment_data_offset, target.position) catch {
+                std.Overflow { .. } => fail .OutOfBounds,
+            }
+            if absolute >= d.segment_end {
+                fail .OutOfBounds
+            }
+            if state.active_path.contains(absolute) {
+                fail .SeekCycle
+            }
+            if state.completed_heads.contains(absolute) {
+                continue
+            }
+
+            match find_head_index(state, absolute) {
+                .Some(existing_index) => {
+                    state.active_path.push(absolute)
+                    stack_nodes.push(existing_index)
+                    stack_next.push(0u64)
+                }
+                .None => {
+                    if state.jumps >= d.limits.max_seek_jumps {
+                        fail .SeekLimitExceeded
+                    }
+                    if state.heads.len() >= d.limits.max_seek_jumps {
+                        fail .SeekLimitExceeded
+                    }
+                    state.jumps += 1u64
+                    d.pos = absolute
+                    let hdr = read_child_header(mut d, d.segment_end, 2u64)?
+                    if hdr.id != ID_SEEK_HEAD {
+                        fail .InvalidElement
+                    }
+                    charge_metadata(mut d, std.mem.size_of<SeekHeadNode>())?
+                    let targets = parse_seek_head(mut d, hdr, d.segment_end, 2u64)?
+                    let new_index: u64 = state.heads.len()
+                    state.heads.push(SeekHeadNode { offset: absolute, targets: targets })
+                    state.active_path.push(absolute)
+                    stack_nodes.push(new_index)
+                    stack_next.push(0u64)
+                }
+            }
+        }
+        root_index += 1u64
+    }
+
+    let head_index: u64 = 0u64
+    while head_index < state.heads.len() {
+        let target_index: u64 = 0u64
+        while target_index < state.heads[head_index].targets.len() {
+            let target = state.heads[head_index].targets[target_index]
+            target_index += 1u64
+            if target.id == ID_SEEK_HEAD {
+                continue
+            }
+            if target.id == ID_INFO && state.info_present {
+                continue
+            }
+            if target.id == ID_TRACKS && state.tracks_present {
+                continue
+            }
+            if target.id == ID_CUES && state.cues_present {
+                continue
+            }
+            if target.id == ID_CLUSTER && d.first_cluster_offset.is_some() {
+                continue
+            }
+            let allowed: bool = is_seekable_metadata_id(target.id) || target.id == ID_CLUSTER
+            if !allowed {
+                continue
+            }
+            if state.jumps >= d.limits.max_seek_jumps {
+                fail .SeekLimitExceeded
+            }
+            let absolute = std.u64.checked_add(d.segment_data_offset, target.position) catch {
+                std.Overflow { .. } => fail .OutOfBounds,
+            }
+            if absolute >= d.segment_end {
+                fail .OutOfBounds
+            }
+            state.jumps += 1u64
+            d.pos = absolute
+            let hdr = read_child_header(mut d, d.segment_end, 2u64)?
+            if hdr.id != target.id {
+                fail .InvalidElement
+            }
+            if target.id == ID_INFO {
+                let parsed = parse_info(mut d, hdr, d.segment_end, 2u64)?
+                d.info = parsed
+                d.timestamp_scale_ns = parsed.timestamp_scale_ns
+                state.info_present = true
+            } else if target.id == ID_TRACKS {
+                parse_tracks(mut d, hdr, d.segment_end, 2u64)?
+                state.tracks_present = true
+            } else if target.id == ID_CUES {
+                parse_cues(mut d, hdr, d.segment_end, 2u64)?
+                state.cues_present = true
+            } else if target.id == ID_CLUSTER {
+                d.first_cluster_offset = .Some(absolute)
+            }
+        }
+        head_index += 1u64
+    }
+}
+
+priv fn validate_cue_tracks(d: MkvDemuxer) -> () fails { DemuxError } {
+    for cue in d.cues {
+        let found: bool = false
+        for track in d.tracks {
+            if track.track_number == cue.track_number {
+                found = true
+            }
+        }
+        if !found {
+            fail .InvalidElement
+        }
+    }
+}
+
+priv fn refresh_cue_times(mut d: MkvDemuxer) -> () fails { DemuxError } {
+    let scale_ns: u64 = d.timestamp_scale_ns
+    for cue in mut d.cues {
+        if cue.time_ticks > std.i64.MAX.to_u64() {
+            fail .TimestampOverflow
+        }
+        let ticks_i64: i64 = cue.time_ticks.to_i64()
+        cue.time_ns = checked_scale_ticks_ns(ticks_i64, scale_ns) catch {
+            _err => fail .TimestampOverflow,
+        }
+    }
+}
+
+priv fn select_primary_tracks(mut d: MkvDemuxer) -> () fails { DemuxError } {
+    let primary_video: Option<u64> = .None
+    let primary_audio: Option<u64> = .None
+    let audio_count: u64 = 0u64
+    for track in d.tracks {
+        if track.kind is .Video && track.codec_id is .H264 && primary_video is .None {
+            primary_video = .Some(track.track_number)
+        }
+        if track.kind is .Audio {
+            audio_count += 1u64
+            if track.codec_id is .Aac && primary_audio is .None {
+                primary_audio = .Some(track.track_number)
+            }
+        }
+    }
+    if primary_video is .None {
+        fail .UnsupportedCodec
+    }
+    if audio_count > 0u64 && primary_audio is .None {
+        fail .UnsupportedCodec
+    }
+    d.primary_video = primary_video
+    d.primary_audio = primary_audio
+}
+
+priv fn lowest_cue_cluster_offset(d: MkvDemuxer) -> Option<u64> {
+    if d.cues.len() == 0u64 {
+        return .None
+    }
+    let lowest: u64 = d.cues[0u64].cluster_pos
+    for cue in d.cues {
+        if cue.cluster_pos < lowest {
+            lowest = cue.cluster_pos
+        }
+    }
+    let absolute = std.u64.checked_add(d.segment_data_offset, lowest) catch {
+        std.Overflow { .. } => return .None,
+    }
+    .Some(absolute)
+}
+
+priv fn build_primary_cue_index(mut d: MkvDemuxer) -> () fails { DemuxError } {
+    let primary_track: Option<u64> = d.primary_video
+    let has_primary: bool = false
+    match primary_track {
+        .Some(track_number) => {
+            for cue in d.cues {
+                if cue.track_number == track_number {
+                    has_primary = true
+                }
+            }
+        }
+        .None => ()
+    }
+    let selected_count: u64 = if has_primary {
+        let count: u64 = 0u64
+        match primary_track {
+            .Some(track_number) => {
+                for cue in d.cues {
+                    if cue.track_number == track_number {
+                        count += 1u64
+                    }
+                }
+            }
+            .None => ()
+        }
+        count
+    } else {
+        d.cues.len()
+    }
+    let index_bytes = std.u64.checked_mul(selected_count, std.mem.size_of<u64>()) catch {
+        std.Overflow { .. } => fail .MetadataLimitExceeded,
+    }
+    charge_metadata(mut d, index_bytes)?
+
+    let indices: Vec<u64> = Vec.with_capacity<u64>(selected_count)
+    if has_primary {
+        match primary_track {
+            .Some(track_number) => {
+                let index: u64 = 0u64
+                while index < d.cues.len() {
+                    if d.cues[index].track_number == track_number {
+                        indices.push(index)
+                    }
+                    index += 1u64
+                }
+            }
+            .None => ()
+        }
+    } else {
+        let index: u64 = 0u64
+        while index < d.cues.len() {
+            indices.push(index)
+            index += 1u64
+        }
+    }
+    d.primary_cue_indices = indices
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn cue_lookup_index(indices: [u64], cues: [CueEntry], target_ns: i64) -> u64 {
+    let lo: u64 = 0u64
+    let hi: u64 = indices.len()
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2u64
+        if cues[indices[mid]].time_ns <= target_ns {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    if lo == 0u64 { 0u64 } else { lo - 1u64 }
+}
+
+priv fn open_document(mut d: MkvDemuxer) -> () needs { bobine.io.MediaReader } fails { DemuxError } {
+    parse_ebml_header(mut d)?
+
+    check_depth(d, 1u64)?
+    let segment_header = read_element_header(mut d)?
+    if segment_header.id != ID_SEGMENT {
+        fail .InvalidElement
+    }
+    d.segment_data_offset = d.pos
+    match segment_header.size {
+        .Some(size) => {
+            let end = std.u64.checked_add(d.pos, size) catch {
+                std.Overflow { .. } => fail .Truncated,
+            }
+            if end > d.file_len {
+                fail .Truncated
+            }
+            d.segment_end = end
+        }
+        .None => {
+            d.segment_end = d.file_len
+        }
+    }
+
+    let state = OpenState {
+        info_present: false
+        tracks_present: false
+        cues_present: false
+        heads: []
+        active_path: []
+        completed_heads: []
+        jumps: 0u64
+    }
+    scan_segment_top_level(mut d, mut state)?
+    process_seek_targets(mut d, mut state)?
+
+    if !state.info_present {
+        fail .MissingInfo
+    }
+    if !state.tracks_present || d.tracks.len() == 0u64 {
+        fail .MissingTracks
+    }
+    select_primary_tracks(mut d)?
+    if d.cues.len() == 0u64 {
+        fail .MissingCues
+    }
+    validate_cue_tracks(d)?
+    refresh_cue_times(mut d)?
+    d.cues.sort_by { a, b => {
+        if a.time_ticks != b.time_ticks {
+            a.time_ticks.cmp(b.time_ticks)
+        } else if a.cluster_pos != b.cluster_pos {
+            a.cluster_pos.cmp(b.cluster_pos)
+        } else {
+            a.track_number.cmp(b.track_number)
+        }
+    } }
+    build_primary_cue_index(mut d)?
+
+    let initial_offset: Option<u64> = match d.first_cluster_offset {
+        .Some(offset) => .Some(offset),
+        .None => lowest_cue_cluster_offset(d),
+    }
+    match initial_offset {
+        .Some(offset) => d.pos = offset,
+        .None => d.pos = d.segment_end,
+    }
+    d.in_cluster = false
+    d.cluster_unknown = false
+    d.cluster_end = d.segment_end
+    d.cluster_timestamp = .None
+    d.pending.clear()
+}
+
+pub fn MkvDemuxer.open(
+    limits: DemuxLimits,
+) -> MkvDemuxer needs { bobine.io.MediaReader } fails { DemuxError } {
+    let d = MkvDemuxer {
+        limits: limits
+        file_len: bobine.io.MediaReader.file_len()
+        segment_data_offset: 0u64
+        segment_end: 0u64
+        max_id_len: 4u8
+        max_size_len: 8u8
+        timestamp_scale_ns: DEFAULT_TIMESTAMP_SCALE_NS
+        info: MkvInfo { timestamp_scale_ns: DEFAULT_TIMESTAMP_SCALE_NS, duration_ns: .None }
+        tracks: []
+        cues: []
+        primary_cue_indices: []
+        primary_video: .None
+        primary_audio: .None
+        metadata_charged: 0u64
+        pos: 0u64
+        buf: std.bytes.Bytes.new()
+        buf_start: 0u64
+        first_cluster_offset: .None
+        in_cluster: false
+        cluster_unknown: false
+        cluster_end: 0u64
+        cluster_timestamp: .None
+        pending: []
+    }
+    open_document(mut d)?
+    d
+}
+
+pub fn info(d: MkvDemuxer) -> MkvInfo {
+    d.info
+}
+
+pub fn tracks(d: MkvDemuxer) -> [TrackInfo] {
+    d.tracks.view_of()
+}
+
+pub fn track_count(d: MkvDemuxer) -> u64 {
+    d.tracks.len()
+}
+
+pub fn primary_video_track(d: MkvDemuxer) -> Option<u64> {
+    d.primary_video
+}
+
+pub fn primary_audio_track(d: MkvDemuxer) -> Option<u64> {
+    d.primary_audio
+}
+
+pub fn cue_count(d: MkvDemuxer) -> u64 {
+    d.cues.len()
+}
+
+pub fn cue_at(d: MkvDemuxer, index: u64) -> Option<CueEntry> {
+    d.cues.get_cloned(index)
+}
+
+pub fn demux_error_message(err: DemuxError) -> str {
+    match err {
+        .Io { err: io_err } => std.text.show(io_err)
+        .Truncated => "truncated EBML or Matroska data"
+        .InvalidVint => "invalid EBML variable-length integer"
+        .InvalidElement => "invalid Matroska element structure"
+        .UnknownSizeNotAllowed => "unknown element size is not allowed here"
+        .NestingLimitExceeded => "EBML nesting depth exceeds the configured limit"
+        .MetadataLimitExceeded => "Matroska metadata exceeds the configured limit"
+        .PacketLimitExceeded => "Matroska block exceeds the packet byte limit"
+        .SeekLimitExceeded => "SeekHead jump count exceeds the configured limit"
+        .SeekCycle => "SeekHead entries form a cycle or repeat an offset"
+        .UnsupportedDocType => "unsupported EBML DocType for Matroska"
+        .UnsupportedCodec => "no supported H.264 video or AAC audio track"
+        .UnsupportedCodecState => "mid-stream codec state changes are not supported"
+        .EncryptedOrCompressedTrack => "encrypted or compressed tracks are not supported"
+        .DuplicateTrackNumber => "duplicate track number"
+        .InvalidDimensions => "invalid or out-of-range video dimensions"
+        .MissingInfo => "missing Info element"
+        .MissingTracks => "missing Tracks element"
+        .MissingCues => "missing or empty Cues index"
+        .MissingClusterTimestamp => "block appeared before the Cluster Timestamp"
+        .TimestampOverflow => "timestamp scaling overflowed"
+        .InvalidLacing => "invalid block lacing"
+        .OutOfBounds => "offset lies outside the Segment bounds"
+    }
+}

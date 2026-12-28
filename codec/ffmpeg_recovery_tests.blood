@@ -1,0 +1,591 @@
+namespace bobine.codec
+
+test "FFmpeg recovers from corrupt H.264 packet and decodes after seek discard" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, FfmpegRaw } {
+        let probe = check_runtime_for_test()
+        if probe is .Some(_) {
+            let file = bobine.io.MediaFile.open(std.path.OsPath.from_str(REFERENCE_FIXTURE))?
+            provide { bobine.io.MediaReader.File(move file) } {
+                let demuxer = bobine.demux.MkvDemuxer.open(bobine.demux.DemuxLimits {})?
+                let selected = fixture_configs(demuxer) ?? (0u64, VideoDecoderConfig {}, .None)
+                assert selected.0 == 1u64
+                let video_track: u64 = selected.0
+                provide { VideoDecoder.Ffmpeg } {
+                    VideoDecoder.open(selected.1)?
+                    let y: Vec<u8> = []
+                    let u: Vec<u8> = []
+                    let v: Vec<u8> = []
+                    let stats = VideoDecodeStats {}
+                    let saw_eof = false
+                    let fed: u64 = 0u64
+                    let reading: bool = true
+                    while reading && fed < 3u64 {
+                        let next = bobine.demux.next_packet(mut demuxer)?
+                        match next {
+                            .None => {
+                                reading = false
+                            }
+                            .Some(packet) => {
+                                if packet.track_number == video_track {
+                                    let meta = PacketMeta {
+                                        pts_ns: packet.pts_ns
+                                        keyframe: packet.keyframe
+                                    }
+                                    let _ = send_video_and_receive(
+                                        packet.data.view_of(),
+                                        meta,
+                                        mut y,
+                                        mut u,
+                                        mut v,
+                                        mut stats,
+                                        mut saw_eof,
+                                    )?
+                                    fed += 1u64
+                                }
+                            }
+                        }
+                    }
+                    assert fed == 3u64
+
+                    let corrupt: [u8] = [0x00u8, 0x00u8, 0x00u8, 0x02u8, 0xFFu8, 0xFFu8]
+                    let corrupt_meta = PacketMeta { pts_ns: .Some(100_000_000i64), keyframe: false }
+                    let corrupt_result: Result<SendOutcome, DecoderError> = try send_video_and_receive(
+                        corrupt,
+                        corrupt_meta,
+                        mut y,
+                        mut u,
+                        mut v,
+                        mut stats,
+                        mut saw_eof,
+                    )
+                    match corrupt_result {
+                        .Ok(_) => {}
+                        .Err(.CorruptPacket) => {}
+                        .Err(err) => {
+                            let _ = err
+                            assert false
+                        }
+                    }
+                    VideoDecoder.discard()?
+
+                    let cue = bobine.demux.seek_to(mut demuxer, 5_000_000_000i64)?
+                    assert cue.time_ns == 5_000_000_000i64
+                    let post_stats = VideoDecodeStats {}
+                    let post_eof = false
+                    let post_packets: u64 = 0u64
+                    let post_reading: bool = true
+                    while post_reading && post_stats.decoded < 5u64 && post_packets < 60u64 {
+                        let next = bobine.demux.next_packet(mut demuxer)?
+                        match next {
+                            .None => {
+                                post_reading = false
+                            }
+                            .Some(packet) => {
+                                if packet.track_number == video_track {
+                                    if packet.pts_ns is .Some(pts) {
+                                        if pts >= 5_000_000_000i64 {
+                                            post_packets += 1u64
+                                            let meta = PacketMeta {
+                                                pts_ns: packet.pts_ns
+                                                keyframe: packet.keyframe
+                                            }
+                                            let _ = send_video_and_receive(
+                                                packet.data.view_of(),
+                                                meta,
+                                                mut y,
+                                                mut u,
+                                                mut v,
+                                                mut post_stats,
+                                                mut post_eof,
+                                            )?
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    assert post_stats.decoded >= 5u64
+                    assert post_stats.monotonic
+                    assert post_stats.width_ok && post_stats.height_ok
+                    assert post_stats.matrix_ok && post_stats.range_ok
+                    match post_stats.first_pts {
+                        .Some(pts) => assert pts >= 5_000_000_000i64
+                        .None => assert false,
+                    }
+                    VideoDecoder.close()
+                }
+            }
+        }
+    }
+}
+
+test "FFmpeg recovers from corrupt AAC packet and decodes after seek discard" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, FfmpegRaw } {
+        let probe = check_runtime_for_test()
+        if probe is .Some(_) {
+            let file = bobine.io.MediaFile.open(std.path.OsPath.from_str(REFERENCE_FIXTURE))?
+            provide { bobine.io.MediaReader.File(move file) } {
+                let demuxer = bobine.demux.MkvDemuxer.open(bobine.demux.DemuxLimits {})?
+                let selected = fixture_configs(demuxer) ?? (0u64, VideoDecoderConfig {}, .None)
+                let audio_entry = match selected.2 {
+                    .Some(value) => value
+                    .None => {
+                        assert false
+                        (0u64, AudioDecoderConfig {})
+                    }
+                }
+                assert audio_entry.0 == 2u64
+                let audio_track: u64 = audio_entry.0
+                provide { AudioDecoder.Ffmpeg } {
+                    AudioDecoder.open(audio_entry.1)?
+                    let pcm: Vec<f32> = []
+                    let all_samples: Vec<f32> = []
+                    let stats = AudioDecodeStats {}
+                    let saw_eof = false
+                    let fed: u64 = 0u64
+                    let reading: bool = true
+                    while reading && fed < 5u64 {
+                        let next = bobine.demux.next_packet(mut demuxer)?
+                        match next {
+                            .None => {
+                                reading = false
+                            }
+                            .Some(packet) => {
+                                if packet.track_number == audio_track {
+                                    let meta = PacketMeta {
+                                        pts_ns: packet.pts_ns
+                                        keyframe: packet.keyframe
+                                    }
+                                    let _ = send_audio_and_receive(
+                                        packet.data.view_of(),
+                                        meta,
+                                        mut pcm,
+                                        mut all_samples,
+                                        mut stats,
+                                        mut saw_eof,
+                                    )?
+                                    fed += 1u64
+                                }
+                            }
+                        }
+                    }
+                    assert fed == 5u64
+
+                    let corrupt: [u8] = [0x00u8, 0x00u8, 0x00u8, 0x02u8, 0xFFu8, 0xFFu8]
+                    let corrupt_meta = PacketMeta { pts_ns: .Some(100_000_000i64), keyframe: false }
+                    let corrupt_result: Result<SendOutcome, DecoderError> = try send_audio_and_receive(
+                        corrupt,
+                        corrupt_meta,
+                        mut pcm,
+                        mut all_samples,
+                        mut stats,
+                        mut saw_eof,
+                    )
+                    match corrupt_result {
+                        .Ok(_) => {}
+                        .Err(.CorruptPacket) => {}
+                        .Err(err) => {
+                            let _ = err
+                            assert false
+                        }
+                    }
+                    AudioDecoder.discard()?
+
+                    let cue = bobine.demux.seek_to(mut demuxer, 5_000_000_000i64)?
+                    assert cue.time_ns == 5_000_000_000i64
+                    let post_stats = AudioDecodeStats {}
+                    let post_eof = false
+                    let post_packets: u64 = 0u64
+                    let post_reading: bool = true
+                    while post_reading && post_stats.decoded_frames < 3u64 && post_packets < 60u64 {
+                        let next = bobine.demux.next_packet(mut demuxer)?
+                        match next {
+                            .None => {
+                                post_reading = false
+                            }
+                            .Some(packet) => {
+                                if packet.track_number == audio_track {
+                                    post_packets += 1u64
+                                    let meta = PacketMeta {
+                                        pts_ns: packet.pts_ns
+                                        keyframe: packet.keyframe
+                                    }
+                                    let _ = send_audio_and_receive(
+                                        packet.data.view_of(),
+                                        meta,
+                                        mut pcm,
+                                        mut all_samples,
+                                        mut post_stats,
+                                        mut post_eof,
+                                    )?
+                                }
+                            }
+                        }
+                    }
+                    assert post_stats.decoded_frames >= 3u64
+                    assert post_stats.samples > 0u64
+                    assert post_stats.sample_rate == 48_000u32
+                    assert post_stats.rate_consistent
+                    AudioDecoder.close()
+                }
+            }
+        }
+    }
+}
+
+test "FFmpeg terminates cleanly after a truncated H.264 tail packet and drain" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, FfmpegRaw } {
+        let probe = check_runtime_for_test()
+        if probe is .Some(_) {
+            let file = bobine.io.MediaFile.open(std.path.OsPath.from_str(REFERENCE_FIXTURE))?
+            provide { bobine.io.MediaReader.File(move file) } {
+                let demuxer = bobine.demux.MkvDemuxer.open(bobine.demux.DemuxLimits {})?
+                let selected = fixture_configs(demuxer) ?? (0u64, VideoDecoderConfig {}, .None)
+                assert selected.0 == 1u64
+                let video_track: u64 = selected.0
+                provide { VideoDecoder.Ffmpeg } {
+                    VideoDecoder.open(selected.1)?
+                    let y: Vec<u8> = []
+                    let u: Vec<u8> = []
+                    let v: Vec<u8> = []
+                    let stats = VideoDecodeStats {}
+                    let saw_eof = false
+                    let fed: u64 = 0u64
+                    let reading: bool = true
+                    while reading && fed < 4u64 {
+                        let next = bobine.demux.next_packet(mut demuxer)?
+                        match next {
+                            .None => {
+                                reading = false
+                            }
+                            .Some(packet) => {
+                                if packet.track_number == video_track {
+                                    let meta = PacketMeta {
+                                        pts_ns: packet.pts_ns
+                                        keyframe: packet.keyframe
+                                    }
+                                    let _ = send_video_and_receive(
+                                        packet.data.view_of(),
+                                        meta,
+                                        mut y,
+                                        mut u,
+                                        mut v,
+                                        mut stats,
+                                        mut saw_eof,
+                                    )?
+                                    fed += 1u64
+                                }
+                            }
+                        }
+                    }
+                    assert fed == 4u64
+
+                    let tail_pts: Option<i64> = .None
+                    let tail_key: bool = false
+                    let tail_data: Vec<u8> = []
+                    let tail_reading: bool = true
+                    while tail_reading {
+                        let next = bobine.demux.next_packet(mut demuxer)?
+                        match next {
+                            .None => {
+                                tail_reading = false
+                            }
+                            .Some(packet) => {
+                                if packet.track_number == video_track {
+                                    tail_pts = packet.pts_ns
+                                    tail_key = packet.keyframe
+                                    let keep: u64 = if packet.data.len() > 1u64 {
+                                        packet.data.len() / 2u64
+                                    } else {
+                                        packet.data.len()
+                                    }
+                                    tail_data.push_bytes(packet.data.view_of()[0u64..keep])
+                                    tail_reading = false
+                                }
+                            }
+                        }
+                    }
+                    assert tail_data.len() > 0u64
+                    let tail_meta = PacketMeta { pts_ns: tail_pts, keyframe: tail_key }
+                    let tail_result: Result<SendOutcome, DecoderError> = try send_video_and_receive(
+                        tail_data.view_of(),
+                        tail_meta,
+                        mut y,
+                        mut u,
+                        mut v,
+                        mut stats,
+                        mut saw_eof,
+                    )
+                    match tail_result {
+                        .Ok(_) => {}
+                        .Err(.CorruptPacket) => {}
+                        .Err(err) => {
+                            let _ = err
+                            assert false
+                        }
+                    }
+
+                    let drain_result: Result<(), DecoderError> = try VideoDecoder.drain()
+                    match drain_result {
+                        .Ok(()) => {}
+                        .Err(.CorruptPacket) => {}
+                        .Err(err) => {
+                            let _ = err
+                            assert false
+                        }
+                    }
+                    let eof: bool = false
+                    let errors: u64 = 0u64
+                    let rounds: u64 = 0u64
+                    while !eof && rounds < 512u64 {
+                        let recv: Result<ReceiveOutcome<VideoFrameInfo>, DecoderError> =
+                            try VideoDecoder.receive(mut y, mut u, mut v)
+                        match recv {
+                            .Ok(.Frame { value: info }) => {
+                                record_video_frame(info, y.view_of(), u.view_of(), v.view_of(), mut stats)
+                            }
+                            .Ok(.NeedInput) => {
+                                let retry: Result<(), DecoderError> = try VideoDecoder.drain()
+                                match retry {
+                                    .Ok(()) => {}
+                                    .Err(.CorruptPacket) => {}
+                                    .Err(err) => {
+                                        let _ = err
+                                        assert false
+                                    }
+                                }
+                            }
+                            .Ok(.Eof) => {
+                                eof = true
+                            }
+                            .Err(.CorruptPacket) => {
+                                errors += 1u64
+                            }
+                            .Err(err) => {
+                                let _ = err
+                                assert false
+                            }
+                        }
+                        rounds += 1u64
+                    }
+                    assert eof
+                    let _ = errors
+                    VideoDecoder.close()
+                }
+            }
+        }
+    }
+}
+
+test "FFmpeg terminates cleanly after a truncated AAC tail packet and drain" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, FfmpegRaw } {
+        let probe = check_runtime_for_test()
+        if probe is .Some(_) {
+            let file = bobine.io.MediaFile.open(std.path.OsPath.from_str(REFERENCE_FIXTURE))?
+            provide { bobine.io.MediaReader.File(move file) } {
+                let demuxer = bobine.demux.MkvDemuxer.open(bobine.demux.DemuxLimits {})?
+                let selected = fixture_configs(demuxer) ?? (0u64, VideoDecoderConfig {}, .None)
+                let audio_entry = match selected.2 {
+                    .Some(value) => value
+                    .None => {
+                        assert false
+                        (0u64, AudioDecoderConfig {})
+                    }
+                }
+                assert audio_entry.0 == 2u64
+                let audio_track: u64 = audio_entry.0
+                provide { AudioDecoder.Ffmpeg } {
+                    AudioDecoder.open(audio_entry.1)?
+                    let pcm: Vec<f32> = []
+                    let all_samples: Vec<f32> = []
+                    let stats = AudioDecodeStats {}
+                    let saw_eof = false
+                    let fed: u64 = 0u64
+                    let reading: bool = true
+                    while reading && fed < 4u64 {
+                        let next = bobine.demux.next_packet(mut demuxer)?
+                        match next {
+                            .None => {
+                                reading = false
+                            }
+                            .Some(packet) => {
+                                if packet.track_number == audio_track {
+                                    let meta = PacketMeta {
+                                        pts_ns: packet.pts_ns
+                                        keyframe: packet.keyframe
+                                    }
+                                    let _ = send_audio_and_receive(
+                                        packet.data.view_of(),
+                                        meta,
+                                        mut pcm,
+                                        mut all_samples,
+                                        mut stats,
+                                        mut saw_eof,
+                                    )?
+                                    fed += 1u64
+                                }
+                            }
+                        }
+                    }
+                    assert fed == 4u64
+
+                    let tail_pts: Option<i64> = .None
+                    let tail_key: bool = false
+                    let tail_data: Vec<u8> = []
+                    let tail_reading: bool = true
+                    while tail_reading {
+                        let next = bobine.demux.next_packet(mut demuxer)?
+                        match next {
+                            .None => {
+                                tail_reading = false
+                            }
+                            .Some(packet) => {
+                                if packet.track_number == audio_track {
+                                    tail_pts = packet.pts_ns
+                                    tail_key = packet.keyframe
+                                    let keep: u64 = if packet.data.len() > 1u64 {
+                                        packet.data.len() / 2u64
+                                    } else {
+                                        packet.data.len()
+                                    }
+                                    tail_data.push_bytes(packet.data.view_of()[0u64..keep])
+                                    tail_reading = false
+                                }
+                            }
+                        }
+                    }
+                    assert tail_data.len() > 0u64
+                    let tail_meta = PacketMeta { pts_ns: tail_pts, keyframe: tail_key }
+                    let tail_result: Result<SendOutcome, DecoderError> = try send_audio_and_receive(
+                        tail_data.view_of(),
+                        tail_meta,
+                        mut pcm,
+                        mut all_samples,
+                        mut stats,
+                        mut saw_eof,
+                    )
+                    match tail_result {
+                        .Ok(_) => {}
+                        .Err(.CorruptPacket) => {}
+                        .Err(err) => {
+                            let _ = err
+                            assert false
+                        }
+                    }
+
+                    let drain_result: Result<(), DecoderError> = try AudioDecoder.drain()
+                    match drain_result {
+                        .Ok(()) => {}
+                        .Err(.CorruptPacket) => {}
+                        .Err(err) => {
+                            let _ = err
+                            assert false
+                        }
+                    }
+                    let eof: bool = false
+                    let errors: u64 = 0u64
+                    let rounds: u64 = 0u64
+                    while !eof && rounds < 512u64 {
+                        let recv: Result<ReceiveOutcome<AudioFrameInfo>, DecoderError> =
+                            try AudioDecoder.receive(mut pcm)
+                        match recv {
+                            .Ok(.Frame { value: info }) => {
+                                stats.decoded_frames += 1u64
+                                stats.samples += info.frames.to_u64()
+                            }
+                            .Ok(.NeedInput) => {
+                                let retry: Result<(), DecoderError> = try AudioDecoder.drain()
+                                match retry {
+                                    .Ok(()) => {}
+                                    .Err(.CorruptPacket) => {}
+                                    .Err(err) => {
+                                        let _ = err
+                                        assert false
+                                    }
+                                }
+                            }
+                            .Ok(.Eof) => {
+                                eof = true
+                            }
+                            .Err(.CorruptPacket) => {
+                                errors += 1u64
+                            }
+                            .Err(err) => {
+                                let _ = err
+                                assert false
+                            }
+                        }
+                        rounds += 1u64
+                    }
+                    assert eof
+                    let _ = errors
+                    AudioDecoder.close()
+                }
+            }
+        }
+    }
+}
+
+priv fn copy_swap_ffmpeg_libs(src_dir: str, dst_dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let util_src = std.path.join(src_dir, "libavutil.so.60")
+    let util_dst = std.path.join(dst_dir, "libavutil.so.60")
+    let util_bytes = std.sys.Fs.read(util_src)?
+    std.sys.Fs.write(util_dst, util_bytes)?
+    let codec_src = std.path.join(src_dir, "libavcodec.so.62")
+    let codec_dst = std.path.join(dst_dir, "libavcodec.so.62")
+    let codec_bytes = std.sys.Fs.read(codec_src)?
+    std.sys.Fs.write(codec_dst, codec_bytes)?
+}
+
+priv fn swap_video_config(lib_dir: str) -> VideoDecoderConfig {
+    VideoDecoderConfig {
+        width: 64u32
+        height: 64u32
+        timebase_num: 1i32
+        timebase_den: 30i32
+        lib_dir: lib_dir.clone()
+    }
+}
+
+test "FFmpeg explicit lib_dir swap rejects an already-open libavutil from another prefix" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, FfmpegRaw } {
+        let env_dir = env_ffmpeg_lib_dir()
+        if env_dir.len() == 0u64 {
+            assert env_dir.len() == 0u64
+        } else {
+            let temp = std.test.TempDir.with_prefix("bobine-ffmpeg-swap")?
+            let swap_dir = std.test.TempDir.path(temp)
+            defer std.test.TempDir.close_quiet(move temp)
+            copy_swap_ffmpeg_libs(env_dir, swap_dir)?
+
+            provide { VideoDecoder.Ffmpeg } {
+                VideoDecoder.open(swap_video_config(env_dir))?
+                VideoDecoder.close()
+            }
+            provide { VideoDecoder.Ffmpeg } {
+                VideoDecoder.open(swap_video_config(swap_dir))?
+                VideoDecoder.close()
+            }
+
+            provide { VideoDecoder.Ffmpeg } {
+                VideoDecoder.open(swap_video_config(env_dir))?
+                provide { VideoDecoder.Ffmpeg } {
+                    let opened: Result<(), DecoderError> =
+                        try VideoDecoder.open(swap_video_config(swap_dir))
+                    match opened {
+                        .Err(.LicenseRejected) => {}
+                        .Err(err) => {
+                            let _ = err
+                            assert false
+                        }
+                        .Ok(()) => {
+                            VideoDecoder.close()
+                            assert false
+                        }
+                    }
+                }
+                VideoDecoder.close()
+            }
+        }
+    }
+}

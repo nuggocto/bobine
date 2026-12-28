@@ -1,0 +1,680 @@
+namespace bobine.pipeline
+
+priv fn player_poll_audio_pending(
+    runner: ui.app.Runner<PlayerWinId, PlayerMsg>,
+    mut state: PlayerState,
+    bridge: std.sync.Shared<std.sync.Mutex<PlayerShared>>,
+    cmd_ch: std.sync.Channel<PlayerAudioCmd>,
+    reply_ch: std.sync.Channel<PlayerAudioReply>,
+    audio_pkt_q: Option<BoundedQueue<PlayerPacketItem>>,
+) -> PlayerStepOutcome needs { bobine.audio.AudioWake, std.sys.HostTelemetry } {
+    match state.audio_pending {
+        .None => .Ok
+        .WaitOpen => {
+            let outcome: PlayerStepOutcome = .Ok
+            let draining: bool = true
+            while draining {
+                match reply_ch.try_recv() {
+                    .Ok(reply) => match reply {
+                        .Opened { config } => {
+                            state.audio_sample_rate = config.sample_rate
+                            state.next_cmd_seq += 1u64
+                            let seq: u64 = state.next_cmd_seq
+                            let now_ns: u64 = std.perf.now_ns()
+                            let want_pause: bool = state.session.intent is .Pause
+                            if want_pause {
+                                if player_queue_cmd(cmd_ch, .Pause { seq: seq }) {
+                                    state.audio_pending = .WaitPause {
+                                        seq: seq
+                                        sample_rate: config.sample_rate
+                                    }
+                                    state.audio_pending_deadline_ns = std.u64.saturating_add(
+                                        now_ns,
+                                        PLAYER_AUDIO_REPLY_TIMEOUT_NS,
+                                    )
+                                    state.audio_pending_retry_ns = .Some(std.u64.saturating_add(
+                                        player_current_runner_ns(runner),
+                                        PLAYER_TARGET_PICTURE_SLICE_NS,
+                                    ))
+                                } else {
+                                    state.audio_pending_retry_ns = .None
+                                    outcome = player_fail_audio_startup(
+                                        mut state,
+                                        bridge,
+                                        audio_pkt_q,
+                                        .AudioUnavailable,
+                                        now_ns,
+                                    )
+                                }
+                            } else {
+                                if player_queue_cmd(
+                                    cmd_ch,
+                                    .Start {
+                                        seq: seq
+                                        generation: state.session.generation
+                                    },
+                                ) {
+                                    state.audio_pending = .WaitStart {
+                                        seq: seq
+                                        sample_rate: config.sample_rate
+                                    }
+                                    state.audio_pending_deadline_ns = std.u64.saturating_add(
+                                        now_ns,
+                                        PLAYER_AUDIO_REPLY_TIMEOUT_NS,
+                                    )
+                                    state.audio_pending_retry_ns = .Some(std.u64.saturating_add(
+                                        player_current_runner_ns(runner),
+                                        PLAYER_TARGET_PICTURE_SLICE_NS,
+                                    ))
+                                } else {
+                                    state.audio_pending_retry_ns = .None
+                                    outcome = player_fail_audio_startup(
+                                        mut state,
+                                        bridge,
+                                        audio_pkt_q,
+                                        .AudioUnavailable,
+                                        now_ns,
+                                    )
+                                }
+                            }
+                            draining = false
+                        }
+                        .OpenFailed { cause: _ } => {
+                            let now_ns: u64 = std.perf.now_ns()
+                            state.audio_pending = .None
+                            state.audio_pending_retry_ns = .None
+                            outcome = player_fail_audio_startup(
+                                mut state,
+                                bridge,
+                                audio_pkt_q,
+                                .AudioUnavailable,
+                                now_ns,
+                            )
+                            draining = false
+                        }
+                        .ResamplerFailed => {
+                            let now_ns: u64 = std.perf.now_ns()
+                            state.audio_pending = .None
+                            state.audio_pending_retry_ns = .None
+                            outcome = player_fail_audio_startup(
+                                mut state,
+                                bridge,
+                                audio_pkt_q,
+                                .AudioUnavailable,
+                                now_ns,
+                            )
+                            draining = false
+                        }
+                        .DecoderFailed { err } => {
+                            let now_ns: u64 = std.perf.now_ns()
+                            state.audio_pending = .None
+                            state.audio_pending_retry_ns = .None
+                            outcome = player_fail_audio_startup(
+                                mut state,
+                                bridge,
+                                audio_pkt_q,
+                                .Decoder { err: err },
+                                now_ns,
+                            )
+                            draining = false
+                        }
+                        _ => ()
+                    }
+                    .Err(.Empty) => {
+                        let now_ns: u64 = std.perf.now_ns()
+                        let snap = player_bridge_snapshot(bridge)
+                        if snap.audio_done {
+                            state.audio_pending = .None
+                            state.audio_pending_retry_ns = .None
+                            outcome = player_fail_audio_startup(
+                                mut state,
+                                bridge,
+                                audio_pkt_q,
+                                .AudioUnavailable,
+                                now_ns,
+                            )
+                        } else if now_ns >= state.audio_pending_deadline_ns {
+                            if snap.audio_opened && !snap.device_lost {
+                                state.audio_pending_retry_ns = .Some(std.u64.saturating_add(
+                                    player_current_runner_ns(runner),
+                                    PLAYER_TARGET_PICTURE_SLICE_NS,
+                                ))
+                            } else {
+                                state.audio_pending = .None
+                                state.audio_pending_retry_ns = .None
+                                let _ = player_queue_cmd(cmd_ch, .Stop);
+                                player_enter_silent_fallback(
+                                    mut state,
+                                    bridge,
+                                    audio_pkt_q,
+                                    now_ns,
+                                )
+                                state.audio_started = true
+                                state.clock_anchored = true
+                                if state.session.state is .Seeking {
+                                    let target: i64 = state.seek_target_ns
+                                    player_apply_silent_seek(mut state, target, now_ns)
+                                    if state.session.intent is .Pause {
+                                        state.paused_target_pending = true
+                                        state.paused_target_deadline_ns =
+                                            std.u64.saturating_add(
+                                                now_ns,
+                                                PLAYER_TARGET_PICTURE_TIMEOUT_NS,
+                                            )
+                                        state.paused_target_retry_ns = .Some(
+                                            player_current_runner_ns(runner),
+                                        )
+                                    } else {
+                                        let gen: u64 = state.session.generation
+                                        if bobine.playback.complete_seek(
+                                            mut state.session,
+                                            gen,
+                                            target,
+                                        ) {
+                                            state.seeks_completed += 1u64
+                                        }
+                                        state.phase_paused = false
+                                    }
+                                } else if state.session.state is .Buffering {
+                                    let gen: u64 = state.session.generation
+                                    let _ = bobine.playback.buffering_ready(
+                                        mut state.session,
+                                        gen,
+                                    )
+                                    let clk = state.clock
+                                    if state.session.state is .Playing {
+                                        clk.paused = false
+                                        state.phase_paused = false
+                                    } else {
+                                        clk.paused = true
+                                        state.phase_paused = true
+                                    }
+                                    state.clock = clk
+                                    if state.session.state is .Paused {
+                                        player_arm_paused_target_if_needed(
+                                            runner,
+                                            mut state,
+                                            now_ns,
+                                        )
+                                    }
+                                } else if state.session.state is .Paused {
+                                    let clk = state.clock
+                                    clk.paused = true
+                                    state.clock = clk
+                                    state.phase_paused = true
+                                }
+                            }
+                        } else {
+                            state.audio_pending_retry_ns = .Some(std.u64.saturating_add(
+                                player_current_runner_ns(runner),
+                                PLAYER_TARGET_PICTURE_SLICE_NS,
+                            ))
+                        }
+                        draining = false
+                    }
+                    .Err(.Closed) => {
+                        let now_ns: u64 = std.perf.now_ns()
+                        state.audio_pending = .None
+                        state.audio_pending_retry_ns = .None
+                        outcome = player_fail_audio_startup(
+                            mut state,
+                            bridge,
+                            audio_pkt_q,
+                            .AudioUnavailable,
+                            now_ns,
+                        )
+                        draining = false
+                    }
+                }
+            }
+            outcome
+        }
+        .WaitStart { seq: expected_seq, sample_rate: expected_rate } => {
+            let outcome: PlayerStepOutcome = .Ok
+            let draining: bool = true
+            while draining {
+                match reply_ch.try_recv() {
+                    .Ok(reply) => match player_reply_seq(reply) {
+                        .Some(seq) => {
+                            if seq == expected_seq {
+                                match reply {
+                                    .Started { seq: _ } => {
+                                        let now_ns: u64 = std.perf.now_ns()
+                                        let snap = player_bridge_snapshot(bridge)
+                                        let rate: u32 =
+                                            player_clock_sample_rate(snap, expected_rate)
+                                        let temporary: bool =
+                                            snap.generation == state.session.generation
+                                            && snap.audio_opened
+                                            && !snap.device_lost
+                                            && (!snap.start_anchor_known
+                                                || snap.audio_waiting_for_packets
+                                                || snap.audio_eof)
+                                        state.audio_sample_rate = rate
+                                        if temporary {
+                                            player_start_audio_gap_mode(
+                                                runner,
+                                                mut state,
+                                                now_ns,
+                                            )
+                                        } else {
+                                            player_anchor_clock_from_bridge(
+                                                mut state,
+                                                snap,
+                                                now_ns,
+                                                false,
+                                            )
+                                            state.audio_started = true
+                                            state.clock_anchored = true
+                                            state.audio_pending = .None
+                                            state.audio_pending_retry_ns = .None
+                                            state.next_frame_deadline_ns = .None
+                                            if state.session.state is .Seeking {
+                                                if state.session.intent is .Play {
+                                                    let gen: u64 = state.session.generation
+                                                    let target: i64 = state.seek_target_ns
+                                                    if bobine.playback.complete_seek(
+                                                        mut state.session,
+                                                        gen,
+                                                        target,
+                                                    ) {
+                                                        state.seeks_completed += 1u64
+                                                    }
+                                                    state.phase_paused = false
+                                                } else {
+                                                    let clk = state.clock
+                                                    clk.paused = true
+                                                    state.clock = clk
+                                                    state.phase_paused = true
+                                                    state.paused_target_pending = true
+                                                    state.paused_target_deadline_ns =
+                                                        std.u64.saturating_add(
+                                                            now_ns,
+                                                            PLAYER_TARGET_PICTURE_TIMEOUT_NS,
+                                                        )
+                                                    state.paused_target_retry_ns = .Some(
+                                                        player_current_runner_ns(runner),
+                                                    )
+                                                }
+                                            } else if state.session.state is .Buffering {
+                                                let gen: u64 = state.session.generation
+                                                if bobine.playback.buffering_ready(
+                                                    mut state.session,
+                                                    gen,
+                                                ) {
+                                                    if state.session.state is .Paused {
+                                                        let clk = state.clock
+                                                        clk.paused = true
+                                                        state.clock = clk
+                                                        state.phase_paused = true
+                                                        player_arm_paused_target_if_needed(
+                                                            runner,
+                                                            mut state,
+                                                            now_ns,
+                                                        )
+                                                    } else {
+                                                        state.phase_paused = false
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    _ => {
+                                        let now_ns: u64 = std.perf.now_ns()
+                                        state.audio_pending = .None
+                                        state.audio_pending_retry_ns = .None
+                                        outcome = player_fail_audio_startup(
+                                            mut state,
+                                            bridge,
+                                            audio_pkt_q,
+                                            .AudioUnavailable,
+                                            now_ns,
+                                        )
+                                    }
+                                }
+                                draining = false
+                            }
+                        }
+                        .None => ()
+                    }
+                    .Err(.Empty) => {
+                        let now_ns: u64 = std.perf.now_ns()
+                        let snap = player_bridge_snapshot(bridge)
+                        let natural_wait: bool = snap.generation == state.session.generation
+                            && snap.audio_opened
+                            && !snap.device_lost
+                            && (snap.audio_waiting_for_packets || snap.audio_eof)
+                        if natural_wait {
+                            player_start_audio_gap_mode(runner, mut state, now_ns)
+                        } else if now_ns >= state.audio_pending_deadline_ns {
+                            state.audio_pending = .None
+                            state.audio_pending_retry_ns = .None
+                            outcome = player_fail_audio_startup(
+                                mut state,
+                                bridge,
+                                audio_pkt_q,
+                                .AudioUnavailable,
+                                now_ns,
+                            )
+                        } else if snap.audio_done && !snap.audio_eof {
+                            state.audio_pending = .None
+                            state.audio_pending_retry_ns = .None
+                            outcome = player_fail_audio_startup(
+                                mut state,
+                                bridge,
+                                audio_pkt_q,
+                                .AudioUnavailable,
+                                now_ns,
+                            )
+                        } else {
+                            state.audio_pending_retry_ns = .Some(std.u64.saturating_add(
+                                player_current_runner_ns(runner),
+                                PLAYER_TARGET_PICTURE_SLICE_NS,
+                            ))
+                        }
+                        draining = false
+                    }
+                    .Err(.Closed) => {
+                        let now_ns: u64 = std.perf.now_ns()
+                        state.audio_pending = .None
+                        state.audio_pending_retry_ns = .None
+                        outcome = player_fail_audio_startup(
+                            mut state,
+                            bridge,
+                            audio_pkt_q,
+                            .AudioUnavailable,
+                            now_ns,
+                        )
+                        draining = false
+                    }
+                }
+            }
+            outcome
+        }
+        .WaitPause { seq: expected_seq, sample_rate: expected_rate } => {
+            let outcome: PlayerStepOutcome = .Ok
+            let draining: bool = true
+            while draining {
+                match reply_ch.try_recv() {
+                    .Ok(reply) => match player_reply_seq(reply) {
+                        .Some(seq) => {
+                            if seq == expected_seq {
+                                match reply {
+                                    .Paused { seq: _, frames_played: frames_played, delay_frames: _, underruns: underruns } => {
+                                        let now_ns: u64 = std.perf.now_ns()
+                                        player_note_audio_underruns(mut state, underruns)
+                                        let snap = player_bridge_snapshot(bridge)
+                                        let rate: u32 =
+                                            player_clock_sample_rate(snap, expected_rate)
+                                        let clk = state.clock
+                                        let sample = player_clock_sample(frames_played, rate)
+                                        if state.session.state is .Seeking {
+                                            let target: i64 = state.seek_target_ns
+                                            bobine.playback.seek(
+                                                mut clk,
+                                                target,
+                                                .Some(sample),
+                                                now_ns,
+                                            )
+                                            let reb: Result<(), bobine.playback.ClockError> =
+                                                try bobine.playback.rebase_audio(
+                                                    mut clk,
+                                                    sample,
+                                                    now_ns,
+                                                )
+                                            match reb {
+                                                .Ok(_) => ()
+                                                .Err(_) => ()
+                                            }
+                                            state.clock_anchored = true
+                                            state.audio_sample_rate = rate
+                                            state.audio_started = true
+                                            state.next_frame_deadline_ns = .None
+                                            state.audio_pending = .None
+                                            state.audio_pending_retry_ns = .None
+                                            if state.session.intent is .Play {
+                                                clk.paused = false
+                                                state.clock = clk
+                                                let _ = player_complete_seeking_play(
+                                                    mut state,
+                                                    now_ns,
+                                                )
+                                            } else {
+                                                clk.paused = true
+                                                state.clock = clk
+                                                state.phase_paused = true
+                                                state.paused_target_pending = true
+                                                state.paused_target_deadline_ns =
+                                                    std.u64.saturating_add(
+                                                        now_ns,
+                                                        PLAYER_TARGET_PICTURE_TIMEOUT_NS,
+                                                    )
+                                                state.paused_target_retry_ns = .Some(
+                                                    player_current_runner_ns(runner),
+                                                )
+                                            }
+                                        } else {
+                                            if clk.source is .AudioMaster
+                                                && !state.session.audio_silent_fallback {
+                                                let upd: Result<i64, bobine.playback.ClockError> =
+                                                    try bobine.playback.update_audio(
+                                                        mut clk,
+                                                        sample,
+                                                        now_ns,
+                                                    )
+                                                match upd {
+                                                    .Ok(_) => ()
+                                                    .Err(_) => ()
+                                                }
+                                            }
+                                            let pres: Result<(), bobine.playback.ClockError> =
+                                                try bobine.playback.MediaClock.pause(
+                                                    mut clk,
+                                                    now_ns,
+                                                )
+                                            match pres {
+                                                .Ok(_) => ()
+                                                .Err(_) => ()
+                                            }
+                                            clk.paused = true
+                                            player_telemetry_accumulate(mut state, now_ns)
+                                            state.clock = clk
+                                            state.audio_sample_rate = rate
+                                            state.phase_paused = true
+                                            state.next_frame_deadline_ns = .None
+                                            state.audio_pending = .None
+                                            state.audio_pending_retry_ns = .None
+                                            if state.session.state is .Buffering {
+                                                let gen: u64 = state.session.generation
+                                                let _ = bobine.playback.buffering_ready(
+                                                    mut state.session,
+                                                    gen,
+                                                )
+                                            }
+                                            if state.session.state is .Paused {
+                                                player_arm_paused_target_if_needed(
+                                                    runner,
+                                                    mut state,
+                                                    now_ns,
+                                                )
+                                            }
+                                        }
+                                    }
+                                    _ => {
+                                        state.audio_pending = .None
+                                        state.audio_pending_retry_ns = .None
+                                        outcome = player_handle_pause_failure(
+                                            runner,
+                                            mut state,
+                                            bridge,
+                                            audio_pkt_q,
+                                        )
+                                    }
+                                }
+                                draining = false
+                            }
+                        }
+                        .None => ()
+                    }
+                    .Err(.Empty) => {
+                        let now_ns: u64 = std.perf.now_ns()
+                        if now_ns >= state.audio_pending_deadline_ns {
+                            state.audio_pending = .None
+                            state.audio_pending_retry_ns = .None
+                            outcome = player_handle_pause_failure(
+                                runner,
+                                mut state,
+                                bridge,
+                                audio_pkt_q,
+                            )
+                        } else {
+                            state.audio_pending_retry_ns = .Some(std.u64.saturating_add(
+                                player_current_runner_ns(runner),
+                                PLAYER_TARGET_PICTURE_SLICE_NS,
+                            ))
+                        }
+                        draining = false
+                    }
+                    .Err(.Closed) => {
+                        state.audio_pending = .None
+                        state.audio_pending_retry_ns = .None
+                        outcome = player_handle_pause_failure(
+                            runner,
+                            mut state,
+                            bridge,
+                            audio_pkt_q,
+                        )
+                        draining = false
+                    }
+                }
+            }
+            outcome
+        }
+        .WaitResume { seq: expected_seq, sample_rate: expected_rate } => {
+            let outcome: PlayerStepOutcome = .Ok
+            let draining: bool = true
+            while draining {
+                match reply_ch.try_recv() {
+                    .Ok(reply) => match player_reply_seq(reply) {
+                        .Some(seq) => {
+                            if seq == expected_seq {
+                                match reply {
+                                    .Resumed { seq: _, frames_played: frames_played, delay_frames: _, underruns: underruns } => {
+                                        let now_ns: u64 = std.perf.now_ns()
+                                        player_note_audio_underruns(mut state, underruns)
+                                        let snap = player_bridge_snapshot(bridge)
+                                        let rate: u32 =
+                                            player_clock_sample_rate(snap, expected_rate)
+                                        let temporary: bool =
+                                            snap.generation == state.session.generation
+                                            && snap.audio_opened
+                                            && !snap.device_lost
+                                            && (!snap.start_anchor_known
+                                                || snap.audio_waiting_for_packets
+                                                || snap.audio_eof)
+                                        player_telemetry_accumulate(mut state, now_ns)
+                                        state.audio_sample_rate = rate
+                                        if temporary {
+                                            state.paused_target_pending = false
+                                            state.paused_target_retry_ns = .None
+                                            player_start_audio_gap_mode(
+                                                runner,
+                                                mut state,
+                                                now_ns,
+                                            )
+                                        } else {
+                                            let clk = state.clock
+                                            let sample = player_clock_sample(frames_played, rate)
+                                            if clk.paused {
+                                                let res: Result<(), bobine.playback.ClockError> =
+                                                    try bobine.playback.MediaClock.resume(
+                                                        mut clk,
+                                                        .Some(sample),
+                                                        now_ns,
+                                                    )
+                                                match res {
+                                                    .Ok(_) => ()
+                                                    .Err(_) => ()
+                                                }
+                                            } else {
+                                                let reb: Result<(), bobine.playback.ClockError> =
+                                                    try bobine.playback.rebase_audio(
+                                                        mut clk,
+                                                        sample,
+                                                        now_ns,
+                                                    )
+                                                match reb {
+                                                    .Ok(_) => ()
+                                                    .Err(_) => ()
+                                                }
+                                            }
+                                            clk.paused = false
+                                            state.clock = clk
+                                            state.audio_started = true
+                                            state.phase_paused = false
+                                            state.paused_target_pending = false
+                                            state.paused_target_retry_ns = .None
+                                            state.audio_pending = .None
+                                            state.audio_pending_retry_ns = .None
+                                            state.next_frame_deadline_ns = .None
+                                            if state.session.state is .Seeking
+                                                && state.session.intent is .Play {
+                                                let _ = player_complete_seeking_play(
+                                                    mut state,
+                                                    now_ns,
+                                                )
+                                            }
+                                        }
+                                    }
+                                    _ => {
+                                        state.audio_pending = .None
+                                        state.audio_pending_retry_ns = .None
+                                        outcome = player_handle_resume_failure(
+                                            runner,
+                                            mut state,
+                                            bridge,
+                                            audio_pkt_q,
+                                        )
+                                    }
+                                }
+                                draining = false
+                            }
+                        }
+                        .None => ()
+                    }
+                    .Err(.Empty) => {
+                        let now_ns: u64 = std.perf.now_ns()
+                        if now_ns >= state.audio_pending_deadline_ns {
+                            state.audio_pending = .None
+                            state.audio_pending_retry_ns = .None
+                            outcome = player_handle_resume_failure(
+                                runner,
+                                mut state,
+                                bridge,
+                                audio_pkt_q,
+                            )
+                        } else {
+                            state.audio_pending_retry_ns = .Some(std.u64.saturating_add(
+                                player_current_runner_ns(runner),
+                                PLAYER_TARGET_PICTURE_SLICE_NS,
+                            ))
+                        }
+                        draining = false
+                    }
+                    .Err(.Closed) => {
+                        state.audio_pending = .None
+                        state.audio_pending_retry_ns = .None
+                        outcome = player_handle_resume_failure(
+                            runner,
+                            mut state,
+                            bridge,
+                            audio_pkt_q,
+                        )
+                        draining = false
+                    }
+                }
+            }
+            outcome
+        }
+    }
+}

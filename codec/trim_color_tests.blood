@@ -1,0 +1,353 @@
+namespace bobine.codec
+
+test "Ffmpeg C ABI struct layouts match the shared header" {
+    assert std.mem.size_of<FfmpegVideoInfoRaw>() == 32u64
+    assert std.mem.align_of<FfmpegVideoInfoRaw>() == 8u64
+    assert std.mem.size_of<FfmpegAudioInfoRaw>() == 24u64
+    assert std.mem.align_of<FfmpegAudioInfoRaw>() == 8u64
+    assert std.mem.size_of<FfmpegRuntimeMetaRaw>() == 24u64
+    assert std.mem.align_of<FfmpegRuntimeMetaRaw>() == 4u64
+}
+
+priv fn license_validation_error(
+    avcodec_lic: str,
+    avutil_lic: str,
+    avcodec_path: str,
+    avutil_path: str,
+) -> Option<DecoderError> {
+    let codec_bytes: [u8] = avcodec_path
+    let result: Result<(), DecoderError> =
+        try validate_ffmpeg_license_and_path(avcodec_lic, avutil_lic, codec_bytes, avutil_path)
+    match result {
+        .Ok(()) => .None
+        .Err(err) => .Some(err),
+    }
+}
+
+test "validate_ffmpeg_license_and_path accepts approved LGPL 2.1 licenses and local paths" {
+    assert license_validation_error(
+        "LGPL version 2.1 or later",
+        "LGPL version 2.1 or later",
+        "/tmp/ffmpeg/lib/libavcodec.so.62",
+        "/tmp/ffmpeg/lib/libavutil.so.60",
+    ) is .None
+    assert license_validation_error(
+        "libavcodec license: LGPL version 2.1 or later",
+        "libavutil license: LGPL version 2.1 or later",
+        "/opt/bobine/lib/libavcodec.so.62",
+        "/opt/bobine/lib/libavutil.so.60",
+    ) is .None
+}
+
+test "validate_ffmpeg_license_and_path rejects GPL version 3 nonfree and system paths" {
+    let good_codec_path: str = "/tmp/ffmpeg/lib/libavcodec.so.62"
+    let good_util_path: str = "/tmp/ffmpeg/lib/libavutil.so.60"
+    let good_license: str = "LGPL version 2.1 or later"
+
+    assert license_validation_error(
+        "GPL version 3 or later",
+        good_license,
+        good_codec_path,
+        good_util_path,
+    ) == .Some(.LicenseRejected)
+    assert license_validation_error(
+        "LGPL version 3 or later",
+        good_license,
+        good_codec_path,
+        good_util_path,
+    ) == .Some(.LicenseRejected)
+    assert license_validation_error(
+        good_license,
+        "LGPL version 3 or later",
+        good_codec_path,
+        good_util_path,
+    ) == .Some(.LicenseRejected)
+    assert license_validation_error(
+        "nonfree and unredistributable",
+        good_license,
+        good_codec_path,
+        good_util_path,
+    ) == .Some(.LicenseRejected)
+    assert license_validation_error(
+        good_license,
+        "nonfree and unredistributable",
+        good_codec_path,
+        good_util_path,
+    ) == .Some(.LicenseRejected)
+    assert license_validation_error(
+        good_license,
+        good_license,
+        "/usr/lib/libavcodec.so.62",
+        good_util_path,
+    ) == .Some(.LicenseRejected)
+    assert license_validation_error(
+        good_license,
+        good_license,
+        "/lib/libavcodec.so.62",
+        good_util_path,
+    ) == .Some(.LicenseRejected)
+    assert license_validation_error(
+        good_license,
+        good_license,
+        good_codec_path,
+        "/usr/lib/libavutil.so.60",
+    ) == .Some(.LicenseRejected)
+}
+
+priv fn make_stereo_frames(frames: u64) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for i in 0..frames {
+        let value: f32 = i.to_f32()
+        out.push(value)
+        out.push(-value)
+    }
+    out
+}
+
+test "trim_interleaved_stereo_f32 trims front back and clamps over-trims" {
+    let pcm = make_stereo_frames(6u64)
+    let out: Vec<f32> = []
+
+    let kept_front = trim_interleaved_stereo_f32(pcm.view_of(), 2u64, 0u64, mut out)
+    assert kept_front == 4u64
+    assert out.len() == 8u64
+    assert out[0u64] == 2.0f32 && out[1u64] == -2.0f32
+    assert out[6u64] == 5.0f32 && out[7u64] == -5.0f32
+
+    let kept_back = trim_interleaved_stereo_f32(pcm.view_of(), 0u64, 2u64, mut out)
+    assert kept_back == 4u64
+    assert out.len() == 8u64
+    assert out[0u64] == 0.0f32 && out[7u64] == -3.0f32
+
+    let kept_both = trim_interleaved_stereo_f32(pcm.view_of(), 2u64, 2u64, mut out)
+    assert kept_both == 2u64
+    assert out.len() == 4u64
+    assert out[0u64] == 2.0f32 && out[1u64] == -2.0f32
+    assert out[2u64] == 3.0f32 && out[3u64] == -3.0f32
+
+    let kept_all = trim_interleaved_stereo_f32(pcm.view_of(), 0u64, 0u64, mut out)
+    assert kept_all == 6u64 && out.len() == 12u64
+
+    assert trim_interleaved_stereo_f32(pcm.view_of(), 6u64, 0u64, mut out) == 0u64
+    assert out.is_empty()
+    assert trim_interleaved_stereo_f32(pcm.view_of(), 4u64, 9u64, mut out) == 0u64
+    assert out.is_empty()
+    assert trim_interleaved_stereo_f32(pcm.view_of(), 0u64, 99u64, mut out) == 0u64
+    assert out.is_empty()
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn trim_stereo_budget(
+    pcm: [f32],
+    trim_front_frames: u64,
+    trim_back_frames: u64,
+    mut out: Vec<f32>,
+) -> u64 {
+    trim_interleaved_stereo_f32(pcm, trim_front_frames, trim_back_frames, mut out)
+}
+
+test "trim_interleaved_stereo_f32 stays zero-allocation when warmed" {
+    let pcm = make_stereo_frames(8u64)
+    let out: Vec<f32> = Vec.filled(16u64, 0.0f32)
+
+    let first = trim_stereo_budget(pcm.view_of(), 2u64, 2u64, mut out)
+    assert first == 4u64
+    let second = trim_stereo_budget(pcm.view_of(), 1u64, 1u64, mut out)
+    assert second == 6u64
+}
+
+test "AudioTrimCounter handles negative and positive signed discard padding" {
+    assert ns_to_samples_round(0u64, 48_000u32) == 0u64
+    assert ns_to_samples_round(5_333_333u64, 48_000u32) == 256u64
+    assert ns_to_samples_round(21_333_333u64, 48_000u32) == 1024u64
+
+    let negative = audio_trim_counter_new()
+    let negative = audio_trim_add_discard_padding(negative, -5_333_333i64, 48_000u32)
+    assert audio_trim_front_frames(negative, 48_000u32) == 256u64
+    assert audio_trim_back_frames(negative, 48_000u32) == 0u64
+    let negative = audio_trim_add_frames(negative, 480_256u64)
+    assert audio_trim_kept_frames(negative, 48_000u32) == 480_000u64
+
+    let positive = audio_trim_counter_new()
+    let positive = audio_trim_add_discard_padding(positive, 5_333_333i64, 48_000u32)
+    assert audio_trim_front_frames(positive, 48_000u32) == 0u64
+    assert audio_trim_back_frames(positive, 48_000u32) == 256u64
+    let positive = audio_trim_add_frames(positive, 480_256u64)
+    assert audio_trim_kept_frames(positive, 48_000u32) == 480_000u64
+
+    let combined = audio_trim_counter_new()
+    let combined = audio_trim_add_codec_delay(combined, 21_333_333u64)
+    let combined = audio_trim_add_discard_padding(combined, 5_333_333i64, 48_000u32)
+    assert audio_trim_front_frames(combined, 48_000u32) == 1024u64
+    assert audio_trim_back_frames(combined, 48_000u32) == 256u64
+    let combined = audio_trim_add_frames(combined, 481_280u64)
+    assert audio_trim_kept_frames(combined, 48_000u32) == 480_000u64
+
+    let negative_combined = audio_trim_counter_new()
+    let negative_combined = audio_trim_add_codec_delay(negative_combined, 21_333_333u64)
+    let negative_combined = audio_trim_add_discard_padding(negative_combined, -5_333_333i64, 48_000u32)
+    assert audio_trim_front_frames(negative_combined, 48_000u32) == 1280u64
+    assert audio_trim_back_frames(negative_combined, 48_000u32) == 0u64
+    let negative_combined = audio_trim_add_frames(negative_combined, 481_280u64)
+    assert audio_trim_kept_frames(negative_combined, 48_000u32) == 480_000u64
+
+    let over_trimmed = audio_trim_counter_new()
+    let over_trimmed = audio_trim_add_discard_padding(over_trimmed, -5_333_333i64, 48_000u32)
+    let over_trimmed = audio_trim_add_discard_padding(over_trimmed, 5_333_333i64, 48_000u32)
+    let over_trimmed = audio_trim_add_frames(over_trimmed, 300u64)
+    assert audio_trim_kept_frames(over_trimmed, 48_000u32) == 0u64
+}
+
+test "AudioTrimCounter saturates extreme signed padding without wrapping or trapping" {
+    let min_counter = audio_trim_counter_new()
+    let min_counter = audio_trim_add_discard_padding(min_counter, std.i64.MIN, 48_000u32)
+    assert audio_trim_back_frames(min_counter, 48_000u32) == 0u64
+    assert audio_trim_front_frames(min_counter, 48_000u32) > 0u64
+    let min_counter = audio_trim_add_frames(min_counter, 1_000_000u64)
+    assert audio_trim_kept_frames(min_counter, 48_000u32) == 0u64
+
+    let max_counter = audio_trim_counter_new()
+    let max_counter = audio_trim_add_discard_padding(max_counter, std.i64.MAX, 48_000u32)
+    let max_counter = audio_trim_add_discard_padding(max_counter, std.i64.MAX, 48_000u32)
+    let max_counter = audio_trim_add_discard_padding(max_counter, std.i64.MAX, 48_000u32)
+    assert audio_trim_back_frames(max_counter, 48_000u32) > 0u64
+    let max_counter = audio_trim_add_frames(max_counter, 1_000_000u64)
+    assert audio_trim_kept_frames(max_counter, 48_000u32) == 0u64
+
+    let huge_ns = ns_to_samples_round(std.u64.MAX, 48_000u32)
+    assert huge_ns == 885_443_715_538_058u64
+
+    let delay_counter = audio_trim_counter_new()
+    let delay_counter = audio_trim_add_codec_delay(delay_counter, std.u64.MAX)
+    assert audio_trim_front_frames(delay_counter, 48_000u32) > 0u64
+    let delay_counter = audio_trim_add_frames(delay_counter, 1_000u64)
+    assert audio_trim_kept_frames(delay_counter, 48_000u32) == 0u64
+}
+
+test "ns_to_samples_round keeps large five-day durations exact" {
+    assert ns_to_samples_round(9_223_372_036_854_775_808u64, 48_000u32)
+        == 442_721_857_769_029u64
+
+    let counter = audio_trim_counter_new()
+    let counter = audio_trim_add_discard_padding(counter, std.i64.MIN, 48_000u32)
+    let counter = audio_trim_add_frames(counter, 20_736_000_000u64)
+    assert audio_trim_front_frames(counter, 48_000u32) == 442_721_857_769_029u64
+    assert audio_trim_kept_frames(counter, 48_000u32) == 0u64
+}
+
+test "AudioTrimCounter rounds each packet discard padding independently" {
+    let two_back = audio_trim_counter_new()
+    let two_back = audio_trim_add_discard_padding(two_back, 4_180_000i64, 48_000u32)
+    let two_back = audio_trim_add_discard_padding(two_back, 4_180_000i64, 48_000u32)
+    assert audio_trim_back_frames(two_back, 48_000u32) == 402u64
+    let two_back = audio_trim_add_frames(two_back, 480_256u64)
+    assert audio_trim_kept_frames(two_back, 48_000u32) == 479_854u64
+
+    let two_front = audio_trim_counter_new()
+    let two_front = audio_trim_add_discard_padding(two_front, -4_180_000i64, 48_000u32)
+    let two_front = audio_trim_add_discard_padding(two_front, -4_180_000i64, 48_000u32)
+    assert audio_trim_front_frames(two_front, 48_000u32) == 402u64
+    let two_front = audio_trim_add_frames(two_front, 480_256u64)
+    assert audio_trim_kept_frames(two_front, 48_000u32) == 479_854u64
+
+    let pending_back = audio_trim_counter_new()
+    let pending_back = audio_trim_add_discard_padding(pending_back, 4_180_000i64, 0u32)
+    let pending_back = audio_trim_add_discard_padding(pending_back, 4_180_000i64, 0u32)
+    assert pending_back.pending_paddings.len() == 2u64
+    let pending_back = audio_trim_set_sample_rate(pending_back, 48_000u32)
+    assert pending_back.pending_paddings.is_empty()
+    assert audio_trim_back_frames(pending_back, 48_000u32) == 402u64
+    let pending_back = audio_trim_add_frames(pending_back, 480_256u64)
+    assert audio_trim_kept_frames(pending_back, 48_000u32) == 479_854u64
+
+    let pending_front = audio_trim_counter_new()
+    let pending_front = audio_trim_add_discard_padding(pending_front, -4_180_000i64, 0u32)
+    let pending_front = audio_trim_add_discard_padding(pending_front, -4_180_000i64, 0u32)
+    let pending_front = audio_trim_set_sample_rate(pending_front, 48_000u32)
+    assert pending_front.pending_paddings.is_empty()
+    assert audio_trim_front_frames(pending_front, 48_000u32) == 402u64
+    let pending_front = audio_trim_add_frames(pending_front, 480_256u64)
+    assert audio_trim_kept_frames(pending_front, 48_000u32) == 479_854u64
+}
+
+test "AudioTrimCounter waits for decoded sample rate before converting pre-frame trims" {
+    let trim = audio_trim_counter_new()
+    assert trim.sample_rate == 0u32
+    let trim = audio_trim_add_codec_delay(trim, 21_333_333u64)
+    let trim = audio_trim_add_discard_padding(trim, -4_180_000i64, 0u32)
+    let trim = audio_trim_add_discard_padding(trim, -4_180_000i64, 0u32)
+    assert trim.sample_rate == 0u32
+    assert trim.codec_delay_ns == 21_333_333u64
+    assert trim.pending_paddings.len() == 2u64
+
+    let trim = audio_trim_set_sample_rate(trim, 48_000u32)
+    assert trim.sample_rate == 48_000u32
+    assert trim.pending_paddings.is_empty()
+    assert audio_trim_front_frames(trim, 48_000u32) == 1426u64
+    let trim = audio_trim_add_frames(trim, 481_426u64)
+    assert audio_trim_kept_frames(trim, 48_000u32) == 480_000u64
+}
+
+test "resolve_video_color prioritizes bitstream then container then resolution fallback" {
+    let empty = bobine.demux.ColourInfo {}
+    let (fallback_180_matrix, fallback_180_range, fallback_180_chroma) =
+        resolve_video_color(.None, .None, .None, empty, 180u32)
+    assert fallback_180_matrix is .Bt601
+    assert fallback_180_range is .Limited
+    assert fallback_180_chroma is .Left
+
+    let (fallback_720_matrix, _, _) = resolve_video_color(.None, .None, .None, empty, 720u32)
+    assert fallback_720_matrix is .Bt709
+
+    let container = bobine.demux.ColourInfo {
+        matrix_coefficients: .Some(1u64)
+        range: .Some(2u64)
+        chroma_siting_horz: .Some(2u64)
+        chroma_siting_vert: .Some(2u64)
+    }
+    let (container_180_matrix, container_range, container_chroma) =
+        resolve_video_color(.None, .None, .None, container, 180u32)
+    assert container_180_matrix is .Bt709
+    assert container_range is .Full
+    assert container_chroma is .Center
+
+    let (bt709, full, center) = resolve_video_color(
+        .Some(.Bt601),
+        .Some(.Limited),
+        .Some(.Left),
+        container,
+        1080u32,
+    )
+    assert bt709 is .Bt601
+    assert full is .Limited
+    assert center is .Left
+
+    let matrix5 = bobine.demux.ColourInfo { matrix_coefficients: .Some(5u64) }
+    let (m5, r5, c5) = resolve_video_color(.None, .None, .None, matrix5, 1080u32)
+    assert m5 is .Bt601
+    assert r5 is .Limited
+    assert c5 is .Left
+
+    let matrix6 = bobine.demux.ColourInfo {
+        matrix_coefficients: .Some(6u64)
+        range: .Some(1u64)
+        chroma_siting_horz: .Some(1u64)
+    }
+    let (m6, r6, c6) = resolve_video_color(.None, .None, .None, matrix6, 1080u32)
+    assert m6 is .Bt601
+    assert r6 is .Limited
+    assert c6 is .Left
+}
+
+test "VideoDecoderConfig with container BT.709 matrix overrides 320x180 low-resolution fallback" {
+    let cfg = VideoDecoderConfig {
+        width: 320u32
+        height: 180u32
+        container_colour: bobine.demux.ColourInfo { matrix_coefficients: .Some(1u64) }
+    }
+    let (matrix, range, chroma) =
+        resolve_video_color(.None, .None, .None, cfg.container_colour, cfg.height)
+    assert matrix is .Bt709
+    assert range is .Limited
+    assert chroma is .Left
+}

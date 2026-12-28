@@ -1,0 +1,658 @@
+namespace bobine.pipeline
+
+@timeout(ms: 10000)
+test "live scripted pause freezes playback and resume continues" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        ui.WindowHost,
+        std.tasks.PoolTasks,
+        std.sys.HostTelemetry.Live,
+        bobine.codec.FfmpegRaw,
+    } {
+        let env_dir: str = player_test_env_lib_dir()
+        if env_dir.len() == 0u64 {
+            assert env_dir.len() == 0u64
+        } else {
+            let report = run_player_fake_headless(PlayerConfig {
+                path: std.path.OsPath.from_str(PLAYER_REFERENCE_FIXTURE)
+                ffmpeg_lib_dir: env_dir
+                headless: true
+                pause_at_ms: 250u64
+                pause_ms: 400u64
+                duration_ms: 1_100u64
+            })?
+            assert report.paused_ms >= 200u64
+            assert report.active_ms > 0u64
+            assert report.frames_rendered > 0u64
+            assert report.audio_frames_played > 0u64
+            assert report.underruns == 0u64
+            assert !report.audio_interrupted
+            assert !report.silent_fallback
+            assert report.seeks_completed == 0u64
+        }
+    }
+}
+
+@timeout(ms: 10000)
+test "live software pause replays buffered PCM without interruption" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        ui.WindowHost,
+        std.tasks.PoolTasks,
+        std.sys.HostTelemetry.Live,
+        bobine.codec.FfmpegRaw,
+    } {
+        let env_dir: str = player_test_env_lib_dir()
+        if env_dir.len() == 0u64 {
+            assert env_dir.len() == 0u64
+        } else {
+            let wake = bobine.audio.FakeWakeState.new()
+            let wake_output = wake.share()
+            let report = provide {
+                bobine.audio.AudioOutput.Fake(move wake_output),
+                bobine.audio.AudioWake.Fake(move wake),
+            } {
+                bobine.audio.FakeAudio.set_realtime_pacing(true)
+                bobine.audio.FakeAudio.set_can_pause(false)
+                player_run(PlayerConfig {
+                    path: std.path.OsPath.from_str(PLAYER_REFERENCE_FIXTURE)
+                    ffmpeg_lib_dir: env_dir
+                    headless: true
+                    pause_at_ms: 200u64
+                    pause_ms: 300u64
+                    duration_ms: 900u64
+                })?
+            }
+            assert report.paused_ms >= 150u64
+            assert report.frames_rendered > 0u64
+            assert report.audio_frames_played > 0u64
+            assert report.device_frames_consumed > 0u64
+            assert report.underruns == 0u64
+            assert !report.audio_interrupted
+            assert !report.silent_fallback
+        }
+    }
+}
+
+@timeout(ms: 10000)
+test "live lost audio device falls back silently and keeps seeking" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        ui.WindowHost,
+        std.tasks.PoolTasks,
+        std.sys.HostTelemetry.Live,
+        bobine.codec.FfmpegRaw,
+    } {
+        let env_dir: str = player_test_env_lib_dir()
+        if env_dir.len() == 0u64 {
+            assert env_dir.len() == 0u64
+        } else {
+            let wake = bobine.audio.FakeWakeState.new()
+            let wake_output = wake.share()
+            let report = provide {
+                bobine.audio.AudioOutput.Fake(move wake_output),
+                bobine.audio.AudioWake.Fake(move wake),
+            } {
+                bobine.audio.FakeAudio.set_realtime_pacing(true)
+                bobine.audio.FakeAudio.inject_device_lost()
+                player_run(PlayerConfig {
+                    path: std.path.OsPath.from_str(PLAYER_REFERENCE_FIXTURE)
+                    ffmpeg_lib_dir: env_dir
+                    headless: true
+                    seek_at_ms: 400u64
+                    seek_target_ns: .Some(5_450_000_000i64)
+                    duration_ms: 1_000u64
+                })?
+            }
+            assert report.silent_fallback
+            assert report.audio_interrupted
+            assert report.seeks_completed == 1u64
+            assert report.frames_rendered > 0u64
+            assert report.last_shown_pts_ns is .Some(_)
+        }
+    }
+}
+
+@timeout(ms: 12000)
+test "live early audio EOF with longer video drains to natural EOF" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        ui.WindowHost,
+        std.tasks.PoolTasks,
+        std.sys.HostTelemetry.Live,
+        bobine.codec.FfmpegRaw,
+    } {
+        let env_dir: str = player_test_env_lib_dir()
+        if env_dir.len() == 0u64 {
+            assert env_dir.len() == 0u64
+        } else {
+            let temp = std.test.TempDir.with_prefix("bobine-player-early-audio")?
+            defer std.test.TempDir.close_quiet(move temp)
+            let dir_path: str = std.test.TempDir.path(temp)
+            let film = player_test_write_mkv(
+                dir_path,
+                "early-audio.mkv",
+                PlayerMkvSpec {
+                    max_video_ns: 3_200_000_000i64
+                    max_audio_ns: 600_000_000i64
+                },
+            )?
+            let report = run_player_fake_headless(PlayerConfig {
+                path: film
+                ffmpeg_lib_dir: env_dir
+                headless: true
+                play_to_end: true
+            })?
+            assert report.reached_ended
+            assert report.video_eof
+            assert report.audio_eof
+            assert !report.audio_interrupted
+            assert !report.silent_fallback
+            assert report.underruns == 0u64
+            assert report.frames_rendered > 0u64
+            assert report.frames_decoded >= 80u64
+            assert report.audio_frames_played > 0u64
+        }
+    }
+}
+
+@timeout(ms: 6000)
+test "live scripted pause at one millisecond pauses audio and renders first frame" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        ui.WindowHost,
+        std.tasks.PoolTasks,
+        std.sys.HostTelemetry.Live,
+        bobine.codec.FfmpegRaw,
+    } {
+        let env_dir: str = player_test_env_lib_dir()
+        if env_dir.len() == 0u64 {
+            assert env_dir.len() == 0u64
+        } else {
+            let report = run_player_fake_headless(PlayerConfig {
+                path: std.path.OsPath.from_str(PLAYER_REFERENCE_FIXTURE)
+                ffmpeg_lib_dir: env_dir
+                headless: true
+                pause_at_ms: 1u64
+                duration_ms: 900u64
+            })?
+            assert report.frames_rendered >= 1u64
+            assert report.audio_frames_played < 5_000u64
+            assert report.paused_ms >= 400u64
+            assert report.underruns == 0u64
+            assert !report.silent_fallback
+        }
+    }
+}
+
+@timeout(ms: 6000)
+test "live pause two milliseconds after seek pauses video and audio cleanly" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        ui.WindowHost,
+        std.tasks.PoolTasks,
+        std.sys.HostTelemetry.Live,
+        bobine.codec.FfmpegRaw,
+    } {
+        let env_dir: str = player_test_env_lib_dir()
+        if env_dir.len() == 0u64 {
+            assert env_dir.len() == 0u64
+        } else {
+            let report = run_player_fake_headless(PlayerConfig {
+                path: std.path.OsPath.from_str(PLAYER_REFERENCE_FIXTURE)
+                ffmpeg_lib_dir: env_dir
+                headless: true
+                pause_at_ms: 202u64
+                pause_ms: 500u64
+                seek_at_ms: 200u64
+                seek_target_ns: .Some(5_450_000_000i64)
+                duration_ms: 1_200u64
+            })?
+            assert report.seeks_completed == 1u64
+            assert report.last_shown_pts_ns is .Some(_)
+            assert report.paused_ms >= 300u64
+            assert report.frames_rendered > 0u64
+            assert report.audio_frames_played < 35_000u64
+            assert report.underruns == 0u64
+            assert !report.silent_fallback
+            assert !report.audio_interrupted
+        }
+    }
+}
+
+@timeout(ms: 5000)
+test "live one millisecond scripted pause resumes cleanly" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        ui.WindowHost,
+        std.tasks.PoolTasks,
+        std.sys.HostTelemetry.Live,
+        bobine.codec.FfmpegRaw,
+    } {
+        let env_dir: str = player_test_env_lib_dir()
+        if env_dir.len() == 0u64 {
+            assert env_dir.len() == 0u64
+        } else {
+            let report = run_player_fake_headless(PlayerConfig {
+                path: std.path.OsPath.from_str(PLAYER_REFERENCE_FIXTURE)
+                ffmpeg_lib_dir: env_dir
+                headless: true
+                pause_at_ms: 100u64
+                pause_ms: 1u64
+                duration_ms: 600u64
+            })?
+            assert report.frames_rendered > 0u64
+            assert report.audio_frames_played > 0u64
+            assert report.last_shown_pts_ns is .Some(pts) && pts > 200_000_000i64
+            assert report.underruns == 0u64
+            assert !report.silent_fallback
+        }
+    }
+}
+
+@timeout(ms: 6000)
+test "live container sample rate is ignored in favor of decoded AAC rate" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        ui.WindowHost,
+        std.tasks.PoolTasks,
+        std.sys.HostTelemetry.Live,
+        bobine.codec.FfmpegRaw,
+    } {
+        let env_dir: str = player_test_env_lib_dir()
+        if env_dir.len() == 0u64 {
+            assert env_dir.len() == 0u64
+        } else {
+            let temp = std.test.TempDir.with_prefix("bobine-player-rate-mismatch")?
+            defer std.test.TempDir.close_quiet(move temp)
+            let dir_path: str = std.test.TempDir.path(temp)
+            let film = player_test_write_mkv(
+                dir_path,
+                "rate-mismatch.mkv",
+                PlayerMkvSpec {
+                    max_video_ns: 1_500_000_000i64
+                    max_audio_ns: 1_300_000_000i64
+                    audio_sample_rate: 24_000.0f64
+                },
+            )?
+            let report = run_player_fake_headless(PlayerConfig {
+                path: film
+                ffmpeg_lib_dir: env_dir
+                headless: true
+                play_to_end: true
+            })?
+            assert report.has_audio
+            assert report.audio_eof
+            assert report.video_eof
+            assert report.reached_ended
+            assert report.audio_frames_played > 40_000u64
+            assert report.audio_frames_played < 80_000u64
+            assert report.underruns == 0u64
+            assert !report.silent_fallback
+        }
+    }
+}
+
+@timeout(ms: 10000)
+test "live resume during paused seek completes seek and plays to EOF" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        ui.WindowHost,
+        std.tasks.PoolTasks,
+        std.sys.HostTelemetry.Live,
+        bobine.codec.FfmpegRaw,
+    } {
+        let env_dir: str = player_test_env_lib_dir()
+        if env_dir.len() == 0u64 {
+            assert env_dir.len() == 0u64
+        } else {
+            let report = run_player_fake_headless(PlayerConfig {
+                path: std.path.OsPath.from_str(PLAYER_REFERENCE_FIXTURE)
+                ffmpeg_lib_dir: env_dir
+                headless: true
+                pause_at_ms: 100u64
+                pause_ms: 101u64
+                seek_at_ms: 200u64
+                seek_target_ns: .Some(8_500_000_000i64)
+                duration_ms: 3_000u64
+                play_to_end: true
+            })?
+            assert report.seeks_completed == 1u64
+            assert report.last_shown_pts_ns is .Some(_)
+            assert report.reached_ended
+            assert report.frames_rendered > 0u64
+            assert !report.silent_fallback
+            assert !report.audio_interrupted
+        }
+    }
+}
+
+@timeout(ms: 10000)
+test "live delayed first audio starts video immediately and joins cleanly" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        ui.WindowHost,
+        std.tasks.PoolTasks,
+        std.sys.HostTelemetry.Live,
+        bobine.codec.FfmpegRaw,
+    } {
+        let env_dir: str = player_test_env_lib_dir()
+        if env_dir.len() == 0u64 {
+            assert env_dir.len() == 0u64
+        } else {
+            let temp = std.test.TempDir.with_prefix("bobine-player-delayed-audio")?
+            defer std.test.TempDir.close_quiet(move temp)
+            let dir_path: str = std.test.TempDir.path(temp)
+            let film = player_test_write_mkv(
+                dir_path,
+                "delayed-audio.mkv",
+                PlayerMkvSpec {
+                    max_video_ns: 3_200_000_000i64
+                    max_audio_ns: 3_100_000_000i64
+                    audio_play_from_ns: .Some(1_500_000_000i64)
+                    audio_play_to_ns: .Some(3_000_000_000i64)
+                },
+            )?
+            let report = run_player_fake_headless(PlayerConfig {
+                path: film
+                ffmpeg_lib_dir: env_dir
+                headless: true
+                duration_ms: 3_500u64
+                play_to_end: true
+            })?
+            assert report.reached_ended
+            assert report.frames_rendered > 0u64
+            assert report.audio_frames_played > 0u64
+            assert !report.audio_interrupted
+            assert !report.silent_fallback
+            assert report.audio_anchor_ns is .Some(anchor)
+                && anchor >= 1_400_000_000i64 && anchor <= 1_600_000_000i64
+        }
+    }
+}
+
+@timeout(ms: 14000)
+test "live audio timestamp gap holds post-gap samples until clock reaches them" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        ui.WindowHost,
+        std.tasks.PoolTasks,
+        std.sys.HostTelemetry.Live,
+        bobine.codec.FfmpegRaw,
+    } {
+        let env_dir: str = player_test_env_lib_dir()
+        if env_dir.len() == 0u64 {
+            assert env_dir.len() == 0u64
+        } else {
+            let temp = std.test.TempDir.with_prefix("bobine-player-audio-gap")?
+            defer std.test.TempDir.close_quiet(move temp)
+            let dir_path: str = std.test.TempDir.path(temp)
+            let film = player_test_write_mkv(
+                dir_path,
+                "audio-gap.mkv",
+                PlayerMkvSpec {
+                    max_video_ns: 2_600_000_000i64
+                    max_audio_ns: 2_500_000_000i64
+                    audio_play_to_ns: .Some(2_400_000_000i64)
+                    audio_gap_from_ns: .Some(400_000_000i64)
+                    audio_gap_to_ns: .Some(1_800_000_000i64)
+                },
+            )?
+            let during_gap = run_player_fake_headless(PlayerConfig {
+                path: film.clone()
+                ffmpeg_lib_dir: env_dir.clone()
+                headless: true
+                duration_ms: 1_050u64
+            })?
+            assert during_gap.frames_rendered > 0u64
+            assert during_gap.audio_frames_played > 0u64
+            assert during_gap.audio_frames_played < 30_000u64
+            assert !during_gap.audio_interrupted
+            assert !during_gap.silent_fallback
+
+            let full = run_player_fake_headless(PlayerConfig {
+                path: film
+                ffmpeg_lib_dir: env_dir
+                headless: true
+                duration_ms: 3_000u64
+                play_to_end: true
+            })?
+            assert full.reached_ended
+            assert full.frames_rendered > 0u64
+            assert full.audio_frames_played > during_gap.audio_frames_played
+            assert full.audio_frames_played >= 46_000u64
+            assert !full.audio_interrupted
+            assert !full.silent_fallback
+            assert full.sync_verdict is .WithinTarget
+        }
+    }
+}
+
+@timeout(ms: 9000)
+test "live paused seek into delayed audio resumes without silent fallback" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        ui.WindowHost,
+        std.tasks.PoolTasks,
+        std.sys.HostTelemetry.Live,
+        bobine.codec.FfmpegRaw,
+    } {
+        let env_dir: str = player_test_env_lib_dir()
+        if env_dir.len() == 0u64 {
+            assert env_dir.len() == 0u64
+        } else {
+            let temp = std.test.TempDir.with_prefix("bobine-player-paused-delayed")?
+            defer std.test.TempDir.close_quiet(move temp)
+            let dir_path: str = std.test.TempDir.path(temp)
+            let film = player_test_write_mkv(
+                dir_path,
+                "paused-delayed.mkv",
+                PlayerMkvSpec {
+                    max_video_ns: 3_200_000_000i64
+                    max_audio_ns: 3_100_000_000i64
+                    audio_play_from_ns: .Some(1_500_000_000i64)
+                    audio_play_to_ns: .Some(3_000_000_000i64)
+                },
+            )?
+            let report = run_player_fake_headless(PlayerConfig {
+                path: film
+                ffmpeg_lib_dir: env_dir
+                headless: true
+                pause_at_ms: 100u64
+                pause_ms: 101u64
+                seek_at_ms: 200u64
+                seek_target_ns: .Some(1_000_000_000i64)
+                duration_ms: 3_500u64
+                play_to_end: true
+            })?
+            assert report.seeks_completed == 1u64
+            assert report.reached_ended
+            assert report.end_advances == 1u64
+            assert !report.audio_interrupted
+            assert !report.silent_fallback
+        }
+    }
+}
+
+@timeout(ms: 10000)
+test "live audio gap after video EOF still advances and drains to Ended" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        ui.WindowHost,
+        std.tasks.PoolTasks,
+        std.sys.HostTelemetry.Live,
+        bobine.codec.FfmpegRaw,
+    } {
+        let env_dir: str = player_test_env_lib_dir()
+        if env_dir.len() == 0u64 {
+            assert env_dir.len() == 0u64
+        } else {
+            let temp = std.test.TempDir.with_prefix("bobine-player-gap-after-video")?
+            defer std.test.TempDir.close_quiet(move temp)
+            let dir_path: str = std.test.TempDir.path(temp)
+            let film = player_test_write_mkv(
+                dir_path,
+                "gap-after-video.mkv",
+                PlayerMkvSpec {
+                    max_video_ns: 300_000_000i64
+                    max_audio_ns: 2_200_000_000i64
+                    audio_gap_from_ns: .Some(900_000_000i64)
+                    audio_gap_to_ns: .Some(1_800_000_000i64)
+                },
+            )?
+            let report = run_player_fake_headless(PlayerConfig {
+                path: film
+                ffmpeg_lib_dir: env_dir
+                headless: true
+                duration_ms: 3_500u64
+                play_to_end: true
+            })?
+            assert report.video_eof
+            assert report.audio_eof
+            assert report.reached_ended
+            assert report.end_advances == 1u64
+            assert report.underruns == 0u64
+            assert !report.audio_interrupted
+            assert !report.silent_fallback
+        }
+    }
+}
+
+@timeout(ms: 12000)
+test "live delayed audio is held until its PTS with zero early release" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        ui.WindowHost,
+        std.tasks.PoolTasks,
+        std.sys.HostTelemetry.Live,
+        bobine.codec.FfmpegRaw,
+    } {
+        let env_dir: str = player_test_env_lib_dir()
+        if env_dir.len() == 0u64 {
+            assert env_dir.len() == 0u64
+        } else {
+            let temp = std.test.TempDir.with_prefix("bobine-player-hold-pts")?
+            defer std.test.TempDir.close_quiet(move temp)
+            let dir_path: str = std.test.TempDir.path(temp)
+            let film = player_test_write_mkv(
+                dir_path,
+                "held-delayed-audio.mkv",
+                PlayerMkvSpec {
+                    max_video_ns: 2_600_000_000i64
+                    max_audio_ns: 2_500_000_000i64
+                    audio_play_from_ns: .Some(1_471_000_000i64)
+                    audio_play_to_ns: .Some(2_400_000_000i64)
+                    audio_shift_ns: 7_000_000i64
+                },
+            )?
+            let early = run_player_fake_headless(PlayerConfig {
+                path: film.clone()
+                ffmpeg_lib_dir: env_dir.clone()
+                headless: true
+                duration_ms: 1_200u64
+            })?
+            assert early.audio_frames_played == 0u64
+            assert !early.silent_fallback
+            assert !early.audio_interrupted
+
+            let just_before = run_player_fake_headless(PlayerConfig {
+                path: film.clone()
+                ffmpeg_lib_dir: env_dir.clone()
+                headless: true
+                duration_ms: 1_460u64
+            })?
+            assert just_before.audio_frames_played == 0u64
+            assert !just_before.silent_fallback
+            assert !just_before.audio_interrupted
+
+            let full = run_player_fake_headless(PlayerConfig {
+                path: film
+                ffmpeg_lib_dir: env_dir
+                headless: true
+                duration_ms: 4_000u64
+                play_to_end: true
+            })?
+            assert full.audio_frames_played > 0u64
+            assert full.reached_ended
+            assert full.sync_verdict is .WithinTarget
+            assert !full.silent_fallback
+            assert !full.audio_interrupted
+        }
+    }
+}
+
+@timeout(ms: 12000)
+test "live paused seek before audio gap holds post-gap audio until its PTS" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        ui.WindowHost,
+        std.tasks.PoolTasks,
+        std.sys.HostTelemetry.Live,
+        bobine.codec.FfmpegRaw,
+    } {
+        let env_dir: str = player_test_env_lib_dir()
+        if env_dir.len() == 0u64 {
+            assert env_dir.len() == 0u64
+        } else {
+            let temp = std.test.TempDir.with_prefix("bobine-player-seek-gap-hold")?
+            defer std.test.TempDir.close_quiet(move temp)
+            let dir_path: str = std.test.TempDir.path(temp)
+            // Drop AAC before 5.180 s so the paused seek starts with no preroll
+            // audio and the first retained frame lands at ~5.184 s.
+            let film = player_test_write_mkv(
+                dir_path,
+                "seek-gap-hold.mkv",
+                PlayerMkvSpec {
+                    max_video_ns: 7_000_000_000i64
+                    max_audio_ns: 7_000_000_000i64
+                    audio_play_from_ns: .Some(5_180_000_000i64)
+                },
+            )?
+            let early = run_player_fake_headless(PlayerConfig {
+                path: film.clone()
+                ffmpeg_lib_dir: env_dir.clone()
+                headless: true
+                pause_at_ms: 100u64
+                pause_ms: 400u64
+                seek_at_ms: 200u64
+                seek_target_ns: .Some(5_100_000_000i64)
+                duration_ms: 550u64
+            })?
+            assert early.seeks_completed == 1u64
+            assert early.audio_frames_played == 0u64
+            assert !early.silent_fallback
+            assert !early.audio_interrupted
+
+            let past_gap = run_player_fake_headless(PlayerConfig {
+                path: film
+                ffmpeg_lib_dir: env_dir
+                headless: true
+                pause_at_ms: 100u64
+                pause_ms: 400u64
+                seek_at_ms: 200u64
+                seek_target_ns: .Some(5_100_000_000i64)
+                duration_ms: 800u64
+            })?
+            assert past_gap.seeks_completed == 1u64
+            assert past_gap.audio_frames_played > 0u64
+            assert past_gap.sync_verdict is .WithinTarget
+            assert !past_gap.silent_fallback
+            assert !past_gap.audio_interrupted
+        }
+    }
+}

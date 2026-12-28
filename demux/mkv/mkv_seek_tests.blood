@@ -1,0 +1,871 @@
+namespace bobine.demux
+
+@derive(Copy)
+priv struct RefillFaultState {
+    target_hits: u64 = 0u64
+    armed: bool = false
+}
+
+priv fn refill_fault_state_new() -> std.sync.Shared<std.sync.Mutex<RefillFaultState>> {
+    std.sync.Shared.new_mutex<RefillFaultState>(RefillFaultState {})
+}
+
+priv fn refill_fault_state_release(
+    move state: std.sync.Shared<std.sync.Mutex<RefillFaultState>>,
+) {
+    std.sync.Shared.release_mutex<RefillFaultState>(move state)
+}
+
+priv layer bobine.io.MediaReader.RefillFault(
+    data: Vec<u8>,
+    target_at: u64,
+    short_len: u64,
+): bobine.io.MediaReader {
+    let state: std.sync.Shared<std.sync.Mutex<RefillFaultState>> = refill_fault_state_new()
+    defer refill_fault_state_release(move state)
+
+    fn file_len() -> u64 {
+        data.len()
+    }
+
+    fn read_at(at: u64, want: u64, mut dst: std.bytes.Bytes) -> u64 fails { bobine.io.MediaIoError } {
+        let len: u64 = data.len()
+        if at > len {
+            fail .OutOfBounds
+        }
+        let available: u64 = len - at
+        let armed: bool = std.sync.Shared.with_mutex<RefillFaultState, bool>(
+            state,
+            |mut s: RefillFaultState| -> bool {
+                if s.armed {
+                    s.armed = false
+                    true
+                } else {
+                    false
+                }
+            },
+        )
+        if armed {
+            dst.clear()
+            let partial: u64 = if available < 8u64 { available } else { 8u64 }
+            if partial > 0u64 {
+                dst.push_bytes(data.view_of()[at..at + partial])
+            }
+            fail .Io { kind: .Denied }
+        }
+        let target_hit: bool = std.sync.Shared.with_mutex<RefillFaultState, bool>(
+            state,
+            |mut s: RefillFaultState| -> bool {
+                if at == target_at {
+                    s.target_hits += 1u64
+                    if s.target_hits == 2u64 {
+                        s.armed = true
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            },
+        )
+        dst.clear()
+        let cap: u64 = if target_hit { short_len } else { 1u64 }
+        let bound: u64 = if want < cap { want } else { cap }
+        let count: u64 = if bound > available { available } else { bound }
+        if count > 0u64 {
+            dst.push_bytes(data.view_of()[at..at + count])
+        }
+        count
+    }
+}
+
+test "seek_to handles early exact between and past cues and reports sorted order" {
+    let clusters: Vec<std.bytes.Bytes> = []
+    let cluster0_blocks = std.bytes.Bytes.new()
+    append_simple_block(mut cluster0_blocks, 1u64, 0i64, 0x80u8, b"K0")
+    let c0 = make_cluster(0u64, cluster0_blocks.view_of())
+    clusters.push(move c0)
+    let cluster1_blocks = std.bytes.Bytes.new()
+    append_simple_block(mut cluster1_blocks, 1u64, 0i64, 0x80u8, b"K1")
+    let c1 = make_cluster(1_000u64, cluster1_blocks.view_of())
+    clusters.push(move c1)
+    let cluster2_blocks = std.bytes.Bytes.new()
+    append_simple_block(mut cluster2_blocks, 1u64, 0i64, 0x80u8, b"K2")
+    let c2 = make_cluster(2_000u64, cluster2_blocks.view_of())
+    clusters.push(move c2)
+
+    let unsorted: Vec<CueSpec> = []
+    unsorted.push(CueSpec { time_ticks: 2_000u64, track_number: 1u64, cluster_index: 2u64, relative_pos: .Some(7u64) })
+    unsorted.push(CueSpec { time_ticks: 0u64, track_number: 2u64, cluster_index: 0u64 })
+    unsorted.push(CueSpec { time_ticks: 1_000u64, track_number: 1u64, cluster_index: 1u64 })
+    unsorted.push(CueSpec { time_ticks: 0u64, track_number: 1u64, cluster_index: 0u64 })
+
+    let bytes = build_fixture(
+        make_default_ebml(),
+        make_default_info(),
+        make_default_tracks(),
+        clusters,
+        unsorted,
+        true,
+        true,
+        false,
+    )
+    let data = bytes.into_vec()
+    provide { bobine.io.MediaReader.Memory(data) } {
+        let d = MkvDemuxer.open(DemuxLimits {})?
+        assert cue_count(d) == 4u64
+        let entry0 = cue_at(d, 0u64) ?? CueEntry {
+            time_ticks: 0u64
+            time_ns: 0i64
+            track_number: 0u64
+            cluster_pos: 0u64
+        }
+        let entry1 = cue_at(d, 1u64) ?? entry0
+        assert entry0.time_ticks == 0u64
+        assert entry0.track_number == 1u64
+        assert entry1.time_ticks == 0u64
+        assert entry1.track_number == 2u64
+
+        let before = seek_to(mut d, -5i64)?
+        assert before.time_ticks == 0u64
+        assert before.track_number == 1u64
+        let before_packet = next_packet(mut d)?
+        assert before_packet.is_some()
+        if before_packet is .Some(bp) {
+            assert bp.track_number == 1u64
+            assert bp.pts_ns == .Some(0i64)
+        }
+        let exact = seek_to(mut d, 1_000_000_000i64)?
+        assert exact.time_ticks == 1_000u64
+        let exact_packet = next_packet(mut d)?
+        assert exact_packet.is_some()
+        if exact_packet is .Some(ep) {
+            assert ep.track_number == 1u64
+            assert ep.pts_ns == .Some(1_000_000_000i64)
+        }
+        let after_exact = next_packet(mut d)?
+        assert after_exact.is_some()
+        if after_exact is .Some(k2) {
+            assert k2.data.to_str_ascii()? == "K2"
+        }
+        let between = seek_to(mut d, 1_500_000_000i64)?
+        assert between.time_ticks == 1_000u64
+        let past = seek_to(mut d, 5_000_000_000i64)?
+        assert past.time_ticks == 2_000u64
+        assert past.relative_pos == .Some(7u64)
+        let forward = next_packet(mut d)?
+        assert forward.is_some()
+        if forward is .Some(fp) {
+            assert fp.data.to_str_ascii()? == "K2"
+        }
+        let back = seek_to(mut d, -1i64)?
+        assert back.time_ticks == 0u64
+        let first = next_packet(mut d)?
+        assert first.is_some()
+        if first is .Some(back_pkt) {
+            assert back_pkt.data.to_str_ascii()? == "K0"
+        }
+    }
+}
+
+test "metadata and packet budgets enforce custom limits" {
+    let bytes = build_valid_mkv()
+    let data = bytes.into_vec()
+    let low_metadata = open_error_with_limits(data, DemuxLimits { max_metadata_bytes: 64u64 })
+    assert low_metadata == .Some(.MetadataLimitExceeded)
+
+    let blocks = std.bytes.Bytes.new()
+    append_simple_block(mut blocks, 1u64, 0i64, 0x80u8, b"0123456789")
+    let cluster = make_cluster(0u64, blocks.view_of())
+    let clusters: Vec<std.bytes.Bytes> = []
+    clusters.push(move cluster)
+    let cues: Vec<CueSpec> = []
+    cues.push(CueSpec { time_ticks: 0u64, track_number: 1u64, cluster_index: 0u64 })
+    let small_packet_bytes = build_fixture(
+        make_default_ebml(),
+        make_default_info(),
+        make_default_tracks(),
+        clusters,
+        cues,
+        true,
+        true,
+        false,
+    )
+    let packet_data = small_packet_bytes.into_vec()
+    let packet_error = next_packet_error(packet_data, DemuxLimits { max_packet_bytes: 8u64 })
+    assert packet_error == .Some(.PacketLimitExceeded)
+
+    let defaults = DemuxLimits {}
+    assert defaults.max_metadata_bytes == 64u64 * 1024u64 * 1024u64
+    assert defaults.max_packet_bytes == 32u64 * 1024u64 * 1024u64
+}
+
+test "SeekHead rejects cycles out-of-bounds offsets and excessive jumps" {
+    let cycle_head = make_seek_head([(TID_SEEK_HEAD, 0u64)])
+    let cycle_bytes = wrap_document(make_default_ebml(), cycle_head.view_of(), false)
+    assert open_error_fixture(cycle_bytes.into_vec()) == .Some(.SeekCycle)
+
+    let oob_head = make_seek_head([(TID_INFO, 999_999u64)])
+    let oob_bytes = wrap_document(make_default_ebml(), oob_head.view_of(), false)
+    assert open_error_fixture(oob_bytes.into_vec()) == .Some(.OutOfBounds)
+
+    let placeholder = make_seek_head([(TID_SEEK_HEAD, 0u64)])
+    let head_len: u64 = placeholder.len()
+    let mismatch_payload = std.bytes.Bytes.new()
+    mismatch_payload.push_bytes(placeholder.view_of())
+    append_elem(mut mismatch_payload, TID_CLUSTER, [])
+    let mismatch_head = make_seek_head([(TID_INFO, head_len)])
+    let mismatch_payload2 = std.bytes.Bytes.new()
+    mismatch_payload2.push_bytes(mismatch_head.view_of())
+    append_elem(mut mismatch_payload2, TID_CLUSTER, [])
+    let mismatch_bytes = wrap_document(make_default_ebml(), mismatch_payload2.view_of(), false)
+    assert open_error_fixture(mismatch_bytes.into_vec()) == .Some(.InvalidElement)
+
+    let cluster_only = std.bytes.Bytes.new()
+    append_elem(mut cluster_only, TID_CLUSTER, [])
+    let cluster_len: u64 = cluster_only.len()
+    let chain = std.bytes.Bytes.new()
+    let head0 = make_seek_head([(TID_SEEK_HEAD, head_len + cluster_len)])
+    chain.push_bytes(head0.view_of())
+    chain.push_bytes(cluster_only.view_of())
+    let index: u64 = 1u64
+    while index < 18u64 {
+        let next_pos: u64 = head_len + cluster_len + index * head_len
+        let entry = make_seek_head([(TID_SEEK_HEAD, next_pos)])
+        chain.push_bytes(entry.view_of())
+        index += 1u64
+    }
+    let chain_bytes = wrap_document(make_default_ebml(), chain.view_of(), false)
+    assert open_error_fixture(chain_bytes.into_vec()) == .Some(.SeekLimitExceeded)
+}
+
+test "huge declared metadata size fails the metadata limit without overflow" {
+    let segment_payload = std.bytes.Bytes.new()
+    append_elem_declared_size(mut segment_payload, TID_INFO, 0x00FF_FFFF_FFFF_FFFEu64, [])
+    let bytes = wrap_document(make_default_ebml(), segment_payload.view_of(), false)
+    assert open_error_fixture(bytes.into_vec()) == .Some(.MetadataLimitExceeded)
+}
+
+test "nesting limit rejects metadata deeper than the configured ceiling" {
+    let bytes = build_valid_mkv()
+    let error = open_error_with_limits(bytes.into_vec(), DemuxLimits { max_nesting: 4u64 })
+    assert error == .Some(.NestingLimitExceeded)
+}
+
+test "truncated EBML Segment Cluster Block and Cue report explicit errors" {
+    let good = build_valid_mkv()
+    assert open_error_fixture(prefix_vec(good, 2u64)) == .Some(.Truncated)
+
+    let seg_doc = std.bytes.Bytes.new()
+    let ebml = make_default_ebml()
+    seg_doc.push_bytes(ebml.view_of())
+    push_ebml_id(mut seg_doc, TID_SEGMENT)
+    push_vint_size(mut seg_doc, 1_000u64)
+    assert open_error_fixture(seg_doc.into_vec()) == .Some(.Truncated)
+
+    let bad_cues = std.bytes.Bytes.new()
+    append_elem_declared_size(mut bad_cues, TID_CUES, 100u64, b"short")
+    let cue_seg_payload = std.bytes.Bytes.new()
+    let info = make_default_info()
+    let tracks = make_default_tracks()
+    cue_seg_payload.push_bytes(info.view_of())
+    cue_seg_payload.push_bytes(tracks.view_of())
+    cue_seg_payload.push_bytes(bad_cues.view_of())
+    let bad_cue_doc = wrap_document(make_default_ebml(), cue_seg_payload.view_of(), false)
+    assert open_error_fixture(bad_cue_doc.into_vec()) == .Some(.Truncated)
+
+    let malformed_cluster = std.bytes.Bytes.new()
+    push_ebml_id(mut malformed_cluster, TID_CLUSTER)
+    push_vint_size(mut malformed_cluster, 100u64)
+    let cluster_actual = std.bytes.Bytes.new()
+    append_uint(mut cluster_actual, TID_CLUSTER_TIMESTAMP, 0u64)
+    append_simple_block(mut cluster_actual, 1u64, 0i64, 0x80u8, b"CX")
+    malformed_cluster.push_bytes(cluster_actual.view_of())
+    let bad_clusters: Vec<std.bytes.Bytes> = []
+    bad_clusters.push(move malformed_cluster)
+    let bad_cues_spec: Vec<CueSpec> = []
+    bad_cues_spec.push(CueSpec { time_ticks: 0u64, track_number: 1u64, cluster_index: 0u64 })
+    let bad_cluster_bytes = build_fixture(
+        make_default_ebml(),
+        make_default_info(),
+        make_default_tracks(),
+        bad_clusters,
+        bad_cues_spec,
+        true,
+        true,
+        false,
+    )
+    assert next_packet_error(bad_cluster_bytes.into_vec(), DemuxLimits {}) == .Some(.Truncated)
+
+    let block_payload = std.bytes.Bytes.new()
+    append_uint(mut block_payload, TID_CLUSTER_TIMESTAMP, 0u64)
+    append_elem_declared_size(mut block_payload, TID_SIMPLE_BLOCK, 100u64, b"xx")
+    let bad_block_cluster = std.bytes.Bytes.new()
+    append_elem(mut bad_block_cluster, TID_CLUSTER, block_payload.view_of())
+    let block_clusters: Vec<std.bytes.Bytes> = []
+    block_clusters.push(move bad_block_cluster)
+    let bad_block_bytes = build_fixture(
+        make_default_ebml(),
+        make_default_info(),
+        make_default_tracks(),
+        block_clusters,
+        bad_cues_spec,
+        true,
+        true,
+        false,
+    )
+    assert next_packet_error(bad_block_bytes.into_vec(), DemuxLimits {}) == .Some(.Truncated)
+}
+
+test "MediaFile MemFs and MediaReader drive a non-UTF-8 filename end to end" {
+    let bytes = build_valid_mkv()
+    let data = bytes.into_vec()
+    let data_len: u64 = data.len()
+    provide { std.sys.MemFs } {
+        let raw_path: [u8] = [0x2Fu8, 0x76u8, 0x69u8, 0x64u8, 0xFFu8, 0x2Eu8, 0x6Du8, 0x6Bu8, 0x76u8]
+        let path = std.path.OsPath.from_bytes(raw_path)
+        let fd = std.sys.Fs.open_os(path, .ReadWriteCreate)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, data)?
+
+        let file = bobine.io.MediaFile.open(path)?
+        assert file.len() == data_len
+        assert file.display_path() == r"/vid\xff.mkv"
+        assert file.identity().len == data_len
+        let head = std.bytes.Bytes.new()
+        let head_result: Result<(), bobine.io.MediaIoError> = try file.read_exact_at(0u64, 4u64, mut head)
+        assert head_result.is_ok()
+        assert head.byte(0u64) == 0x1Au8
+
+        provide { bobine.io.MediaReader.File(move file) } {
+            let d = MkvDemuxer.open(DemuxLimits {})?
+            let entry = seek_to(mut d, 0i64)?
+            assert entry.time_ticks == 0u64
+            let packet = next_packet(mut d)?
+            assert packet.is_some()
+            if packet is .Some(pkt) {
+                assert pkt.track_number == 1u64
+                assert pkt.data.to_str_ascii()? == "V0"
+            }
+        }
+    }
+}
+
+test "track and cue limits reject before parsing excess entries" {
+    let clusters: Vec<std.bytes.Bytes> = []
+    let blocks = std.bytes.Bytes.new()
+    append_simple_block(mut blocks, 1u64, 0i64, 0x80u8, b"L")
+    let cluster = make_cluster(0u64, blocks.view_of())
+    clusters.push(move cluster)
+    let cues: Vec<CueSpec> = []
+    cues.push(CueSpec { time_ticks: 0u64, track_number: 1u64, cluster_index: 0u64 })
+
+    let dup_tracks = std.bytes.Bytes.new()
+    let track_a = make_video_track(
+        1u64,
+        640u64,
+        360u64,
+        0u64,
+        0u64,
+        false,
+        false,
+        "V_MPEG4/ISO/AVC",
+        [0x01u8],
+    )
+    let track_b = make_video_track(
+        1u64,
+        640u64,
+        360u64,
+        0u64,
+        0u64,
+        false,
+        false,
+        "V_MPEG4/ISO/AVC",
+        [0x01u8],
+    )
+    dup_tracks.push_bytes(track_a.view_of())
+    dup_tracks.push_bytes(track_b.view_of())
+    let dup_tracks_elem = std.bytes.Bytes.new()
+    append_elem(mut dup_tracks_elem, TID_TRACKS, dup_tracks.view_of())
+    let track_bytes = build_fixture(
+        make_default_ebml(),
+        make_default_info(),
+        dup_tracks_elem,
+        clusters,
+        cues,
+        true,
+        true,
+        false,
+    )
+    let track_err = open_error_with_limits(track_bytes.into_vec(), DemuxLimits { max_tracks: 1u64 })
+    assert track_err == .Some(.MetadataLimitExceeded)
+
+    let point = std.bytes.Bytes.new()
+    append_uint(mut point, TID_CUE_TIME, 0u64)
+    let pos1 = std.bytes.Bytes.new()
+    append_uint(mut pos1, TID_CUE_TRACK, 1u64)
+    append_uint(mut pos1, TID_CUE_CLUSTER_POSITION, 0u64)
+    append_elem(mut point, TID_CUE_TRACK_POSITIONS, pos1.view_of())
+    let pos2 = std.bytes.Bytes.new()
+    append_uint(mut pos2, TID_CUE_TRACK, 1u64)
+    append_elem(mut point, TID_CUE_TRACK_POSITIONS, pos2.view_of())
+    let cues_payload = std.bytes.Bytes.new()
+    append_elem(mut cues_payload, TID_CUE_POINT, point.view_of())
+    let bad_cues = std.bytes.Bytes.new()
+    append_elem(mut bad_cues, TID_CUES, cues_payload.view_of())
+    let segment_payload = std.bytes.Bytes.new()
+    let info = make_default_info()
+    let tracks = make_default_tracks()
+    segment_payload.push_bytes(info.view_of())
+    segment_payload.push_bytes(tracks.view_of())
+    segment_payload.push_bytes(bad_cues.view_of())
+    let cue_bytes = wrap_document(make_default_ebml(), segment_payload.view_of(), false)
+    let cue_err = open_error_with_limits(cue_bytes.into_vec(), DemuxLimits { max_cues: 1u64 })
+    assert cue_err == .Some(.MetadataLimitExceeded)
+}
+
+test "wide SeekHead retains only followed targets within metadata budget" {
+    let (bytes, budget) = make_wide_seek_head_fixture()
+    let ok = open_error_with_limits(bytes.into_vec(), DemuxLimits { max_metadata_bytes: budget })
+    assert ok.is_none()
+    let (tight_bytes, tight_budget) = make_wide_seek_head_fixture()
+    let tight = open_error_with_limits(
+        tight_bytes.into_vec(),
+        DemuxLimits { max_metadata_bytes: tight_budget - 1u64 },
+    )
+    assert tight == .Some(.MetadataLimitExceeded)
+}
+
+test "sequential SeekHead count is bounded by max_seek_jumps" {
+    let segment_payload = std.bytes.Bytes.new()
+    let empty_head = make_seek_head([])
+    let count: u64 = 0u64
+    while count < 5u64 {
+        segment_payload.push_bytes(empty_head.view_of())
+        count += 1u64
+    }
+    append_elem(mut segment_payload, TID_CLUSTER, [])
+    let bytes = wrap_document(make_default_ebml(), segment_payload.view_of(), false)
+    let error = open_error_with_limits(bytes.into_vec(), DemuxLimits { max_seek_jumps: 4u64 })
+    assert error == .Some(.SeekLimitExceeded)
+}
+
+test "initial next_packet returns earlier audio while seek_to clamps to the first cue" {
+    let clusters: Vec<std.bytes.Bytes> = []
+    let cluster0_blocks = std.bytes.Bytes.new()
+    append_simple_block(mut cluster0_blocks, 2u64, 0i64, 0x80u8, b"A0")
+    let cluster0 = make_cluster(0u64, cluster0_blocks.view_of())
+    clusters.push(move cluster0)
+    let cluster1_blocks = std.bytes.Bytes.new()
+    append_simple_block(mut cluster1_blocks, 1u64, 0i64, 0x80u8, b"V1")
+    let cluster1 = make_cluster(1_000u64, cluster1_blocks.view_of())
+    clusters.push(move cluster1)
+    let cues: Vec<CueSpec> = []
+    cues.push(CueSpec { time_ticks: 1_000u64, track_number: 1u64, cluster_index: 1u64 })
+    let bytes = build_fixture(
+        make_default_ebml(),
+        make_default_info(),
+        make_tracks_with_audio(0u64, 0u64, .None, .None),
+        clusters,
+        cues,
+        true,
+        true,
+        false,
+    )
+    let data = bytes.into_vec()
+    provide { bobine.io.MediaReader.Memory(data) } {
+        let d = MkvDemuxer.open(DemuxLimits {})?
+        let first = next_packet(mut d)?
+        assert first.is_some()
+        if first is .Some(pkt) {
+            assert pkt.track_number == 2u64
+            assert pkt.pts_ns == .Some(0i64)
+            assert pkt.data.to_str_ascii()? == "A0"
+        }
+        let entry = seek_to(mut d, 0i64)?
+        assert entry.time_ticks == 1_000u64
+        assert entry.time_ns == 1_000_000_000i64
+        let after_seek = next_packet(mut d)?
+        assert after_seek.is_some()
+        if after_seek is .Some(pkt) {
+            assert pkt.track_number == 1u64
+            assert pkt.pts_ns == .Some(1_000_000_000i64)
+            assert pkt.data.to_str_ascii()? == "V1"
+        }
+    }
+}
+
+test "seek_to rejects cued Cluster whose declared size exceeds Segment bounds" {
+    let blocks = std.bytes.Bytes.new()
+    append_simple_block(mut blocks, 1u64, 0i64, 0x80u8, b"CS")
+    let cluster_payload = std.bytes.Bytes.new()
+    append_uint(mut cluster_payload, TID_CLUSTER_TIMESTAMP, 0u64)
+    cluster_payload.push_bytes(blocks.view_of())
+    let cluster = std.bytes.Bytes.new()
+    append_elem_declared_size(mut cluster, TID_CLUSTER, 4_096u64, cluster_payload.view_of())
+
+    let clusters: Vec<std.bytes.Bytes> = []
+    clusters.push(move cluster)
+    let cues: Vec<CueSpec> = []
+    cues.push(CueSpec { time_ticks: 0u64, track_number: 1u64, cluster_index: 0u64 })
+    let bytes = build_fixture(
+        make_default_ebml(),
+        make_default_info(),
+        make_default_tracks(),
+        clusters,
+        cues,
+        true,
+        true,
+        false,
+    )
+    let data = bytes.into_vec()
+    provide { bobine.io.MediaReader.Memory(data) } {
+        let d = MkvDemuxer.open(DemuxLimits {})?
+        let result: Result<CueEntry, DemuxError> = try seek_to(mut d, 0i64)
+        assert result.is_err()
+        if result is .Err(err) {
+            assert err == .Truncated
+        }
+    }
+}
+
+test "skipped top-level element headers are charged to the metadata limit" {
+    let segment_payload = std.bytes.Bytes.new()
+    let index: u64 = 0u64
+    while index < 40u64 {
+        append_elem(mut segment_payload, TID_VOID, [])
+        index += 1u64
+    }
+    segment_payload.push_bytes(make_default_info().view_of())
+    let bytes = wrap_document(make_default_ebml(), segment_payload.view_of(), false)
+    let error = open_error_with_limits(bytes.into_vec(), DemuxLimits { max_metadata_bytes: 64u64 })
+    assert error == .Some(.MetadataLimitExceeded)
+}
+
+test "seek_to rejects a cued unknown-size Cluster header that crosses segment_end" {
+    let info = make_default_info()
+    let tracks = make_default_tracks()
+    let blocks = std.bytes.Bytes.new()
+    append_simple_block(mut blocks, 1u64, 0i64, 0x80u8, b"OK")
+    let valid_cluster = make_cluster(0u64, blocks.view_of())
+    let malformed_cluster = std.bytes.Bytes.new()
+    append_elem_unknown(mut malformed_cluster, TID_CLUSTER, [], 8u64)
+
+    let placeholder_cues = make_fixed_width_cue_cues(0u64)
+    let malformed_pos: u64 = info.len() + tracks.len() + placeholder_cues.len() + valid_cluster.len()
+    let cues_elem = make_fixed_width_cue_cues(malformed_pos)
+
+    let segment_payload = std.bytes.Bytes.new()
+    segment_payload.push_bytes(info.view_of())
+    segment_payload.push_bytes(tracks.view_of())
+    segment_payload.push_bytes(cues_elem.view_of())
+    segment_payload.push_bytes(valid_cluster.view_of())
+    segment_payload.push_bytes(malformed_cluster.view_of())
+
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(make_default_ebml().view_of())
+    push_ebml_id(mut out, TID_SEGMENT)
+    push_vint_size(mut out, malformed_pos + 5u64)
+    out.push_bytes(segment_payload.view_of())
+
+    let data = out.into_vec()
+    provide { bobine.io.MediaReader.Memory(data) } {
+        let d = MkvDemuxer.open(DemuxLimits {})?
+        let result: Result<CueEntry, DemuxError> = try seek_to(mut d, 0i64)
+        assert result.is_err()
+        if result is .Err(err) {
+            assert err == .Truncated
+        }
+    }
+}
+
+test "failed seek_to preserves the packet cursor inside the active cluster" {
+    let info = make_default_info()
+    let tracks = make_default_tracks()
+    let blocks = std.bytes.Bytes.new()
+    append_simple_block(mut blocks, 1u64, 0i64, 0x80u8, b"P1")
+    append_simple_block(mut blocks, 1u64, 40i64, 0x00u8, b"P2")
+    let cluster = make_cluster(0u64, blocks.view_of())
+    let cues: Vec<CueSpec> = []
+    cues.push(CueSpec { time_ticks: 0u64, track_number: 1u64, cluster_index: 0u64 })
+    let zero_positions = [0u64]
+    let cues_elem = make_cues_elem(cues, zero_positions)
+
+    let segment_payload = std.bytes.Bytes.new()
+    segment_payload.push_bytes(info.view_of())
+    segment_payload.push_bytes(tracks.view_of())
+    segment_payload.push_bytes(cues_elem.view_of())
+    segment_payload.push_bytes(cluster.view_of())
+    let bytes = wrap_document(make_default_ebml(), segment_payload.view_of(), false)
+
+    let data = bytes.into_vec()
+    provide { bobine.io.MediaReader.Memory(data) } {
+        let d = MkvDemuxer.open(DemuxLimits {})?
+        let first = next_packet(mut d)?
+        assert first.is_some()
+        if first is .Some(pkt) {
+            assert pkt.data.to_str_ascii()? == "P1"
+        }
+        let seek_result: Result<CueEntry, DemuxError> = try seek_to(mut d, 0i64)
+        assert seek_result.is_err()
+        if seek_result is .Err(err) {
+            assert err == .InvalidElement
+        }
+        let second = next_packet(mut d)?
+        assert second.is_some()
+        if second is .Some(pkt) {
+            assert pkt.data.to_str_ascii()? == "P2"
+        }
+    }
+}
+
+test "SeekHead retains one Info target across many repeated entries" {
+    let (bytes, budget) = make_repeated_info_seek_head_fixture(500u64)
+    let data = bytes.into_vec()
+    provide { bobine.io.MediaReader.Memory(data) } {
+        let d = MkvDemuxer.open(DemuxLimits { max_metadata_bytes: budget })?
+        assert cue_count(d) == 1u64
+        let packet = next_packet(mut d)?
+        assert packet.is_some()
+        if packet is .Some(pkt) {
+            assert pkt.data.to_str_ascii()? == "RP"
+        }
+    }
+
+    let (tight_bytes, tight_budget) = make_repeated_info_seek_head_fixture(500u64)
+    let tight = open_error_with_limits(
+        tight_bytes.into_vec(),
+        DemuxLimits { max_metadata_bytes: tight_budget - 1u64 },
+    )
+    assert tight == .Some(.MetadataLimitExceeded)
+}
+
+priv fn exercise_mutated_mkv(data: Vec<u8>) {
+    provide { bobine.io.MediaReader.Memory(data) } {
+        let limits = DemuxLimits {}
+        let open_result: Result<MkvDemuxer, DemuxError> = try MkvDemuxer.open(limits)
+        let demuxer = match open_result {
+            .Ok(value) => value
+            .Err(_) => return,
+        }
+        assert track_count(demuxer) <= limits.max_tracks
+        assert cue_count(demuxer) <= limits.max_cues
+        assert tracks(demuxer).len() == track_count(demuxer)
+        assert info(demuxer).timestamp_scale_ns != 0u64
+        if cue_count(demuxer) > 0u64 {
+            let seek_result: Result<CueEntry, DemuxError> = try seek_to(mut demuxer, 0i64)
+            match seek_result {
+                .Ok(entry) => assert entry.time_ticks <= std.i64.MAX.to_u64()
+                .Err(_) => return,
+            }
+        }
+        let drained: u64 = 0u64
+        while drained < 16u64 {
+            let next_result: Result<Option<DemuxPacket>, DemuxError> = try next_packet(mut demuxer)
+            match next_result {
+                .Ok(.Some(packet)) => {
+                    assert packet.data.len() <= limits.max_packet_bytes
+                    drained += 1u64
+                }
+                .Ok(.None) => return
+                .Err(_) => return,
+            }
+        }
+    }
+}
+
+test "deterministic mutation sweep keeps every malformed MKV bounded" {
+    let base = build_valid_mkv()
+    let base_len: u64 = base.len()
+    let state: u64 = 0x9E37_79B9_7F4A_7C15u64
+    let case: u64 = 0u64
+    while case < 220u64 {
+        state ^= state << 13u64
+        state ^= state >> 7u64
+        state ^= state << 17u64
+        let data: Vec<u8> = []
+        let kind: u64 = state % 3u64
+        if kind == 0u64 {
+            let keep: u64 = state % (base_len + 1u64)
+            let index: u64 = 0u64
+            while index < keep {
+                data.push(base.view_of()[index])
+                index += 1u64
+            }
+        } else {
+            let index: u64 = 0u64
+            while index < base_len {
+                data.push(base.view_of()[index])
+                index += 1u64
+            }
+            if base_len > 0u64 {
+                let pos: u64 = (state >> 8u64) % base_len
+                if kind == 1u64 {
+                    data[pos] = data[pos] ^ 0xFFu8
+                } else {
+                    data[pos] = (state >> 16u64).to_u8()
+                }
+            }
+        }
+        exercise_mutated_mkv(data)
+        case += 1u64
+    }
+    assert case == 220u64
+}
+
+test "failed target refill clears the read-ahead buffer" {
+    let blocks = std.bytes.Bytes.new()
+    append_simple_block(mut blocks, 1u64, 6_656i64, 0x80u8, b"P1")
+    append_simple_block(mut blocks, 1u64, 40i64, 0x00u8, b"P2")
+    let cluster = make_cluster(0u64, blocks.view_of())
+
+    let info = make_default_info()
+    let tracks = make_default_tracks()
+    let placeholder_cues = make_fixed_width_cue_cues(0u64)
+    let cues_len: u64 = placeholder_cues.len()
+    let cluster_start: u64 = info.len() + tracks.len() + cues_len
+    // The high byte of P1's relative timestamp sits five bytes before its end.
+    let target_rel: u64 = cluster_start + 11u64
+    let cues = make_fixed_width_cue_cues(target_rel)
+
+    let segment_payload = std.bytes.Bytes.new()
+    segment_payload.push_bytes(info.view_of())
+    segment_payload.push_bytes(tracks.view_of())
+    segment_payload.push_bytes(cues.view_of())
+    segment_payload.push_bytes(cluster.view_of())
+
+    let ebml = make_default_ebml()
+    let segment_header_len: u64 = 4u64 + size_vint_width(segment_payload.len())
+    let target_abs: u64 = ebml.len() + segment_header_len + target_rel
+    let bytes = wrap_document(ebml, segment_payload.view_of(), false)
+    let data = bytes.into_vec()
+
+    provide { bobine.io.MediaReader.RefillFault(data, target_abs, 6u64) } {
+        let d = MkvDemuxer.open(DemuxLimits {})?
+        let p1 = next_packet(mut d)?
+        assert p1.is_some()
+        if p1 is .Some(pkt) {
+            assert pkt.data.to_str_ascii()? == "P1"
+        }
+        let seek_result: Result<CueEntry, DemuxError> = try seek_to(mut d, 0i64)
+        assert match seek_result {
+            .Err(.Io { .. }) => true
+            _ => false
+        }
+        let p2 = next_packet(mut d)?
+        assert p2.is_some()
+        if p2 is .Some(pkt) {
+            assert pkt.data.to_str_ascii()? == "P2"
+        }
+    }
+}
+
+test "skipped top-level headers during packet iteration are metadata-bounded" {
+    let info = make_default_info()
+    let tracks = make_default_tracks()
+    let blocks0 = std.bytes.Bytes.new()
+    append_simple_block(mut blocks0, 1u64, 0i64, 0x80u8, b"P1")
+    let cluster0 = make_cluster(0u64, blocks0.view_of())
+    let blocks1 = std.bytes.Bytes.new()
+    append_simple_block(mut blocks1, 1u64, 0i64, 0x80u8, b"P2")
+    let cluster1 = make_cluster(1_000u64, blocks1.view_of())
+
+    let placeholder_cues = make_fixed_width_cue_cues(0u64)
+    let cues_len: u64 = placeholder_cues.len()
+    let cluster0_pos: u64 = info.len() + tracks.len() + cues_len
+    let cues = make_fixed_width_cue_cues(cluster0_pos)
+
+    let segment_payload = std.bytes.Bytes.new()
+    segment_payload.push_bytes(info.view_of())
+    segment_payload.push_bytes(tracks.view_of())
+    segment_payload.push_bytes(cues.view_of())
+    segment_payload.push_bytes(cluster0.view_of())
+    let void_count: u64 = 0u64
+    while void_count < 2_200u64 {
+        append_elem(mut segment_payload, TID_VOID, [])
+        void_count += 1u64
+    }
+    segment_payload.push_bytes(cluster1.view_of())
+
+    let bytes = wrap_document(make_default_ebml(), segment_payload.view_of(), false)
+    let data = bytes.into_vec()
+    provide { bobine.io.MediaReader.Memory(data) } {
+        let d = MkvDemuxer.open(DemuxLimits { max_metadata_bytes: 4_096u64 })?
+        let p1 = next_packet(mut d)?
+        assert p1.is_some()
+        if p1 is .Some(pkt) {
+            assert pkt.data.to_str_ascii()? == "P1"
+        }
+        let result: Result<Option<DemuxPacket>, DemuxError> = try next_packet(mut d)
+        assert result.is_err()
+        if result is .Err(err) {
+            assert err == .MetadataLimitExceeded
+        }
+    }
+}
+
+test "CueRelativePosition is validated from the Cluster payload start at open" {
+    let info = make_default_info()
+    let tracks = make_default_tracks()
+    let blocks = std.bytes.Bytes.new()
+    append_simple_block(mut blocks, 1u64, 0i64, 0x80u8, b"R")
+    let cluster = make_cluster(0u64, blocks.view_of())
+
+    let placeholder_cues = make_fixed_width_cue_with_relative(0u64, 0u64)
+    let cues_len: u64 = placeholder_cues.len()
+    let cluster_pos: u64 = info.len() + tracks.len() + cues_len
+    let relative: u64 = cluster.len() - 1u64
+    let cues = make_fixed_width_cue_with_relative(cluster_pos, relative)
+
+    let segment_payload = std.bytes.Bytes.new()
+    segment_payload.push_bytes(info.view_of())
+    segment_payload.push_bytes(tracks.view_of())
+    segment_payload.push_bytes(cues.view_of())
+    segment_payload.push_bytes(cluster.view_of())
+    let bytes = wrap_document(make_default_ebml(), segment_payload.view_of(), false)
+    assert open_error_fixture(bytes.into_vec()) == .Some(.OutOfBounds)
+}
+
+test "CueRelativePosition crossing the Cluster payload end fails in seek_to and preserves the cursor" {
+    let info = make_default_info()
+    let tracks = make_default_tracks()
+    let blocks = std.bytes.Bytes.new()
+    append_simple_block(mut blocks, 1u64, 0i64, 0x80u8, b"P1")
+    append_simple_block(mut blocks, 1u64, 40i64, 0x00u8, b"P2")
+    let cluster = make_cluster(0u64, blocks.view_of())
+    let cluster_payload_len: u64 = cluster.len() - 5u64
+
+    let placeholder_cues = make_fixed_width_cue_with_relative(0u64, 0u64)
+    let cues_len: u64 = placeholder_cues.len()
+    let cluster_pos: u64 = info.len() + tracks.len() + cues_len
+    let cues = make_fixed_width_cue_with_relative(cluster_pos, cluster_payload_len)
+
+    let segment_payload = std.bytes.Bytes.new()
+    segment_payload.push_bytes(info.view_of())
+    segment_payload.push_bytes(tracks.view_of())
+    segment_payload.push_bytes(cues.view_of())
+    segment_payload.push_bytes(cluster.view_of())
+    append_elem(mut segment_payload, TID_VOID, [])
+
+    let bytes = wrap_document(make_default_ebml(), segment_payload.view_of(), false)
+    let data = bytes.into_vec()
+    provide { bobine.io.MediaReader.Memory(data) } {
+        let d = MkvDemuxer.open(DemuxLimits {})?
+        let p1 = next_packet(mut d)?
+        assert p1.is_some()
+        if p1 is .Some(pkt) {
+            assert pkt.data.to_str_ascii()? == "P1"
+        }
+        let seek_result: Result<CueEntry, DemuxError> = try seek_to(mut d, 0i64)
+        assert seek_result.is_err()
+        if seek_result is .Err(err) {
+            assert err == .OutOfBounds
+        }
+        let p2 = next_packet(mut d)?
+        assert p2.is_some()
+        if p2 is .Some(pkt) {
+            assert pkt.data.to_str_ascii()? == "P2"
+        }
+    }
+}

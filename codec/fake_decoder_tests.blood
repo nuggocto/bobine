@@ -1,0 +1,283 @@
+namespace bobine.codec
+
+priv fn drain_video_frames(
+    mut y: Vec<u8>,
+    mut u: Vec<u8>,
+    mut v: Vec<u8>,
+    mut pts_out: Vec<i64>,
+    mut saw_eof: bool,
+) -> u64 needs { VideoDecoder } fails { DecoderError } {
+    let received: u64 = 0u64
+    let running: bool = true
+    while running {
+        let outcome = VideoDecoder.receive(mut y, mut u, mut v)?
+        match outcome {
+            .Frame { value: info } => {
+                let pts: i64 = info.pts_ns ?? 0i64
+                pts_out.push(pts)
+                received += 1u64
+            }
+            .NeedInput => {
+                running = false
+            }
+            .Eof => {
+                saw_eof = true
+                running = false
+            }
+        }
+    }
+    received
+}
+
+priv fn drain_audio_frames(
+    mut pcm: Vec<f32>,
+    mut pts_out: Vec<i64>,
+    mut saw_eof: bool,
+) -> u64 needs { AudioDecoder } fails { DecoderError } {
+    let received: u64 = 0u64
+    let running: bool = true
+    while running {
+        let outcome = AudioDecoder.receive(mut pcm)?
+        match outcome {
+            .Frame { value: info } => {
+                let pts: i64 = info.pts_ns ?? 0i64
+                pts_out.push(pts)
+                received += 1u64
+            }
+            .NeedInput => {
+                running = false
+            }
+            .Eof => {
+                saw_eof = true
+                running = false
+            }
+        }
+    }
+    received
+}
+
+test "FakeVideoDecoder NeedOutput retains packets without frame loss" {
+    provide { VideoDecoder.Fake(FakeVideoConfig { eagain_every: 1u32 }) } {
+        VideoDecoder.open(VideoDecoderConfig { width: 64u32, height: 64u32 })?
+        let y: Vec<u8> = []
+        let u: Vec<u8> = []
+        let v: Vec<u8> = []
+        let pts: Vec<i64> = []
+        let saw_eof = false
+        let sent: u64 = 0u64
+        let need_output: u64 = 0u64
+
+        while sent < 5u64 {
+            let meta = PacketMeta { pts_ns: .Some(sent.to_i64() * 1_000_000i64) }
+            let outcome = VideoDecoder.send([1u8, 2u8], meta)?
+            match outcome {
+                .Accepted => {
+                    sent += 1u64
+                    let _ = drain_video_frames(mut y, mut u, mut v, mut pts, mut saw_eof)?
+                }
+                .NeedOutput => {
+                    need_output += 1u64
+                    let _ = drain_video_frames(mut y, mut u, mut v, mut pts, mut saw_eof)?
+                }
+                .Eof => {
+                    assert false
+                }
+            }
+        }
+
+        assert need_output > 0u64
+        assert pts.len() == 5u64
+        for i in 0..5u64 {
+            assert pts[i] == i.to_i64() * 1_000_000i64
+        }
+        VideoDecoder.close()
+        VideoDecoder.close()
+    }
+}
+
+test "FakeVideoDecoder B-frame delay emerges only after drain" {
+    provide { VideoDecoder.Fake(FakeVideoConfig { reorder_delay: 2u32 }) } {
+        VideoDecoder.open(VideoDecoderConfig { width: 32u32, height: 32u32 })?
+        let y: Vec<u8> = []
+        let u: Vec<u8> = []
+        let v: Vec<u8> = []
+        let pts: Vec<i64> = []
+        let saw_eof = false
+        let before: u64 = 0u64
+
+        for i in 0..5u64 {
+            let meta = PacketMeta { pts_ns: .Some(i.to_i64() * 33_333_333i64) }
+            let outcome = VideoDecoder.send([0u8], meta)?
+            assert match outcome {
+                .Accepted => true
+                _ => false
+            }
+            before += drain_video_frames(mut y, mut u, mut v, mut pts, mut saw_eof)?
+        }
+        assert before == 3u64
+        assert !saw_eof
+
+        VideoDecoder.drain()?
+        let after = drain_video_frames(mut y, mut u, mut v, mut pts, mut saw_eof)?
+        assert after == 2u64
+        assert saw_eof
+        assert pts.len() == 5u64
+        for i in 0..5u64 {
+            assert pts[i] == i.to_i64() * 33_333_333i64
+        }
+
+        VideoDecoder.close()
+    }
+}
+
+test "FakeVideoDecoder discard clears buffered frames and close is idempotent" {
+    provide { VideoDecoder.Fake(FakeVideoConfig { reorder_delay: 2u32 }) } {
+        VideoDecoder.open(VideoDecoderConfig { width: 32u32, height: 32u32 })?
+        for i in 0..4u64 {
+            let meta = PacketMeta { pts_ns: .Some(i.to_i64() * 1_000_000i64) }
+            let _ = VideoDecoder.send([0u8], meta)?
+        }
+        VideoDecoder.discard()?
+
+        let y: Vec<u8> = []
+        let u: Vec<u8> = []
+        let v: Vec<u8> = []
+        let after_discard = VideoDecoder.receive(mut y, mut u, mut v)?
+        assert match after_discard {
+            .NeedInput => true
+            _ => false
+        }
+
+        let outcome = VideoDecoder.send([0u8], PacketMeta { pts_ns: .Some(9_000_000i64) })?
+        assert match outcome {
+            .Accepted => true
+            _ => false
+        }
+
+        VideoDecoder.close()
+        VideoDecoder.close()
+        let closed_send: Result<SendOutcome, DecoderError> =
+            try VideoDecoder.send([0u8], PacketMeta {})
+        assert match closed_send {
+            .Err(.Closed) => true
+            _ => false
+        }
+        let closed_receive: Result<ReceiveOutcome<VideoFrameInfo>, DecoderError> =
+            try VideoDecoder.receive(mut y, mut u, mut v)
+        assert match closed_receive {
+            .Err(.Closed) => true
+            _ => false
+        }
+    }
+}
+
+test "FakeAudioDecoder NeedOutput retains packets without frame loss" {
+    provide { AudioDecoder.Fake(FakeAudioConfig { eagain_every: 1u32, frames_per_packet: 256u32 }) } {
+        AudioDecoder.open(AudioDecoderConfig { sample_rate: 48_000u32, channels: 2u32 })?
+        let pcm: Vec<f32> = []
+        let pts: Vec<i64> = []
+        let saw_eof = false
+        let sent: u64 = 0u64
+        let need_output: u64 = 0u64
+        let frames: u64 = 0u64
+
+        while sent < 5u64 {
+            let meta = PacketMeta { pts_ns: .Some(sent.to_i64() * 5_000_000i64) }
+            let outcome = AudioDecoder.send([1u8, 2u8], meta)?
+            match outcome {
+                .Accepted => {
+                    sent += 1u64
+                    frames += drain_audio_frames(mut pcm, mut pts, mut saw_eof)?
+                }
+                .NeedOutput => {
+                    need_output += 1u64
+                    frames += drain_audio_frames(mut pcm, mut pts, mut saw_eof)?
+                }
+                .Eof => {
+                    assert false
+                }
+            }
+        }
+
+        assert need_output > 0u64
+        assert frames == 5u64
+        assert pts.len() == 5u64
+        for i in 0..5u64 {
+            assert pts[i] == i.to_i64() * 5_000_000i64
+        }
+        AudioDecoder.close()
+        AudioDecoder.close()
+    }
+}
+
+test "FakeAudioDecoder B-frame delay emerges only after drain" {
+    provide { AudioDecoder.Fake(FakeAudioConfig { reorder_delay: 2u32 }) } {
+        AudioDecoder.open(AudioDecoderConfig { sample_rate: 48_000u32, channels: 2u32 })?
+        let pcm: Vec<f32> = []
+        let pts: Vec<i64> = []
+        let saw_eof = false
+        let before: u64 = 0u64
+
+        for i in 0..5u64 {
+            let meta = PacketMeta { pts_ns: .Some(i.to_i64() * 1_000_000i64) }
+            let outcome = AudioDecoder.send([0u8], meta)?
+            assert match outcome {
+                .Accepted => true
+                _ => false
+            }
+            before += drain_audio_frames(mut pcm, mut pts, mut saw_eof)?
+        }
+        assert before == 3u64
+        assert !saw_eof
+
+        AudioDecoder.drain()?
+        let after = drain_audio_frames(mut pcm, mut pts, mut saw_eof)?
+        assert after == 2u64
+        assert saw_eof
+        assert pts.len() == 5u64
+        for i in 0..5u64 {
+            assert pts[i] == i.to_i64() * 1_000_000i64
+        }
+
+        AudioDecoder.close()
+    }
+}
+
+test "FakeAudioDecoder discard clears buffered frames and close is idempotent" {
+    provide { AudioDecoder.Fake(FakeAudioConfig { reorder_delay: 2u32 }) } {
+        AudioDecoder.open(AudioDecoderConfig { sample_rate: 48_000u32, channels: 2u32 })?
+        for i in 0..4u64 {
+            let meta = PacketMeta { pts_ns: .Some(i.to_i64() * 1_000_000i64) }
+            let _ = AudioDecoder.send([0u8], meta)?
+        }
+        AudioDecoder.discard()?
+
+        let pcm: Vec<f32> = []
+        let after_discard = AudioDecoder.receive(mut pcm)?
+        assert match after_discard {
+            .NeedInput => true
+            _ => false
+        }
+
+        let outcome = AudioDecoder.send([0u8], PacketMeta { pts_ns: .Some(9_000_000i64) })?
+        assert match outcome {
+            .Accepted => true
+            _ => false
+        }
+
+        AudioDecoder.close()
+        AudioDecoder.close()
+        let closed_send: Result<SendOutcome, DecoderError> =
+            try AudioDecoder.send([0u8], PacketMeta {})
+        assert match closed_send {
+            .Err(.Closed) => true
+            _ => false
+        }
+        let closed_receive: Result<ReceiveOutcome<AudioFrameInfo>, DecoderError> =
+            try AudioDecoder.receive(mut pcm)
+        assert match closed_receive {
+            .Err(.Closed) => true
+            _ => false
+        }
+    }
+}

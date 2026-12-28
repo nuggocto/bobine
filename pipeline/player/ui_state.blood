@@ -1,0 +1,494 @@
+namespace bobine.pipeline
+
+@derive(Copy, Eq)
+priv enum PlayerWinId {
+    Main
+}
+
+@derive(Copy, Eq)
+priv enum PlayerMsg {
+    FrameTick
+    PauseAt
+    ResumeAt
+    SeekAt
+    SecondSeekAt
+    OpenSecondAt
+    MuteAt
+    VolumeStepAt
+    DurationTimer
+    ExitTimer
+    ProbePoll
+    TogglePause
+    SeekBack
+    SeekForward
+    VolumeUp
+    VolumeDown
+    ToggleMute
+    ToggleFullscreen
+    Escape
+    Quit
+    Changed { info: ui.WindowInfo }
+}
+
+@derive(Copy, Eq)
+priv enum PlayerAudioPending {
+    None
+    WaitOpen
+    WaitStart { seq: u64, sample_rate: u32 }
+    WaitPause { seq: u64, sample_rate: u32 }
+    WaitResume { seq: u64, sample_rate: u32 }
+}
+
+@derive(Copy, Eq)
+priv enum PlayerStepOutcome {
+    Ok
+    Quit
+    ImageFailed
+    Failed { err: PlayerError }
+    Seek { target_ns: i64 }
+    Replace
+}
+
+@derive(Copy, Eq)
+priv enum PlayerLoopOutcome {
+    Quit
+    Failed { err: PlayerError }
+    Seek { target_ns: i64 }
+    Replace
+}
+
+@derive(Copy, Eq)
+priv enum PlayerPresentOutcome {
+    Idle
+    Presented { media_ns: i64 }
+    ImageFailed
+}
+
+priv struct PlayerState {
+    session: bobine.playback.PlaybackSession
+    clock: bobine.playback.MediaClock
+    open_id: u64 = 0u64
+    display_path: str = ""
+    img_w: u64 = 320u64
+    img_h: u64 = 180u64
+    sar_num: u64 = 1u64
+    sar_den: u64 = 1u64
+    duration_ns: Option<u64> = .None
+    has_audio: bool = false
+    frame_id: ui.ImageId = ui.ImageId.none()
+    vp_w: f32 = 320.0f32
+    vp_h: f32 = 180.0f32
+    scale: f32 = 1.0f32
+    fullscreen: bool = false
+    quitting: bool = false
+    window_opened: bool = false
+    audio_started: bool = false
+    audio_sample_rate: u32 = 0u32
+    audio_anchor_ns: Option<i64> = .None
+    audio_frames_played: u64 = 0u64
+    audio_device_frames_consumed: u64 = 0u64
+    audio_gen_device_frames_seen: u64 = 0u64
+    audio_underruns: u64 = 0u64
+    audio_gen_underruns_seen: u64 = 0u64
+    last_gap_rebase_epoch: u64 = 0u64
+    video_frames_decoded: u64 = 0u64
+    first_frame_hold: bool = false
+    audio_interrupted: bool = false
+    audio_stalled: bool = false
+    audio_worker_stopped: bool = false
+    seen_audio_underruns: u64 = 0u64
+    seen_underrun_epoch: u64 = 0u64
+    clock_anchored: bool = false
+    phase_paused: bool = false
+    audio_pending: PlayerAudioPending = .None
+    audio_pending_deadline_ns: u64 = 0u64
+    audio_pending_retry_ns: Option<u64> = .None
+    paused_target_pending: bool = false
+    paused_target_deadline_ns: u64 = 0u64
+    paused_target_retry_ns: Option<u64> = .None
+    next_frame_deadline_ns: Option<u64> = .None
+    timers_armed: bool = false
+    duration_at_ns: Option<u64> = .None
+    exit_at_ns: Option<u64> = .None
+    pause_at_ns: Option<u64> = .None
+    resume_at_ns: Option<u64> = .None
+    scripted_pause_ms: u64 = 0u64
+    probe_poll_at_ns: Option<u64> = .None
+    probe_open_id: u64 = 0u64
+    probe_launched: bool = false
+    probe_active: bool = false
+    seek_at_ns: Option<u64> = .None
+    second_seek_at_ns: Option<u64> = .None
+    open_second_at_ns: Option<u64> = .None
+    mute_at_ns: Option<u64> = .None
+    volume_step_at_ns: Option<u64> = .None
+    scripted_seek_target_ns: Option<i64> = .None
+    scripted_seek_delta_ns: i64 = 0i64
+    scripted_second_seek_target_ns: Option<i64> = .None
+    scripted_second_seek_delta_ns: i64 = 0i64
+    scripted_volume_step_up: bool = false
+    pending_toggle_pause: bool = false
+    pending_pause: bool = false
+    pending_resume: bool = false
+    pending_seek_abs_ns: Option<i64> = .None
+    pending_seek_delta_ns: i64 = 0i64
+    pending_open_second: bool = false
+    pending_mute_toggle: bool = false
+    pending_volume_up: bool = false
+    pending_volume_down: bool = false
+    volume: bobine.audio.VolumeControl = bobine.audio.VolumeControl {}
+    seek_target_ns: i64 = 0i64
+    seek_start_paused: bool = false
+    next_cmd_seq: u64 = 0u64
+    video_eof: bool = false
+    audio_eof: bool = false
+    reached_ended: bool = false
+    last_shown_pts_ns: Option<i64> = .None
+    frames_rendered: u64 = 0u64
+    gen_frames_rendered: u64 = 0u64
+    frames_dropped: u64 = 0u64
+    seeks_completed: u64 = 0u64
+    second_open_succeeded: bool = false
+    second_open_failed: bool = false
+    av_offsets_ns: Vec<i64> = []
+    last_audio_snapshot: PlayerShared = PlayerShared {}
+    last_cpu_ns: u64 = 0u64
+    last_wall_ns: u64 = 0u64
+    active_cpu_ns: u64 = 0u64
+    active_wall_ns: u64 = 0u64
+    paused_cpu_ns: u64 = 0u64
+    paused_wall_ns: u64 = 0u64
+    playback_end_ns: u64 = 0u64
+    pending_film: Option<PlayerFilm> = .None
+}
+
+priv fn player_begin_close(mut state: PlayerState) {
+    if !(state.session.state is .Closed) && !(state.session.state is .Closing) {
+        let _ = bobine.playback.begin_close(mut state.session)
+    }
+}
+
+priv fn player_set_volume(
+    mut state: PlayerState,
+    bridge: std.sync.Shared<std.sync.Mutex<PlayerShared>>,
+    volume: bobine.audio.VolumeControl,
+) {
+    state.volume = volume
+    player_bridge_set_volume(bridge, volume)
+}
+
+priv fn player_telemetry_accumulate(mut state: PlayerState, now_wall_ns: u64) needs {
+    std.sys.HostTelemetry,
+} {
+    let snap = std.sys.HostTelemetry.sample()
+    let cpu_now: u64 = snap.proc_cpu_ns
+    let cpu_delta: u64 = std.u64.saturating_sub(cpu_now, state.last_cpu_ns)
+    let wall_delta: u64 = std.u64.saturating_sub(now_wall_ns, state.last_wall_ns)
+    if state.phase_paused {
+        state.paused_cpu_ns = std.u64.saturating_add(state.paused_cpu_ns, cpu_delta)
+        state.paused_wall_ns = std.u64.saturating_add(state.paused_wall_ns, wall_delta)
+    } else {
+        state.active_cpu_ns = std.u64.saturating_add(state.active_cpu_ns, cpu_delta)
+        state.active_wall_ns = std.u64.saturating_add(state.active_wall_ns, wall_delta)
+    }
+    state.last_cpu_ns = cpu_now
+    state.last_wall_ns = now_wall_ns
+}
+
+priv fn player_arm_scripted_timers(mut state: PlayerState, cfg: PlayerConfig, base_ns: u64) {
+    if cfg.duration_ms > 0u64 {
+        let ns: u64 = std.u64.saturating_mul(cfg.duration_ms, 1_000_000u64)
+        state.duration_at_ns = .Some(std.u64.saturating_add(base_ns, ns))
+    }
+    if cfg.exit_at_ms > 0u64 {
+        let ns: u64 = std.u64.saturating_mul(cfg.exit_at_ms, 1_000_000u64)
+        state.exit_at_ns = .Some(std.u64.saturating_add(base_ns, ns))
+    }
+    if cfg.pause_at_ms > 0u64 {
+        let delta: u64 = std.u64.saturating_mul(cfg.pause_at_ms, 1_000_000u64)
+        let pause_at: u64 = std.u64.saturating_add(base_ns, delta)
+        state.pause_at_ns = .Some(pause_at)
+        state.scripted_pause_ms = cfg.pause_ms
+    }
+    if cfg.seek_at_ms > 0u64 {
+        let delta: u64 = std.u64.saturating_mul(cfg.seek_at_ms, 1_000_000u64)
+        state.seek_at_ns = .Some(std.u64.saturating_add(base_ns, delta))
+        state.scripted_seek_target_ns = cfg.seek_target_ns
+        state.scripted_seek_delta_ns = cfg.seek_delta_ns
+    }
+    if cfg.second_seek_at_ms > 0u64 {
+        let delta: u64 = std.u64.saturating_mul(cfg.second_seek_at_ms, 1_000_000u64)
+        state.second_seek_at_ns = .Some(std.u64.saturating_add(base_ns, delta))
+        state.scripted_second_seek_target_ns = cfg.second_seek_target_ns
+        state.scripted_second_seek_delta_ns = cfg.second_seek_delta_ns
+    }
+    if cfg.open_second_at_ms > 0u64 && cfg.second_path is .Some(_) {
+        let delta: u64 = std.u64.saturating_mul(cfg.open_second_at_ms, 1_000_000u64)
+        state.open_second_at_ns = .Some(std.u64.saturating_add(base_ns, delta))
+    }
+    if cfg.mute_at_ms > 0u64 {
+        let delta: u64 = std.u64.saturating_mul(cfg.mute_at_ms, 1_000_000u64)
+        state.mute_at_ns = .Some(std.u64.saturating_add(base_ns, delta))
+    }
+    if cfg.volume_step_at_ms > 0u64 {
+        let delta: u64 = std.u64.saturating_mul(cfg.volume_step_at_ms, 1_000_000u64)
+        state.volume_step_at_ns = .Some(std.u64.saturating_add(base_ns, delta))
+        state.scripted_volume_step_up = cfg.volume_step_up
+    }
+}
+
+priv fn player_declare_shell(state: PlayerState, mut sh: ui.app.Shell<PlayerWinId, PlayerMsg>) {
+    sh.window(.Main, "Bobine", state.vp_w, state.vp_h)
+    sh.on_close(.Quit)
+    sh.on_change { info => PlayerMsg.Changed { info: info } }
+    sh.on_quit(.Quit)
+
+    if !state.quitting {
+        match state.audio_pending_retry_ns {
+            .Some(deadline) => sh.at("player-audio-cmd", deadline, .FrameTick)
+            .None => ()
+        }
+        match state.paused_target_retry_ns {
+            .Some(deadline) => sh.at("player-seek-frame", deadline, .FrameTick)
+            .None => ()
+        }
+        if state.audio_pending is .None {
+            match state.next_frame_deadline_ns {
+                .Some(deadline) => sh.at("player-frame", deadline, .FrameTick)
+                .None => ()
+            }
+        }
+        match state.pause_at_ns {
+            .Some(deadline) => sh.at("player-pause", deadline, .PauseAt)
+            .None => ()
+        }
+        match state.resume_at_ns {
+            .Some(deadline) => sh.at("player-resume", deadline, .ResumeAt)
+            .None => ()
+        }
+        match state.seek_at_ns {
+            .Some(deadline) => sh.at("player-seek", deadline, .SeekAt)
+            .None => ()
+        }
+        match state.second_seek_at_ns {
+            .Some(deadline) => sh.at("player-seek2", deadline, .SecondSeekAt)
+            .None => ()
+        }
+        match state.open_second_at_ns {
+            .Some(deadline) => sh.at("player-open2", deadline, .OpenSecondAt)
+            .None => ()
+        }
+        match state.mute_at_ns {
+            .Some(deadline) => sh.at("player-mute", deadline, .MuteAt)
+            .None => ()
+        }
+        match state.volume_step_at_ns {
+            .Some(deadline) => sh.at("player-volume-step", deadline, .VolumeStepAt)
+            .None => ()
+        }
+        match state.duration_at_ns {
+            .Some(deadline) => sh.at("player-duration", deadline, .DurationTimer)
+            .None => ()
+        }
+        match state.exit_at_ns {
+            .Some(deadline) => sh.at("player-exit", deadline, .ExitTimer)
+            .None => ()
+        }
+        match state.probe_poll_at_ns {
+            .Some(deadline) => sh.at("player-probe", deadline, .ProbePoll)
+            .None => ()
+        }
+    }
+}
+
+priv fn player_draw_window(_id: PlayerWinId, state: PlayerState, mut v: ui.View<PlayerMsg>) {
+    let root_style = v.style(ui.Style { bg: .Some(ui.Color.srgb(0u8, 0u8, 0u8, 1.0)) })
+    v.col("root", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: root_style }) { mut v =>
+        if !state.frame_id.is_none() {
+            let rect = bobine.fit_rect(
+                state.vp_w,
+                state.vp_h,
+                state.img_w,
+                state.img_h,
+                state.sar_num,
+                state.sar_den,
+                .Deg0,
+            )
+            if rect.w > 0.0 && rect.h > 0.0 {
+                v.image("frame", ui.Size { w: rect.w, h: rect.h }, state.frame_id)
+            }
+        }
+        v.key(ui.KeyIn.Space, ui.Mods {}, .TogglePause)
+        v.key(ui.KeyIn.Left, ui.Mods {}, .SeekBack)
+        v.key(ui.KeyIn.Right, ui.Mods {}, .SeekForward)
+        v.key(ui.KeyIn.Up, ui.Mods {}, .VolumeUp)
+        v.key(ui.KeyIn.Down, ui.Mods {}, .VolumeDown)
+        v.key(ui.KeyIn.Char { ch: 107u32 }, ui.Mods {}, .TogglePause)
+        v.key(ui.KeyIn.Char { ch: 75u32 }, ui.Mods {}, .TogglePause)
+        v.key(ui.KeyIn.Char { ch: 106u32 }, ui.Mods {}, .SeekBack)
+        v.key(ui.KeyIn.Char { ch: 74u32 }, ui.Mods {}, .SeekBack)
+        v.key(ui.KeyIn.Char { ch: 108u32 }, ui.Mods {}, .SeekForward)
+        v.key(ui.KeyIn.Char { ch: 76u32 }, ui.Mods {}, .SeekForward)
+        v.key(ui.KeyIn.Char { ch: 109u32 }, ui.Mods {}, .ToggleMute)
+        v.key(ui.KeyIn.Char { ch: 77u32 }, ui.Mods {}, .ToggleMute)
+        v.key(ui.KeyIn.Char { ch: 102u32 }, ui.Mods {}, .ToggleFullscreen)
+        v.key(ui.KeyIn.Char { ch: 70u32 }, ui.Mods {}, .ToggleFullscreen)
+        v.key(ui.KeyIn.Char { ch: 70u32 }, ui.Mods { shift: true }, .ToggleFullscreen)
+        v.key(ui.KeyIn.Char { ch: 113u32 }, ui.Mods {}, .Quit)
+        v.key(ui.KeyIn.Char { ch: 81u32 }, ui.Mods {}, .Quit)
+        v.key(ui.KeyIn.Char { ch: 81u32 }, ui.Mods { shift: true }, .Quit)
+        v.key(ui.KeyIn.Escape, ui.Mods {}, .Escape)
+    }
+}
+
+priv fn player_handle_msg(
+    mut state: PlayerState,
+    move msg: PlayerMsg,
+    mut cmds: ui.Cmds<PlayerMsg>,
+) {
+    match move msg {
+        .FrameTick => {
+            state.next_frame_deadline_ns = .None
+            state.paused_target_retry_ns = .None
+            state.audio_pending_retry_ns = .None
+        }
+        .ProbePoll => {
+            state.probe_poll_at_ns = .None
+        }
+        .PauseAt => {
+            state.pause_at_ns = .None
+            state.pending_toggle_pause = false
+            state.pending_resume = false
+            state.pending_pause = true
+            if state.scripted_pause_ms > 0u64 {
+                let pause_ns: u64 =
+                    std.u64.saturating_mul(state.scripted_pause_ms, 1_000_000u64)
+                state.resume_at_ns = .Some(std.u64.saturating_add(std.perf.now_ns(), pause_ns))
+            }
+        }
+        .ResumeAt => {
+            state.resume_at_ns = .None
+            state.pending_toggle_pause = false
+            state.pending_pause = false
+            state.pending_resume = true
+        }
+        .SeekAt => {
+            state.seek_at_ns = .None
+            match state.scripted_seek_target_ns {
+                .Some(target) => {
+                    state.pending_seek_abs_ns = .Some(target)
+                    state.pending_seek_delta_ns = 0i64
+                }
+                .None => {
+                    state.pending_seek_abs_ns = .None
+                    state.pending_seek_delta_ns = std.i64.saturating_add(
+                        state.pending_seek_delta_ns,
+                        state.scripted_seek_delta_ns,
+                    )
+                }
+            }
+        }
+        .SecondSeekAt => {
+            state.second_seek_at_ns = .None
+            match state.scripted_second_seek_target_ns {
+                .Some(target) => {
+                    state.pending_seek_abs_ns = .Some(target)
+                    state.pending_seek_delta_ns = 0i64
+                }
+                .None => {
+                    state.pending_seek_abs_ns = .None
+                    state.pending_seek_delta_ns = std.i64.saturating_add(
+                        state.pending_seek_delta_ns,
+                        state.scripted_second_seek_delta_ns,
+                    )
+                }
+            }
+        }
+        .OpenSecondAt => {
+            state.open_second_at_ns = .None
+            state.pending_open_second = true
+        }
+        .MuteAt => {
+            state.mute_at_ns = .None
+            state.pending_mute_toggle = true
+        }
+        .VolumeStepAt => {
+            state.volume_step_at_ns = .None
+            if state.scripted_volume_step_up {
+                state.pending_volume_up = true
+            } else {
+                state.pending_volume_down = true
+            }
+        }
+        .DurationTimer => {
+            state.duration_at_ns = .None
+            state.exit_at_ns = .None
+            player_begin_close(mut state)
+            state.quitting = true
+            cmds.quit()
+        }
+        .ExitTimer => {
+            state.exit_at_ns = .None
+            state.duration_at_ns = .None
+            player_begin_close(mut state)
+            state.quitting = true
+            cmds.quit()
+        }
+        .TogglePause => {
+            if state.pending_pause {
+                state.pending_pause = false
+                state.pending_resume = true
+            } else if state.pending_resume {
+                state.pending_resume = false
+                state.pending_pause = true
+            } else {
+                state.pending_toggle_pause = !state.pending_toggle_pause
+            }
+        }
+        .SeekBack => {
+            state.pending_seek_delta_ns = std.i64.saturating_add(
+                state.pending_seek_delta_ns,
+                -5_000_000_000i64,
+            )
+        }
+        .SeekForward => {
+            state.pending_seek_delta_ns = std.i64.saturating_add(
+                state.pending_seek_delta_ns,
+                5_000_000_000i64,
+            )
+        }
+        .VolumeUp => {
+            state.pending_volume_up = true
+        }
+        .VolumeDown => {
+            state.pending_volume_down = true
+        }
+        .ToggleMute => {
+            state.pending_mute_toggle = true
+        }
+        .ToggleFullscreen => {
+            state.fullscreen = !state.fullscreen
+            cmds.fullscreen()
+        }
+        .Escape => {
+            if state.fullscreen {
+                state.fullscreen = false
+                cmds.fullscreen()
+            } else {
+                player_begin_close(mut state)
+                state.quitting = true
+                cmds.quit()
+            }
+        }
+        .Quit => {
+            player_begin_close(mut state)
+            state.quitting = true
+            cmds.quit()
+        }
+        .Changed { info } => {
+            state.vp_w = info.w
+            state.vp_h = info.h
+            state.scale = info.scale
+        }
+    }
+}
