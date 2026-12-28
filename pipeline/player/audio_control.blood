@@ -1,0 +1,474 @@
+namespace bobine.pipeline
+
+priv fn player_queue_cmd(
+    cmd_ch: std.sync.Channel<PlayerAudioCmd>,
+    cmd: PlayerAudioCmd,
+) -> bool {
+    match cmd_ch.try_send(cmd) {
+        .Ok(_) => true
+        .Err(.Full { item }) => {
+            let _ = item
+            false
+        }
+        .Err(.Closed { item }) => {
+            let _ = item
+            false
+        }
+    }
+}
+
+priv fn player_reply_seq(reply: PlayerAudioReply) -> Option<u64> {
+    match reply {
+        .Started { seq } => .Some(seq)
+        .Paused { seq, .. } => .Some(seq)
+        .Resumed { seq, .. } => .Some(seq)
+        .PauseFailed { seq } => .Some(seq)
+        .ResumeFailed { seq } => .Some(seq)
+        _ => .None
+    }
+}
+
+priv fn player_note_audio_underruns(mut state: PlayerState, underruns: u64) {
+    if underruns > state.seen_audio_underruns {
+        state.seen_audio_underruns = underruns
+        if underruns > state.audio_gen_underruns_seen {
+            let delta: u64 = underruns - state.audio_gen_underruns_seen
+            state.audio_underruns = std.u64.saturating_add(state.audio_underruns, delta)
+            state.audio_gen_underruns_seen = underruns
+        }
+        state.audio_interrupted = true
+    }
+}
+
+priv fn player_fail_audio_startup(
+    mut state: PlayerState,
+    bridge: std.sync.Shared<std.sync.Mutex<PlayerShared>>,
+    audio_pkt_q: Option<BoundedQueue<PlayerPacketItem>>,
+    err: PlayerError,
+    now_ns: u64,
+) -> PlayerStepOutcome needs { bobine.audio.AudioWake } {
+    state.audio_pending = .None
+    state.audio_pending_retry_ns = .None
+    if state.session.state is .Seeking {
+        state.audio_worker_stopped = true
+        state.audio_interrupted = true
+        state.audio_eof = true
+        state.session.audio_silent_fallback = true
+        player_bridge_set_audio_stop(bridge)
+        player_close_optional_queue(audio_pkt_q)
+        bobine.audio.AudioWake.interrupt()
+        player_apply_silent_seek(mut state, state.seek_target_ns, now_ns)
+        state.audio_started = true
+        state.clock_anchored = true
+        if state.session.intent is .Play {
+            let gen: u64 = state.session.generation
+            let target: i64 = state.seek_target_ns
+            if bobine.playback.complete_seek(mut state.session, gen, target) {
+                state.seeks_completed += 1u64
+            }
+            state.phase_paused = false
+        } else {
+            state.paused_target_pending = true
+            state.paused_target_deadline_ns =
+                std.u64.saturating_add(now_ns, PLAYER_TARGET_PICTURE_TIMEOUT_NS)
+            state.paused_target_retry_ns = .Some(now_ns)
+        }
+        .Ok
+    } else if state.session.state is .Buffering {
+        let snap = player_bridge_snapshot(bridge)
+        if snap.audio_opened || snap.device_lost {
+            state.audio_worker_stopped = true
+            state.audio_interrupted = true
+            state.audio_eof = true
+            state.phase_paused = false
+            state.session.audio_silent_fallback = true
+            player_bridge_set_audio_stop(bridge)
+            player_close_optional_queue(audio_pkt_q)
+            bobine.audio.AudioWake.interrupt()
+            let clk = state.clock
+            bobine.playback.switch_to_monotonic_fallback(mut clk, now_ns)
+            clk.paused = false
+            state.clock = clk
+            state.audio_started = true
+            state.next_frame_deadline_ns = .None
+            let gen: u64 = state.session.generation
+            let _ = bobine.playback.buffering_ready(mut state.session, gen)
+            if state.session.state is .Paused {
+                let clk = state.clock
+                clk.paused = true
+                state.clock = clk
+                state.phase_paused = true
+            }
+            .Ok
+        } else {
+            .Failed { err: err }
+        }
+    } else {
+        player_enter_silent_fallback(mut state, bridge, audio_pkt_q, now_ns)
+        if state.session.state is .Paused {
+            let clk = state.clock
+            let pres: Result<(), bobine.playback.ClockError> =
+                try bobine.playback.MediaClock.pause(mut clk, now_ns)
+            match pres {
+                .Ok(_) => ()
+                .Err(_) => ()
+            }
+            state.clock = clk
+            state.phase_paused = true
+        }
+        .Ok
+    }
+}
+
+priv fn player_begin_pause_cmd(
+    runner: ui.app.Runner<PlayerWinId, PlayerMsg>,
+    mut state: PlayerState,
+    bridge: std.sync.Shared<std.sync.Mutex<PlayerShared>>,
+    cmd_ch: std.sync.Channel<PlayerAudioCmd>,
+    audio_pkt_q: Option<BoundedQueue<PlayerPacketItem>>,
+    sample_rate: u32,
+) -> PlayerStepOutcome needs { bobine.audio.AudioWake, std.sys.HostTelemetry } {
+    let snap = player_bridge_snapshot(bridge)
+    let audio_usable: bool = state.has_audio
+        && !state.audio_worker_stopped
+        && !state.session.audio_silent_fallback
+        && snap.audio_opened
+        && !snap.device_lost
+        && !snap.audio_done
+        && snap.generation == state.session.generation
+    if audio_usable {
+        state.next_cmd_seq += 1u64
+        let seq: u64 = state.next_cmd_seq
+        if player_queue_cmd(cmd_ch, .Pause { seq: seq }) {
+            let now_ns: u64 = std.perf.now_ns()
+            state.audio_pending = .WaitPause { seq: seq, sample_rate: sample_rate }
+            state.audio_pending_deadline_ns =
+                std.u64.saturating_add(now_ns, PLAYER_AUDIO_REPLY_TIMEOUT_NS)
+            state.audio_pending_retry_ns = .Some(std.u64.saturating_add(
+                player_current_runner_ns(runner),
+                PLAYER_TARGET_PICTURE_SLICE_NS,
+            ))
+            return .Ok
+        }
+    }
+
+    let now_ns: u64 = std.perf.now_ns()
+    player_telemetry_accumulate(mut state, now_ns)
+    let natural_audio_end: bool = snap.audio_eof || snap.audio_waiting_for_packets || state.audio_eof
+    if state.has_audio && !state.audio_worker_stopped && !state.session.audio_silent_fallback
+        && !natural_audio_end {
+        player_enter_silent_fallback(mut state, bridge, audio_pkt_q, now_ns)
+    }
+    let clk = state.clock
+    let pres: Result<(), bobine.playback.ClockError> =
+        try bobine.playback.MediaClock.pause(mut clk, now_ns)
+    match pres {
+        .Ok(_) => ()
+        .Err(_) => ()
+    }
+    clk.paused = true
+    state.clock = clk
+    state.next_frame_deadline_ns = .None
+    state.phase_paused = true
+    .Ok
+}
+
+priv fn player_begin_resume_cmd(
+    runner: ui.app.Runner<PlayerWinId, PlayerMsg>,
+    mut state: PlayerState,
+    bridge: std.sync.Shared<std.sync.Mutex<PlayerShared>>,
+    cmd_ch: std.sync.Channel<PlayerAudioCmd>,
+    audio_pkt_q: Option<BoundedQueue<PlayerPacketItem>>,
+    sample_rate: u32,
+) -> PlayerStepOutcome needs { bobine.audio.AudioWake, std.sys.HostTelemetry } {
+    let snap = player_bridge_snapshot(bridge)
+    let audio_dead: bool = state.audio_worker_stopped
+        || state.session.audio_silent_fallback
+        || snap.device_lost
+        || snap.audio_done
+        || !snap.audio_opened
+    let now_ns: u64 = std.perf.now_ns()
+    if audio_dead {
+        let natural_audio_end: bool = snap.audio_eof || snap.audio_waiting_for_packets || state.audio_eof
+        if state.has_audio && !state.audio_worker_stopped && !state.session.audio_silent_fallback
+            && !natural_audio_end {
+            player_enter_silent_fallback(mut state, bridge, audio_pkt_q, now_ns)
+        }
+        let clk = state.clock
+        let res: Result<(), bobine.playback.ClockError> =
+            try bobine.playback.MediaClock.resume(mut clk, .None, now_ns)
+        match res {
+            .Ok(_) => ()
+            .Err(_) => ()
+        }
+        clk.paused = false
+        state.clock = clk
+        player_telemetry_accumulate(mut state, now_ns)
+        state.phase_paused = false
+        state.paused_target_pending = false
+        state.paused_target_retry_ns = .None
+        let _ = player_complete_seeking_play(mut state, now_ns);
+        return .Ok
+    }
+
+    state.next_cmd_seq += 1u64
+    let seq: u64 = state.next_cmd_seq
+    if player_queue_cmd(cmd_ch, .Resume { seq: seq }) {
+        state.audio_pending = .WaitResume { seq: seq, sample_rate: sample_rate }
+        state.audio_pending_deadline_ns =
+            std.u64.saturating_add(now_ns, PLAYER_AUDIO_REPLY_TIMEOUT_NS)
+        state.audio_pending_retry_ns = .Some(std.u64.saturating_add(
+            player_current_runner_ns(runner),
+            PLAYER_TARGET_PICTURE_SLICE_NS,
+        ))
+        return .Ok
+    }
+    let natural_audio_end: bool = snap.audio_eof || snap.audio_waiting_for_packets || state.audio_eof
+    if !natural_audio_end {
+        player_enter_silent_fallback(mut state, bridge, audio_pkt_q, now_ns)
+    }
+    let clk = state.clock
+    let res: Result<(), bobine.playback.ClockError> =
+        try bobine.playback.MediaClock.resume(mut clk, .None, now_ns)
+    match res {
+        .Ok(_) => ()
+        .Err(_) => ()
+    }
+    clk.paused = false
+    state.clock = clk
+    player_telemetry_accumulate(mut state, now_ns)
+    state.phase_paused = false
+    .Ok
+}
+
+priv fn player_arm_paused_target_if_needed(
+    runner: ui.app.Runner<PlayerWinId, PlayerMsg>,
+    mut state: PlayerState,
+    now_ns: u64,
+) {
+    if state.last_shown_pts_ns is .None && !state.paused_target_pending {
+        state.paused_target_pending = true
+        state.paused_target_deadline_ns =
+            std.u64.saturating_add(now_ns, PLAYER_TARGET_PICTURE_TIMEOUT_NS)
+        state.paused_target_retry_ns = .Some(player_current_runner_ns(runner))
+    }
+}
+
+priv fn player_start_audio_gap_mode(
+    runner: ui.app.Runner<PlayerWinId, PlayerMsg>,
+    mut state: PlayerState,
+    now_ns: u64,
+) {
+    state.audio_pending = .None
+    state.audio_pending_retry_ns = .None
+    state.next_frame_deadline_ns = .None
+    state.audio_started = true
+    state.clock_anchored = true
+    let target: i64 = if state.session.state is .Seeking {
+        state.seek_target_ns
+    } else {
+        state.clock.last_media_ns
+    }
+    if state.audio_anchor_ns is .None {
+        state.audio_anchor_ns = .Some(target)
+    }
+    if state.session.state is .Seeking {
+        player_apply_silent_seek(mut state, target, now_ns)
+        if state.session.intent is .Play {
+            let gen: u64 = state.session.generation
+            if bobine.playback.complete_seek(mut state.session, gen, target) {
+                state.seeks_completed += 1u64
+            }
+            state.phase_paused = false
+            let clk = state.clock
+            clk.paused = false
+            state.clock = clk
+        } else {
+            state.paused_target_pending = true
+            state.paused_target_deadline_ns =
+                std.u64.saturating_add(now_ns, PLAYER_TARGET_PICTURE_TIMEOUT_NS)
+            state.paused_target_retry_ns = .Some(player_current_runner_ns(runner))
+        }
+    } else {
+        let clk = state.clock
+        bobine.playback.switch_to_monotonic_fallback(mut clk, now_ns)
+        bobine.playback.seek(mut clk, target, .None, now_ns)
+        clk.paused = state.session.intent is .Pause
+        state.clock = clk
+        if state.session.state is .Buffering {
+            let gen: u64 = state.session.generation
+            let _ = bobine.playback.buffering_ready(mut state.session, gen)
+        }
+        if state.session.state is .Paused {
+            let clk_paused = state.clock
+            let pres: Result<(), bobine.playback.ClockError> =
+                try bobine.playback.MediaClock.pause(mut clk_paused, now_ns)
+            match pres {
+                .Ok(_) => ()
+                .Err(_) => ()
+            }
+            clk_paused.paused = true
+            state.clock = clk_paused
+            state.phase_paused = true
+            if state.session.state is .Paused {
+                player_arm_paused_target_if_needed(runner, mut state, now_ns)
+            }
+        } else {
+            let clk_running = state.clock
+            clk_running.paused = false
+            state.clock = clk_running
+            state.phase_paused = false
+        }
+    }
+}
+
+priv fn player_complete_seeking_play(mut state: PlayerState, now_ns: u64) -> bool {
+    if !(state.session.state is .Seeking) || !(state.session.intent is .Play) {
+        return false
+    }
+    let gen: u64 = state.session.generation
+    let target: i64 = state.seek_target_ns
+    if bobine.playback.complete_seek(mut state.session, gen, target) {
+        state.seeks_completed += 1u64
+    }
+    state.phase_paused = false
+    state.paused_target_pending = false
+    state.paused_target_retry_ns = .None
+    state.next_frame_deadline_ns = .None
+    let clk = state.clock
+    if clk.paused {
+        let res: Result<(), bobine.playback.ClockError> =
+            try bobine.playback.MediaClock.resume(mut clk, .None, now_ns)
+        match res {
+            .Ok(_) => ()
+            .Err(_) => ()
+        }
+    }
+    clk.paused = false
+    state.clock = clk
+    state.clock_anchored = true
+    true
+}
+
+priv fn player_reconcile_audio_intent(
+    runner: ui.app.Runner<PlayerWinId, PlayerMsg>,
+    mut state: PlayerState,
+    bridge: std.sync.Shared<std.sync.Mutex<PlayerShared>>,
+    cmd_ch: std.sync.Channel<PlayerAudioCmd>,
+    audio_pkt_q: Option<BoundedQueue<PlayerPacketItem>>,
+    now_ns: u64,
+) -> PlayerStepOutcome needs { bobine.audio.AudioWake, std.sys.HostTelemetry } {
+    if !state.has_audio || state.audio_worker_stopped || state.session.audio_silent_fallback {
+        return .Ok
+    }
+    if !(state.audio_pending is .None) {
+        return .Ok
+    }
+    let snap = player_bridge_snapshot(bridge)
+    if snap.generation != state.session.generation
+        || !snap.audio_opened
+        || snap.device_lost
+        || snap.audio_done {
+        return .Ok
+    }
+    let sample_rate: u32 = player_clock_sample_rate(snap, state.clock.sample_rate)
+    if state.session.intent is .Pause {
+        if !snap.audio_paused {
+            return player_begin_pause_cmd(
+                runner,
+                mut state,
+                bridge,
+                cmd_ch,
+                audio_pkt_q,
+                sample_rate,
+            )
+        }
+    } else if snap.audio_paused {
+        return player_begin_resume_cmd(
+            runner,
+            mut state,
+            bridge,
+            cmd_ch,
+            audio_pkt_q,
+            sample_rate,
+        )
+    }
+    let _ = now_ns
+    .Ok
+}
+
+priv fn player_handle_pause_failure(
+    runner: ui.app.Runner<PlayerWinId, PlayerMsg>,
+    mut state: PlayerState,
+    bridge: std.sync.Shared<std.sync.Mutex<PlayerShared>>,
+    audio_pkt_q: Option<BoundedQueue<PlayerPacketItem>>,
+) -> PlayerStepOutcome needs { bobine.audio.AudioWake, std.sys.HostTelemetry } {
+    let _ = runner
+    let now_ns: u64 = std.perf.now_ns()
+    if state.session.state is .Seeking {
+        return player_fail_audio_startup(
+            mut state,
+            bridge,
+            audio_pkt_q,
+            .AudioUnavailable,
+            now_ns,
+        )
+    }
+    state.audio_pending = .None
+    state.audio_pending_retry_ns = .None
+    player_telemetry_accumulate(mut state, now_ns)
+    player_enter_silent_fallback(mut state, bridge, audio_pkt_q, now_ns)
+    if state.session.state is .Paused {
+        let clk = state.clock
+        let pres: Result<(), bobine.playback.ClockError> =
+            try bobine.playback.MediaClock.pause(mut clk, now_ns)
+        match pres {
+            .Ok(_) => ()
+            .Err(_) => ()
+        }
+        clk.paused = true
+        state.clock = clk
+        state.phase_paused = true
+        state.next_frame_deadline_ns = .None
+    }
+    .Ok
+}
+
+priv fn player_handle_resume_failure(
+    runner: ui.app.Runner<PlayerWinId, PlayerMsg>,
+    mut state: PlayerState,
+    bridge: std.sync.Shared<std.sync.Mutex<PlayerShared>>,
+    audio_pkt_q: Option<BoundedQueue<PlayerPacketItem>>,
+) -> PlayerStepOutcome needs { bobine.audio.AudioWake, std.sys.HostTelemetry } {
+    let _ = runner
+    let now_ns: u64 = std.perf.now_ns()
+    state.audio_pending = .None
+    state.audio_pending_retry_ns = .None
+    player_telemetry_accumulate(mut state, now_ns)
+    player_enter_silent_fallback(mut state, bridge, audio_pkt_q, now_ns)
+    let clk = state.clock
+    if state.session.state is .Paused {
+        let pres: Result<(), bobine.playback.ClockError> =
+            try bobine.playback.MediaClock.pause(mut clk, now_ns)
+        match pres {
+            .Ok(_) => ()
+            .Err(_) => ()
+        }
+        state.clock = clk
+        state.phase_paused = true
+    } else {
+        let res: Result<(), bobine.playback.ClockError> =
+            try bobine.playback.MediaClock.resume(mut clk, .None, now_ns)
+        match res {
+            .Ok(_) => ()
+            .Err(_) => ()
+        }
+        clk.paused = false
+        state.clock = clk
+        state.phase_paused = false
+        state.paused_target_pending = false
+        state.paused_target_retry_ns = .None
+        let _ = player_complete_seeking_play(mut state, now_ns);
+    }
+    .Ok
+}

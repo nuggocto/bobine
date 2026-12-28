@@ -1,0 +1,319 @@
+namespace bobine.pipeline
+
+priv const PLAYER_CONSTRAINED_POOL_WIDTH: u64 = 3u64
+priv const PLAYER_VIDEO_PACKET_BYTES_AUDIO: u64 = 33_554_432u64
+priv const PLAYER_AUDIO_PACKET_BYTES: u64 = 33_554_432u64
+priv const PLAYER_MAX_VIDEO_MEMORY_BYTES: u64 = 268_435_456u64
+priv const PLAYER_AUDIO_POLL_NS: u64 = 1_000_000u64
+priv const PLAYER_AUDIO_REPLY_TIMEOUT_NS: u64 = 2_000_000_000u64
+priv const PLAYER_AUDIO_STALL_THRESHOLD_NS: u64 = 150_000_000u64
+priv const PLAYER_AUDIO_SUSPEND_SLICE_NS: u64 = 10_000_000u64
+priv const PLAYER_AUDIO_SUSPEND_MAX_SLICES: u32 = 50u32
+priv const PLAYER_TARGET_PICTURE_TIMEOUT_NS: u64 = 2_000_000_000u64
+priv const PLAYER_TARGET_PICTURE_SLICE_NS: u64 = 2_000_000u64
+priv const PLAYER_FRAME_RETRY_NS: u64 = 2_000_000u64
+priv const PLAYER_DRAIN_RETRY_NS: u64 = 2_000_000u64
+priv const PLAYER_DEMUX_PAUSED_SLICE_NS: u64 = 10_000_000u64
+priv const PLAYER_PCM_CHUNK_FRAMES: u64 = 1_024u64
+priv const PLAYER_OUT_MARGIN_FRAMES: u64 = 8u64
+priv const PLAYER_AUDIO_WRITE_CHUNK_FRAMES: u64 = 1_024u64
+priv const PLAYER_TAIL_WAIT_SLICE_NS: u64 = 5_000_000u64
+priv const PLAYER_PROBE_POLL_NS: u64 = 2_000_000u64
+priv const PLAYER_PROBE_VIDEO_MAX_PACKETS: u64 = 2_048u64
+priv const PLAYER_PROBE_AUDIO_MAX_PACKETS: u64 = 65_536u64
+priv const PLAYER_MIN_DECODED_AUDIO_RATE: u32 = 8_000u32
+priv const PLAYER_MAX_DECODED_AUDIO_RATE: u32 = 768_000u32
+priv const PLAYER_AUDIO_GAP_THRESHOLD_NS: i64 = 100_000_000i64
+priv const PLAYER_AUDIO_FIRST_GAP_TOL_NS: i64 = 2_000_000i64
+priv const PLAYER_AUDIO_GAP_POLL_NS: u64 = 5_000_000u64
+priv const PLAYER_PTS_RESYNC_TOLERANCE_NS: u64 = 2_000_000u64
+
+priv const PLAYER_FFMPEG_OK: i32 = 0i32
+priv const PLAYER_FFMPEG_AGAIN: i32 = 1i32
+priv const PLAYER_FFMPEG_EOF: i32 = 2i32
+priv const PLAYER_FFMPEG_ERR_NOT_LOADED: i32 = 3i32
+priv const PLAYER_FFMPEG_ERR_LICENSE: i32 = 4i32
+priv const PLAYER_FFMPEG_ERR_VERSION: i32 = 5i32
+priv const PLAYER_FFMPEG_ERR_INVALID: i32 = 6i32
+priv const PLAYER_FFMPEG_ERR_UNSUPPORTED: i32 = 7i32
+priv const PLAYER_FFMPEG_ERR_CORRUPT: i32 = 8i32
+priv const PLAYER_FFMPEG_ERR_BUF_SMALL: i32 = 9i32
+priv const PLAYER_FFMPEG_CODEC_H264: u32 = 0u32
+priv const PLAYER_FFMPEG_CODEC_AAC: u32 = 1u32
+priv const PLAYER_FFMPEG_STR_CAP: u64 = 512u64
+
+priv fn player_ffmpeg_status_error(code: i32) -> bobine.codec.DecoderError {
+    if code == PLAYER_FFMPEG_ERR_NOT_LOADED {
+        .NotLoaded
+    } else if code == PLAYER_FFMPEG_ERR_LICENSE {
+        .LicenseRejected
+    } else if code == PLAYER_FFMPEG_ERR_VERSION {
+        .VersionMismatch
+    } else if code == PLAYER_FFMPEG_ERR_INVALID {
+        .InvalidConfig
+    } else if code == PLAYER_FFMPEG_ERR_UNSUPPORTED {
+        .UnsupportedFormat
+    } else if code == PLAYER_FFMPEG_ERR_CORRUPT {
+        .CorruptPacket
+    } else if code == PLAYER_FFMPEG_ERR_BUF_SMALL {
+        .BufferTooSmall
+    } else {
+        .Internal
+    }
+}
+
+priv fn player_ffmpeg_raw_string(
+    buf: [u8],
+    len: u32,
+) -> Result<str, bobine.codec.DecoderError> {
+    let n: u64 = len.to_u64()
+    if n == 0u64 || n > buf.len() || buf[n - 1u64] != 0u8 {
+        return .Err(.Internal)
+    }
+    let result: Result<str, std.Malformed> = try std.text.from_utf8_slice(buf[0u64..n - 1u64])
+    match result {
+        .Ok(value) => .Ok(value)
+        .Err(_) => .Err(.Internal)
+    }
+}
+
+priv fn player_probe_ffmpeg_runtime(
+    lib_dir: str,
+) -> Result<(), bobine.codec.DecoderError> needs { bobine.codec.FfmpegRaw } {
+    let lib_bytes: [u8] = lib_dir
+    let avc_path: Vec<u8> = Vec.filled(PLAYER_FFMPEG_STR_CAP, 0u8)
+    let avu_path: Vec<u8> = Vec.filled(PLAYER_FFMPEG_STR_CAP, 0u8)
+    let avc_lic: Vec<u8> = Vec.filled(PLAYER_FFMPEG_STR_CAP, 0u8)
+    let avu_lic: Vec<u8> = Vec.filled(PLAYER_FFMPEG_STR_CAP, 0u8)
+    let meta = bobine.codec.FfmpegRuntimeMetaRaw {}
+    let cap: u64 = PLAYER_FFMPEG_STR_CAP
+    let mut_rc: i32 = 0i32
+    let rc0: i32 = bobine.codec.FfmpegRaw.probe_runtime(
+        lib_bytes,
+        mut avc_path.slice_mut(0u64, cap),
+        mut avu_path.slice_mut(0u64, cap),
+        mut avc_lic.slice_mut(0u64, cap),
+        mut avu_lic.slice_mut(0u64, cap),
+        mut meta,
+    )
+    mut_rc = rc0
+    if mut_rc == PLAYER_FFMPEG_ERR_BUF_SMALL {
+        let avc_path_len: u64 = meta.avcodec_path_len.to_u64()
+        let avu_path_len: u64 = meta.avutil_path_len.to_u64()
+        let avc_lic_len: u64 = meta.avcodec_license_len.to_u64()
+        let avu_lic_len: u64 = meta.avutil_license_len.to_u64()
+        if avc_path_len == 0u64 || avu_path_len == 0u64
+            || avc_lic_len == 0u64 || avu_lic_len == 0u64 {
+            return .Err(.Internal)
+        }
+        avc_path.resize_u8(avc_path_len, 0u8)
+        avu_path.resize_u8(avu_path_len, 0u8)
+        avc_lic.resize_u8(avc_lic_len, 0u8)
+        avu_lic.resize_u8(avu_lic_len, 0u8)
+        let p1: u64 = avc_path.len()
+        let p2: u64 = avu_path.len()
+        let l1: u64 = avc_lic.len()
+        let l2: u64 = avu_lic.len()
+        mut_rc = bobine.codec.FfmpegRaw.probe_runtime(
+            lib_bytes,
+            mut avc_path.slice_mut(0u64, p1),
+            mut avu_path.slice_mut(0u64, p2),
+            mut avc_lic.slice_mut(0u64, l1),
+            mut avu_lic.slice_mut(0u64, l2),
+            mut meta,
+        )
+    }
+    if mut_rc != PLAYER_FFMPEG_OK {
+        return .Err(player_ffmpeg_status_error(mut_rc))
+    }
+    let avc_path_str: str = match player_ffmpeg_raw_string(
+        avc_path.view_of(),
+        meta.avcodec_path_len,
+    ) {
+        .Ok(value) => value
+        .Err(err) => return .Err(err)
+    }
+    let avu_path_str: str = match player_ffmpeg_raw_string(
+        avu_path.view_of(),
+        meta.avutil_path_len,
+    ) {
+        .Ok(value) => value
+        .Err(err) => return .Err(err)
+    }
+    let avc_lic_str: str = match player_ffmpeg_raw_string(
+        avc_lic.view_of(),
+        meta.avcodec_license_len,
+    ) {
+        .Ok(value) => value
+        .Err(err) => return .Err(err)
+    }
+    let avu_lic_str: str = match player_ffmpeg_raw_string(
+        avu_lic.view_of(),
+        meta.avutil_license_len,
+    ) {
+        .Ok(value) => value
+        .Err(err) => return .Err(err)
+    }
+    let validate: Result<(), bobine.codec.DecoderError> =
+        try bobine.codec.validate_ffmpeg_license_and_path(
+            avc_lic_str,
+            avu_lic_str,
+            avc_path_str,
+            avu_path_str,
+        )
+    match validate {
+        .Ok(_) => .Ok(())
+        .Err(err) => .Err(err)
+    }
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub enum PlayerError {
+    Io { err: bobine.io.MediaIoError }
+    Demux { err: bobine.demux.DemuxError }
+    Decoder { err: bobine.codec.DecoderError }
+    AudioUnavailable
+    WindowFailed
+    ImageUploadFailed
+    InvalidConfig
+    SeekTimedOut
+    Aborted
+}
+
+pub struct PlayerConfig {
+    pub path: std.path.OsPath
+    pub second_path: Option<std.path.OsPath> = .None
+    pub open_second_at_ms: u64 = 0u64
+    pub ffmpeg_lib_dir: str = ""
+    pub device: str = "default"
+    pub initial_volume: u8 = 100u8
+    pub initial_mute: bool = false
+    pub headless: bool = false
+    pub play_to_end: bool = false
+    pub duration_ms: u64 = 0u64
+    pub exit_at_ms: u64 = 0u64
+    pub pause_at_ms: u64 = 0u64
+    pub pause_ms: u64 = 0u64
+    pub seek_at_ms: u64 = 0u64
+    pub seek_target_ns: Option<i64> = .None
+    pub seek_delta_ns: i64 = 0i64
+    pub second_seek_at_ms: u64 = 0u64
+    pub second_seek_target_ns: Option<i64> = .None
+    pub second_seek_delta_ns: i64 = 0i64
+    pub mute_at_ms: u64 = 0u64
+    pub volume_step_at_ms: u64 = 0u64
+    pub volume_step_up: bool = false
+}
+
+pub struct PlayerReport {
+    pub display_path: str
+    pub width: u64
+    pub height: u64
+    pub sar_num: u64
+    pub sar_den: u64
+    pub duration_ns: Option<u64>
+    pub elapsed_ms: u64
+    pub active_ms: u64
+    pub paused_ms: u64
+    pub frames_decoded: u64
+    pub frames_rendered: u64
+    pub frames_dropped: u64
+    pub last_shown_pts_ns: Option<i64>
+    pub video_eof: bool
+    pub audio_eof: bool
+    pub reached_ended: bool
+    pub end_advances: u64
+    pub has_audio: bool
+    pub audio_sample_rate: u32
+    pub audio_anchor_ns: Option<i64>
+    pub audio_frames_played: u64
+    pub device_frames_consumed: u64
+    pub underruns: u64
+    pub audio_interrupted: bool
+    pub silent_fallback: bool
+    pub volume_percent: u8
+    pub muted: bool
+    pub seeks_completed: u64
+    pub second_open_succeeded: bool
+    pub second_open_failed: bool
+    pub sync_verdict: bobine.sync.SyncVerdict
+    pub av_offset_abs_max_ns: i64
+    pub av_offset_stats: bobine.sync.SampleStats
+    pub cpu_percent: f64
+}
+
+priv fn player_media_io_message(err: bobine.io.MediaIoError) -> str {
+    match err {
+        .InvalidPath => "invalid local media path"
+        .NotRegularFile { kind } => match kind {
+            .File => "path is not a regular file"
+            .Dir => "path is a directory, not a regular file"
+            .Symlink => "path is a symlink, not a regular file"
+            .Other => "path is a device, pipe, or other special file"
+        }
+        .Io { kind } => std.sys.IoKind.message(kind)
+        .UnexpectedEof => "unexpected end of file"
+        .OutOfBounds => "file offset lies outside the file"
+    }
+}
+
+pub fn player_error_message(err: PlayerError) -> str {
+    match err {
+        .Io { err: io_err } => "media I/O error: ${player_media_io_message(io_err)}"
+        .Demux { err: demux_err } => "container error: ${bobine.demux.demux_error_message(demux_err)}"
+        .Decoder { err: decoder_err } => "decoder error: ${bobine.codec.decoder_error_message(decoder_err)}"
+        .AudioUnavailable => "audio output is unavailable"
+        .WindowFailed => "failed to open the playback window"
+        .ImageUploadFailed => "uploading or replacing the video frame failed"
+        .InvalidConfig => "invalid player configuration"
+        .SeekTimedOut => "the seek target frame did not arrive in time"
+        .Aborted => "playback was aborted"
+    }
+}
+
+pub fn format_player_report(r: PlayerReport) -> str {
+    let sync_label: str = match r.sync_verdict {
+        .WithinTarget => "within 40 ms"
+        .OverTarget => "over 40 ms"
+        .Unmeasured => "unmeasured (no valid A/V sync samples)"
+    }
+    let duration_text: str = match r.duration_ns {
+        .Some(ns) => "${ns} ns"
+        .None => "unknown"
+    }
+    let last_pts: str = match r.last_shown_pts_ns {
+        .Some(pts) => "${pts}"
+        .None => "none"
+    }
+    let stats = r.av_offset_stats
+    let header: str = "player report: ${r.display_path} (${r.width}x${r.height}, sar=${r.sar_num}:${r.sar_den}, duration=$duration_text)"
+    let timing_line: str = "timing: elapsed_ms=${r.elapsed_ms} active_ms=${r.active_ms} paused_ms=${r.paused_ms}"
+    let video_line: str = "video: frames_decoded=${r.frames_decoded} frames_rendered=${r.frames_rendered} frames_dropped=${r.frames_dropped} last_shown_pts_ns=$last_pts video_eof=${r.video_eof}"
+    let state_line: str = "playback: reached_ended=${r.reached_ended} end_advances=${r.end_advances} seeks_completed=${r.seeks_completed} second_open_succeeded=${r.second_open_succeeded} second_open_failed=${r.second_open_failed}"
+    let audio_line: str = "audio: has_audio=${r.has_audio} sample_rate=${r.audio_sample_rate} frames_played=${r.audio_frames_played} device_frames_consumed=${r.device_frames_consumed} underruns=${r.underruns} audio_eof=${r.audio_eof} audio_interrupted=${r.audio_interrupted} silent_fallback=${r.silent_fallback} volume=${r.volume_percent}% muted=${r.muted}"
+    let av_line: str = "sync: $sync_label, abs_max_ns=${r.av_offset_abs_max_ns}, n=${stats.count} min=${stats.min} median=${stats.median} p95=${stats.p95} max=${stats.max} ns"
+    let cpu_line: str = "cpu: ${r.cpu_percent}%"
+    "${header}\n${timing_line}\n${video_line}\n${state_line}\n${audio_line}\n${av_line}\n${cpu_line}"
+}
+
+priv struct PlayerFilm {
+    display_path: str
+    path: std.path.OsPath
+    width: u64
+    height: u64
+    sar_num: u64
+    sar_den: u64
+    duration_ns: Option<u64>
+    video_track: u64
+    video_extradata: Vec<u8>
+    video_colour: bobine.demux.ColourInfo
+    has_audio: bool
+    audio_track: u64
+    audio_sample_rate: u32
+    audio_channels: u32
+    audio_extradata: Vec<u8>
+    audio_seek_preroll_ns: u64
+    audio_origin_sample: Option<i64> = .None
+    audio_frame_samples: u64 = 0u64
+    timestamp_scale_ns: u64 = 0u64
+}

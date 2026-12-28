@@ -1,0 +1,289 @@
+namespace bobine.codec
+
+test "H264ChromaTracker parses every SPS chroma siting in AVCC" {
+    let fixture_avcc: [u8] = [
+        0x01u8, 0x64u8, 0x00u8, 0x1Eu8, 0xFFu8, 0xE1u8, 0x00u8, 0x1Cu8,
+        0x67u8, 0x64u8, 0x00u8, 0x1Eu8, 0xACu8, 0xD9u8, 0x41u8, 0x41u8,
+        0x9Fu8, 0x9Fu8, 0x01u8, 0x6Au8, 0x02u8, 0x02u8, 0x02u8, 0x80u8,
+        0x00u8, 0x00u8, 0x03u8, 0x00u8, 0x80u8, 0x00u8, 0x00u8, 0x1Eu8,
+        0x07u8, 0x8Bu8, 0x16u8, 0xCBu8, 0x01u8, 0x00u8, 0x05u8, 0x68u8,
+        0xEBu8, 0xECu8, 0xB2u8, 0xACu8, 0xFDu8, 0xF8u8, 0xF8u8, 0x00u8,
+    ]
+    let fixture_tracker = H264ChromaTracker.from_avcc(fixture_avcc)
+    assert fixture_tracker.sps_chroma[0u64] is .Absent
+
+    let explicit_left: [u8] = [
+        0x01u8, 0x42u8, 0x00u8, 0x1Eu8, 0xFFu8, 0xE1u8, 0x00u8, 0x09u8,
+        0x67u8, 0x42u8, 0x00u8, 0x1Eu8, 0xF4u8, 0x0Au8, 0x0Fu8, 0xD1u8,
+        0xE0u8, 0x01u8, 0x00u8, 0x04u8, 0x68u8, 0xEBu8, 0xECu8, 0xB2u8,
+    ]
+    let left_tracker = H264ChromaTracker.from_avcc(explicit_left)
+    let left = left_tracker.sps_chroma[0u64]
+    assert match left {
+        .Explicit { value } => value is .Left
+        _ => false
+    }
+
+    let explicit_center: [u8] = [
+        0x01u8, 0x42u8, 0x00u8, 0x1Eu8, 0xFFu8, 0xE1u8, 0x00u8, 0x09u8,
+        0x67u8, 0x42u8, 0x00u8, 0x1Eu8, 0xF4u8, 0x0Au8, 0x0Fu8, 0xD1u8,
+        0x4Au8, 0x01u8, 0x00u8, 0x04u8, 0x68u8, 0xEBu8, 0xECu8, 0xB2u8,
+    ]
+    let center_tracker = H264ChromaTracker.from_avcc(explicit_center)
+    let center = center_tracker.sps_chroma[0u64]
+    assert match center {
+        .Explicit { value } => value is .Center
+        _ => false
+    }
+
+    let high_profile_scaling: [u8] = [
+        0x01u8, 0x64u8, 0x00u8, 0x1Eu8, 0xFFu8, 0xE1u8, 0x00u8, 0x0Du8,
+        0x67u8, 0x64u8, 0x00u8, 0x1Eu8, 0xADu8, 0x79u8, 0xFFu8, 0xFCu8,
+        0x0Eu8, 0x81u8, 0x41u8, 0xFAu8, 0x3Cu8, 0x01u8, 0x00u8, 0x04u8,
+        0x68u8, 0xEBu8, 0xECu8, 0xB2u8,
+    ]
+    let high_tracker = H264ChromaTracker.from_avcc(high_profile_scaling)
+    let high = high_tracker.sps_chroma[0u64]
+    assert match high {
+        .Explicit { value } => value is .Left
+        _ => false
+    }
+}
+
+priv fn push_test_avcc_entry(mut out: Vec<u8>, nal: [u8]) {
+    out.push(((nal.len() >> 8u64) & 255u64).to_u8())
+    out.push((nal.len() & 255u64).to_u8())
+    out.push_bytes(nal)
+}
+
+priv fn push_test_nal(mut out: Vec<u8>, nal: [u8]) {
+    out.push(((nal.len() >> 24u64) & 255u64).to_u8())
+    out.push(((nal.len() >> 16u64) & 255u64).to_u8())
+    out.push(((nal.len() >> 8u64) & 255u64).to_u8())
+    out.push((nal.len() & 255u64).to_u8())
+    out.push_bytes(nal)
+}
+
+test "H264ChromaTracker resolves chroma through the active PPS SPS in multi-SPS AVCC" {
+    let sps_unused_left: [u8] = [0x67u8, 0x42u8, 0x00u8, 0x1Eu8, 0xF8u8, 0x28u8, 0x33u8, 0x47u8, 0x80u8]
+    let sps_active_none: [u8] = [0x67u8, 0x42u8, 0x00u8, 0x1Eu8, 0x5Eu8, 0x0Au8, 0x0Cu8, 0xC8u8]
+    let pps_to_active: [u8] = [0x68u8, 0xA8u8]
+    let slice: [u8] = [0x65u8, 0xF0u8]
+
+    let avcc: Vec<u8> = []
+    avcc.push_bytes([0x01u8, 0x42u8, 0x00u8, 0x1Eu8, 0xFFu8, 0xE2u8])
+    push_test_avcc_entry(mut avcc, sps_unused_left)
+    push_test_avcc_entry(mut avcc, sps_active_none)
+    avcc.push(0x01u8)
+    push_test_avcc_entry(mut avcc, pps_to_active)
+
+    let tracker = H264ChromaTracker.from_avcc(avcc.view_of())
+    assert match tracker.sps_chroma[0u64] {
+        .Explicit { value } => value is .Left
+        _ => false
+    }
+    assert tracker.sps_chroma[1u64] is .Absent
+    assert tracker.pps_present[0u64]
+    assert tracker.pps_to_sps[0u64] == 1u8
+
+    let packet: Vec<u8> = []
+    push_test_nal(mut packet, slice)
+    tracker.observe_packet(packet.view_of(), .Some(1_000i64))
+    let active = tracker.take_for_frame(.Some(1_000i64))
+    assert active is .Absent
+
+    let container = bobine.demux.ColourInfo {
+        chroma_siting_horz: .Some(2u64)
+        chroma_siting_vert: .Some(2u64)
+    }
+    let (_, _, chroma) = resolve_video_color(
+        .None,
+        .None,
+        bitstream_chroma_from_tracked(active, 1u8),
+        container,
+        1080u32,
+    )
+    assert chroma is .Center
+}
+
+test "H264ChromaTracker applies an in-band SPS chroma location to later frames" {
+    let sps_none: [u8] = [0x67u8, 0x42u8, 0x00u8, 0x1Eu8, 0xF8u8, 0x28u8, 0x33u8, 0x20u8]
+    let sps_left: [u8] = [0x67u8, 0x42u8, 0x00u8, 0x1Eu8, 0xF8u8, 0x28u8, 0x33u8, 0x47u8, 0x80u8]
+    let pps: [u8] = [0x68u8, 0xE0u8]
+    let slice: [u8] = [0x65u8, 0xF0u8]
+
+    let avcc: Vec<u8> = []
+    avcc.push_bytes([0x01u8, 0x42u8, 0x00u8, 0x1Eu8, 0xFFu8, 0xE1u8])
+    push_test_avcc_entry(mut avcc, sps_none)
+    avcc.push(0x01u8)
+    push_test_avcc_entry(mut avcc, pps)
+    let tracker = H264ChromaTracker.from_avcc(avcc.view_of())
+
+    let first_packet: Vec<u8> = []
+    push_test_nal(mut first_packet, slice)
+    tracker.observe_packet(first_packet.view_of(), .Some(1_000i64))
+    assert tracker.take_for_frame(.Some(1_000i64)) is .Absent
+
+    let switched_packet: Vec<u8> = []
+    push_test_nal(mut switched_packet, sps_left)
+    push_test_nal(mut switched_packet, slice)
+    tracker.observe_packet(switched_packet.view_of(), .Some(2_000i64))
+    let active = tracker.take_for_frame(.Some(2_000i64))
+    assert match active {
+        .Explicit { value } => value is .Left
+        _ => false
+    }
+
+    let container = bobine.demux.ColourInfo {
+        chroma_siting_horz: .Some(2u64)
+        chroma_siting_vert: .Some(2u64)
+    }
+    let (_, _, chroma) = resolve_video_color(
+        .None,
+        .None,
+        bitstream_chroma_from_tracked(active, 1u8),
+        container,
+        1080u32,
+    )
+    assert chroma is .Left
+}
+
+test "H264ChromaTracker keeps delayed frame SPS chroma authoritative over newer SPS" {
+    let sps_absent: [u8] = [0x67u8, 0x42u8, 0x00u8, 0x1Eu8, 0xF8u8, 0x28u8, 0x33u8, 0x20u8]
+    let sps_center: [u8] = [
+        0x67u8, 0x42u8, 0x00u8, 0x1Eu8, 0xF4u8, 0x0Au8, 0x0Fu8, 0xD1u8, 0x4Au8, 0x01u8,
+    ]
+    let pps: [u8] = [0x68u8, 0xE0u8]
+    let slice: [u8] = [0x65u8, 0xF0u8]
+
+    let avcc: Vec<u8> = []
+    avcc.push_bytes([0x01u8, 0x42u8, 0x00u8, 0x1Eu8, 0xFFu8, 0xE1u8])
+    push_test_avcc_entry(mut avcc, sps_absent)
+    avcc.push(0x01u8)
+    push_test_avcc_entry(mut avcc, pps)
+    let tracker = H264ChromaTracker.from_avcc(avcc.view_of())
+
+    let delayed_packet: Vec<u8> = []
+    push_test_nal(mut delayed_packet, slice)
+    tracker.observe_packet(delayed_packet.view_of(), .Some(967_000_000i64))
+
+    let switched_packet: Vec<u8> = []
+    push_test_nal(mut switched_packet, sps_center)
+    push_test_nal(mut switched_packet, slice)
+    tracker.observe_packet(switched_packet.view_of(), .Some(1_000_000_000i64))
+
+    let delayed = tracker.take_for_frame(.Some(967_000_000i64))
+    assert delayed is .Absent
+    let delayed_chroma = bitstream_chroma_from_tracked(delayed, 2u8)
+    assert delayed_chroma is .None
+    let container = bobine.demux.ColourInfo {
+        chroma_siting_horz: .Some(1u64)
+        chroma_siting_vert: .Some(1u64)
+    }
+    let (_, _, delayed_resolved) = resolve_video_color(
+        .None,
+        .None,
+        delayed_chroma,
+        container,
+        180u32,
+    )
+    assert delayed_resolved is .Left
+
+    let switched = tracker.take_for_frame(.Some(1_000_000_000i64))
+    assert match switched {
+        .Explicit { value } => value is .Center
+        _ => false
+    }
+    let switched_chroma = bitstream_chroma_from_tracked(switched, 1u8)
+    assert match switched_chroma {
+        .Some(.Center) => true
+        _ => false
+    }
+}
+
+test "H264ChromaTracker replaces explicit SPS chroma without a repeated PPS" {
+    let sps_center: [u8] = [
+        0x67u8, 0x42u8, 0x00u8, 0x1Eu8, 0xF4u8, 0x0Au8, 0x0Fu8, 0xD1u8, 0x4Au8, 0x01u8,
+    ]
+    let sps_left: [u8] = [0x67u8, 0x42u8, 0x00u8, 0x1Eu8, 0xF8u8, 0x28u8, 0x33u8, 0x47u8, 0x80u8]
+    let pps: [u8] = [0x68u8, 0xE0u8]
+    let slice: [u8] = [0x65u8, 0xF0u8]
+
+    let avcc: Vec<u8> = []
+    avcc.push_bytes([0x01u8, 0x42u8, 0x00u8, 0x1Eu8, 0xFFu8, 0xE1u8])
+    push_test_avcc_entry(mut avcc, sps_center)
+    avcc.push(0x01u8)
+    push_test_avcc_entry(mut avcc, pps)
+    let tracker = H264ChromaTracker.from_avcc(avcc.view_of())
+
+    let first_packet: Vec<u8> = []
+    push_test_nal(mut first_packet, slice)
+    tracker.observe_packet(first_packet.view_of(), .Some(0i64))
+    let first = tracker.take_for_frame(.Some(0i64))
+    assert match first {
+        .Explicit { value } => value is .Center
+        _ => false
+    }
+
+    let switched_packet: Vec<u8> = []
+    push_test_nal(mut switched_packet, sps_left)
+    push_test_nal(mut switched_packet, slice)
+    tracker.observe_packet(switched_packet.view_of(), .Some(1_000_000_000i64))
+    let switched = tracker.take_for_frame(.Some(1_000_000_000i64))
+    assert match switched {
+        .Explicit { value } => value is .Left
+        _ => false
+    }
+}
+
+test "H264ChromaTracker restores initial AVCC state after discard" {
+    let sps_absent: [u8] = [0x67u8, 0x42u8, 0x00u8, 0x1Eu8, 0xF8u8, 0x28u8, 0x33u8, 0x20u8]
+    let sps_left: [u8] = [0x67u8, 0x42u8, 0x00u8, 0x1Eu8, 0xF8u8, 0x28u8, 0x33u8, 0x47u8, 0x80u8]
+    let pps: [u8] = [0x68u8, 0xE0u8]
+    let slice: [u8] = [0x65u8, 0xF0u8]
+
+    let avcc: Vec<u8> = []
+    avcc.push_bytes([0x01u8, 0x42u8, 0x00u8, 0x1Eu8, 0xFFu8, 0xE1u8])
+    push_test_avcc_entry(mut avcc, sps_absent)
+    avcc.push(0x01u8)
+    push_test_avcc_entry(mut avcc, pps)
+    let tracker = H264ChromaTracker.from_avcc(avcc.view_of())
+
+    let first_packet: Vec<u8> = []
+    push_test_nal(mut first_packet, slice)
+    tracker.observe_packet(first_packet.view_of(), .Some(0i64))
+    assert tracker.take_for_frame(.Some(0i64)) is .Absent
+
+    let switched_packet: Vec<u8> = []
+    push_test_nal(mut switched_packet, sps_left)
+    push_test_nal(mut switched_packet, slice)
+    tracker.observe_packet(switched_packet.view_of(), .Some(1_000_000_000i64))
+    let switched = tracker.take_for_frame(.Some(1_000_000_000i64))
+    assert match switched {
+        .Explicit { value } => value is .Left
+        _ => false
+    }
+
+    tracker = H264ChromaTracker.from_avcc(avcc.view_of())
+    assert tracker.last_active is .Unknown
+    assert tracker.in_flight.is_empty()
+    assert tracker.sps_chroma[0u64] is .Absent
+
+    tracker.observe_packet(first_packet.view_of(), .Some(0i64))
+    let restored = tracker.take_for_frame(.Some(0i64))
+    assert restored is .Absent
+    let restored_chroma = bitstream_chroma_from_tracked(restored, 2u8)
+    assert restored_chroma is .None
+    let container = bobine.demux.ColourInfo {
+        chroma_siting_horz: .Some(2u64)
+        chroma_siting_vert: .Some(2u64)
+    }
+    let (_, _, resolved) = resolve_video_color(
+        .None,
+        .None,
+        restored_chroma,
+        container,
+        180u32,
+    )
+    assert resolved is .Center
+}

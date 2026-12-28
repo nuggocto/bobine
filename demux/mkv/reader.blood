@@ -1,0 +1,398 @@
+namespace bobine.demux
+
+priv const READ_BUFFER_BYTES: u64 = 65_536u64
+priv const DEFAULT_TIMESTAMP_SCALE_NS: u64 = 1_000_000u64
+priv const MAX_SHORT_TEXT_BYTES: u64 = 1024u64
+
+priv const ID_EBML: u32 = 0x1A45DFA3u32
+priv const ID_SEGMENT: u32 = 0x18538067u32
+priv const ID_SEEK_HEAD: u32 = 0x114D9B74u32
+priv const ID_INFO: u32 = 0x1549A966u32
+priv const ID_TRACKS: u32 = 0x1654AE6Bu32
+priv const ID_CLUSTER: u32 = 0x1F43B675u32
+priv const ID_CUES: u32 = 0x1C53BB6Bu32
+priv const ID_TAGS: u32 = 0x1254C367u32
+priv const ID_CHAPTERS: u32 = 0x1043A770u32
+priv const ID_ATTACHMENTS: u32 = 0x1941A469u32
+priv const ID_VOID: u32 = 0xECu32
+priv const ID_CRC32: u32 = 0xBFu32
+
+priv const ID_EBML_MAX_ID_LENGTH: u32 = 0x42F2u32
+priv const ID_EBML_MAX_SIZE_LENGTH: u32 = 0x42F3u32
+priv const ID_EBML_READ_VERSION: u32 = 0x42F7u32
+priv const ID_DOC_TYPE: u32 = 0x4282u32
+priv const ID_DOC_TYPE_READ_VERSION: u32 = 0x4285u32
+priv const ID_SEEK: u32 = 0x4DBBu32
+priv const ID_SEEK_ID: u32 = 0x53ABu32
+priv const ID_SEEK_POSITION: u32 = 0x53ACu32
+priv const ID_TIMESTAMP_SCALE: u32 = 0x2AD7B1u32
+priv const ID_DURATION: u32 = 0x4489u32
+priv const ID_TRACK_ENTRY: u32 = 0xAEu32
+priv const ID_TRACK_NUMBER: u32 = 0xD7u32
+priv const ID_TRACK_TYPE: u32 = 0x83u32
+priv const ID_CODEC_ID: u32 = 0x86u32
+priv const ID_CODEC_PRIVATE: u32 = 0x63A2u32
+priv const ID_DEFAULT_DURATION: u32 = 0x23E383u32
+priv const ID_TRACK_TIMESTAMP_SCALE: u32 = 0x23314Fu32
+priv const ID_CODEC_DELAY: u32 = 0x56AAu32
+priv const ID_SEEK_PREROLL: u32 = 0x56BBu32
+priv const ID_FLAG_LACING: u32 = 0x9Cu32
+priv const ID_CONTENT_ENCODINGS: u32 = 0x6D80u32
+priv const ID_VIDEO: u32 = 0xE0u32
+priv const ID_AUDIO: u32 = 0xE1u32
+priv const ID_PIXEL_WIDTH: u32 = 0xB0u32
+priv const ID_PIXEL_HEIGHT: u32 = 0xBAu32
+priv const ID_DISPLAY_WIDTH: u32 = 0x54B0u32
+priv const ID_DISPLAY_HEIGHT: u32 = 0x54BAu32
+priv const ID_COLOUR: u32 = 0x55B0u32
+priv const ID_MATRIX_COEFFICIENTS: u32 = 0x55B1u32
+priv const ID_CHROMA_SITING_HORZ: u32 = 0x55B7u32
+priv const ID_CHROMA_SITING_VERT: u32 = 0x55B8u32
+priv const ID_RANGE: u32 = 0x55B9u32
+priv const ID_TRANSFER_CHARACTERISTICS: u32 = 0x55BAu32
+priv const ID_PRIMARIES: u32 = 0x55BBu32
+priv const ID_SAMPLING_FREQUENCY: u32 = 0xB5u32
+priv const ID_CHANNELS: u32 = 0x9Fu32
+priv const ID_BIT_DEPTH: u32 = 0x6264u32
+priv const ID_CUE_POINT: u32 = 0xBBu32
+priv const ID_CUE_TIME: u32 = 0xB3u32
+priv const ID_CUE_TRACK_POSITIONS: u32 = 0xB7u32
+priv const ID_CUE_TRACK: u32 = 0xF7u32
+priv const ID_CUE_CLUSTER_POSITION: u32 = 0xF1u32
+priv const ID_CUE_RELATIVE_POSITION: u32 = 0xF0u32
+priv const ID_CUE_CODEC_STATE: u32 = 0xEAu32
+priv const ID_CLUSTER_TIMESTAMP: u32 = 0xE7u32
+priv const ID_SIMPLE_BLOCK: u32 = 0xA3u32
+priv const ID_BLOCK_GROUP: u32 = 0xA0u32
+priv const ID_BLOCK: u32 = 0xA1u32
+priv const ID_CODEC_STATE: u32 = 0xA4u32
+priv const ID_REFERENCE_BLOCK: u32 = 0xFBu32
+priv const ID_DISCARD_PADDING: u32 = 0x75A2u32
+
+@derive(std.Eq, Copy)
+priv struct ElementHeader {
+    id: u32
+    size: Option<u64>
+    header_len: u64
+}
+
+@derive(std.Eq, Copy)
+priv struct SeekTarget {
+    id: u32
+    position: u64
+}
+
+priv struct SeekHeadNode {
+    offset: u64
+    targets: Vec<SeekTarget>
+}
+
+@derive(std.Eq, Copy)
+priv struct RawCuePosition {
+    track_number: u64
+    cluster_pos: u64
+    relative_pos: Option<u64>
+}
+
+priv struct OpenState {
+    info_present: bool
+    tracks_present: bool
+    cues_present: bool
+    heads: Vec<SeekHeadNode>
+    active_path: Vec<u64>
+    completed_heads: Vec<u64>
+    jumps: u64
+}
+
+pub struct MkvDemuxer {
+    priv limits: DemuxLimits
+    priv file_len: u64
+    priv segment_data_offset: u64
+    priv segment_end: u64
+    priv max_id_len: u8
+    priv max_size_len: u8
+    priv timestamp_scale_ns: u64
+    priv info: MkvInfo
+    priv tracks: Vec<TrackInfo>
+    priv cues: Vec<CueEntry>
+    priv primary_cue_indices: Vec<u64>
+    priv primary_video: Option<u64>
+    priv primary_audio: Option<u64>
+    priv metadata_charged: u64
+    priv pos: u64
+    priv buf: std.bytes.Bytes
+    priv buf_start: u64
+    priv first_cluster_offset: Option<u64>
+    priv in_cluster: bool
+    priv cluster_unknown: bool
+    priv cluster_end: u64
+    priv cluster_timestamp: Option<u64>
+    priv pending: Vec<DemuxPacket>
+}
+
+priv fn map_ebml(err: EbmlError) -> DemuxError {
+    match err {
+        .Truncated => .Truncated
+        .InvalidVint | .ReservedVint | .IdTooLong => .InvalidVint
+        .InvalidFloat | .IntegerOverflow | .InvalidUtf8 => .InvalidElement
+    }
+}
+
+priv fn map_block_vint(err: EbmlError) -> DemuxError {
+    match err {
+        .Truncated => .Truncated
+        .InvalidVint | .IdTooLong | .ReservedVint | .InvalidFloat | .IntegerOverflow | .InvalidUtf8 => .InvalidVint
+    }
+}
+
+priv fn check_depth(d: MkvDemuxer, depth: u64) -> () fails { DemuxError } {
+    if depth > d.limits.max_nesting {
+        fail .NestingLimitExceeded
+    }
+}
+
+priv fn charge_metadata(mut d: MkvDemuxer, bytes: u64) -> () fails { DemuxError } {
+    let next = std.u64.checked_add(d.metadata_charged, bytes) catch {
+        std.Overflow { .. } => fail .MetadataLimitExceeded,
+    }
+    if next > d.limits.max_metadata_bytes {
+        fail .MetadataLimitExceeded
+    }
+    d.metadata_charged = next
+}
+
+priv fn charge_element_metadata(
+    mut d: MkvDemuxer,
+    header_len: u64,
+    size: u64,
+) -> () fails { DemuxError } {
+    let total = std.u64.checked_add(header_len, size) catch {
+        std.Overflow { .. } => fail .MetadataLimitExceeded,
+    }
+    charge_metadata(mut d, total)?
+}
+
+priv fn fill_buffer(mut d: MkvDemuxer) -> () needs { bobine.io.MediaReader } fails { DemuxError } {
+    if d.pos >= d.file_len {
+        fail .Truncated
+    }
+    let available: u64 = d.file_len - d.pos
+    let want: u64 = if available > READ_BUFFER_BYTES { READ_BUFFER_BYTES } else { available }
+    let got = bobine.io.MediaReader.read_at(d.pos, want, mut d.buf) catch {
+        err => {
+            d.buf.clear()
+            fail .Io { err: err }
+        },
+    }
+    if got == 0u64 {
+        d.buf.clear()
+        fail .Truncated
+    }
+    d.buf_start = d.pos
+}
+
+priv fn read_u8(mut d: MkvDemuxer) -> u8 needs { bobine.io.MediaReader } fails { DemuxError } {
+    if d.pos >= d.file_len {
+        fail .Truncated
+    }
+    let buf_len: u64 = d.buf.len()
+    let in_buffer: bool = d.pos >= d.buf_start && d.pos < d.buf_start + buf_len
+    if !in_buffer {
+        fill_buffer(mut d)?
+    }
+    let index: u64 = d.pos - d.buf_start
+    let value: u8 = d.buf.byte(index)
+    d.pos += 1u64
+    value
+}
+
+priv fn read_into_bytes(
+    mut d: MkvDemuxer,
+    count: u64,
+    mut out: std.bytes.Bytes,
+) -> () needs { bobine.io.MediaReader } fails { DemuxError } {
+    out.clear()
+    let remaining: u64 = count
+    while remaining > 0u64 {
+        let buf_len: u64 = d.buf.len()
+        let avail: u64 = 0u64
+        if d.pos >= d.buf_start && d.pos < d.buf_start + buf_len {
+            avail = (d.buf_start + buf_len) - d.pos
+        }
+        if avail == 0u64 {
+            fill_buffer(mut d)?
+            let filled_len: u64 = d.buf.len()
+            avail = filled_len - (d.pos - d.buf_start)
+        }
+        let take: u64 = if remaining < avail { remaining } else { avail }
+        let rel: u64 = d.pos - d.buf_start
+        out.push_bytes(d.buf.view_of()[rel..rel + take])
+        d.pos += take
+        remaining -= take
+    }
+}
+
+priv fn read_vint_width(first: u8) -> u8 {
+    1u8 + std.u8.leading_zeros(first)
+}
+
+priv fn read_element_header(mut d: MkvDemuxer) -> ElementHeader needs { bobine.io.MediaReader } fails { DemuxError } {
+    let first_id: u8 = read_u8(mut d)?
+    if first_id == 0u8 {
+        fail .InvalidVint
+    }
+    let id_width: u8 = read_vint_width(first_id)
+    if id_width > 4u8 || id_width > d.max_id_len {
+        fail .InvalidVint
+    }
+    let id_bytes: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+    id_bytes[0] = first_id
+    for i in 1..id_width.to_u64() {
+        id_bytes[i] = read_u8(mut d)?
+    }
+    let id_parsed = bobine.demux.parse_vint_id(id_bytes[0..id_width.to_u64()]) catch {
+        err => fail map_ebml(err),
+    }
+
+    let first_size: u8 = read_u8(mut d)?
+    if first_size == 0u8 {
+        fail .InvalidVint
+    }
+    let size_width: u8 = read_vint_width(first_size)
+    if size_width > 8u8 || size_width > d.max_size_len {
+        fail .InvalidVint
+    }
+    let size_bytes: [u8; 8] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    size_bytes[0] = first_size
+    for i in 1..size_width.to_u64() {
+        size_bytes[i] = read_u8(mut d)?
+    }
+    let size_parsed = bobine.demux.parse_vint_size(size_bytes[0..size_width.to_u64()]) catch {
+        err => fail map_ebml(err),
+    }
+    ElementHeader {
+        id: id_parsed.id
+        size: size_parsed.value
+        header_len: id_parsed.len.to_u64() + size_parsed.len.to_u64()
+    }
+}
+
+priv fn require_known_size(hdr: ElementHeader) -> u64 fails { DemuxError } {
+    match hdr.size {
+        .Some(size) => size
+        .None => fail .UnknownSizeNotAllowed
+    }
+}
+
+priv fn element_end(mut d: MkvDemuxer, size: u64, limit: u64) -> u64 fails { DemuxError } {
+    let end = std.u64.checked_add(d.pos, size) catch {
+        std.Overflow { .. } => fail .Truncated,
+    }
+    if end > limit {
+        fail .Truncated
+    }
+    end
+}
+
+priv fn read_child_header(
+    mut d: MkvDemuxer,
+    parent_end: u64,
+    depth: u64,
+) -> ElementHeader needs { bobine.io.MediaReader } fails { DemuxError } {
+    check_depth(d, depth)?
+    let hdr = read_element_header(mut d)?
+    if d.pos > parent_end {
+        fail .Truncated
+    }
+    hdr
+}
+
+priv fn read_exact_payload(
+    mut d: MkvDemuxer,
+    size: u64,
+    parent_end: u64,
+) -> std.bytes.Bytes needs { bobine.io.MediaReader } fails { DemuxError } {
+    let end = element_end(mut d, size, parent_end)?
+    let out = std.bytes.Bytes.with_capacity(size)
+    read_into_bytes(mut d, size, mut out)?
+    if d.pos != end {
+        fail .Truncated
+    }
+    out
+}
+
+priv fn read_uint_body(
+    mut d: MkvDemuxer,
+    hdr: ElementHeader,
+    parent_end: u64,
+) -> u64 needs { bobine.io.MediaReader } fails { DemuxError } {
+    let size = require_known_size(hdr)?
+    if size > 8u64 {
+        fail .InvalidElement
+    }
+    let payload = read_exact_payload(mut d, size, parent_end)?
+    bobine.demux.decode_uint_be(payload.view_of()) catch {
+        err => fail map_ebml(err),
+    }
+}
+
+priv fn read_sint_body(
+    mut d: MkvDemuxer,
+    hdr: ElementHeader,
+    parent_end: u64,
+) -> i64 needs { bobine.io.MediaReader } fails { DemuxError } {
+    let size = require_known_size(hdr)?
+    if size > 8u64 {
+        fail .InvalidElement
+    }
+    let payload = read_exact_payload(mut d, size, parent_end)?
+    bobine.demux.decode_sint_be(payload.view_of()) catch {
+        err => fail map_ebml(err),
+    }
+}
+
+priv fn read_float_body(
+    mut d: MkvDemuxer,
+    hdr: ElementHeader,
+    parent_end: u64,
+) -> f64 needs { bobine.io.MediaReader } fails { DemuxError } {
+    let size = require_known_size(hdr)?
+    if size != 0u64 && size != 4u64 && size != 8u64 {
+        fail .InvalidElement
+    }
+    let payload = read_exact_payload(mut d, size, parent_end)?
+    bobine.demux.decode_float_be(payload.view_of()) catch {
+        err => fail map_ebml(err),
+    }
+}
+
+priv fn read_text_body(
+    mut d: MkvDemuxer,
+    hdr: ElementHeader,
+    parent_end: u64,
+    max_len: u64,
+) -> str needs { bobine.io.MediaReader } fails { DemuxError } {
+    let size = require_known_size(hdr)?
+    if size > d.limits.max_metadata_bytes {
+        fail .MetadataLimitExceeded
+    }
+    if size > max_len {
+        fail .InvalidElement
+    }
+    let payload = read_exact_payload(mut d, size, parent_end)?
+    bobine.demux.decode_utf8_trimmed(payload.view_of()) catch {
+        err => fail map_ebml(err),
+    }
+}
+
+priv fn skip_element(
+    mut d: MkvDemuxer,
+    hdr: ElementHeader,
+    parent_end: u64,
+    depth: u64,
+) -> () fails { DemuxError } {
+    check_depth(d, depth)?
+    let size = require_known_size(hdr)?
+    let end = element_end(mut d, size, parent_end)?
+    d.pos = end
+}

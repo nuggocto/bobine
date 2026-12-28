@@ -1,0 +1,517 @@
+namespace bobine.demux
+
+pub fn seek_to(
+    mut d: MkvDemuxer,
+    target_ns: i64,
+) -> CueEntry needs { bobine.io.MediaReader } fails { DemuxError } {
+    if d.primary_cue_indices.len() == 0u64 {
+        fail .MissingCues
+    }
+    let chosen_index = cue_lookup_index(
+        d.primary_cue_indices.view_of(),
+        d.cues.view_of(),
+        target_ns,
+    )
+    let cue_index: u64 = d.primary_cue_indices[chosen_index]
+    let entry = d.cues[cue_index]
+
+    let absolute = std.u64.checked_add(d.segment_data_offset, entry.cluster_pos) catch {
+        std.Overflow { .. } => fail .OutOfBounds,
+    }
+    if absolute >= d.segment_end {
+        fail .OutOfBounds
+    }
+    let saved_pos: u64 = d.pos
+    d.pos = absolute
+    let hdr = read_child_header(mut d, d.segment_end, 2u64) catch {
+        err => {
+            d.pos = saved_pos
+            fail err
+        },
+    }
+    if hdr.id != ID_CLUSTER {
+        d.pos = saved_pos
+        fail .InvalidElement
+    }
+    let cluster_limit: u64 = match hdr.size {
+        .Some(size) => element_end(mut d, size, d.segment_end) catch {
+            err => {
+                d.pos = saved_pos
+                fail err
+            },
+        }
+        .None => d.segment_end,
+    }
+    if entry.relative_pos is .Some(rel) {
+        let relative_absolute = std.u64.checked_add(d.pos, rel) catch {
+            std.Overflow { .. } => {
+                d.pos = saved_pos
+                fail .OutOfBounds
+            },
+        }
+        if relative_absolute >= cluster_limit {
+            d.pos = saved_pos
+            fail .OutOfBounds
+        }
+    }
+    d.pos = absolute
+    d.in_cluster = false
+    d.cluster_unknown = false
+    d.cluster_end = d.segment_end
+    d.cluster_timestamp = .None
+    d.pending.clear()
+    entry
+}
+
+priv fn block_timestamp_ns(
+    mut d: MkvDemuxer,
+    cluster_timestamp: Option<u64>,
+    relative_ticks: i16,
+) -> i64 fails { DemuxError } {
+    let base_ticks = match cluster_timestamp {
+        .Some(value) => value
+        .None => fail .MissingClusterTimestamp,
+    }
+    if base_ticks > std.i64.MAX.to_u64() {
+        fail .TimestampOverflow
+    }
+    let absolute_ticks = std.i64.checked_add(base_ticks.to_i64(), relative_ticks.to_i64()) catch {
+        std.Overflow { .. } => fail .TimestampOverflow,
+    }
+    checked_scale_ticks_ns(absolute_ticks, d.timestamp_scale_ns) catch {
+        _err => fail .TimestampOverflow,
+    }
+}
+
+priv fn frame_bytes(raw: [u8], start: u64, length: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(length)
+    if length > 0u64 {
+        out.push_bytes(raw[start..start + length])
+    }
+    out
+}
+
+priv fn laced_frame_pts_ns(
+    base_pts_ns: i64,
+    default_duration_ns: Option<u64>,
+    frame_index: u64,
+) -> Option<i64> fails { DemuxError } {
+    if frame_index == 0u64 {
+        return .Some(base_pts_ns)
+    }
+    match default_duration_ns {
+        .Some(duration_ns) => {
+            if duration_ns > std.i64.MAX.to_u64() {
+                fail .TimestampOverflow
+            }
+            let offset = std.i64.checked_mul(
+                frame_index.to_i64(),
+                duration_ns.to_i64(),
+            ) catch {
+                std.Overflow { .. } => fail .TimestampOverflow,
+            }
+            let pts = std.i64.checked_add(base_pts_ns, offset) catch {
+                std.Overflow { .. } => fail .TimestampOverflow,
+            }
+            .Some(pts)
+        }
+        .None => .None,
+    }
+}
+
+priv fn parse_block_payload(
+    mut d: MkvDemuxer,
+    move payload: std.bytes.Bytes,
+    cluster_timestamp: Option<u64>,
+    simple_block: bool,
+    group_keyframe: bool,
+    discard_padding_ns: i64,
+) -> DemuxPacket fails { DemuxError } {
+    let raw: [u8] = payload.view_of()
+    let len: u64 = raw.len()
+    let at: u64 = 0u64
+
+    let track_vint = bobine.demux.parse_vint_u64(raw[at..]) catch {
+        err => fail map_block_vint(err),
+    }
+    let track_number: u64 = track_vint.value
+    if track_number == 0u64 {
+        fail .InvalidElement
+    }
+    at += track_vint.len.to_u64()
+    if at > len || len - at < 2u64 {
+        fail .Truncated
+    }
+    let relative_ticks: i16 = std.bytes.load_i16_be(raw, at)
+    at += 2u64
+    if at >= len {
+        fail .Truncated
+    }
+    let flags: u8 = raw[at]
+    at += 1u64
+    if simple_block {
+        if (flags & 0x70u8) != 0u8 {
+            fail .InvalidElement
+        }
+    } else if (flags & 0xF1u8) != 0u8 {
+        fail .InvalidElement
+    }
+    let lacing_bits: u8 = flags & 0x06u8
+    let keyframe: bool = if simple_block { (flags & 0x80u8) != 0u8 } else { group_keyframe }
+    let discardable: bool = if simple_block { (flags & 0x01u8) != 0u8 } else { false }
+    let invisible: bool = (flags & 0x08u8) != 0u8
+
+    let track_found: bool = false
+    let flag_lacing: bool = false
+    let codec_delay_ns: u64 = 0u64
+    let default_duration_ns: Option<u64> = .None
+    for track in d.tracks {
+        if track.track_number == track_number {
+            flag_lacing = track.flag_lacing
+            codec_delay_ns = track.codec_delay_ns
+            default_duration_ns = track.default_duration_ns
+            track_found = true
+            break
+        }
+    }
+    if !track_found {
+        fail .InvalidElement
+    }
+
+    let raw_pts_ns: i64 = block_timestamp_ns(mut d, cluster_timestamp, relative_ticks)?
+    if codec_delay_ns > std.i64.MAX.to_u64() {
+        fail .TimestampOverflow
+    }
+    let base_pts_ns: i64 = std.i64.checked_sub(raw_pts_ns, codec_delay_ns.to_i64()) catch {
+        std.Overflow { .. } => fail .TimestampOverflow,
+    }
+
+    let frame_sizes: Vec<u64> = []
+    let frame_count: u64 = 1u64
+
+    if lacing_bits == 0u8 {
+        frame_sizes.push(len - at)
+    } else {
+        if !flag_lacing {
+            fail .InvalidLacing
+        }
+        if at >= len {
+            fail .InvalidLacing
+        }
+        frame_count = raw[at].to_u64() + 1u64
+        if frame_count < 2u64 {
+            fail .InvalidLacing
+        }
+        at += 1u64
+        if lacing_bits == 0x02u8 {
+            let sum: u64 = 0u64
+            let i: u64 = 0u64
+            while i + 1u64 < frame_count {
+                let size: u64 = 0u64
+                let done: bool = false
+                while !done {
+                    if at >= len {
+                        fail .InvalidLacing
+                    }
+                    let part: u8 = raw[at]
+                    at += 1u64
+                    size = std.u64.checked_add(size, part.to_u64()) catch {
+                        std.Overflow { .. } => fail .InvalidLacing,
+                    }
+                    if part != 255u8 {
+                        done = true
+                    }
+                }
+                sum = std.u64.checked_add(sum, size) catch {
+                    std.Overflow { .. } => fail .InvalidLacing,
+                }
+                frame_sizes.push(size)
+                i += 1u64
+            }
+            let data_left: u64 = len - at
+            if sum > data_left {
+                fail .InvalidLacing
+            }
+            frame_sizes.push(data_left - sum)
+        } else if lacing_bits == 0x04u8 {
+            let data_left: u64 = len - at
+            if frame_count == 0u64 || data_left % frame_count != 0u64 {
+                fail .InvalidLacing
+            }
+            let each: u64 = data_left / frame_count
+            for _ in 0..frame_count {
+                frame_sizes.push(each)
+            }
+        } else {
+            if at >= len {
+                fail .InvalidLacing
+            }
+            let first_size_parsed = bobine.demux.parse_vint_u64(raw[at..]) catch {
+                _err => fail .InvalidLacing,
+            }
+            at += first_size_parsed.len.to_u64()
+            let first_size: u64 = first_size_parsed.value
+            if first_size > std.i64.MAX.to_u64() {
+                fail .InvalidLacing
+            }
+            frame_sizes.push(first_size)
+            let sum: u64 = first_size
+            let previous: i64 = first_size.to_i64()
+            let i: u64 = 1u64
+            while i + 1u64 < frame_count {
+                if at >= len {
+                    fail .InvalidLacing
+                }
+                let delta_parsed = bobine.demux.parse_signed_vint(raw[at..]) catch {
+                    _err => fail .InvalidLacing,
+                }
+                at += delta_parsed.len.to_u64()
+                let next_size_i64 = std.i64.checked_add(previous, delta_parsed.value) catch {
+                    std.Overflow { .. } => fail .InvalidLacing,
+                }
+                if next_size_i64 < 0i64 {
+                    fail .InvalidLacing
+                }
+                let next_size: u64 = next_size_i64.to_u64()
+                sum = std.u64.checked_add(sum, next_size) catch {
+                    std.Overflow { .. } => fail .InvalidLacing,
+                }
+                frame_sizes.push(next_size)
+                previous = next_size_i64
+                i += 1u64
+            }
+            let data_left: u64 = len - at
+            if sum > data_left {
+                fail .InvalidLacing
+            }
+            frame_sizes.push(data_left - sum)
+        }
+    }
+
+    if frame_sizes.len() != frame_count {
+        fail .InvalidLacing
+    }
+    let offsets: Vec<u64> = []
+    let total: u64 = 0u64
+    for size in frame_sizes {
+        offsets.push(total)
+        total = std.u64.checked_add(total, size) catch {
+            std.Overflow { .. } => fail .InvalidLacing,
+        }
+    }
+    if total != len - at {
+        fail .InvalidLacing
+    }
+
+    let first_size: u64 = frame_sizes[0u64]
+    let first_start: u64 = at + offsets[0u64]
+    let first_data = frame_bytes(raw, first_start, first_size)
+    let first_padding: i64 = if frame_count == 1u64 || discard_padding_ns < 0i64 {
+        discard_padding_ns
+    } else {
+        0i64
+    }
+    let first_pts = laced_frame_pts_ns(base_pts_ns, default_duration_ns, 0u64)?
+    let first_packet = DemuxPacket {
+        track_number: track_number
+        pts_ns: first_pts
+        discard_padding_ns: first_padding
+        keyframe: keyframe
+        discardable: discardable
+        invisible: invisible
+        data: first_data
+    }
+
+    let index: u64 = frame_count
+    while index > 1u64 {
+        index -= 1u64
+        let size: u64 = frame_sizes[index]
+        let start: u64 = at + offsets[index]
+        let data = frame_bytes(raw, start, size)
+        let padding: i64 = if discard_padding_ns > 0i64 && index + 1u64 == frame_count {
+            discard_padding_ns
+        } else {
+            0i64
+        }
+        let pts = laced_frame_pts_ns(base_pts_ns, default_duration_ns, index)?
+        d.pending.push(DemuxPacket {
+            track_number: track_number
+            pts_ns: pts
+            discard_padding_ns: padding
+            keyframe: keyframe
+            discardable: discardable
+            invisible: invisible
+            data: data
+        })
+    }
+    first_packet
+}
+
+priv fn parse_simple_block(
+    mut d: MkvDemuxer,
+    hdr: ElementHeader,
+    parent_end: u64,
+) -> DemuxPacket needs { bobine.io.MediaReader } fails { DemuxError } {
+    let size = require_known_size(hdr)?
+    if size > d.limits.max_packet_bytes {
+        fail .PacketLimitExceeded
+    }
+    let payload = read_exact_payload(mut d, size, parent_end)?
+    parse_block_payload(
+        mut d,
+        move payload,
+        d.cluster_timestamp,
+        true,
+        false,
+        0i64,
+    )?
+}
+
+priv fn parse_block_group(
+    mut d: MkvDemuxer,
+    hdr: ElementHeader,
+    parent_end: u64,
+) -> DemuxPacket needs { bobine.io.MediaReader } fails { DemuxError } {
+    let size = require_known_size(hdr)?
+    let end = element_end(mut d, size, parent_end)?
+
+    let block_payload = std.bytes.Bytes.new()
+    let has_block: bool = false
+    let has_reference_block: bool = false
+    let discard_padding_ns: i64 = 0i64
+
+    while d.pos < end {
+        let child = read_child_header(mut d, end, 4u64)?
+        if child.id == ID_BLOCK {
+            if has_block {
+                fail .InvalidElement
+            }
+            let block_size = require_known_size(child)?
+            if block_size > d.limits.max_packet_bytes {
+                fail .PacketLimitExceeded
+            }
+            let payload = read_exact_payload(mut d, block_size, end)?
+            block_payload = payload
+            has_block = true
+        } else if child.id == ID_REFERENCE_BLOCK {
+            has_reference_block = true
+            let _ = read_sint_body(mut d, child, end)?
+        } else if child.id == ID_CODEC_STATE {
+            fail .UnsupportedCodecState
+        } else if child.id == ID_DISCARD_PADDING {
+            discard_padding_ns = read_sint_body(mut d, child, end)?
+        } else {
+            skip_element(mut d, child, end, 4u64)?
+        }
+    }
+    if !has_block {
+        fail .InvalidElement
+    }
+    parse_block_payload(
+        mut d,
+        move block_payload,
+        d.cluster_timestamp,
+        false,
+        !has_reference_block,
+        discard_padding_ns,
+    )?
+}
+
+priv fn is_top_level_segment_child(id: u32) -> bool {
+    id == ID_SEEK_HEAD || id == ID_INFO || id == ID_TRACKS || id == ID_CLUSTER
+        || id == ID_CUES || id == ID_TAGS || id == ID_CHAPTERS || id == ID_ATTACHMENTS
+}
+
+priv fn read_cluster_step(mut d: MkvDemuxer) -> Option<DemuxPacket> needs { bobine.io.MediaReader } fails { DemuxError } {
+    let item_offset: u64 = d.pos
+    let hdr = read_element_header(mut d)?
+    if d.pos > d.cluster_end || d.pos > d.segment_end {
+        fail .Truncated
+    }
+    if d.cluster_unknown && is_top_level_segment_child(hdr.id) {
+        d.pos = item_offset
+        d.in_cluster = false
+        return .None
+    }
+    check_depth(d, 3u64)?
+    if hdr.id == ID_CLUSTER_TIMESTAMP {
+        d.cluster_timestamp = .Some(read_uint_body(mut d, hdr, d.cluster_end)?)
+    } else if hdr.id == ID_SIMPLE_BLOCK {
+        let packet = parse_simple_block(mut d, hdr, d.cluster_end)?
+        return .Some(packet)
+    } else if hdr.id == ID_BLOCK_GROUP {
+        let packet = parse_block_group(mut d, hdr, d.cluster_end)?
+        return .Some(packet)
+    } else {
+        skip_element(mut d, hdr, d.cluster_end, 3u64)?
+    }
+    .None
+}
+
+priv fn read_top_level_step(mut d: MkvDemuxer) -> Option<DemuxPacket> needs { bobine.io.MediaReader } fails { DemuxError } {
+    let hdr = read_element_header(mut d)?
+    if d.pos > d.segment_end {
+        fail .Truncated
+    }
+    check_depth(d, 2u64)?
+    if hdr.id == ID_CLUSTER {
+        let cluster_end: u64 = match hdr.size {
+            .Some(size) => element_end(mut d, size, d.segment_end)?
+            .None => d.segment_end
+        }
+        d.cluster_end = cluster_end
+        d.cluster_unknown = hdr.size is .None
+        d.in_cluster = true
+        d.cluster_timestamp = .None
+        d.pending.clear()
+    } else {
+        charge_metadata(mut d, hdr.header_len)?
+        skip_element(mut d, hdr, d.segment_end, 2u64)?
+    }
+    .None
+}
+
+priv fn pop_pending(mut d: MkvDemuxer) -> Option<DemuxPacket> {
+    if d.pending.is_empty() {
+        return .None
+    }
+    let packet = d.pending.pop() catch {
+        std.NotFound { .. } => return .None,
+    }
+    .Some(packet)
+}
+
+pub fn next_packet(
+    mut d: MkvDemuxer,
+) -> Option<DemuxPacket> needs { bobine.io.MediaReader } fails { DemuxError } {
+    let done: bool = false
+    let out: Option<DemuxPacket> = .None
+    while !done {
+        let pending_packet = pop_pending(mut d)
+        if pending_packet is .Some(packet) {
+            out = .Some(packet)
+            done = true
+        } else if d.in_cluster {
+            if d.pos >= d.cluster_end || d.pos >= d.segment_end {
+                d.in_cluster = false
+            } else {
+                let step = read_cluster_step(mut d)?
+                if step is .Some(packet) {
+                    out = .Some(packet)
+                    done = true
+                }
+            }
+        } else {
+            if d.pos >= d.segment_end || d.pos >= d.file_len {
+                done = true
+            } else {
+                let step = read_top_level_step(mut d)?
+                if step is .Some(packet) {
+                    out = .Some(packet)
+                    done = true
+                }
+            }
+        }
+    }
+    out
+}

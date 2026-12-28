@@ -1,0 +1,429 @@
+namespace bobine
+
+@derive(Copy, Eq)
+priv enum WinId {
+    Main
+}
+
+@derive(Copy, Eq)
+priv enum Msg {
+    TogglePattern
+    ToggleFullscreen
+    Quit
+    Changed { info: ui.WindowInfo }
+    SwitchPattern
+    ExitDemo
+}
+
+@derive(Copy)
+priv struct AppState {
+    frame_id: ui.ImageId = ui.ImageId.none()
+    pattern: PatternKind = .PatternA
+    displayed_pattern: PatternKind = .PatternA
+    vp_w: f32 = 960.0
+    vp_h: f32 = 540.0
+    img_w: u64 = 320
+    img_h: u64 = 180
+    fullscreen: bool = false
+    quitting: bool = false
+    upload_needed: bool = true
+    upload_failed: bool = false
+    switch_at_ns: u64 = 0
+    exit_at_ns: u64 = 0
+    switches: u64 = 0
+}
+
+priv fn other_pattern(kind: PatternKind) -> PatternKind {
+    match kind {
+        .PatternA => .PatternB
+        .PatternB => .PatternA
+    }
+}
+
+priv fn pattern_name(kind: PatternKind) -> str {
+    match kind {
+        .PatternA => "a"
+        .PatternB => "b"
+    }
+}
+
+priv fn declare_shell(state: AppState, mut sh: ui.app.Shell<WinId, Msg>) {
+    sh.window(.Main, "Bobine", state.vp_w, state.vp_h)
+    sh.on_close(.Quit)
+    sh.on_change { info => Msg.Changed { info } }
+    sh.on_quit(.Quit)
+    if state.switch_at_ns != 0u64 {
+        sh.at("demo-switch", state.switch_at_ns, .SwitchPattern)
+    }
+    if state.exit_at_ns != 0u64 {
+        sh.at("demo-exit", state.exit_at_ns, .ExitDemo)
+    }
+}
+
+priv fn draw_window(_id: WinId, state: AppState, mut v: ui.View<Msg>) {
+    let root_style = v.style(ui.Style { bg: .Some(ui.Color.srgb(0u8, 0u8, 0u8, 1.0)) })
+    v.col("root", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: root_style }) { mut v =>
+        if !state.frame_id.is_none() {
+            let rect = fit_rect(state.vp_w, state.vp_h, state.img_w, state.img_h, 1u64, 1u64, .Deg0)
+            if rect.w > 0.0 && rect.h > 0.0 {
+                v.image("frame", ui.Size { w: rect.w, h: rect.h }, state.frame_id)
+            }
+        }
+        v.key(ui.KeyIn.Space, ui.Mods {}, .TogglePattern)
+        v.key(ui.KeyIn.Tab, ui.Mods {}, .TogglePattern)
+        v.key(ui.KeyIn.Char { ch: 102u32 }, ui.Mods {}, .ToggleFullscreen)
+        v.key(ui.KeyIn.Char { ch: 70u32 }, ui.Mods {}, .ToggleFullscreen)
+        v.key(ui.KeyIn.Char { ch: 70u32 }, ui.Mods { shift: true }, .ToggleFullscreen)
+        v.key(ui.KeyIn.Escape, ui.Mods {}, .Quit)
+        v.key(ui.KeyIn.Char { ch: 113u32 }, ui.Mods {}, .Quit)
+        v.key(ui.KeyIn.Char { ch: 81u32 }, ui.Mods {}, .Quit)
+        v.key(ui.KeyIn.Char { ch: 81u32 }, ui.Mods { shift: true }, .Quit)
+    }
+}
+
+priv fn handle_msg(mut state: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    match move msg {
+        .TogglePattern => {
+            state.pattern = other_pattern(state.pattern)
+            state.upload_needed = true
+        }
+        .SwitchPattern => {
+            if state.switch_at_ns != 0u64 {
+                state.switch_at_ns = 0u64
+                state.pattern = other_pattern(state.pattern)
+                state.upload_needed = true
+            }
+        }
+        .Changed { info } => {
+            state.vp_w = info.w
+            state.vp_h = info.h
+        }
+        .ToggleFullscreen => {
+            state.fullscreen = !state.fullscreen
+            cmds.fullscreen()
+        }
+        .ExitDemo => {
+            state.exit_at_ns = 0u64
+            state.quitting = true
+            cmds.quit()
+        }
+        .Quit => {
+            state.quitting = true
+            cmds.quit()
+        }
+    }
+}
+
+priv fn sync_window_image(
+    mut runner: ui.app.Runner<WinId, Msg>,
+    mut state: AppState,
+    mut pixels: Vec<u8>,
+) -> bool needs { ui.WindowHost } {
+    if !state.upload_needed {
+        return true
+    }
+    if !runner.is_open(.Main) {
+        return false
+    }
+    let img_w: u64 = state.img_w
+    let img_h: u64 = state.img_h
+    if img_w == 0u64 || img_h == 0u64 || img_w > std.u64.MAX / 4u64
+        || img_h > std.u64.MAX / (img_w * 4u64) {
+        state.pattern = state.displayed_pattern
+        state.upload_needed = false
+        state.upload_failed = true
+        return false
+    }
+    let byte_len: u64 = img_w * img_h * 4u64
+    if pixels.len() != byte_len {
+        pixels = std.Vec.filled(byte_len, 0u8)
+    }
+    fill_rgba_pattern(mut pixels.slice_mut(0u64, byte_len), img_w, img_h, state.pattern)
+
+    let old_id: ui.ImageId = state.frame_id
+    let replaced: bool = !old_id.is_none()
+    let uploaded_id: ui.ImageId = ui.ImageId.none()
+    let ok = runner.with_window(.Main, { mut w =>
+        if old_id.is_none() {
+            uploaded_id = w.upload_image(pixels.view_of(), img_w, img_h)
+        } else {
+            uploaded_id = w.replace_image(old_id, pixels.view_of(), img_w, img_h)
+        }
+    })
+    if !ok {
+        return false
+    }
+    if uploaded_id.is_none() {
+        state.pattern = state.displayed_pattern
+        state.upload_needed = false
+        state.upload_failed = true
+        return false
+    }
+    state.frame_id = uploaded_id
+    state.displayed_pattern = state.pattern
+    if replaced {
+        state.switches += 1u64
+    }
+    state.upload_needed = false
+    state.upload_failed = false
+    runner.invalidate(.Main)
+    true
+}
+
+priv fn release_frame(mut runner: ui.app.Runner<WinId, Msg>, mut state: AppState) needs { ui.WindowHost } {
+    if state.frame_id.is_none() {
+        return
+    }
+    let id: ui.ImageId = state.frame_id
+    if runner.is_open(.Main) {
+        if runner.with_window(.Main, { mut w => w.release_image(id) }) || !runner.is_open(.Main) {
+            state.frame_id = ui.ImageId.none()
+        }
+    } else {
+        state.frame_id = ui.ImageId.none()
+    }
+}
+
+priv fn capture_frame_pixels(mut runner: ui.app.Runner<WinId, Msg>, pw: u64, ph: u64) -> Vec<u8> needs { ui.WindowHost } {
+    if pw == 0u64 || ph == 0u64 || pw > std.u64.MAX / 4u64 || ph > std.u64.MAX / (pw * 4u64) {
+        return []
+    }
+    let total: u64 = pw * ph * 4u64
+    let fb: Vec<u8> = std.Vec.filled(total, 0u8)
+    let got: u64 = 0u64
+    let ok = runner.with_window(.Main, { mut w => {
+        got = w.read_pixels(mut fb.slice_mut(0u64, total))
+    } })
+    if !ok || got != total {
+        return []
+    }
+    fb
+}
+
+priv fn sample_rgb(fb: [u8], pw: u64, ph: u64, x: u64, y: u64) -> (u8, u8, u8) {
+    if x >= pw || y >= ph {
+        return (0u8, 0u8, 0u8)
+    }
+    let off: u64 = (y * pw + x) * 4u64
+    if off + 2u64 >= fb.len() {
+        return (0u8, 0u8, 0u8)
+    }
+    (fb[off + 2u64], fb[off + 1u64], fb[off])
+}
+
+priv fn verify_rendered_pattern(
+    fb: [u8],
+    pw: u64,
+    ph: u64,
+    vp_w: f32,
+    vp_h: f32,
+    img_w: u64,
+    img_h: u64,
+    kind: PatternKind,
+) -> bool {
+    if pw == 0u64 || ph == 0u64 || vp_w <= 0.0 || vp_h <= 0.0 {
+        return false
+    }
+    let rect = fit_rect(vp_w, vp_h, img_w, img_h, 1u64, 1u64, .Deg0)
+    if rect.w <= 0.0 || rect.h <= 0.0 {
+        return false
+    }
+    let sx: f64 = pw.to_f64() / vp_w.to_f64()
+    let sy: f64 = ph.to_f64() / vp_h.to_f64()
+    let x0: u64 = (rect.x.to_f64() * sx).to_u64()
+    let y0: u64 = (rect.y.to_f64() * sy).to_u64()
+    let rw: u64 = (rect.w.to_f64() * sx).to_u64()
+    let rh: u64 = (rect.h.to_f64() * sy).to_u64()
+    if rw < 4u64 || rh < 4u64 {
+        return false
+    }
+
+    let (tlr, tlg, tlb) = sample_rgb(fb, pw, ph, x0 + rw / 4u64, y0 + rh / 4u64)
+    let (trr, trg, trb) = sample_rgb(fb, pw, ph, x0 + (rw * 3u64) / 4u64, y0 + rh / 4u64)
+    let (blr, blg, blb) = sample_rgb(fb, pw, ph, x0 + rw / 4u64, y0 + (rh * 3u64) / 4u64)
+    let (brr, brg, brb) = sample_rgb(fb, pw, ph, x0 + (rw * 3u64) / 4u64, y0 + (rh * 3u64) / 4u64)
+    match kind {
+        .PatternA => tlr > 160u8 && tlg < 110u8 && tlb < 110u8
+            && trb > 170u8 && trr < 110u8 && trg < 150u8
+            && blr > 170u8 && blg > 130u8 && blb < 110u8
+            && brb > 95u8 && brr > 50u8 && brg < 90u8,
+        .PatternB => tlg > 160u8 && tlr < 110u8 && tlb < 150u8
+            && trg > 150u8 && trb > 160u8 && trr < 110u8
+            && blr > 160u8 && blb > 130u8 && blg < 110u8
+            && brr > 180u8 && brg > 80u8 && brb < 90u8,
+    }
+}
+
+priv fn bytes_differ(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return true
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return true
+        }
+    }
+    false
+}
+
+priv fn pattern_check_steps(mut runner: ui.app.Runner<WinId, Msg>, mut state: AppState) -> u8 needs { ui.WindowHost, std.sys.Stdio } {
+    let running = runner.next(mut state, declare_shell, draw_window, handle_msg)
+    if !running || !runner.is_open(.Main) || runner.has_open_error(.Main) {
+        std.sys.Stdio.eprintln("pattern-check: headless window failed to open (Vulkan/wgpu unavailable)")
+        return 1u8
+    }
+
+    let has_scale = false
+    let pw: u64 = 0u64
+    let ph: u64 = 0u64
+    let with_ok = runner.with_window(.Main, { mut w => {
+        has_scale = w.has_cap(ui.CAP_UI_SCALE)
+        let sz = w.pixel_size()
+        pw = sz.w.to_u64()
+        ph = sz.h.to_u64()
+    } })
+    if !with_ok || !has_scale {
+        std.sys.Stdio.eprintln("pattern-check: headless window does not support UI scale capability")
+        return 1u8
+    }
+    if pw == 0u64 || ph == 0u64 {
+        std.sys.Stdio.eprintln("pattern-check: headless window reported an empty pixel size")
+        return 1u8
+    }
+
+    let pixels: Vec<u8> = []
+    let uploaded_a = sync_window_image(mut runner, mut state, mut pixels)
+    if !uploaded_a || state.frame_id.is_none() {
+        std.sys.Stdio.eprintln("pattern-check: uploading Pattern A failed")
+        return 1u8
+    }
+    if !runner.next(mut state, declare_shell, draw_window, handle_msg) {
+        std.sys.Stdio.eprintln("pattern-check: runner stopped while rendering Pattern A")
+        return 1u8
+    }
+    let pixels_a = capture_frame_pixels(mut runner, pw, ph)
+    if pixels_a.is_empty() {
+        std.sys.Stdio.eprintln("pattern-check: read_pixels failed for Pattern A")
+        return 1u8
+    }
+    if !verify_rendered_pattern(pixels_a.view_of(), pw, ph, state.vp_w, state.vp_h, state.img_w, state.img_h, .PatternA) {
+        std.sys.Stdio.eprintln("pattern-check: rendered Pattern A pixels did not match")
+        return 1u8
+    }
+
+    state.pattern = .PatternB
+    state.upload_needed = true
+    let uploaded_b = sync_window_image(mut runner, mut state, mut pixels)
+    if !uploaded_b || state.frame_id.is_none() {
+        std.sys.Stdio.eprintln("pattern-check: replacing the image with Pattern B failed")
+        return 1u8
+    }
+    if !runner.next(mut state, declare_shell, draw_window, handle_msg) {
+        std.sys.Stdio.eprintln("pattern-check: runner stopped while rendering Pattern B")
+        return 1u8
+    }
+    let pixels_b = capture_frame_pixels(mut runner, pw, ph)
+    if pixels_b.is_empty() {
+        std.sys.Stdio.eprintln("pattern-check: read_pixels failed for Pattern B")
+        return 1u8
+    }
+    if !bytes_differ(pixels_a.view_of(), pixels_b.view_of()) {
+        std.sys.Stdio.eprintln("pattern-check: Pattern B did not change the rendered pixels")
+        return 1u8
+    }
+    if !verify_rendered_pattern(pixels_b.view_of(), pw, ph, state.vp_w, state.vp_h, state.img_w, state.img_h, .PatternB) {
+        std.sys.Stdio.eprintln("pattern-check: rendered Pattern B pixels did not match")
+        return 1u8
+    }
+
+    let id: ui.ImageId = state.frame_id
+    let released = runner.with_window(.Main, { mut w => w.release_image(id) })
+    if !released {
+        std.sys.Stdio.eprintln("pattern-check: releasing the rendered image failed")
+        return 1u8
+    }
+    state.frame_id = ui.ImageId.none()
+    0u8
+}
+
+priv fn run_pattern_check() -> u8 needs { ui.WindowHost, std.sys.Stdio } {
+    let runner = ui.app.Runner.open_headless<WinId, Msg>(.Scale1x)
+    runner.set_idle_wait_ms(0u64)
+    let state = AppState { pattern: .PatternA, upload_needed: true }
+    let code = pattern_check_steps(mut runner, mut state)
+    release_frame(mut runner, mut state)
+    runner.close()
+    if code != 0u8 {
+        return code
+    }
+    if !write_stdout("pattern-check ok: PatternA and PatternB rendered and replaced via read_pixels") {
+        std.sys.Stdio.eprintln("pattern-check: failed to write the pass summary")
+        return 1u8
+    }
+    0u8
+}
+
+priv fn run_visible_window(opts: CliOptions, demo: bool) -> u8 needs { ui.WindowHost, std.sys.Stdio } {
+    let runner = ui.app.Runner.open<WinId, Msg>()
+    let state = AppState {
+        pattern: opts.pattern
+        vp_w: opts.width
+        vp_h: opts.height
+        upload_needed: true
+    }
+
+    let pixels: Vec<u8> = []
+    let timers_armed = false
+    let opened = false
+    let open_failed = false
+    while runner.next(mut state, declare_shell, draw_window, handle_msg) {
+        if !runner.is_open(.Main) {
+            open_failed = true
+            break
+        }
+        opened = true
+        if !timers_armed && (opts.switch_ms > 0u64 || opts.exit_ms > 0u64) {
+            // Anchor Shell.at deadlines to the runner's own monotonic clock once the host clock is live.
+            let base: u64 = runner.now_ns()
+            let now: u64 = if base != 0u64 { base } else { std.perf.now_ns() }
+            if opts.switch_ms > 0u64 {
+                state.switch_at_ns = std.u64.saturating_add(now, std.u64.saturating_mul(opts.switch_ms, 1_000_000u64))
+            }
+            if opts.exit_ms > 0u64 {
+                state.exit_at_ns = std.u64.saturating_add(now, std.u64.saturating_mul(opts.exit_ms, 1_000_000u64))
+            }
+            timers_armed = true
+        }
+        let _ = sync_window_image(mut runner, mut state, mut pixels)
+        if demo && state.upload_failed {
+            break
+        }
+    }
+
+    release_frame(mut runner, mut state)
+    runner.close()
+    if open_failed || !opened {
+        std.sys.Stdio.eprintln("bobine: failed to open the window")
+        return 2u8
+    }
+    if demo {
+        if state.upload_failed || state.upload_needed || state.switch_at_ns != 0u64
+            || (opts.switch_ms > 0u64 && state.switches == 0u64) {
+            let reason: str = if state.upload_failed {
+                "the image upload or replacement failed"
+            } else if state.upload_needed {
+                "the requested pattern was never uploaded"
+            } else {
+                "the requested pattern switch never replaced the image"
+            }
+            std.sys.Stdio.eprintln("bobine: window-demo incomplete: $reason (pattern=${pattern_name(state.displayed_pattern)} switches=${state.switches})")
+            return 1u8
+        }
+        let status = "window-demo ok: pattern=${pattern_name(state.displayed_pattern)} switches=${state.switches} window=${state.vp_w}x${state.vp_h}"
+        if !write_stdout(status) {
+            std.sys.Stdio.eprintln("bobine: failed to write status to stdout")
+            return 1u8
+        }
+    }
+    0u8
+}

@@ -56,12 +56,16 @@ point.
 - `package.blood` / `package.lock`: package manifest and pinned dependency
   lockfile (`ui`, `ui.app`, `audio`, and `ffv1` from Blood `v0.0.25`, plus the
   ALSA C shim).
-- `main.blood`: owns the desktop pattern window event loop and raw-byte CLI
-  parsing for pattern-check, window-demo, tone, sync-demo, ffv1-demo,
-  probe-mkv, decode-check, and direct film playback
-  (`bobine [--] <file.mkv>`) with headless, report, seek, pause, volume/mute,
-  and second-open options. Playback paths use raw `OsPath` bytes from
-  `OsPath.from_owned_bytes`.
+- `main.blood` + `cli/{parse,decode_check,pattern_check}.blood`: `main.blood`
+  owns CLI dispatch and the tone, sync-demo, ffv1-demo, and direct film playback
+  (`bobine [--] <file.mkv>`) entry points with headless, report, seek, pause,
+  volume/mute, and second-open options. `cli/parse.blood` parses raw-byte
+  arguments, positional and `--open-second` paths, `--` leading-dash handling,
+  mode selection, option validation, `--ffmpeg-lib-dir`, and usage errors.
+  Playback paths use raw `OsPath` bytes from `OsPath.from_owned_bytes`.
+  `cli/pattern_check.blood` owns the desktop pattern window event loop,
+  window-demo, and headless pattern verification. `cli/decode_check.blood` owns
+  the `--probe-mkv` and `--decode-check` diagnostics.
 - `main_tests.blood`: runs the `ui.app.Runner` lifecycle headlessly through
   `Runner.open_headless`, including image upload, replacement, pixel readback,
   release, quit teardown, sync-demo, ffv1-demo, and playback CLI parsing,
@@ -69,9 +73,13 @@ point.
   invalid playback option and mode-conflict rejection, `--ffmpeg-lib-dir`
   parsing, and missing-file probe, decode-check, and playback errors.
 - `codec/decoder.blood`: typed decoder errors and outcomes, configuration and
-  frame metadata, deterministic fake `VideoDecoder` and `AudioDecoder` layers,
-  LGPL license and disallowed-path validation, and the zero-allocation
-  interleaved stereo trim helper.
+  frame metadata, and LGPL license and disallowed-path validation.
+- `codec/audio_trim.blood`: zero-allocation interleaved stereo trim helper,
+  codec-delay and discard-padding trim counters, and video colour resolution.
+- `codec/h264_chroma.blood`: H.264 SPS/PPS/slice parsing and AVCC chroma
+  tracking.
+- `codec/fake_decoders.blood`: deterministic fake `VideoDecoder` and
+  `AudioDecoder` layers.
 - `codec/ffmpeg.blood`: shareable raw FFmpeg `extern service` bindings with
   public C ABI struct layouts, `probe_ffmpeg_runtime`, and
   `VideoDecoder.Ffmpeg` / `AudioDecoder.Ffmpeg` layers with EAGAIN output
@@ -81,9 +89,12 @@ point.
   `dlopen` adapter (`RTLD_NOW | RTLD_LOCAL`) with explicit `dlsym` symbol
   resolution, LGPL 2.1 license and major-version auditing, canonical-path checks
   confined to the requested directory, and H.264/AAC decode entry points.
-- `codec/decoder_tests.blood`: pure ABI, license/path, trim, fake-decoder, and
-  negative `/usr/lib` tests that run without FFmpeg; live fixture tests for
-  runtime audit, 300-frame H.264 decode with flash markers and B-frame drain,
+- `codec/trim_color_tests.blood`, `codec/h264_chroma_tests.blood`,
+  `codec/fake_decoder_tests.blood`, `codec/ffmpeg_tests.blood`,
+  `codec/ffmpeg_chroma_tests.blood`, and `codec/ffmpeg_recovery_tests.blood`:
+  pure ABI, license/path, trim, chroma, fake-decoder, and negative `/usr/lib`
+  tests that run without FFmpeg; live fixture tests for runtime audit,
+  300-frame H.264 decode with flash markers and B-frame drain, chroma tracking,
   480,000-sample trimmed AAC decode with tone bursts, corrupt-packet and seek
   recovery, and truncated-tail EOF handling. Live tests fail when
   `BOBINE_FFMPEG_LIB_DIR` is set and probing fails.
@@ -99,15 +110,22 @@ point.
 - `demux/ebml.blood` / `demux/ebml_tests.blood`: canonical EBML VINT IDs
   (including Matroska `0x80`), sizes, signed lacing VINTs, scalar decoders,
   UTF-8 trimming, and checked timestamp scaling.
-- `demux/mkv_types.blood`: demux limits and errors, track, colour, video, and
+- `demux/mkv/types.blood`: demux limits and errors, track, colour, video, and
   audio metadata, cue entries, and demux packets.
-- `demux/mkv.blood` / `demux/mkv_tests.blood`: bounded pull-based Matroska
-  demuxer with `EBMLReadVersion` validation, graph-checked `SeekHead` chains,
-  info/tracks/cues validation, `FlagLacing` and block-flag validation,
-  `CodecDelay` timestamp shifting, RFC 9559 laced packet timing and discard
-  padding placement, zero-allocation pre-built cue index binary search,
-  synthetic container encoder fixtures, error cases, and a deterministic
-  mutation sweep.
+- `demux/mkv/reader.blood`: reader constants, EBML element IDs, and the
+  bounded pull-based demuxer state and read helpers.
+- `demux/mkv/headers.blood`: `EBMLReadVersion` validation, `SeekHead` parsing,
+  and info/tracks/cues validation.
+- `demux/mkv/index.blood`: segment top-level scan, graph-checked `SeekHead`
+  traversal, primary track selection, cue index construction and
+  zero-allocation binary search, and `MkvDemuxer` open and accessors.
+- `demux/mkv/packets.blood`: block and block-group parsing, `FlagLacing` and
+  block-flag validation, `CodecDelay` timestamp shifting, RFC 9559 laced packet
+  timing, discard padding placement, `seek_to`, and `next_packet`.
+- `demux/mkv/mkv_builders_tests.blood`, `demux/mkv/mkv_open_tests.blood`,
+  `demux/mkv/mkv_packets_tests.blood`, and `demux/mkv/mkv_seek_tests.blood`:
+  synthetic container encoder fixtures, open and header validation cases,
+  packet parsing cases, error cases, and a deterministic mutation sweep.
 - `fit.blood` / `fit_tests.blood`: zero-allocation aspect-ratio fit for
   letterbox, pillarbox, non-square SAR, and rotation.
 - `pattern.blood` / `pattern_tests.blood`: zero-allocation RGBA8 quadrant
@@ -149,14 +167,44 @@ point.
   injection across seeks, pre-flight lossless and SIMD checks, paused-seek
   target display, silent video fallback on replacement audio failure, and
   telemetry.
-- `pipeline/player.blood` / `pipeline/player_tests.blood`: direct H.264/AAC
-  film playback with per-generation demux, video decode/convert, and audio
-  decode/resample/write workers, generation-tagged packet, picture, and EOF
-  queues, YUV hold-frame seek preroll without RGBA conversion, exact audio seek
-  trimming, replay-ring software pause, `GainRamper` volume/mute ramps, off-path
-  second-file probing, silent fallback on audio loss, scripted pause, seek,
-  volume, and second-open options, headless UI tests, and player report and
-  error formatting; see decision `0007`.
+- `pipeline/player/*.blood`: direct H.264/AAC film playback with per-generation
+  demux, video decode/convert, and audio decode/resample/write workers,
+  generation-tagged packet, picture, and EOF queues, YUV hold-frame seek preroll
+  without RGBA conversion, exact audio seek trimming, replay-ring software
+  pause, `GainRamper` volume/mute ramps, off-path second-file probing, silent
+  fallback on audio loss, scripted pause, seek, volume, and second-open options,
+  headless UI tests, and player report and error formatting; see decision
+  `0007`. The implementation is split into:
+  - `types.blood`: player constants, FFmpeg status and runtime probe helpers,
+    `PlayerError`, `PlayerConfig`, `PlayerReport`, `PlayerFilm`, error messages,
+    and report formatting.
+  - `probe.blood`: decoded-frame film probe validation.
+  - `bridge.blood`: queue sizing and optional-queue helpers, `PlayerShared`
+    mutex bridge, and clock and sample conversion math.
+  - `video_worker.blood`: video decode state, decoder operations, hold-frame
+    preroll and drain handling, and the video decode worker.
+  - `audio_worker.blood`: replay ring, audio state, decoder operations, command
+    and reply handling, and audio pause/resume.
+  - `audio_loop.blood`: audio consume, feed, drain, write, and EOF handling.
+  - `audio_worker_loop.blood`: the `player_audio_worker` loop.
+  - `demux_worker.blood`: the `player_demux_worker` loop.
+  - `ui_state.blood`: `PlayerWinId`, `PlayerMsg`, `PlayerState`, shell
+    declaration, drawing, and input handling.
+  - `ui_clock.blood`: audio health observation, clock anchoring and updates,
+    silent fallback, and picture upload/presentation.
+  - `audio_control.blood`: audio command queueing, startup failure, pause and
+    resume commands, gap mode, intent reconciliation, and failure handling.
+  - `audio_poll.blood`: `player_poll_audio_pending`.
+  - `playback_step.blood`: pending actions, frame deadline scheduling,
+    `player_playback_step`, drain-end checks, and `player_step`.
+  - `runner.blood`: task cancellation, playback epochs, event loop, metadata and
+    report building, the UI runner, and `run_player_alsa` /
+    `run_player_fake_headless`.
+  - `player_unit_tests.blood`, `player_live_tests.blood`,
+    `player_audio_tests.blood`, and `player_edge_tests.blood`: shared test
+    helpers, formatting and capacity checks, live playback and seeking, audio
+    pause/resume/gap/sample-rate behavior, constrained-pool and timeout cases,
+    corrupt extradata probing, and video-tail cases.
 - `audio/output.blood` / `audio/output_tests.blood`: audio output service
   contract, tone generation, fake output layer (deterministic by default with
   opt-in real-time pacing, a bounded queue, and interruptible waits), and
@@ -264,7 +312,7 @@ Run from the repository root after `blood build`:
   `Left`/`Right`/`J`/`L` seek back and forward 5 seconds, `Up`/`Down` change
   volume, `M` toggles mute, `F` toggles fullscreen, and `Q`/`Esc` closes
   (leaving fullscreen first). Queue, report, and playback details live in
-  `pipeline/player.blood` and decision `0007`. Invalid options, duplicate
+  `pipeline/player/` and decision `0007`. Invalid options, duplicate
   paths, and mode conflicts print an actionable diagnostic to stderr and exit 2.
   Missing files and decode errors print an actionable diagnostic to stderr and
   exit 1.

@@ -1,0 +1,664 @@
+namespace bobine.pipeline
+
+priv struct PlayerVideoArgs {
+    width: u64
+    height: u64
+    extradata: Vec<u8>
+    lib_dir: str
+    colour_matrix: Option<u64>
+    colour_transfer: Option<u64>
+    colour_primaries: Option<u64>
+    colour_range: Option<u64>
+    colour_chroma_horz: Option<u64>
+    colour_chroma_vert: Option<u64>
+    generation: u64
+    target_ns: i64
+    has_audio: bool
+    video_pkt_q: BoundedQueue<PlayerPacketItem>
+    pic_q: BoundedQueue<PlayerPictureItem>
+    shared: std.sync.Shared<std.sync.Mutex<PlayerShared>>
+}
+
+priv struct PlayerVideoDecodeState {
+    y_a: Vec<u8> = []
+    u_a: Vec<u8> = []
+    v_a: Vec<u8> = []
+    y_b: Vec<u8> = []
+    u_b: Vec<u8> = []
+    v_b: Vec<u8> = []
+    have_hold: bool = false
+    released: bool = false
+    hold_pts: i64 = 0i64
+    hold_frame_index: u64 = 0u64
+    hold_info: bobine.codec.VideoFrameInfo = bobine.codec.VideoFrameInfo {}
+    target_ns: i64 = 0i64
+    next_frame_index: u64 = 0u64
+    last_pts_ns: i64 = 0i64
+    width: u64 = 0u64
+    height: u64 = 0u64
+    generation: u64 = 0u64
+    handle: Option<bobine.codec.FfmpegHandle> = .None
+    drain_pending: bool = false
+    container_matrix: Option<u64> = .None
+    container_range: Option<u64> = .None
+    container_chroma_horz: Option<u64> = .None
+    tracker: bobine.codec.H264ChromaTracker
+}
+
+@derive(Copy, Eq)
+priv enum PlayerVideoReceiveOutcome {
+    NeedInput
+    Eof
+    Stopped
+}
+
+priv fn player_video_matrix_from_raw(code: u8) -> Option<bobine.video.ColorMatrix> {
+    match code {
+        2u8 => .Some(.Bt709)
+        1u8 => .Some(.Bt601)
+        _ => .None
+    }
+}
+
+priv fn player_video_range_from_raw(code: u8) -> Option<bobine.video.ColorRange> {
+    match code {
+        2u8 => .Some(.Full)
+        1u8 => .Some(.Limited)
+        _ => .None
+    }
+}
+
+priv fn player_video_raw_chroma(
+    tracked: bobine.codec.TrackedChroma,
+    raw_code: u8,
+) -> Option<bobine.video.ChromaLocation> {
+    match tracked {
+        .Explicit { value } => .Some(value)
+        .Absent => .None
+        .Unknown => match raw_code {
+            2u8 => .Some(.Center)
+            _ => .None
+        }
+    }
+}
+
+priv fn player_video_decoder_open(
+    mut vs: PlayerVideoDecodeState,
+    extradata: Vec<u8>,
+    lib_dir: str,
+) -> Result<(), bobine.codec.DecoderError> needs { bobine.codec.FfmpegRaw } {
+    let lib_bytes: [u8] = lib_dir
+    let status: i32 = 0i32
+    let opened = bobine.codec.FfmpegRaw.open(
+        PLAYER_FFMPEG_CODEC_H264,
+        extradata.view_of(),
+        vs.width.to_u32(),
+        vs.height.to_u32(),
+        1i32,
+        1_000_000_000i32,
+        0u32,
+        0u32,
+        lib_bytes,
+        mut status,
+    )
+    match opened {
+        .Some(handle) => {
+            vs.handle = .Some(handle)
+            vs.drain_pending = false
+            .Ok(())
+        }
+        .None => .Err(player_ffmpeg_status_error(status))
+    }
+}
+
+priv fn player_video_decoder_send(
+    mut vs: PlayerVideoDecodeState,
+    data: [u8],
+    meta: bobine.codec.PacketMeta,
+) -> Result<bobine.codec.SendOutcome, bobine.codec.DecoderError> needs { bobine.codec.FfmpegRaw } {
+    let handle = match vs.handle {
+        .Some(value) => value
+        .None => return .Err(.Closed)
+    }
+    let pts: i64 = meta.pts_ns ?? 0i64
+    let dts: i64 = meta.dts_ns ?? 0i64
+    let has_pts: u8 = if meta.pts_ns.is_some() { 1u8 } else { 0u8 }
+    let has_dts: u8 = if meta.dts_ns.is_some() { 1u8 } else { 0u8 }
+    let is_key: u8 = if meta.keyframe { 1u8 } else { 0u8 }
+    let rc: i32 = bobine.codec.FfmpegRaw.send_packet(
+        handle,
+        data,
+        pts,
+        dts,
+        has_pts,
+        has_dts,
+        is_key,
+    )
+    if rc == PLAYER_FFMPEG_OK {
+        bobine.codec.H264ChromaTracker.observe_packet(mut vs.tracker, data, meta.pts_ns)
+        .Ok(.Accepted)
+    } else if rc == PLAYER_FFMPEG_AGAIN {
+        .Ok(.NeedOutput)
+    } else if rc == PLAYER_FFMPEG_EOF {
+        .Ok(.Eof)
+    } else {
+        .Err(player_ffmpeg_status_error(rc))
+    }
+}
+
+priv fn player_video_decoder_receive(
+    mut vs: PlayerVideoDecodeState,
+) -> Result<bobine.codec.ReceiveOutcome<bobine.codec.VideoFrameInfo>, bobine.codec.DecoderError> needs { bobine.codec.FfmpegRaw } {
+    let handle = match vs.handle {
+        .Some(value) => value
+        .None => return .Err(.Closed)
+    }
+    if vs.drain_pending {
+        let drc: i32 = bobine.codec.FfmpegRaw.send_drain(handle)
+        if drc == PLAYER_FFMPEG_OK || drc == PLAYER_FFMPEG_EOF {
+            vs.drain_pending = false
+        } else if drc != PLAYER_FFMPEG_AGAIN {
+            return .Err(player_ffmpeg_status_error(drc))
+        }
+    }
+    let raw = bobine.codec.FfmpegVideoInfoRaw {}
+    let y_len: u64 = vs.y_b.len()
+    let u_len: u64 = vs.u_b.len()
+    let v_len: u64 = vs.v_b.len()
+    let mut_rc: i32 = bobine.codec.FfmpegRaw.receive_video(
+        handle,
+        mut vs.y_b.slice_mut(0u64, y_len),
+        mut vs.u_b.slice_mut(0u64, u_len),
+        mut vs.v_b.slice_mut(0u64, v_len),
+        mut raw,
+    )
+    if mut_rc == PLAYER_FFMPEG_ERR_BUF_SMALL {
+        let w: u32 = raw.width
+        let hh: u32 = raw.height
+        if w.to_u64() != vs.width || hh.to_u64() != vs.height
+            || player_picture_queue_capacity(w.to_u64(), hh.to_u64()) is .None {
+            return .Err(.UnsupportedFormat)
+        }
+        let w64: u64 = w.to_u64()
+        let h64: u64 = hh.to_u64()
+        let cw: u64 = (w64 + 1u64) / 2u64
+        let ch: u64 = (h64 + 1u64) / 2u64
+        let y_need: u64 = raw.y_bytes.to_u64()
+        let u_need: u64 = raw.u_bytes.to_u64()
+        let v_need: u64 = raw.v_bytes.to_u64()
+        if y_need != w64 * h64 || u_need != cw * ch || v_need != cw * ch {
+            return .Err(.Internal)
+        }
+        vs.y_b.resize_u8(y_need, 0u8)
+        vs.u_b.resize_u8(u_need, 0u8)
+        vs.v_b.resize_u8(v_need, 0u8)
+        let y_new: u64 = vs.y_b.len()
+        let u_new: u64 = vs.u_b.len()
+        let v_new: u64 = vs.v_b.len()
+        mut_rc = bobine.codec.FfmpegRaw.receive_video(
+            handle,
+            mut vs.y_b.slice_mut(0u64, y_new),
+            mut vs.u_b.slice_mut(0u64, u_new),
+            mut vs.v_b.slice_mut(0u64, v_new),
+            mut raw,
+        )
+    }
+    if mut_rc == PLAYER_FFMPEG_OK {
+        if raw.width.to_u64() != vs.width || raw.height.to_u64() != vs.height {
+            return .Err(.UnsupportedFormat)
+        }
+        let frame_pts: Option<i64> = if raw.has_pts != 0u8 { .Some(raw.pts) } else { .None }
+        let tracked = bobine.codec.H264ChromaTracker.take_for_frame(mut vs.tracker, frame_pts)
+        let bit_chroma = player_video_raw_chroma(tracked, raw.chroma)
+        let container = bobine.demux.ColourInfo {
+            matrix_coefficients: vs.container_matrix
+            transfer_characteristics: .None
+            primaries: .None
+            range: vs.container_range
+            chroma_siting_horz: vs.container_chroma_horz
+            chroma_siting_vert: .None
+        }
+        let (matrix, range, chroma) = bobine.codec.resolve_video_color(
+            player_video_matrix_from_raw(raw.matrix),
+            player_video_range_from_raw(raw.range),
+            bit_chroma,
+            container,
+            raw.height,
+        )
+        .Ok(.Frame {
+            value: bobine.codec.VideoFrameInfo {
+                pts_ns: frame_pts
+                width: raw.width
+                height: raw.height
+                matrix: matrix
+                range: range
+                chroma: chroma
+            }
+        })
+    } else if mut_rc == PLAYER_FFMPEG_AGAIN {
+        .Ok(.NeedInput)
+    } else if mut_rc == PLAYER_FFMPEG_EOF {
+        .Ok(.Eof)
+    } else {
+        .Err(player_ffmpeg_status_error(mut_rc))
+    }
+}
+
+priv fn player_video_decoder_drain(
+    mut vs: PlayerVideoDecodeState,
+) -> Result<(), bobine.codec.DecoderError> needs { bobine.codec.FfmpegRaw } {
+    let handle = match vs.handle {
+        .Some(value) => value
+        .None => return .Err(.Closed)
+    }
+    let rc: i32 = bobine.codec.FfmpegRaw.send_drain(handle)
+    if rc == PLAYER_FFMPEG_OK || rc == PLAYER_FFMPEG_EOF {
+        vs.drain_pending = false
+        .Ok(())
+    } else if rc == PLAYER_FFMPEG_AGAIN {
+        vs.drain_pending = true
+        .Ok(())
+    } else {
+        .Err(player_ffmpeg_status_error(rc))
+    }
+}
+
+priv fn player_video_decoder_close(mut vs: PlayerVideoDecodeState) needs { bobine.codec.FfmpegRaw } {
+    match vs.handle {
+        .Some(handle) => bobine.codec.FfmpegRaw.close(handle)
+        .None => ()
+    }
+    vs.handle = .None
+    vs.drain_pending = false
+}
+
+priv fn player_video_push_picture(
+    vs: PlayerVideoDecodeState,
+    use_hold: bool,
+    pts_ns: i64,
+    frame_index: u64,
+    info: bobine.codec.VideoFrameInfo,
+    pic_q: BoundedQueue<PlayerPictureItem>,
+    shared: std.sync.Shared<std.sync.Mutex<PlayerShared>>,
+) -> bool {
+    let w: u64 = if info.width > 0u32 { info.width.to_u64() } else { vs.width }
+    let h: u64 = if info.height > 0u32 { info.height.to_u64() } else { vs.height }
+    if w != vs.width || h != vs.height
+        || player_picture_queue_capacity(w, h) is .None {
+        player_bridge_fatal(shared, .Decoder { err: .UnsupportedFormat })
+        return false
+    }
+    let layout_result: Result<bobine.video.Yuv420Layout, bobine.video.YuvError> =
+        try bobine.video.tight_yuv420_layout(w, h, info.matrix, info.range, info.chroma)
+    let layout = match layout_result {
+        .Ok(value) => value
+        .Err(_) => {
+            player_bridge_fatal(shared, .Decoder { err: .Internal })
+            return false
+        }
+    }
+    let rgba_len: u64 = w * h * 4u64
+    let rgba: Vec<u8> = Vec.filled(rgba_len, 0u8)
+    let y_src: [u8] = if use_hold { vs.y_a.view_of() } else { vs.y_b.view_of() }
+    let u_src: [u8] = if use_hold { vs.u_a.view_of() } else { vs.u_b.view_of() }
+    let v_src: [u8] = if use_hold { vs.v_a.view_of() } else { vs.v_b.view_of() }
+    let convert_result: Result<(), bobine.video.YuvError> =
+        try bobine.video.yuv420p_to_rgba8_simd(
+            layout,
+            y_src,
+            u_src,
+            v_src,
+            mut rgba.slice_mut(0u64, rgba_len),
+        )
+    match convert_result {
+        .Ok(_) => ()
+        .Err(_) => {
+            player_bridge_fatal(shared, .Decoder { err: .Internal })
+            return false
+        }
+    }
+    let item = PlayerPictureItem.Picture {
+        generation: vs.generation
+        frame_index: frame_index
+        pts_ns: pts_ns
+        width: w
+        height: h
+        rgba: rgba
+    }
+    match pic_q.send(move item, rgba_len) {
+        .Ok(_) => true
+        .Err(.Closed) => false
+        .Err(.Full) => true
+        .Err(.Oversized) => {
+            player_bridge_fatal(shared, .Decoder { err: .BufferTooSmall })
+            false
+        }
+    }
+}
+
+priv fn player_copy_plane_into(mut dst: Vec<u8>, src: [u8]) {
+    if dst.len() != src.len() {
+        dst.resize_u8(src.len(), 0u8)
+    }
+    let out: [u8] = dst.slice_mut(0u64, src.len())
+    for i in 0..src.len() {
+        out[i] = src[i]
+    }
+}
+
+priv fn player_video_hold_from_b(mut vs: PlayerVideoDecodeState) {
+    player_copy_plane_into(mut vs.y_a, vs.y_b.view_of())
+    player_copy_plane_into(mut vs.u_a, vs.u_b.view_of())
+    player_copy_plane_into(mut vs.v_a, vs.v_b.view_of())
+}
+
+priv fn player_video_frame_lands(
+    mut vs: PlayerVideoDecodeState,
+    info: bobine.codec.VideoFrameInfo,
+    pic_q: BoundedQueue<PlayerPictureItem>,
+    shared: std.sync.Shared<std.sync.Mutex<PlayerShared>>,
+) -> bool {
+    player_bridge_inc_decoded(shared)
+    let pts: i64 = match info.pts_ns {
+        .Some(value) => value
+        .None => vs.last_pts_ns
+    }
+    vs.last_pts_ns = pts
+    let frame_index: u64 = vs.next_frame_index
+    vs.next_frame_index += 1u64
+
+    if !vs.released {
+        if !vs.have_hold && pts >= vs.target_ns {
+            if !player_video_push_picture(vs, false, pts, frame_index, info, pic_q, shared) {
+                return false
+            }
+            vs.released = true
+            return true
+        }
+        if pts <= vs.target_ns {
+            player_video_hold_from_b(mut vs)
+            vs.have_hold = true
+            vs.hold_pts = pts
+            vs.hold_frame_index = frame_index
+            vs.hold_info = info
+            return true
+        }
+        let ok: bool = true
+        if vs.have_hold {
+            if !player_video_push_picture(
+                vs,
+                true,
+                vs.hold_pts,
+                vs.hold_frame_index,
+                vs.hold_info,
+                pic_q,
+                shared,
+            ) {
+                ok = false
+            }
+            vs.have_hold = false
+        }
+        if ok {
+            if !player_video_push_picture(vs, false, pts, frame_index, info, pic_q, shared) {
+                ok = false
+            }
+        }
+        vs.released = true
+        return ok
+    }
+
+    player_video_push_picture(vs, false, pts, frame_index, info, pic_q, shared)
+}
+
+priv fn player_video_flush_hold(
+    mut vs: PlayerVideoDecodeState,
+    pic_q: BoundedQueue<PlayerPictureItem>,
+    shared: std.sync.Shared<std.sync.Mutex<PlayerShared>>,
+) -> bool {
+    if vs.released || !vs.have_hold {
+        return true
+    }
+    let ok: bool = player_video_push_picture(
+        vs,
+        true,
+        vs.hold_pts,
+        vs.hold_frame_index,
+        vs.hold_info,
+        pic_q,
+        shared,
+    )
+    vs.have_hold = false
+    vs.released = true
+    ok
+}
+
+priv fn player_video_receive_frames(
+    mut vs: PlayerVideoDecodeState,
+    pic_q: BoundedQueue<PlayerPictureItem>,
+    shared: std.sync.Shared<std.sync.Mutex<PlayerShared>>,
+) -> Result<PlayerVideoReceiveOutcome, bobine.codec.DecoderError> needs {
+    bobine.codec.FfmpegRaw,
+    std.tasks.Tasks,
+} {
+    let running: bool = true
+    let outcome: PlayerVideoReceiveOutcome = .NeedInput
+    while running {
+        let recv_result: Result<bobine.codec.ReceiveOutcome<bobine.codec.VideoFrameInfo>, bobine.codec.DecoderError> =
+            player_video_decoder_receive(mut vs)
+        match recv_result {
+            .Ok(.Frame { value: info }) => {
+                if !player_video_frame_lands(mut vs, info, pic_q, shared) {
+                    outcome = .Stopped
+                    running = false
+                }
+                player_yield_pool_token()
+            }
+            .Ok(.NeedInput) => {
+                outcome = .NeedInput
+                running = false
+            }
+            .Ok(.Eof) => {
+                outcome = .Eof
+                running = false
+            }
+            .Err(err) => return .Err(err)
+        }
+    }
+    .Ok(outcome)
+}
+
+priv fn player_video_drain_decoder(
+    mut vs: PlayerVideoDecodeState,
+    pic_q: BoundedQueue<PlayerPictureItem>,
+    shared: std.sync.Shared<std.sync.Mutex<PlayerShared>>,
+) -> Result<bool, bobine.codec.DecoderError> needs {
+    bobine.codec.FfmpegRaw,
+    std.tasks.Tasks,
+} {
+    let drain_result: Result<(), bobine.codec.DecoderError> =
+        player_video_decoder_drain(mut vs)
+    match drain_result {
+        .Ok(_) => ()
+        .Err(err) => return .Err(err)
+    }
+    let saw_eof: bool = false
+    let stopped: bool = false
+    let rounds: u64 = 0u64
+    while !saw_eof && !stopped && rounds < 4_096u64 {
+        let step: Result<PlayerVideoReceiveOutcome, bobine.codec.DecoderError> =
+            player_video_receive_frames(mut vs, pic_q, shared)
+        match step {
+            .Ok(.Eof) => {
+                saw_eof = true
+            }
+            .Ok(.NeedInput) => ()
+            .Ok(.Stopped) => {
+                stopped = true
+            }
+            .Err(err) => return .Err(err)
+        }
+        rounds += 1u64
+        player_yield_pool_token()
+    }
+    if stopped {
+        return .Ok(false)
+    }
+    if !saw_eof {
+        return .Err(.Internal)
+    }
+    if !player_video_flush_hold(mut vs, pic_q, shared) {
+        return .Ok(false)
+    }
+    .Ok(true)
+}
+
+priv fn player_video_worker(move args: PlayerVideoArgs) needs {
+    bobine.codec.FfmpegRaw,
+    std.tasks.Tasks,
+} {
+    let PlayerVideoArgs {
+        width: width,
+        height: height,
+        extradata: extradata,
+        lib_dir: lib_dir,
+        colour_matrix: colour_matrix,
+        colour_transfer: colour_transfer,
+        colour_primaries: colour_primaries,
+        colour_range: colour_range,
+        colour_chroma_horz: colour_chroma_horz,
+        colour_chroma_vert: colour_chroma_vert,
+        generation: generation,
+        target_ns: target_ns,
+        has_audio: has_audio,
+        video_pkt_q: video_pkt_q,
+        pic_q: pic_q,
+        shared: shared,
+    } = move args
+
+    if has_audio {
+        while !player_bridge_audio_init_done(shared) && !player_bridge_want_stop(shared) {
+            player_yield_pool_token()
+        }
+    }
+
+    let _ = colour_transfer
+    let _ = colour_primaries
+    let _ = colour_chroma_vert
+    let tracker = bobine.codec.H264ChromaTracker.from_avcc(extradata.view_of())
+    let vs = PlayerVideoDecodeState {
+        target_ns: target_ns
+        width: width
+        height: height
+        generation: generation
+        container_matrix: colour_matrix
+        container_range: colour_range
+        container_chroma_horz: colour_chroma_horz
+        tracker: tracker
+    }
+    let decoder_opened: bool = false
+    let running: bool = !player_bridge_want_stop(shared)
+    if running {
+        let open_result: Result<(), bobine.codec.DecoderError> =
+            player_video_decoder_open(mut vs, extradata, lib_dir)
+        match open_result {
+            .Ok(_) => {
+                decoder_opened = true
+            }
+            .Err(err) => {
+                player_bridge_fatal(shared, .Decoder { err: err })
+                running = false
+            }
+        }
+    }
+
+    while running && !player_bridge_want_stop(shared) {
+        match video_pkt_q.recv() {
+            .Err(_) => {
+                running = false
+            }
+            .Ok(.Eof { generation: eof_generation }) => {
+                let _ = eof_generation
+                let drained: Result<bool, bobine.codec.DecoderError> =
+                    player_video_drain_decoder(mut vs, pic_q, shared)
+                match drained {
+                    .Ok(continue_ok) => {
+                        if continue_ok {
+                            let eof_item = PlayerPictureItem.Eof { generation: generation }
+                            match pic_q.send(move eof_item, 0u64) {
+                                .Ok(_) => ()
+                                .Err(_) => ()
+                            }
+                        }
+                    }
+                    .Err(err) => {
+                        player_bridge_fatal(shared, .Decoder { err: err })
+                    }
+                }
+                running = false
+            }
+            .Ok(.Packet { generation: item_generation, pts_ns: pts_ns, discard_padding_ns: _, keyframe: keyframe, data: data }) => {
+                let _ = item_generation
+                let meta = bobine.codec.PacketMeta {
+                    pts_ns: pts_ns
+                    dts_ns: .None
+                    keyframe: keyframe
+                }
+                let sent: bool = false
+                while !sent && running && !player_bridge_want_stop(shared) {
+                    let send_result: Result<bobine.codec.SendOutcome, bobine.codec.DecoderError> =
+                        player_video_decoder_send(mut vs, data.view_of(), meta)
+                    match send_result {
+                        .Ok(.Accepted) => {
+                            sent = true
+                            let recv_result: Result<PlayerVideoReceiveOutcome, bobine.codec.DecoderError> =
+                                player_video_receive_frames(mut vs, pic_q, shared)
+                            match recv_result {
+                                .Ok(.Stopped) => {
+                                    running = false
+                                }
+                                .Ok(_) => ()
+                                .Err(err) => {
+                                    player_bridge_fatal(shared, .Decoder { err: err })
+                                    running = false
+                                }
+                            }
+                        }
+                        .Ok(.NeedOutput) => {
+                            let recv_result: Result<PlayerVideoReceiveOutcome, bobine.codec.DecoderError> =
+                                player_video_receive_frames(mut vs, pic_q, shared)
+                            match recv_result {
+                                .Ok(.Stopped) => {
+                                    running = false
+                                }
+                                .Ok(_) => ()
+                                .Err(err) => {
+                                    player_bridge_fatal(shared, .Decoder { err: err })
+                                    running = false
+                                }
+                            }
+                            player_yield_pool_token()
+                        }
+                        .Ok(.Eof) => {
+                            sent = true
+                        }
+                        .Err(err) => {
+                            player_bridge_fatal(shared, .Decoder { err: err })
+                            running = false
+                        }
+                    }
+                }
+            }
+        }
+        player_yield_pool_token()
+    }
+
+    if decoder_opened {
+        player_video_decoder_close(mut vs)
+    }
+    std.sync.Shared.with_mutex<PlayerShared, ()>(shared, |mut b: PlayerShared| {
+        b.video_done = true
+    })
+    BoundedQueue.release(move video_pkt_q)
+    BoundedQueue.release(move pic_q)
+    std.sync.Shared.release_mutex<PlayerShared>(move shared)
+}

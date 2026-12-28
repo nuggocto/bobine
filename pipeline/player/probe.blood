@@ -1,0 +1,538 @@
+namespace bobine.pipeline
+
+@derive(Copy)
+priv struct PlayerProbeDecoded {
+    audio_first_pts_ns: Option<i64> = .None
+    audio_first_frames: u32 = 0u32
+    audio_decoded_rate: u32 = 0u32
+}
+
+priv struct PlayerProbeCheck {
+    video_ok: bool = false
+    audio_ok: bool = false
+    failure: Option<PlayerError> = .None
+    video_packets: u64 = 0u64
+    audio_packets: u64 = 0u64
+    reached_eof: bool = false
+    audio_first_pts_ns: Option<i64> = .None
+    audio_first_frames: u32 = 0u32
+    audio_decoded_rate: u32 = 0u32
+}
+
+priv fn player_probe_check_receive_video(
+    mut y: Vec<u8>,
+    mut u: Vec<u8>,
+    mut v: Vec<u8>,
+    width: u64,
+    height: u64,
+    mut check: PlayerProbeCheck,
+) needs { bobine.codec.VideoDecoder } {
+    let running: bool = true
+    while running && check.failure is .None && !check.video_ok {
+        let outcome: Result<bobine.codec.ReceiveOutcome<bobine.codec.VideoFrameInfo>, bobine.codec.DecoderError> =
+            try bobine.codec.VideoDecoder.receive(mut y, mut u, mut v)
+        match outcome {
+            .Ok(.Frame { value: info }) => {
+                let frame_width: u64 = info.width.to_u64()
+                let frame_height: u64 = info.height.to_u64()
+                if frame_width != width || frame_height != height
+                    || player_picture_queue_capacity(frame_width, frame_height) is .None {
+                    check.failure = .Some(.Decoder { err: .UnsupportedFormat })
+                } else {
+                    check.video_ok = true
+                }
+                running = false
+            }
+            .Ok(.NeedInput) => {
+                running = false
+            }
+            .Ok(.Eof) => {
+                running = false
+            }
+            .Err(err) => {
+                check.failure = .Some(.Decoder { err: err })
+                running = false
+            }
+        }
+    }
+}
+
+priv fn player_probe_check_send_video(
+    data: [u8],
+    meta: bobine.codec.PacketMeta,
+    mut y: Vec<u8>,
+    mut u: Vec<u8>,
+    mut v: Vec<u8>,
+    width: u64,
+    height: u64,
+    mut check: PlayerProbeCheck,
+) needs { bobine.codec.VideoDecoder } {
+    let accepted: bool = false
+    let attempts: u32 = 0u32
+    let sending: bool = true
+    while sending && check.failure is .None && !check.video_ok && attempts < 64u32 {
+        attempts += 1u32
+        let sent: Result<bobine.codec.SendOutcome, bobine.codec.DecoderError> =
+            try bobine.codec.VideoDecoder.send(data, meta)
+        match sent {
+            .Ok(.Accepted) => {
+                accepted = true
+                sending = false
+            }
+            .Ok(.NeedOutput) => {
+                player_probe_check_receive_video(
+                    mut y,
+                    mut u,
+                    mut v,
+                    width,
+                    height,
+                    mut check,
+                )
+            }
+            .Ok(.Eof) => {
+                sending = false
+            }
+            .Err(err) => {
+                check.failure = .Some(.Decoder { err: err })
+                sending = false
+            }
+        }
+    }
+    if accepted && check.failure is .None && !check.video_ok {
+        player_probe_check_receive_video(mut y, mut u, mut v, width, height, mut check)
+    }
+}
+
+priv fn player_probe_check_receive_audio(
+    mut pcm: Vec<f32>,
+    mut check: PlayerProbeCheck,
+) needs { bobine.codec.AudioDecoder } {
+    let running: bool = true
+    while running && check.failure is .None && !check.audio_ok {
+        let outcome: Result<bobine.codec.ReceiveOutcome<bobine.codec.AudioFrameInfo>, bobine.codec.DecoderError> =
+            try bobine.codec.AudioDecoder.receive(mut pcm)
+        match outcome {
+            .Ok(.Frame { value: info }) => {
+                if info.sample_rate < PLAYER_MIN_DECODED_AUDIO_RATE
+                    || info.sample_rate > PLAYER_MAX_DECODED_AUDIO_RATE {
+                    check.failure = .Some(.Decoder { err: .UnsupportedFormat })
+                } else {
+                    check.audio_first_pts_ns = info.pts_ns
+                    check.audio_first_frames = info.frames
+                    check.audio_decoded_rate = info.sample_rate
+                    check.audio_ok = true
+                }
+                running = false
+            }
+            .Ok(.NeedInput) => {
+                running = false
+            }
+            .Ok(.Eof) => {
+                running = false
+            }
+            .Err(err) => {
+                check.failure = .Some(.Decoder { err: err })
+                running = false
+            }
+        }
+    }
+}
+
+priv fn player_probe_check_send_audio(
+    data: [u8],
+    meta: bobine.codec.PacketMeta,
+    mut pcm: Vec<f32>,
+    mut check: PlayerProbeCheck,
+) needs { bobine.codec.AudioDecoder } {
+    let accepted: bool = false
+    let attempts: u32 = 0u32
+    let sending: bool = true
+    while sending && check.failure is .None && !check.audio_ok && attempts < 64u32 {
+        attempts += 1u32
+        let sent: Result<bobine.codec.SendOutcome, bobine.codec.DecoderError> =
+            try bobine.codec.AudioDecoder.send(data, meta)
+        match sent {
+            .Ok(.Accepted) => {
+                accepted = true
+                sending = false
+            }
+            .Ok(.NeedOutput) => {
+                player_probe_check_receive_audio(mut pcm, mut check)
+            }
+            .Ok(.Eof) => {
+                sending = false
+            }
+            .Err(err) => {
+                check.failure = .Some(.Decoder { err: err })
+                sending = false
+            }
+        }
+    }
+    if accepted && check.failure is .None && !check.audio_ok {
+        player_probe_check_receive_audio(mut pcm, mut check)
+    }
+}
+
+priv fn player_probe_validate_decoded_frames(
+    mut demuxer: bobine.demux.MkvDemuxer,
+    video_track_number: u64,
+    audio_track_number: u64,
+    has_audio: bool,
+    width: u64,
+    height: u64,
+    video_extradata: Vec<u8>,
+    video_colour: bobine.demux.ColourInfo,
+    audio_sample_rate: u32,
+    audio_channels: u32,
+    audio_extradata: Vec<u8>,
+    ffmpeg_lib_dir: str,
+) -> Result<PlayerProbeDecoded, PlayerError> needs {
+    bobine.codec.VideoDecoder,
+    bobine.codec.AudioDecoder,
+    bobine.io.MediaReader,
+} {
+    let video_cfg = bobine.codec.VideoDecoderConfig {
+        width: width.to_u32()
+        height: height.to_u32()
+        timebase_num: 1i32
+        timebase_den: 1_000_000_000i32
+        extradata: video_extradata.clone()
+        lib_dir: ffmpeg_lib_dir.clone()
+        container_colour: video_colour.clone()
+    }
+    let video_open: Result<(), bobine.codec.DecoderError> =
+        try bobine.codec.VideoDecoder.open(video_cfg)
+    match video_open {
+        .Err(err) => return .Err(.Decoder { err: err })
+        .Ok(_) => ()
+    }
+    let audio_opened: bool = false
+    if has_audio {
+        let audio_cfg = bobine.codec.AudioDecoderConfig {
+            sample_rate: audio_sample_rate
+            channels: audio_channels
+            timebase_num: 1i32
+            timebase_den: 1_000_000_000i32
+            extradata: audio_extradata.clone()
+            lib_dir: ffmpeg_lib_dir.clone()
+        }
+        let audio_open: Result<(), bobine.codec.DecoderError> =
+            try bobine.codec.AudioDecoder.open(audio_cfg)
+        match audio_open {
+            .Err(err) => {
+                bobine.codec.VideoDecoder.close()
+                return .Err(.Decoder { err: err })
+            }
+            .Ok(_) => {
+                audio_opened = true
+            }
+        }
+    }
+
+    let check = PlayerProbeCheck {
+        audio_ok: !has_audio
+    }
+    let y: Vec<u8> = []
+    let u: Vec<u8> = []
+    let v: Vec<u8> = []
+    let pcm: Vec<f32> = []
+    while !check.reached_eof
+        && check.failure is .None
+        && !(check.video_ok && check.audio_ok)
+        && (if check.video_ok {
+            check.audio_packets < PLAYER_PROBE_AUDIO_MAX_PACKETS
+        } else {
+            check.video_packets < PLAYER_PROBE_VIDEO_MAX_PACKETS
+        }) {
+        let next_result: Result<Option<bobine.demux.DemuxPacket>, bobine.demux.DemuxError> =
+            try bobine.demux.next_packet(mut demuxer)
+        match next_result {
+            .Err(err) => {
+                check.failure = .Some(.Demux { err: err })
+            }
+            .Ok(.None) => {
+                check.reached_eof = true
+            }
+            .Ok(.Some(packet)) => {
+                if !check.video_ok {
+                    check.video_packets += 1u64
+                } else if has_audio && !check.audio_ok {
+                    check.audio_packets += 1u64
+                }
+                let meta = bobine.codec.PacketMeta {
+                    pts_ns: packet.pts_ns
+                    dts_ns: .None
+                    keyframe: packet.keyframe
+                }
+                if !check.video_ok && packet.track_number == video_track_number {
+                    player_probe_check_send_video(
+                        packet.data.view_of(),
+                        meta,
+                        mut y,
+                        mut u,
+                        mut v,
+                        width,
+                        height,
+                        mut check,
+                    )
+                }
+                if has_audio && !check.audio_ok && packet.track_number == audio_track_number {
+                    player_probe_check_send_audio(
+                        packet.data.view_of(),
+                        meta,
+                        mut pcm,
+                        mut check,
+                    )
+                }
+            }
+        }
+    }
+    if check.failure is .None && !check.video_ok {
+        let drain_video: Result<(), bobine.codec.DecoderError> = try bobine.codec.VideoDecoder.drain()
+        match drain_video {
+            .Err(err) => {
+                check.failure = .Some(.Decoder { err: err })
+            }
+            .Ok(_) => {
+                let rounds: u32 = 0u32
+                while check.failure is .None && !check.video_ok && rounds < 32u32 {
+                    player_probe_check_receive_video(
+                        mut y,
+                        mut u,
+                        mut v,
+                        width,
+                        height,
+                        mut check,
+                    )
+                    rounds += 1u32
+                }
+            }
+        }
+    }
+    if check.failure is .None && has_audio && !check.audio_ok {
+        let drain_audio: Result<(), bobine.codec.DecoderError> = try bobine.codec.AudioDecoder.drain()
+        match drain_audio {
+            .Err(err) => {
+                check.failure = .Some(.Decoder { err: err })
+            }
+            .Ok(_) => {
+                let rounds: u32 = 0u32
+                while check.failure is .None && !check.audio_ok && rounds < 32u32 {
+                    player_probe_check_receive_audio(mut pcm, mut check)
+                    rounds += 1u32
+                }
+            }
+        }
+    }
+    if check.failure is .None && !check.video_ok {
+        check.failure = .Some(.Decoder { err: .UnsupportedFormat })
+    }
+    if check.failure is .None && has_audio && !check.audio_ok {
+        check.failure = .Some(.Decoder { err: .UnsupportedFormat })
+    }
+
+    if audio_opened {
+        bobine.codec.AudioDecoder.close()
+    }
+    bobine.codec.VideoDecoder.close()
+    let decoded = PlayerProbeDecoded {
+        audio_first_pts_ns: check.audio_first_pts_ns
+        audio_first_frames: check.audio_first_frames
+        audio_decoded_rate: check.audio_decoded_rate
+    }
+    match check.failure {
+        .Some(err) => .Err(err)
+        .None => .Ok(decoded)
+    }
+}
+
+priv fn player_probe_film(
+    path: std.path.OsPath,
+    ffmpeg_lib_dir: str,
+) -> Result<PlayerFilm, PlayerError> needs {
+    std.sys.Fs,
+    bobine.codec.FfmpegRaw,
+} {
+    let file_result: Result<bobine.io.MediaFile, bobine.io.MediaIoError> =
+        try bobine.io.MediaFile.open(path)
+    let file = match file_result {
+        .Ok(value) => value
+        .Err(err) => return .Err(.Io { err: err })
+    }
+    let display_path: str = file.display_path()
+
+    let probe_result: Result<PlayerFilm, PlayerError> = try {
+        provide { bobine.io.MediaReader.File(move file) } {
+            let demuxer_result: Result<bobine.demux.MkvDemuxer, bobine.demux.DemuxError> =
+                try bobine.demux.MkvDemuxer.open(bobine.demux.DemuxLimits {})
+            let demuxer = match demuxer_result {
+                .Ok(value) => value
+                .Err(err) => fail PlayerError.Demux { err: err }
+            }
+
+            let meta = bobine.demux.info(demuxer)
+            let primary_video = bobine.demux.primary_video_track(demuxer)
+            let primary_audio = bobine.demux.primary_audio_track(demuxer)
+            let tracks = bobine.demux.tracks(demuxer)
+
+            let video_track_number: u64 = 0u64
+            let pixel_width: u32 = 0u32
+            let pixel_height: u32 = 0u32
+            let display_width: Option<u32> = .None
+            let display_height: Option<u32> = .None
+            let video_extradata: Vec<u8> = []
+            let video_colour: bobine.demux.ColourInfo = bobine.demux.ColourInfo {}
+
+            let primary_video_number: u64 = match primary_video {
+                .Some(value) => value
+                .None => fail PlayerError.Decoder { err: .UnsupportedFormat }
+            }
+            let video_found: bool = false
+            let audio_found: bool = false
+            let audio_track_number: u64 = 0u64
+            let audio_sample_rate: u32 = 0u32
+            let audio_channels: u32 = 0u32
+            let audio_extradata: Vec<u8> = []
+            let audio_seek_preroll_ns: u64 = 0u64
+
+            for track in tracks {
+                if track.track_number == primary_video_number
+                    && track.kind is .Video
+                    && track.codec_id is .H264 {
+                    match track.video {
+                        .Some(info) => {
+                            video_track_number = track.track_number
+                            pixel_width = info.pixel_width
+                            pixel_height = info.pixel_height
+                            display_width = info.display_width
+                            display_height = info.display_height
+                            video_extradata = track.codec_private.clone()
+                            video_colour = bobine.demux.ColourInfo {
+                                matrix_coefficients: info.colour.matrix_coefficients
+                                transfer_characteristics: info.colour.transfer_characteristics
+                                primaries: info.colour.primaries
+                                range: info.colour.range
+                                chroma_siting_horz: info.colour.chroma_siting_horz
+                                chroma_siting_vert: info.colour.chroma_siting_vert
+                            }
+                            video_found = true
+                        }
+                        .None => ()
+                    }
+                }
+                if primary_audio is .Some(audio_number) {
+                    if track.track_number == audio_number
+                        && track.kind is .Audio
+                        && track.codec_id is .Aac {
+                        match track.audio {
+                            .Some(info) => {
+                                if info.sample_rate > 0.0
+                                    && info.sample_rate <= bobine.resample.MAX_RESAMPLE_RATE.to_f64() {
+                                    audio_track_number = track.track_number
+                                    audio_sample_rate = info.sample_rate.to_u32()
+                                    audio_channels = info.channels
+                                    audio_extradata = track.codec_private.clone()
+                                    audio_seek_preroll_ns = track.seek_preroll_ns
+                                    audio_found = true
+                                }
+                            }
+                            .None => ()
+                        }
+                    }
+                }
+            }
+
+            if !video_found || pixel_width == 0u32 || pixel_height == 0u32 {
+                fail PlayerError.Decoder { err: .UnsupportedFormat }
+            }
+            let width: u64 = pixel_width.to_u64()
+            let height: u64 = pixel_height.to_u64()
+            let capacity = player_picture_queue_capacity(width, height)
+            if capacity is .None {
+                fail PlayerError.InvalidConfig
+            }
+            if audio_found && (audio_channels == 0u32 || audio_sample_rate == 0u32) {
+                fail PlayerError.InvalidConfig
+            }
+
+            let runtime_result: Result<(), bobine.codec.DecoderError> =
+                player_probe_ffmpeg_runtime(ffmpeg_lib_dir)
+            match runtime_result {
+                .Ok(_) => ()
+                .Err(err) => fail PlayerError.Decoder { err: err }
+            }
+
+            let validate_result: Result<PlayerProbeDecoded, PlayerError> =
+                provide {
+                    bobine.codec.VideoDecoder.Ffmpeg,
+                    bobine.codec.AudioDecoder.Ffmpeg,
+                } {
+                    player_probe_validate_decoded_frames(
+                        mut demuxer,
+                        video_track_number,
+                        audio_track_number,
+                        audio_found,
+                        width,
+                        height,
+                        video_extradata,
+                        video_colour,
+                        audio_sample_rate,
+                        audio_channels,
+                        audio_extradata,
+                        ffmpeg_lib_dir,
+                    )
+                }
+            let decoded = match validate_result {
+                .Ok(value) => value
+                .Err(err) => fail err
+            }
+
+            let audio_origin_sample: Option<i64> = if audio_found
+                && decoded.audio_decoded_rate > 0u32 {
+                match decoded.audio_first_pts_ns {
+                    .Some(pts) => .Some(player_signed_ns_to_samples_round(
+                        pts,
+                        decoded.audio_decoded_rate,
+                    ))
+                    .None => .None
+                }
+            } else {
+                .None
+            }
+            let audio_frame_samples: u64 = if audio_found {
+                decoded.audio_first_frames.to_u64()
+            } else {
+                0u64
+            }
+
+            let (sar_num, sar_den) = bobine.sar_from_display_dims(
+                width,
+                height,
+                display_width,
+                display_height,
+            )
+            PlayerFilm {
+                display_path: display_path.clone()
+                path: path.clone()
+                width: width
+                height: height
+                sar_num: sar_num
+                sar_den: sar_den
+                duration_ns: meta.duration_ns
+                video_track: video_track_number
+                video_extradata: video_extradata
+                video_colour: video_colour
+                has_audio: audio_found
+                audio_track: audio_track_number
+                audio_sample_rate: audio_sample_rate
+                audio_channels: audio_channels
+                audio_extradata: audio_extradata
+                audio_seek_preroll_ns: audio_seek_preroll_ns
+                audio_origin_sample: audio_origin_sample
+                audio_frame_samples: audio_frame_samples
+                timestamp_scale_ns: meta.timestamp_scale_ns
+            }
+        }
+    }
+    probe_result
+}

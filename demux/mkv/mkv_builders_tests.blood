@@ -1,0 +1,928 @@
+namespace bobine.demux
+
+priv const TID_EBML: u32 = 0x1A45DFA3u32
+priv const TID_SEGMENT: u32 = 0x18538067u32
+priv const TID_SEEK_HEAD: u32 = 0x114D9B74u32
+priv const TID_INFO: u32 = 0x1549A966u32
+priv const TID_TRACKS: u32 = 0x1654AE6Bu32
+priv const TID_CLUSTER: u32 = 0x1F43B675u32
+priv const TID_CUES: u32 = 0x1C53BB6Bu32
+priv const TID_VOID: u32 = 0xECu32
+priv const TID_EBML_MAX_ID: u32 = 0x42F2u32
+priv const TID_EBML_MAX_SIZE: u32 = 0x42F3u32
+priv const TID_EBML_READ_VERSION: u32 = 0x42F7u32
+priv const TID_DOC_TYPE: u32 = 0x4282u32
+priv const TID_DOC_TYPE_READ_VERSION: u32 = 0x4285u32
+priv const TID_SEEK: u32 = 0x4DBBu32
+priv const TID_SEEK_ID: u32 = 0x53ABu32
+priv const TID_SEEK_POSITION: u32 = 0x53ACu32
+priv const TID_TIMESTAMP_SCALE: u32 = 0x2AD7B1u32
+priv const TID_DURATION: u32 = 0x4489u32
+priv const TID_TRACK_ENTRY: u32 = 0xAEu32
+priv const TID_TRACK_NUMBER: u32 = 0xD7u32
+priv const TID_TRACK_TYPE: u32 = 0x83u32
+priv const TID_CODEC_ID: u32 = 0x86u32
+priv const TID_CODEC_PRIVATE: u32 = 0x63A2u32
+priv const TID_DEFAULT_DURATION: u32 = 0x23E383u32
+priv const TID_TRACK_TIMESTAMP_SCALE: u32 = 0x23314Fu32
+priv const TID_CODEC_DELAY: u32 = 0x56AAu32
+priv const TID_SEEK_PREROLL: u32 = 0x56BBu32
+priv const TID_FLAG_LACING: u32 = 0x9Cu32
+priv const TID_CONTENT_ENCODINGS: u32 = 0x6D80u32
+priv const TID_VIDEO: u32 = 0xE0u32
+priv const TID_AUDIO: u32 = 0xE1u32
+priv const TID_PIXEL_WIDTH: u32 = 0xB0u32
+priv const TID_PIXEL_HEIGHT: u32 = 0xBAu32
+priv const TID_DISPLAY_WIDTH: u32 = 0x54B0u32
+priv const TID_DISPLAY_HEIGHT: u32 = 0x54BAu32
+priv const TID_COLOUR: u32 = 0x55B0u32
+priv const TID_MATRIX: u32 = 0x55B1u32
+priv const TID_CHROMA_HORZ: u32 = 0x55B7u32
+priv const TID_CHROMA_VERT: u32 = 0x55B8u32
+priv const TID_RANGE: u32 = 0x55B9u32
+priv const TID_TRANSFER: u32 = 0x55BAu32
+priv const TID_PRIMARIES: u32 = 0x55BBu32
+priv const TID_SAMPLING_FREQUENCY: u32 = 0xB5u32
+priv const TID_CHANNELS: u32 = 0x9Fu32
+priv const TID_BIT_DEPTH: u32 = 0x6264u32
+priv const TID_CUE_POINT: u32 = 0xBBu32
+priv const TID_CUE_TIME: u32 = 0xB3u32
+priv const TID_CUE_TRACK_POSITIONS: u32 = 0xB7u32
+priv const TID_CUE_TRACK: u32 = 0xF7u32
+priv const TID_CUE_CLUSTER_POSITION: u32 = 0xF1u32
+priv const TID_CUE_RELATIVE_POSITION: u32 = 0xF0u32
+priv const TID_CLUSTER_TIMESTAMP: u32 = 0xE7u32
+priv const TID_SIMPLE_BLOCK: u32 = 0xA3u32
+priv const TID_BLOCK_GROUP: u32 = 0xA0u32
+priv const TID_BLOCK: u32 = 0xA1u32
+priv const TID_CODEC_STATE: u32 = 0xA4u32
+priv const TID_REFERENCE_BLOCK: u32 = 0xFBu32
+priv const TID_DISCARD_PADDING: u32 = 0x75A2u32
+priv const TID_CUE_CODEC_STATE: u32 = 0xEAu32
+
+@derive(Copy, Eq)
+priv struct CueSpec {
+    time_ticks: u64
+    track_number: u64
+    cluster_index: u64
+    relative_pos: Option<u64> = .None
+}
+
+priv fn push_be_width(mut out: std.bytes.Bytes, value: u64, width: u64) {
+    let shift: u64 = width
+    while shift > 0u64 {
+        shift -= 1u64
+        let byte: u8 = ((value >> (shift * 8u64)) & 0xFFu64).to_u8()
+        out.push_byte(byte)
+    }
+}
+
+priv fn push_ebml_id(mut out: std.bytes.Bytes, id: u32) {
+    let width: u64 = if id > 0xFFFFFFu32 {
+        4u64
+    } else if id > 0xFFFFu32 {
+        3u64
+    } else if id > 0xFFu32 {
+        2u64
+    } else {
+        1u64
+    }
+    push_be_width(mut out, id.to_u64(), width)
+}
+
+priv fn push_vint_size(mut out: std.bytes.Bytes, value: u64) {
+    let width: u64 = 1u64
+    while width < 8u64 {
+        let limit: u64 = (1u64 << (7u64 * width)) - 1u64
+        if value < limit {
+            break
+        }
+        width += 1u64
+    }
+    let marker: u64 = 1u64 << (7u64 * width)
+    push_be_width(mut out, marker | value, width)
+}
+
+priv fn push_unknown_size(mut out: std.bytes.Bytes, width: u64) {
+    let all_ones: u64 = (1u64 << (7u64 * width + 1u64)) - 1u64
+    push_be_width(mut out, all_ones, width)
+}
+
+priv fn push_signed_vint(mut out: std.bytes.Bytes, value: i64) {
+    let width: u64 = 1u64
+    while width < 8u64 {
+        let bias: i64 = ((1u64 << (7u64 * width - 1u64)) - 1u64).to_i64()
+        if value >= -bias && value <= bias {
+            break
+        }
+        width += 1u64
+    }
+    let bias: i64 = ((1u64 << (7u64 * width - 1u64)) - 1u64).to_i64()
+    let raw: u64 = (value + bias).to_u64()
+    let marker: u64 = 1u64 << (7u64 * width)
+    push_be_width(mut out, marker | raw, width)
+}
+
+priv fn push_uint_payload(mut out: std.bytes.Bytes, value: u64) {
+    let width: u64 = 1u64
+    while width < 8u64 {
+        let limit: u64 = 1u64 << (8u64 * width)
+        if value < limit {
+            break
+        }
+        width += 1u64
+    }
+    push_be_width(mut out, value, width)
+}
+
+priv fn append_id_and_size(mut out: std.bytes.Bytes, id: u32, size: u64) {
+    push_ebml_id(mut out, id)
+    push_vint_size(mut out, size)
+}
+
+priv fn append_elem(mut out: std.bytes.Bytes, id: u32, payload: [u8]) {
+    append_id_and_size(mut out, id, payload.len())
+    out.push_bytes(payload)
+}
+
+priv fn append_elem_declared_size(
+    mut out: std.bytes.Bytes,
+    id: u32,
+    declared_size: u64,
+    payload: [u8],
+) {
+    append_id_and_size(mut out, id, declared_size)
+    out.push_bytes(payload)
+}
+
+priv fn append_elem_unknown(mut out: std.bytes.Bytes, id: u32, payload: [u8], width: u64) {
+    push_ebml_id(mut out, id)
+    push_unknown_size(mut out, width)
+    out.push_bytes(payload)
+}
+
+priv fn append_uint(mut out: std.bytes.Bytes, id: u32, value: u64) {
+    let payload = std.bytes.Bytes.new()
+    push_uint_payload(mut payload, value)
+    append_elem(mut out, id, payload.view_of())
+}
+
+priv fn append_uint_width(mut out: std.bytes.Bytes, id: u32, value: u64, width: u64) {
+    let payload = std.bytes.Bytes.new()
+    push_be_width(mut payload, value, width)
+    append_elem(mut out, id, payload.view_of())
+}
+
+priv fn append_sint(mut out: std.bytes.Bytes, id: u32, value: i64) {
+    let payload = std.bytes.Bytes.new()
+    push_be_width(mut payload, value.to_u64(), 8u64)
+    append_elem(mut out, id, payload.view_of())
+}
+
+priv fn append_float(mut out: std.bytes.Bytes, id: u32, value: f64) {
+    let payload = std.bytes.Bytes.new()
+    push_be_width(mut payload, std.f64.to_bits(value), 8u64)
+    append_elem(mut out, id, payload.view_of())
+}
+
+priv fn append_str(mut out: std.bytes.Bytes, id: u32, text: str) {
+    let payload = std.bytes.Bytes.new()
+    payload.push_str(text)
+    append_elem(mut out, id, payload.view_of())
+}
+
+priv fn append_binary(mut out: std.bytes.Bytes, id: u32, data: [u8]) {
+    append_elem(mut out, id, data)
+}
+
+priv fn make_ebml_header_full(
+    doc_type: str,
+    max_id: u64,
+    max_size: u64,
+    ebml_read_version: u64,
+    read_version: u64,
+) -> std.bytes.Bytes {
+    let payload = std.bytes.Bytes.new()
+    append_uint(mut payload, TID_EBML_MAX_ID, max_id)
+    append_uint(mut payload, TID_EBML_MAX_SIZE, max_size)
+    append_uint(mut payload, TID_EBML_READ_VERSION, ebml_read_version)
+    append_str(mut payload, TID_DOC_TYPE, doc_type)
+    append_uint(mut payload, TID_DOC_TYPE_READ_VERSION, read_version)
+    let out = std.bytes.Bytes.new()
+    append_elem(mut out, TID_EBML, payload.view_of())
+    out
+}
+
+priv fn make_ebml_header(doc_type: str, max_id: u64, max_size: u64, read_version: u64) -> std.bytes.Bytes {
+    make_ebml_header_full(doc_type, max_id, max_size, 1u64, read_version)
+}
+
+priv fn make_default_ebml() -> std.bytes.Bytes {
+    make_ebml_header("matroska", 4u64, 8u64, 4u64)
+}
+
+priv fn make_info(scale_ns: u64, duration_ticks: f64) -> std.bytes.Bytes {
+    let payload = std.bytes.Bytes.new()
+    append_uint(mut payload, TID_TIMESTAMP_SCALE, scale_ns)
+    append_float(mut payload, TID_DURATION, duration_ticks)
+    let out = std.bytes.Bytes.new()
+    append_elem(mut out, TID_INFO, payload.view_of())
+    out
+}
+
+priv fn make_default_info() -> std.bytes.Bytes {
+    make_info(1_000_000u64, 2_000.0f64)
+}
+
+priv fn make_video_track(
+    number: u64,
+    pixel_w: u64,
+    pixel_h: u64,
+    display_w: u64,
+    display_h: u64,
+    with_colour: bool,
+    with_content_encodings: bool,
+    codec: str,
+    private: [u8],
+) -> std.bytes.Bytes {
+    let video_payload = std.bytes.Bytes.new()
+    append_uint(mut video_payload, TID_PIXEL_WIDTH, pixel_w)
+    append_uint(mut video_payload, TID_PIXEL_HEIGHT, pixel_h)
+    if display_w > 0u64 {
+        append_uint(mut video_payload, TID_DISPLAY_WIDTH, display_w)
+    }
+    if display_h > 0u64 {
+        append_uint(mut video_payload, TID_DISPLAY_HEIGHT, display_h)
+    }
+    if with_colour {
+        let colour = std.bytes.Bytes.new()
+        append_uint(mut colour, TID_MATRIX, 9u64)
+        append_uint(mut colour, TID_TRANSFER, 16u64)
+        append_uint(mut colour, TID_PRIMARIES, 9u64)
+        append_uint(mut colour, TID_RANGE, 2u64)
+        append_uint(mut colour, TID_CHROMA_HORZ, 1u64)
+        append_uint(mut colour, TID_CHROMA_VERT, 2u64)
+        append_elem(mut video_payload, TID_COLOUR, colour.view_of())
+    }
+
+    let entry = std.bytes.Bytes.new()
+    append_uint(mut entry, TID_TRACK_NUMBER, number)
+    append_uint(mut entry, TID_TRACK_TYPE, 1u64)
+    append_str(mut entry, TID_CODEC_ID, codec)
+    append_binary(mut entry, TID_CODEC_PRIVATE, private)
+    append_elem(mut entry, TID_VIDEO, video_payload.view_of())
+    if with_content_encodings {
+        append_elem(mut entry, TID_CONTENT_ENCODINGS, [])
+    }
+    let out = std.bytes.Bytes.new()
+    append_elem(mut out, TID_TRACK_ENTRY, entry.view_of())
+    out
+}
+
+priv fn make_audio_track(
+    number: u64,
+    sample_rate: f64,
+    channels: u64,
+    with_bit_depth: bool,
+    codec: str,
+    with_content_encodings: bool,
+    codec_delay: u64,
+    seek_preroll: u64,
+    default_duration: u64,
+    flag_lacing_value: Option<u64>,
+    timestamp_scale: Option<f64>,
+) -> std.bytes.Bytes {
+    let audio = std.bytes.Bytes.new()
+    append_float(mut audio, TID_SAMPLING_FREQUENCY, sample_rate)
+    append_uint(mut audio, TID_CHANNELS, channels)
+    if with_bit_depth {
+        append_uint(mut audio, TID_BIT_DEPTH, 16u64)
+    }
+
+    let entry = std.bytes.Bytes.new()
+    append_uint(mut entry, TID_TRACK_NUMBER, number)
+    append_uint(mut entry, TID_TRACK_TYPE, 2u64)
+    append_str(mut entry, TID_CODEC_ID, codec)
+    append_binary(mut entry, TID_CODEC_PRIVATE, [0x12u8, 0x10u8])
+    if default_duration > 0u64 {
+        append_uint(mut entry, TID_DEFAULT_DURATION, default_duration)
+    }
+    if timestamp_scale is .Some(scale) {
+        append_float(mut entry, TID_TRACK_TIMESTAMP_SCALE, scale)
+    }
+    if codec_delay > 0u64 {
+        append_uint(mut entry, TID_CODEC_DELAY, codec_delay)
+    }
+    if seek_preroll > 0u64 {
+        append_uint(mut entry, TID_SEEK_PREROLL, seek_preroll)
+    }
+    if flag_lacing_value is .Some(value) {
+        append_uint(mut entry, TID_FLAG_LACING, value)
+    }
+    append_elem(mut entry, TID_AUDIO, audio.view_of())
+    if with_content_encodings {
+        append_elem(mut entry, TID_CONTENT_ENCODINGS, [])
+    }
+    let out = std.bytes.Bytes.new()
+    append_elem(mut out, TID_TRACK_ENTRY, entry.view_of())
+    out
+}
+
+priv fn append_default_tracks(mut payload: std.bytes.Bytes) {
+    let video = make_video_track(
+        1u64,
+        1280u64,
+        720u64,
+        1280u64,
+        720u64,
+        true,
+        false,
+        "V_MPEG4/ISO/AVC",
+        [0x01u8, 0x64u8, 0x00u8, 0x1Fu8],
+    )
+    payload.push_bytes(video.view_of())
+    let audio = make_audio_track(
+        2u64,
+        48_000.0f64,
+        2u64,
+        true,
+        "A_AAC",
+        false,
+        1_234_567u64,
+        2_000_000u64,
+        21_333_333u64,
+        .None,
+        .None,
+    )
+    payload.push_bytes(audio.view_of())
+}
+
+priv fn make_default_tracks() -> std.bytes.Bytes {
+    let payload = std.bytes.Bytes.new()
+    append_default_tracks(mut payload)
+    let out = std.bytes.Bytes.new()
+    append_elem(mut out, TID_TRACKS, payload.view_of())
+    out
+}
+
+priv fn make_tracks_with_extra_video(number: u64) -> std.bytes.Bytes {
+    let payload = std.bytes.Bytes.new()
+    append_default_tracks(mut payload)
+    let extra = make_video_track(
+        number,
+        640u64,
+        360u64,
+        0u64,
+        0u64,
+        false,
+        false,
+        "V_MPEG4/ISO/AVC",
+        [0x01u8],
+    )
+    payload.push_bytes(extra.view_of())
+    let out = std.bytes.Bytes.new()
+    append_elem(mut out, TID_TRACKS, payload.view_of())
+    out
+}
+
+priv fn make_tracks_with_audio(
+    codec_delay: u64,
+    default_duration: u64,
+    flag_lacing_value: Option<u64>,
+    timestamp_scale: Option<f64>,
+) -> std.bytes.Bytes {
+    let payload = std.bytes.Bytes.new()
+    let video = make_video_track(
+        1u64,
+        1280u64,
+        720u64,
+        1280u64,
+        720u64,
+        false,
+        false,
+        "V_MPEG4/ISO/AVC",
+        [0x01u8, 0x64u8, 0x00u8, 0x1Fu8],
+    )
+    payload.push_bytes(video.view_of())
+    let audio = make_audio_track(
+        2u64,
+        48_000.0f64,
+        2u64,
+        false,
+        "A_AAC",
+        false,
+        codec_delay,
+        0u64,
+        default_duration,
+        flag_lacing_value,
+        timestamp_scale,
+    )
+    payload.push_bytes(audio.view_of())
+    let out = std.bytes.Bytes.new()
+    append_elem(mut out, TID_TRACKS, payload.view_of())
+    out
+}
+
+priv fn make_aac_track_without(
+    number: u64,
+    include_audio: bool,
+    include_codec_private: bool,
+) -> std.bytes.Bytes {
+    let entry = std.bytes.Bytes.new()
+    append_uint(mut entry, TID_TRACK_NUMBER, number)
+    append_uint(mut entry, TID_TRACK_TYPE, 2u64)
+    append_str(mut entry, TID_CODEC_ID, "A_AAC")
+    if include_codec_private {
+        append_binary(mut entry, TID_CODEC_PRIVATE, [0x12u8, 0x10u8])
+    }
+    if include_audio {
+        let audio = std.bytes.Bytes.new()
+        append_float(mut audio, TID_SAMPLING_FREQUENCY, 48_000.0f64)
+        append_uint(mut audio, TID_CHANNELS, 2u64)
+        append_elem(mut entry, TID_AUDIO, audio.view_of())
+    }
+    let out = std.bytes.Bytes.new()
+    append_elem(mut out, TID_TRACK_ENTRY, entry.view_of())
+    out
+}
+
+priv fn push_block_header(
+    mut out: std.bytes.Bytes,
+    track_number: u64,
+    relative_ticks: i64,
+    flags: u8,
+) {
+    push_vint_size(mut out, track_number)
+    let bits: u64 = relative_ticks.to_u64() & 0xFFFFu64
+    push_be_width(mut out, bits, 2u64)
+    out.push_byte(flags)
+}
+
+priv fn make_block_payload(
+    track_number: u64,
+    relative_ticks: i64,
+    flags: u8,
+    body: [u8],
+) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    push_block_header(mut out, track_number, relative_ticks, flags)
+    out.push_bytes(body)
+    out
+}
+
+priv fn make_simple_block(
+    track_number: u64,
+    relative_ticks: i64,
+    flags: u8,
+    body: [u8],
+) -> std.bytes.Bytes {
+    let payload = make_block_payload(track_number, relative_ticks, flags, body)
+    let out = std.bytes.Bytes.new()
+    append_elem(mut out, TID_SIMPLE_BLOCK, payload.view_of())
+    out
+}
+
+priv fn append_simple_block(
+    mut out: std.bytes.Bytes,
+    track_number: u64,
+    relative_ticks: i64,
+    flags: u8,
+    body: [u8],
+) {
+    let block = make_simple_block(track_number, relative_ticks, flags, body)
+    out.push_bytes(block.view_of())
+}
+
+priv fn make_block_group(
+    block_payload: std.bytes.Bytes,
+    has_reference: bool,
+    has_discard: bool,
+    discard_padding_ns: i64,
+) -> std.bytes.Bytes {
+    let payload = std.bytes.Bytes.new()
+    append_elem(mut payload, TID_BLOCK, block_payload.view_of())
+    if has_reference {
+        append_uint(mut payload, TID_REFERENCE_BLOCK, 1u64)
+    }
+    if has_discard {
+        append_sint(mut payload, TID_DISCARD_PADDING, discard_padding_ns)
+    }
+    let out = std.bytes.Bytes.new()
+    append_elem(mut out, TID_BLOCK_GROUP, payload.view_of())
+    out
+}
+
+priv fn make_cluster(
+    timestamp_ticks: u64,
+    children_payload: [u8],
+) -> std.bytes.Bytes {
+    let payload = std.bytes.Bytes.new()
+    append_uint(mut payload, TID_CLUSTER_TIMESTAMP, timestamp_ticks)
+    payload.push_bytes(children_payload)
+    let out = std.bytes.Bytes.new()
+    append_elem(mut out, TID_CLUSTER, payload.view_of())
+    out
+}
+
+priv fn make_unknown_cluster(
+    timestamp_ticks: u64,
+    children_payload: [u8],
+) -> std.bytes.Bytes {
+    let payload = std.bytes.Bytes.new()
+    append_uint(mut payload, TID_CLUSTER_TIMESTAMP, timestamp_ticks)
+    payload.push_bytes(children_payload)
+    let out = std.bytes.Bytes.new()
+    append_elem_unknown(mut out, TID_CLUSTER, payload.view_of(), 4u64)
+    out
+}
+
+priv fn make_frame_bytes(data: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(data)
+    out
+}
+
+priv fn make_laced_payload(
+    track_number: u64,
+    relative_ticks: i64,
+    flags: u8,
+    lacing_mode: u8,
+    frames: Vec<std.bytes.Bytes>,
+) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let full_flags: u8 = flags | lacing_mode
+    push_block_header(mut out, track_number, relative_ticks, full_flags)
+    if lacing_mode == 0x02u8 {
+        out.push_byte((frames.len() - 1u64).to_u8())
+        let index: u64 = 0u64
+        while index + 1u64 < frames.len() {
+            let remaining: u64 = frames[index].len()
+            while remaining >= 255u64 {
+                out.push_byte(255u8)
+                remaining -= 255u64
+            }
+            out.push_byte(remaining.to_u8())
+            index += 1u64
+        }
+    } else if lacing_mode == 0x04u8 {
+        out.push_byte((frames.len() - 1u64).to_u8())
+    } else if lacing_mode == 0x06u8 {
+        out.push_byte((frames.len() - 1u64).to_u8())
+        push_vint_size(mut out, frames[0u64].len())
+        let index: u64 = 1u64
+        while index + 1u64 < frames.len() {
+            let delta: i64 = frames[index].len().to_i64() - frames[index - 1u64].len().to_i64()
+            push_signed_vint(mut out, delta)
+            index += 1u64
+        }
+    }
+    for frame in frames {
+        out.push_bytes(frame.view_of())
+    }
+    out
+}
+
+priv fn make_cues_elem(cues: Vec<CueSpec>, cluster_positions: [u64]) -> std.bytes.Bytes {
+    let payload = std.bytes.Bytes.new()
+    for cue in cues {
+        let positions = std.bytes.Bytes.new()
+        append_uint(mut positions, TID_CUE_TRACK, cue.track_number)
+        append_uint(mut positions, TID_CUE_CLUSTER_POSITION, cluster_positions[cue.cluster_index])
+        if cue.relative_pos is .Some(relative) {
+            append_uint(mut positions, TID_CUE_RELATIVE_POSITION, relative)
+        }
+        let point = std.bytes.Bytes.new()
+        append_uint(mut point, TID_CUE_TIME, cue.time_ticks)
+        append_elem(mut point, TID_CUE_TRACK_POSITIONS, positions.view_of())
+        append_elem(mut payload, TID_CUE_POINT, point.view_of())
+    }
+    let out = std.bytes.Bytes.new()
+    append_elem(mut out, TID_CUES, payload.view_of())
+    out
+}
+
+priv fn make_fixed_width_cue_cues(cluster_pos: u64) -> std.bytes.Bytes {
+    let positions = std.bytes.Bytes.new()
+    append_uint(mut positions, TID_CUE_TRACK, 1u64)
+    append_uint_width(mut positions, TID_CUE_CLUSTER_POSITION, cluster_pos, 8u64)
+    let point = std.bytes.Bytes.new()
+    append_uint(mut point, TID_CUE_TIME, 0u64)
+    append_elem(mut point, TID_CUE_TRACK_POSITIONS, positions.view_of())
+    let payload = std.bytes.Bytes.new()
+    append_elem(mut payload, TID_CUE_POINT, point.view_of())
+    let out = std.bytes.Bytes.new()
+    append_elem(mut out, TID_CUES, payload.view_of())
+    out
+}
+
+priv fn make_fixed_width_cue_with_relative(
+    cluster_pos: u64,
+    relative_pos: u64,
+) -> std.bytes.Bytes {
+    let positions = std.bytes.Bytes.new()
+    append_uint(mut positions, TID_CUE_TRACK, 1u64)
+    append_uint_width(mut positions, TID_CUE_CLUSTER_POSITION, cluster_pos, 8u64)
+    append_uint_width(mut positions, TID_CUE_RELATIVE_POSITION, relative_pos, 8u64)
+    let point = std.bytes.Bytes.new()
+    append_uint(mut point, TID_CUE_TIME, 0u64)
+    append_elem(mut point, TID_CUE_TRACK_POSITIONS, positions.view_of())
+    let payload = std.bytes.Bytes.new()
+    append_elem(mut payload, TID_CUE_POINT, point.view_of())
+    let out = std.bytes.Bytes.new()
+    append_elem(mut out, TID_CUES, payload.view_of())
+    out
+}
+
+priv fn size_vint_width(value: u64) -> u64 {
+    let width: u64 = 1u64
+    while width < 8u64 {
+        let limit: u64 = (1u64 << (7u64 * width)) - 1u64
+        if value < limit {
+            break
+        }
+        width += 1u64
+    }
+    width
+}
+
+priv fn make_cue_positions_doc(
+    track_fields: u64,
+    cluster_fields: u64,
+    relative_fields: u64,
+) -> Vec<u8> {
+    let positions = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < track_fields {
+        append_uint(mut positions, TID_CUE_TRACK, 1u64)
+        i += 1u64
+    }
+    let c: u64 = 0u64
+    while c < cluster_fields {
+        append_uint(mut positions, TID_CUE_CLUSTER_POSITION, 0u64)
+        c += 1u64
+    }
+    let r: u64 = 0u64
+    while r < relative_fields {
+        append_uint(mut positions, TID_CUE_RELATIVE_POSITION, r)
+        r += 1u64
+    }
+    let point = std.bytes.Bytes.new()
+    append_uint(mut point, TID_CUE_TIME, 0u64)
+    append_elem(mut point, TID_CUE_TRACK_POSITIONS, positions.view_of())
+    let cues_payload = std.bytes.Bytes.new()
+    append_elem(mut cues_payload, TID_CUE_POINT, point.view_of())
+    let cues_elem = std.bytes.Bytes.new()
+    append_elem(mut cues_elem, TID_CUES, cues_payload.view_of())
+
+    let info = make_default_info()
+    let tracks = make_default_tracks()
+    let segment_payload = std.bytes.Bytes.new()
+    segment_payload.push_bytes(info.view_of())
+    segment_payload.push_bytes(tracks.view_of())
+    segment_payload.push_bytes(cues_elem.view_of())
+    wrap_document(make_default_ebml(), segment_payload.view_of(), false).into_vec()
+}
+
+priv fn make_seek_head(entries: Vec<(u32, u64)>) -> std.bytes.Bytes {
+    let payload = std.bytes.Bytes.new()
+    for entry in entries {
+        let seek = std.bytes.Bytes.new()
+        append_uint_width(mut seek, TID_SEEK_ID, entry.0.to_u64(), 4u64)
+        append_uint_width(mut seek, TID_SEEK_POSITION, entry.1, 8u64)
+        append_elem(mut payload, TID_SEEK, seek.view_of())
+    }
+    let out = std.bytes.Bytes.new()
+    append_elem(mut out, TID_SEEK_HEAD, payload.view_of())
+    out
+}
+
+priv fn wrap_segment(payload: [u8], unknown_size: bool) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    push_ebml_id(mut out, TID_SEGMENT)
+    if unknown_size {
+        push_unknown_size(mut out, 4u64)
+    } else {
+        push_vint_size(mut out, payload.len())
+    }
+    out.push_bytes(payload)
+    out
+}
+
+priv fn build_fixture(
+    ebml: std.bytes.Bytes,
+    info: std.bytes.Bytes,
+    tracks: std.bytes.Bytes,
+    clusters: Vec<std.bytes.Bytes>,
+    cues: Vec<CueSpec>,
+    include_cues: bool,
+    use_seek_head: bool,
+    segment_unknown: bool,
+) -> std.bytes.Bytes {
+    let seek_placeholder: Vec<(u32, u64)> = []
+    if use_seek_head {
+        if info.len() > 0u64 {
+            seek_placeholder.push((TID_INFO, 0u64))
+        }
+        if tracks.len() > 0u64 {
+            seek_placeholder.push((TID_TRACKS, 0u64))
+        }
+        if include_cues {
+            seek_placeholder.push((TID_CUES, 0u64))
+        }
+        if clusters.len() > 0u64 {
+            seek_placeholder.push((TID_CLUSTER, 0u64))
+        }
+    }
+    let old_head: u64 = if use_seek_head {
+        let placeholder = make_seek_head(seek_placeholder)
+        placeholder.len()
+    } else {
+        0u64
+    }
+
+    let info_pos: u64 = old_head
+    let tracks_pos: u64 = info_pos + info.len()
+    let clusters_start: u64 = tracks_pos + tracks.len()
+    let cluster_positions: Vec<u64> = []
+    let cursor: u64 = clusters_start
+    for cluster in clusters {
+        cluster_positions.push(cursor)
+        cursor += cluster.len()
+    }
+    let cues_pos: u64 = cursor
+    let cues_elem: std.bytes.Bytes = if include_cues {
+        make_cues_elem(cues, cluster_positions.view_of())
+    } else {
+        std.bytes.Bytes.new()
+    }
+
+    let actual_seek_entries: Vec<(u32, u64)> = []
+    if use_seek_head {
+        if info.len() > 0u64 {
+            actual_seek_entries.push((TID_INFO, info_pos))
+        }
+        if tracks.len() > 0u64 {
+            actual_seek_entries.push((TID_TRACKS, tracks_pos))
+        }
+        if include_cues {
+            actual_seek_entries.push((TID_CUES, cues_pos))
+        }
+        if clusters.len() > 0u64 {
+            actual_seek_entries.push((TID_CLUSTER, cluster_positions[0u64]))
+        }
+    }
+    let seek_head: std.bytes.Bytes = if use_seek_head {
+        make_seek_head(actual_seek_entries)
+    } else {
+        std.bytes.Bytes.new()
+    }
+
+    let segment_payload = std.bytes.Bytes.new()
+    if use_seek_head {
+        segment_payload.push_bytes(seek_head.view_of())
+    }
+    segment_payload.push_bytes(info.view_of())
+    segment_payload.push_bytes(tracks.view_of())
+    for cluster in clusters {
+        segment_payload.push_bytes(cluster.view_of())
+    }
+    if include_cues {
+        segment_payload.push_bytes(cues_elem.view_of())
+    }
+
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(ebml.view_of())
+    let segment = wrap_segment(segment_payload.view_of(), segment_unknown)
+    out.push_bytes(segment.view_of())
+    out
+}
+
+priv fn build_valid_mkv() -> std.bytes.Bytes {
+    let clusters: Vec<std.bytes.Bytes> = []
+    let cluster0_blocks = std.bytes.Bytes.new()
+    append_simple_block(mut cluster0_blocks, 1u64, 0i64, 0x80u8, b"V0")
+    append_simple_block(mut cluster0_blocks, 1u64, -20i64, 0x00u8, b"V0B")
+    append_simple_block(mut cluster0_blocks, 2u64, 0i64, 0x80u8, b"A0")
+    let cluster0 = make_cluster(0u64, cluster0_blocks.view_of())
+    clusters.push(move cluster0)
+
+    let cluster1_blocks = std.bytes.Bytes.new()
+    let key_block = make_block_payload(1u64, 0i64, 0x00u8, b"V1K")
+    let key_group = make_block_group(key_block, false, false, 0i64)
+    cluster1_blocks.push_bytes(key_group.view_of())
+    let b_block = make_block_payload(1u64, 40i64, 0x00u8, b"V1B")
+    let b_group = make_block_group(b_block, true, false, 0i64)
+    cluster1_blocks.push_bytes(b_group.view_of())
+    let audio_block = make_block_payload(2u64, 10i64, 0x00u8, b"A1")
+    let audio_group = make_block_group(audio_block, false, true, -500_000i64)
+    cluster1_blocks.push_bytes(audio_group.view_of())
+    let cluster1 = make_cluster(1_000u64, cluster1_blocks.view_of())
+    clusters.push(move cluster1)
+
+    let cues: Vec<CueSpec> = []
+    cues.push(CueSpec { time_ticks: 0u64, track_number: 1u64, cluster_index: 0u64 })
+    cues.push(CueSpec { time_ticks: 1_000u64, track_number: 1u64, cluster_index: 1u64 })
+    cues.push(CueSpec { time_ticks: 1_000u64, track_number: 2u64, cluster_index: 1u64 })
+
+    build_fixture(
+        make_default_ebml(),
+        make_default_info(),
+        make_default_tracks(),
+        clusters,
+        cues,
+        true,
+        true,
+        false,
+    )
+}
+
+priv fn fixture_from_block(
+    tracks: std.bytes.Bytes,
+    block: std.bytes.Bytes,
+) -> Vec<u8> {
+    let blocks = std.bytes.Bytes.new()
+    blocks.push_bytes(block.view_of())
+    let cluster = make_cluster(0u64, blocks.view_of())
+    let clusters: Vec<std.bytes.Bytes> = []
+    clusters.push(move cluster)
+    let cues: Vec<CueSpec> = []
+    cues.push(CueSpec { time_ticks: 0u64, track_number: 1u64, cluster_index: 0u64 })
+    let bytes = build_fixture(
+        make_default_ebml(),
+        make_default_info(),
+        tracks,
+        clusters,
+        cues,
+        true,
+        true,
+        false,
+    )
+    bytes.into_vec()
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn cue_lookup_warm(indices: [u64], cues: [CueEntry], target_ns: i64) -> u64 {
+    cue_lookup_index(indices, cues, target_ns)
+}
+
+priv fn open_fixture(data: Vec<u8>) -> Result<MkvDemuxer, DemuxError> {
+    provide { bobine.io.MediaReader.Memory(data) } {
+        let result: Result<MkvDemuxer, DemuxError> = try MkvDemuxer.open(DemuxLimits {})
+        result
+    }
+}
+
+priv fn open_error_fixture(data: Vec<u8>) -> Option<DemuxError> {
+    let result: Result<MkvDemuxer, DemuxError> = open_fixture(data)
+    match result {
+        .Ok(d) => .None
+        .Err(err) => .Some(err)
+    }
+}
+
+priv fn wrap_document(
+    ebml: std.bytes.Bytes,
+    segment_payload: [u8],
+    segment_unknown: bool,
+) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(ebml.view_of())
+    let segment = wrap_segment(segment_payload, segment_unknown)
+    out.push_bytes(segment.view_of())
+    out
+}
+
+priv fn prefix_vec(data: std.bytes.Bytes, count: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(data.view_of()[0..count])
+    out.into_vec()
+}
+
+priv fn open_error_with_limits(
+    data: Vec<u8>,
+    limits: DemuxLimits,
+) -> Option<DemuxError> {
+    provide { bobine.io.MediaReader.Memory(data) } {
+        let result: Result<MkvDemuxer, DemuxError> = try MkvDemuxer.open(limits)
+        match result {
+            .Ok(d) => .None
+            .Err(err) => .Some(err)
+        }
+    }
+}
+
+priv fn next_packet_error(
+    data: Vec<u8>,
+    limits: DemuxLimits,
+) -> Option<DemuxError> {
+    provide { bobine.io.MediaReader.Memory(data) } {
+        let d = MkvDemuxer.open(limits) catch {
+            err => return .Some(err)
+        }
+        let result: Result<Option<DemuxPacket>, DemuxError> = try next_packet(mut d)
+        match result {
+            .Ok(_) => .None
+            .Err(err) => .Some(err),
+        }
+    }
+}

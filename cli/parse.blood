@@ -1,0 +1,655 @@
+namespace bobine
+
+@derive(Copy, Eq)
+priv enum CliMode {
+    Window
+    WindowDemo
+    PatternCheck
+    Tone
+    SyncDemo
+    Ffv1Demo
+    ProbeMkv
+    DecodeCheck
+    Play
+}
+
+priv struct CliOptions {
+    mode: CliMode = .Window
+    pattern: PatternKind = .PatternA
+    switch_ms: u64 = 0
+    exit_ms: u64 = 0
+    width: f32 = 960.0
+    height: f32 = 540.0
+    sync_width: u64 = 320
+    sync_height: u64 = 180
+    tone_ms: u64 = 1000
+    tone_hz: f64 = 440.0
+    device: str = "default"
+    sync_duration_ms: u64 = 0
+    sync_pause_at_ms: u64 = 0
+    sync_pause_ms: u64 = 0
+    sync_headless: bool = false
+    ffv1_corrupt_once: bool = false
+    probe_path: Option<std.path.OsPath> = .None
+    decode_path: Option<std.path.OsPath> = .None
+    ffmpeg_lib_dir: str = ""
+    play_path: Option<std.path.OsPath> = .None
+    play_second_path: Option<std.path.OsPath> = .None
+    play_open_second_at_ms: u64 = 0u64
+    play_volume: u8 = 100u8
+    play_mute: bool = false
+    play_headless: bool = false
+    play_to_end: bool = false
+    play_report: bool = false
+    play_exit_ms: u64 = 0u64
+    play_seek_at_ms: u64 = 0u64
+    play_seek_target_ns: Option<i64> = .None
+    play_seek_delta_ns: i64 = 0i64
+}
+
+priv fn parse_u64_opt(s: str) -> Option<u64> {
+    try { .Some(std.num.parse_u64(s)?) } catch {
+        std.Malformed { .. } | std.Overflow { .. } => .None
+    }
+}
+
+priv fn parse_f64_opt(s: str) -> Option<f64> {
+    try { .Some(std.num.parse_f64(s)?) } catch {
+        std.Malformed { .. } => .None
+    }
+}
+
+priv fn parse_i64_opt(s: str) -> Option<i64> {
+    try { .Some(std.num.parse_i64(s)?) } catch {
+        std.Malformed { .. } | std.Overflow { .. } => .None
+    }
+}
+
+priv fn argv_eq(raw: [u8], literal: str) -> bool {
+    if raw.len() != literal.len() {
+        return false
+    }
+    for i in 0..raw.len() {
+        if raw[i] != literal.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn argv_str(raw: [u8]) -> Option<str> {
+    let result: Result<str, std.Malformed> = try std.bytes.to_str(raw)
+    match result {
+        .Ok(value) => .Some(value)
+        .Err(_) => .None,
+    }
+}
+
+priv fn argv_display(raw: [u8]) -> str {
+    match argv_str(raw) {
+        .Some(value) => value
+        .None => "<non-UTF-8>",
+    }
+}
+
+priv fn print_usage() needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("usage: bobine [--pattern-check | --window-demo [--pattern a|b] [--switch-ms N] [--exit-ms N] [--width W] [--height H] | --tone [--ms N] [--hz F] [--device NAME] | --sync-demo [--width W] [--height H] [--duration-ms N] [--pause-at-ms N] [--pause-ms N] [--device NAME] [--headless] | --ffv1-demo [--width W] [--height H] [--duration-ms N] [--pause-at-ms N] [--pause-ms N] [--device NAME] [--headless] [--corrupt-once] | --probe-mkv <path> | --decode-check <path> [--ffmpeg-lib-dir DIR] | [--] <path> [--device NAME] [--ffmpeg-lib-dir DIR] [--volume N] [--mute] [--headless] [--play-to-end] [--duration-ms N] [--exit-at-ms N] [--pause-at-ms N] [--pause-ms N] [--seek-at-ms N] [--seek-to-ms N | --seek-delta-ms S] [--open-second PATH] [--open-second-at-ms N] [--report]]")
+}
+
+priv fn usage_error(msg: str) -> Option<CliOptions> needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("bobine: $msg")
+    print_usage()
+    .None
+}
+
+priv fn parse_cli(args: Vec<std.bytes.Bytes>) -> Option<CliOptions> needs { std.sys.Stdio } {
+    let opts = CliOptions {}
+    let saw_mode = false
+    let saw_window_option = false
+    let saw_dimension_option = false
+    let saw_tone_option = false
+    let saw_device_option = false
+    let saw_sync_option = false
+    let saw_ffv1_option = false
+    let saw_ffmpeg_lib_dir = false
+    let saw_play_option = false
+    let saw_seek_to = false
+    let saw_seek_delta = false
+    let end_of_options = false
+    let i: u64 = 0u64
+    while i < args.len() {
+        let arg = args[i].clone()
+        let raw = arg.view_of()
+        if !end_of_options && argv_eq(raw, "--") {
+            end_of_options = true
+            i += 1u64
+            continue
+        }
+        if end_of_options {
+            if opts.play_path is .Some(_) {
+                return usage_error("playback accepts only one film path")
+            }
+            if saw_mode {
+                return usage_error("specify only one mode")
+            }
+            let owned_path = args[i].clone()
+            opts.play_path = .Some(std.path.OsPath.from_owned_bytes(move owned_path))
+            opts.mode = .Play
+            saw_mode = true
+        } else if argv_eq(raw, "--pattern-check") {
+            if saw_mode {
+                return usage_error("specify only one mode")
+            }
+            opts.mode = .PatternCheck
+            saw_mode = true
+        } else if argv_eq(raw, "--window-demo") {
+            if saw_mode {
+                return usage_error("specify only one mode")
+            }
+            opts.mode = .WindowDemo
+            saw_mode = true
+        } else if argv_eq(raw, "--tone") {
+            if saw_mode {
+                return usage_error("specify only one mode")
+            }
+            opts.mode = .Tone
+            saw_mode = true
+        } else if argv_eq(raw, "--sync-demo") {
+            if saw_mode {
+                return usage_error("specify only one mode")
+            }
+            opts.mode = .SyncDemo
+            saw_mode = true
+        } else if argv_eq(raw, "--ffv1-demo") {
+            if saw_mode {
+                return usage_error("specify only one mode")
+            }
+            opts.mode = .Ffv1Demo
+            saw_mode = true
+        } else if argv_eq(raw, "--probe-mkv") {
+            if saw_mode {
+                return usage_error("specify only one mode")
+            }
+            i += 1u64
+            if i >= args.len() {
+                return usage_error("--probe-mkv needs a path")
+            }
+            opts.mode = .ProbeMkv
+            opts.probe_path = .Some(std.path.OsPath.from_bytes(args[i].view_of()))
+            saw_mode = true
+        } else if argv_eq(raw, "--decode-check") {
+            if saw_mode {
+                return usage_error("specify only one mode")
+            }
+            i += 1u64
+            if i >= args.len() {
+                return usage_error("--decode-check needs a path")
+            }
+            opts.mode = .DecodeCheck
+            opts.decode_path = .Some(std.path.OsPath.from_bytes(args[i].view_of()))
+            saw_mode = true
+        } else if argv_eq(raw, "--ffmpeg-lib-dir") {
+            i += 1u64
+            if i >= args.len() {
+                return usage_error("--ffmpeg-lib-dir needs a directory")
+            }
+            opts.ffmpeg_lib_dir = match argv_str(args[i].view_of()) {
+                .Some(value) => value
+                .None => return usage_error("--ffmpeg-lib-dir needs a directory"),
+            }
+            if opts.ffmpeg_lib_dir.len() == 0u64 {
+                return usage_error("--ffmpeg-lib-dir must not be empty")
+            }
+            saw_ffmpeg_lib_dir = true
+        } else if argv_eq(raw, "--pattern") {
+            i += 1u64
+            if i >= args.len() {
+                return usage_error("--pattern needs a or b")
+            }
+            let val = match argv_str(args[i].view_of()) {
+                .Some(value) => value
+                .None => return usage_error("--pattern needs a or b"),
+            }
+            if val == "a" {
+                opts.pattern = .PatternA
+            } else if val == "b" {
+                opts.pattern = .PatternB
+            } else {
+                return usage_error("--pattern accepts a or b")
+            }
+            saw_window_option = true
+        } else if argv_eq(raw, "--switch-ms") {
+            i += 1u64
+            if i >= args.len() {
+                return usage_error("--switch-ms needs a millisecond count")
+            }
+            let val = match argv_str(args[i].view_of()) {
+                .Some(value) => value
+                .None => return usage_error("--switch-ms needs a millisecond count"),
+            }
+            let parsed = parse_u64_opt(val)
+            opts.switch_ms = match parsed {
+                .Some(n) => n
+                .None => return usage_error("--switch-ms expects a non-negative integer")
+            }
+            saw_window_option = true
+        } else if argv_eq(raw, "--exit-ms") {
+            i += 1u64
+            if i >= args.len() {
+                return usage_error("--exit-ms needs a millisecond count")
+            }
+            let val = match argv_str(args[i].view_of()) {
+                .Some(value) => value
+                .None => return usage_error("--exit-ms needs a millisecond count"),
+            }
+            let parsed = parse_u64_opt(val)
+            opts.exit_ms = match parsed {
+                .Some(n) => n
+                .None => return usage_error("--exit-ms expects a non-negative integer")
+            }
+            saw_window_option = true
+        } else if argv_eq(raw, "--width") {
+            i += 1u64
+            if i >= args.len() {
+                return usage_error("--width needs a pixel count")
+            }
+            let val = match argv_str(args[i].view_of()) {
+                .Some(value) => value
+                .None => return usage_error("--width needs a pixel count"),
+            }
+            let parsed = parse_u64_opt(val)
+            match parsed {
+                .Some(n) => {
+                    if n == 0u64 {
+                        return usage_error("--width must be positive")
+                    }
+                    opts.width = n.to_f32()
+                    opts.sync_width = n
+                }
+                .None => return usage_error("--width expects a positive integer")
+            }
+            saw_dimension_option = true
+        } else if argv_eq(raw, "--height") {
+            i += 1u64
+            if i >= args.len() {
+                return usage_error("--height needs a pixel count")
+            }
+            let val = match argv_str(args[i].view_of()) {
+                .Some(value) => value
+                .None => return usage_error("--height needs a pixel count"),
+            }
+            let parsed = parse_u64_opt(val)
+            match parsed {
+                .Some(n) => {
+                    if n == 0u64 {
+                        return usage_error("--height must be positive")
+                    }
+                    opts.height = n.to_f32()
+                    opts.sync_height = n
+                }
+                .None => return usage_error("--height expects a positive integer")
+            }
+            saw_dimension_option = true
+        } else if argv_eq(raw, "--ms") {
+            i += 1u64
+            if i >= args.len() {
+                return usage_error("--ms needs a millisecond count")
+            }
+            let val = match argv_str(args[i].view_of()) {
+                .Some(value) => value
+                .None => return usage_error("--ms needs a millisecond count"),
+            }
+            let parsed = parse_u64_opt(val)
+            opts.tone_ms = match parsed {
+                .Some(n) => n
+                .None => return usage_error("--ms expects a non-negative integer")
+            }
+            saw_tone_option = true
+        } else if argv_eq(raw, "--hz") {
+            i += 1u64
+            if i >= args.len() {
+                return usage_error("--hz needs a frequency")
+            }
+            let val = match argv_str(args[i].view_of()) {
+                .Some(value) => value
+                .None => return usage_error("--hz needs a frequency"),
+            }
+            let parsed = parse_f64_opt(val)
+            match parsed {
+                .Some(hz) => {
+                    if !(hz > 0.0) || !hz.is_finite() || hz > 192_000.0 {
+                        return usage_error("--hz must be a positive finite frequency up to 192000 Hz")
+                    }
+                    opts.tone_hz = hz
+                }
+                .None => return usage_error("--hz expects a number")
+            }
+            saw_tone_option = true
+        } else if argv_eq(raw, "--duration-ms") {
+            i += 1u64
+            if i >= args.len() {
+                return usage_error("--duration-ms needs a millisecond count")
+            }
+            let val = match argv_str(args[i].view_of()) {
+                .Some(value) => value
+                .None => return usage_error("--duration-ms needs a millisecond count"),
+            }
+            let parsed = parse_u64_opt(val)
+            opts.sync_duration_ms = match parsed {
+                .Some(n) => n
+                .None => return usage_error("--duration-ms expects a non-negative integer")
+            }
+            saw_sync_option = true
+        } else if argv_eq(raw, "--pause-at-ms") {
+            i += 1u64
+            if i >= args.len() {
+                return usage_error("--pause-at-ms needs a millisecond count")
+            }
+            let val = match argv_str(args[i].view_of()) {
+                .Some(value) => value
+                .None => return usage_error("--pause-at-ms needs a millisecond count"),
+            }
+            let parsed = parse_u64_opt(val)
+            opts.sync_pause_at_ms = match parsed {
+                .Some(n) => n
+                .None => return usage_error("--pause-at-ms expects a non-negative integer")
+            }
+            saw_sync_option = true
+        } else if argv_eq(raw, "--pause-ms") {
+            i += 1u64
+            if i >= args.len() {
+                return usage_error("--pause-ms needs a millisecond count")
+            }
+            let val = match argv_str(args[i].view_of()) {
+                .Some(value) => value
+                .None => return usage_error("--pause-ms needs a millisecond count"),
+            }
+            let parsed = parse_u64_opt(val)
+            opts.sync_pause_ms = match parsed {
+                .Some(n) => n
+                .None => return usage_error("--pause-ms expects a non-negative integer")
+            }
+            saw_sync_option = true
+        } else if argv_eq(raw, "--headless") {
+            opts.sync_headless = true
+            opts.play_headless = true
+            saw_sync_option = true
+        } else if argv_eq(raw, "--corrupt-once") {
+            opts.ffv1_corrupt_once = true
+            saw_ffv1_option = true
+        } else if argv_eq(raw, "--volume") {
+            i += 1u64
+            if i >= args.len() {
+                return usage_error("--volume needs an integer from 0 to 100")
+            }
+            let val = match argv_str(args[i].view_of()) {
+                .Some(value) => value
+                .None => return usage_error("--volume needs an integer from 0 to 100"),
+            }
+            let parsed = parse_u64_opt(val)
+            match parsed {
+                .Some(n) => {
+                    if n > 100u64 {
+                        return usage_error("--volume must be between 0 and 100")
+                    }
+                    opts.play_volume = n.to_u8()
+                }
+                .None => return usage_error("--volume expects an integer from 0 to 100"),
+            }
+            saw_play_option = true
+        } else if argv_eq(raw, "--mute") {
+            opts.play_mute = true
+            saw_play_option = true
+        } else if argv_eq(raw, "--play-to-end") {
+            opts.play_to_end = true
+            saw_play_option = true
+        } else if argv_eq(raw, "--report") {
+            opts.play_report = true
+            saw_play_option = true
+        } else if argv_eq(raw, "--exit-at-ms") {
+            i += 1u64
+            if i >= args.len() {
+                return usage_error("--exit-at-ms needs a millisecond count")
+            }
+            let val = match argv_str(args[i].view_of()) {
+                .Some(value) => value
+                .None => return usage_error("--exit-at-ms needs a millisecond count"),
+            }
+            opts.play_exit_ms = match parse_u64_opt(val) {
+                .Some(n) => n
+                .None => return usage_error("--exit-at-ms expects a non-negative integer"),
+            }
+            saw_play_option = true
+        } else if argv_eq(raw, "--seek-at-ms") {
+            i += 1u64
+            if i >= args.len() {
+                return usage_error("--seek-at-ms needs a millisecond count")
+            }
+            let val = match argv_str(args[i].view_of()) {
+                .Some(value) => value
+                .None => return usage_error("--seek-at-ms needs a millisecond count"),
+            }
+            opts.play_seek_at_ms = match parse_u64_opt(val) {
+                .Some(n) => n
+                .None => return usage_error("--seek-at-ms expects a non-negative integer"),
+            }
+            saw_play_option = true
+        } else if argv_eq(raw, "--seek-to-ms") {
+            i += 1u64
+            if i >= args.len() {
+                return usage_error("--seek-to-ms needs a millisecond count")
+            }
+            let val = match argv_str(args[i].view_of()) {
+                .Some(value) => value
+                .None => return usage_error("--seek-to-ms needs a millisecond count"),
+            }
+            let ms = match parse_u64_opt(val) {
+                .Some(n) => n
+                .None => return usage_error("--seek-to-ms expects a non-negative integer"),
+            }
+            let ns_u: u64 = std.u64.checked_mul(ms, 1_000_000u64) catch {
+                std.Overflow { .. } => return usage_error("--seek-to-ms is too large"),
+            }
+            if ns_u > std.i64.to_u64(std.i64.MAX) {
+                return usage_error("--seek-to-ms is too large")
+            }
+            opts.play_seek_target_ns = .Some(ns_u.to_i64())
+            saw_seek_to = true
+            saw_play_option = true
+        } else if argv_eq(raw, "--seek-delta-ms") {
+            i += 1u64
+            if i >= args.len() {
+                return usage_error("--seek-delta-ms needs a signed millisecond count")
+            }
+            let val = match argv_str(args[i].view_of()) {
+                .Some(value) => value
+                .None => return usage_error("--seek-delta-ms needs a signed millisecond count"),
+            }
+            let ms = match parse_i64_opt(val) {
+                .Some(n) => n
+                .None => return usage_error("--seek-delta-ms expects a signed integer"),
+            }
+            opts.play_seek_delta_ns = std.i64.checked_mul(ms, 1_000_000i64) catch {
+                std.Overflow { .. } => return usage_error("--seek-delta-ms is out of range"),
+            }
+            saw_seek_delta = true
+            saw_play_option = true
+        } else if argv_eq(raw, "--open-second") {
+            i += 1u64
+            if i >= args.len() {
+                return usage_error("--open-second needs a path")
+            }
+            let owned_path = args[i].clone()
+            opts.play_second_path = .Some(std.path.OsPath.from_owned_bytes(move owned_path))
+            saw_play_option = true
+        } else if argv_eq(raw, "--open-second-at-ms") {
+            i += 1u64
+            if i >= args.len() {
+                return usage_error("--open-second-at-ms needs a millisecond count")
+            }
+            let val = match argv_str(args[i].view_of()) {
+                .Some(value) => value
+                .None => return usage_error("--open-second-at-ms needs a millisecond count"),
+            }
+            opts.play_open_second_at_ms = match parse_u64_opt(val) {
+                .Some(n) => n
+                .None => return usage_error("--open-second-at-ms expects a non-negative integer"),
+            }
+            saw_play_option = true
+        } else if argv_eq(raw, "--device") {
+            i += 1u64
+            if i >= args.len() {
+                return usage_error("--device needs a name")
+            }
+            opts.device = match argv_str(args[i].view_of()) {
+                .Some(value) => value
+                .None => return usage_error("--device needs a name"),
+            }
+            saw_device_option = true
+        } else if raw.len() == 0u64 || raw[0u64] != 45u8 {
+            if opts.play_path is .Some(_) {
+                return usage_error("playback accepts only one film path")
+            }
+            if saw_mode {
+                return usage_error("specify only one mode")
+            }
+            let owned_path = args[i].clone()
+            opts.play_path = .Some(std.path.OsPath.from_owned_bytes(move owned_path))
+            opts.mode = .Play
+            saw_mode = true
+        } else {
+            return usage_error("unknown argument \"${argv_display(raw)}\"")
+        }
+        i += 1u64
+    }
+
+    if saw_seek_to && saw_seek_delta {
+        return usage_error("--seek-to-ms and --seek-delta-ms cannot be combined")
+    }
+    if (saw_seek_to || saw_seek_delta) && opts.play_seek_at_ms == 0u64 {
+        return usage_error("--seek-to-ms and --seek-delta-ms require a positive --seek-at-ms")
+    }
+
+    let decode_check_mode: bool = opts.mode is .DecodeCheck
+    let play_mode: bool = opts.mode is .Play
+    if saw_ffmpeg_lib_dir && !decode_check_mode && !play_mode {
+        return usage_error("--ffmpeg-lib-dir requires --decode-check or a film path")
+    }
+    if saw_play_option && !play_mode {
+        return usage_error("playback options require a film path")
+    }
+
+    match opts.mode {
+        .Tone => {
+            if saw_window_option || saw_dimension_option {
+                return usage_error("window options require a window mode")
+            }
+            if saw_sync_option {
+                return usage_error("sync options require --sync-demo")
+            }
+            if saw_ffv1_option {
+                return usage_error("--corrupt-once requires --ffv1-demo")
+            }
+        }
+        .PatternCheck => {
+            if saw_window_option || saw_dimension_option || saw_tone_option || saw_device_option
+                || saw_sync_option {
+                return usage_error("--pattern-check takes no other options")
+            }
+            if saw_ffv1_option {
+                return usage_error("--corrupt-once requires --ffv1-demo")
+            }
+        }
+        .Window | .WindowDemo => {
+            if saw_tone_option || saw_device_option {
+                return usage_error("tone options require --tone")
+            }
+            if saw_sync_option {
+                return usage_error("sync options require --sync-demo")
+            }
+            if saw_ffv1_option {
+                return usage_error("--corrupt-once requires --ffv1-demo")
+            }
+        }
+        .SyncDemo => {
+            if saw_window_option {
+                return usage_error("pattern options require a window mode")
+            }
+            if saw_tone_option {
+                return usage_error("tone options require --tone")
+            }
+            if saw_ffv1_option {
+                return usage_error("--corrupt-once requires --ffv1-demo")
+            }
+            if opts.sync_width == 0u64 || opts.sync_width > 8192u64 {
+                return usage_error("--width must be between 1 and 8192")
+            }
+            if opts.sync_height == 0u64 || opts.sync_height > 8192u64 {
+                return usage_error("--height must be between 1 and 8192")
+            }
+            if opts.sync_width > std.u64.MAX / 4u64
+                || opts.sync_height > std.u64.MAX / (opts.sync_width * 4u64) {
+                return usage_error("--width and --height are too large")
+            }
+        }
+        .Ffv1Demo => {
+            if saw_window_option {
+                return usage_error("pattern options require a window mode")
+            }
+            if saw_tone_option {
+                return usage_error("tone options require --tone")
+            }
+            let _ = bobine.video.validate_ffv1_size(opts.sync_width, opts.sync_height) catch {
+                bobine.video.Ffv1Error.InvalidProfileSize
+                | bobine.video.Ffv1Error.InvalidBuffer
+                | bobine.video.Ffv1Error.ChecksumMismatch
+                | bobine.video.Ffv1Error.Truncated
+                | bobine.video.Ffv1Error.Malformed
+                | bobine.video.Ffv1Error.Unsupported => return usage_error("--width and --height must be between 16 and 4096 and divisible by 4")
+            }
+        }
+        .ProbeMkv => {
+            if saw_window_option || saw_dimension_option {
+                return usage_error("window options require a window mode")
+            }
+            if saw_tone_option {
+                return usage_error("tone options require --tone")
+            }
+            if saw_device_option || saw_sync_option {
+                return usage_error("playback options require a playback demo mode")
+            }
+            if saw_ffv1_option {
+                return usage_error("--corrupt-once requires --ffv1-demo")
+            }
+        }
+        .DecodeCheck => {
+            if saw_window_option || saw_dimension_option {
+                return usage_error("window options require a window mode")
+            }
+            if saw_tone_option {
+                return usage_error("tone options require --tone")
+            }
+            if saw_device_option || saw_sync_option {
+                return usage_error("playback options require a playback demo mode")
+            }
+            if saw_ffv1_option {
+                return usage_error("--corrupt-once requires --ffv1-demo")
+            }
+        }
+        .Play => {
+            if saw_window_option || saw_dimension_option {
+                return usage_error("window options require a window mode")
+            }
+            if saw_tone_option {
+                return usage_error("tone options require --tone")
+            }
+            if saw_ffv1_option {
+                return usage_error("--corrupt-once requires --ffv1-demo")
+            }
+            if opts.play_path is .None {
+                return usage_error("playback requires a film path")
+            }
+        }
+    }
+    .Some(opts)
+}
