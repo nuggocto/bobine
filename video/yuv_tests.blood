@@ -1,0 +1,608 @@
+namespace bobine.video
+
+priv fn fill_yuv_pattern(mut y: [u8], mut u: [u8], mut v: [u8], layout: Yuv420Layout) {
+    let cw: u64 = (layout.width + 1u64) / 2u64
+    let ch: u64 = (layout.height + 1u64) / 2u64
+    for py in 0..layout.height {
+        let row: u64 = py * layout.y_stride
+        for px in 0..layout.width {
+            let val: u64 = (px * 13u64 + py * 7u64 + ((px * py) % 29u64) * 5u64 + 16u64) % 256u64
+            y[row + px] = val.to_u8()
+        }
+    }
+    for cy in 0..ch {
+        let row: u64 = cy * layout.u_stride
+        for cx in 0..cw {
+            let uval: u64 = if cx % 2u64 == 0u64 {
+                32u64 + (cy * 17u64) % 32u64
+            } else {
+                224u64 - (cy * 13u64) % 32u64
+            }
+            u[row + cx] = uval.to_u8()
+        }
+    }
+    for cy in 0..ch {
+        let row: u64 = cy * layout.v_stride
+        for cx in 0..cw {
+            let vval: u64 = if cy % 2u64 == 0u64 {
+                36u64 + (cx * 19u64) % 32u64
+            } else {
+                216u64 - (cx * 23u64) % 32u64
+            }
+            v[row + cx] = vval.to_u8()
+        }
+    }
+}
+
+priv fn assert_rgba_close(a: [u8], b: [u8], pixels: u64) {
+    for p in 0..pixels {
+        let off: u64 = p * 4u64
+        for channel in 0..3u64 {
+            let d: i32 = a[off + channel].to_i32() - b[off + channel].to_i32()
+            let abs_d: i32 = if d < 0i32 { -d } else { d }
+            assert abs_d <= 1i32
+        }
+        assert a[off + 3u64] == 255u8 && b[off + 3u64] == 255u8
+    }
+}
+
+priv fn rgba_differ(a: [u8], b: [u8]) -> bool {
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return true
+        }
+    }
+    false
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn scalar_warm(
+    layout: Yuv420Layout,
+    y: [u8],
+    u: [u8],
+    v: [u8],
+    mut dst: [u8],
+) -> u64 {
+    let ok: bool = true
+    yuv420p_to_rgba8_scalar(layout, y, u, v, mut dst) catch {
+        YuvError.InvalidDimensions | YuvError.InvalidStride | YuvError.BufferTooSmall => {
+            ok = false
+            ()
+        }
+    }
+    if ok { dst.len() } else { 0u64 }
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn simd_warm(
+    layout: Yuv420Layout,
+    y: [u8],
+    u: [u8],
+    v: [u8],
+    mut dst: [u8],
+) -> u64 {
+    let ok: bool = true
+    yuv420p_to_rgba8_simd(layout, y, u, v, mut dst) catch {
+        YuvError.InvalidDimensions | YuvError.InvalidStride | YuvError.BufferTooSmall => {
+            ok = false
+            ()
+        }
+    }
+    if ok { dst.len() } else { 0u64 }
+}
+
+test "yuv420p scalar and simd agree across matrices ranges and chroma locations" {
+    let width: u64 = 33u64
+    let height: u64 = 19u64
+    let pixels: u64 = width * height
+    let cw: u64 = (width + 1u64) / 2u64
+    let ch: u64 = (height + 1u64) / 2u64
+    let chroma_pixels: u64 = cw * ch
+    let rgba_len: u64 = pixels * 4u64
+
+    let y: Vec<u8> = Vec.filled(pixels, 0u8)
+    let u: Vec<u8> = Vec.filled(chroma_pixels, 0u8)
+    let v: Vec<u8> = Vec.filled(chroma_pixels, 0u8)
+    let base_layout = Yuv420Layout {
+        width,
+        height,
+        y_stride: width,
+        u_stride: cw,
+        v_stride: cw,
+        matrix: .Bt709,
+        range: .Limited,
+        chroma: .Left,
+    }
+    fill_yuv_pattern(
+        mut y.slice_mut(0u64, pixels),
+        mut u.slice_mut(0u64, chroma_pixels),
+        mut v.slice_mut(0u64, chroma_pixels),
+        base_layout,
+    )
+
+    let matrices: [ColorMatrix; 2] = [.Bt601, .Bt709]
+    let ranges: [ColorRange; 2] = [.Limited, .Full]
+    let chromas: [ChromaLocation; 2] = [.Left, .Center]
+    for matrix in matrices {
+        for range in ranges {
+            for chroma in chromas {
+                let layout = Yuv420Layout {
+                    width,
+                    height,
+                    y_stride: width,
+                    u_stride: cw,
+                    v_stride: cw,
+                    matrix,
+                    range,
+                    chroma,
+                }
+                let scalar_out: Vec<u8> = Vec.filled(rgba_len, 0u8)
+                let simd_out: Vec<u8> = Vec.filled(rgba_len, 0u8)
+                yuv420p_to_rgba8_scalar(
+                    layout,
+                    y.view_of(),
+                    u.view_of(),
+                    v.view_of(),
+                    mut scalar_out.slice_mut(0u64, rgba_len),
+                )?
+                yuv420p_to_rgba8_simd(
+                    layout,
+                    y.view_of(),
+                    u.view_of(),
+                    v.view_of(),
+                    mut simd_out.slice_mut(0u64, rgba_len),
+                )?
+                assert_rgba_close(scalar_out.view_of(), simd_out.view_of(), pixels)
+            }
+        }
+    }
+}
+
+test "yuv420p converters stay zero-allocation" {
+    let width: u64 = 64u64
+    let height: u64 = 64u64
+    let pixels: u64 = width * height
+    let cw: u64 = width / 2u64
+    let ch: u64 = height / 2u64
+    let chroma_pixels: u64 = cw * ch
+    let rgba_len: u64 = pixels * 4u64
+
+    let y: Vec<u8> = Vec.filled(pixels, 0u8)
+    let u: Vec<u8> = Vec.filled(chroma_pixels, 0u8)
+    let v: Vec<u8> = Vec.filled(chroma_pixels, 0u8)
+    let dst: Vec<u8> = Vec.filled(rgba_len, 0u8)
+    let layout = Yuv420Layout {
+        width,
+        height,
+        y_stride: width,
+        u_stride: cw,
+        v_stride: cw,
+        matrix: .Bt709,
+        range: .Limited,
+        chroma: .Left,
+    }
+    fill_yuv_pattern(
+        mut y.slice_mut(0u64, pixels),
+        mut u.slice_mut(0u64, chroma_pixels),
+        mut v.slice_mut(0u64, chroma_pixels),
+        layout,
+    )
+
+    let s1 = scalar_warm(
+        layout,
+        y.view_of(),
+        u.view_of(),
+        v.view_of(),
+        mut dst.slice_mut(0u64, rgba_len),
+    )
+    let s2 = scalar_warm(
+        layout,
+        y.view_of(),
+        u.view_of(),
+        v.view_of(),
+        mut dst.slice_mut(0u64, rgba_len),
+    )
+    assert s1 == rgba_len && s2 == rgba_len
+    assert dst[3u64] == 255u8
+
+    let v1 = simd_warm(
+        layout,
+        y.view_of(),
+        u.view_of(),
+        v.view_of(),
+        mut dst.slice_mut(0u64, rgba_len),
+    )
+    let v2 = simd_warm(
+        layout,
+        y.view_of(),
+        u.view_of(),
+        v.view_of(),
+        mut dst.slice_mut(0u64, rgba_len),
+    )
+    assert v1 == rgba_len && v2 == rgba_len
+    assert dst[3u64] == 255u8
+}
+
+test "yuv420p conversion respects padded strides and leaves canaries intact" {
+    let width: u64 = 33u64
+    let height: u64 = 19u64
+    let pixels: u64 = width * height
+    let cw: u64 = (width + 1u64) / 2u64
+    let ch: u64 = (height + 1u64) / 2u64
+    let chroma_pixels: u64 = cw * ch
+    let rgba_len: u64 = pixels * 4u64
+
+    let y_stride: u64 = width + 19u64
+    let u_stride: u64 = cw + 7u64
+    let v_stride: u64 = cw + 11u64
+    let y_pad_len: u64 = y_stride * height
+    let u_pad_len: u64 = u_stride * ch
+    let v_pad_len: u64 = v_stride * ch
+    let canary: u8 = 0xA5u8
+
+    let y_pad: Vec<u8> = Vec.filled(y_pad_len, canary)
+    let u_pad: Vec<u8> = Vec.filled(u_pad_len, canary)
+    let v_pad: Vec<u8> = Vec.filled(v_pad_len, canary)
+    let y_tight: Vec<u8> = Vec.filled(pixels, 0u8)
+    let u_tight: Vec<u8> = Vec.filled(chroma_pixels, 0u8)
+    let v_tight: Vec<u8> = Vec.filled(chroma_pixels, 0u8)
+
+    let tight_layout = Yuv420Layout {
+        width,
+        height,
+        y_stride: width,
+        u_stride: cw,
+        v_stride: cw,
+        matrix: .Bt709,
+        range: .Limited,
+        chroma: .Center,
+    }
+    let padded_layout = Yuv420Layout {
+        width,
+        height,
+        y_stride,
+        u_stride,
+        v_stride,
+        matrix: .Bt709,
+        range: .Limited,
+        chroma: .Center,
+    }
+    fill_yuv_pattern(
+        mut y_pad.slice_mut(0u64, y_pad_len),
+        mut u_pad.slice_mut(0u64, u_pad_len),
+        mut v_pad.slice_mut(0u64, v_pad_len),
+        padded_layout,
+    )
+    fill_yuv_pattern(
+        mut y_tight.slice_mut(0u64, pixels),
+        mut u_tight.slice_mut(0u64, chroma_pixels),
+        mut v_tight.slice_mut(0u64, chroma_pixels),
+        tight_layout,
+    )
+
+    let tight_scalar: Vec<u8> = Vec.filled(rgba_len, 0u8)
+    let pad_scalar: Vec<u8> = Vec.filled(rgba_len, 0u8)
+    let pad_simd: Vec<u8> = Vec.filled(rgba_len, 0u8)
+    yuv420p_to_rgba8_scalar(
+        tight_layout,
+        y_tight.view_of(),
+        u_tight.view_of(),
+        v_tight.view_of(),
+        mut tight_scalar.slice_mut(0u64, rgba_len),
+    )?
+    yuv420p_to_rgba8_scalar(
+        padded_layout,
+        y_pad.view_of(),
+        u_pad.view_of(),
+        v_pad.view_of(),
+        mut pad_scalar.slice_mut(0u64, rgba_len),
+    )?
+    yuv420p_to_rgba8_simd(
+        padded_layout,
+        y_pad.view_of(),
+        u_pad.view_of(),
+        v_pad.view_of(),
+        mut pad_simd.slice_mut(0u64, rgba_len),
+    )?
+    assert_rgba_close(pad_scalar.view_of(), tight_scalar.view_of(), pixels)
+    assert_rgba_close(pad_simd.view_of(), tight_scalar.view_of(), pixels)
+
+    for py in 0..height {
+        let row: u64 = py * y_stride
+        for px in width..y_stride {
+            assert y_pad[row + px] == canary
+        }
+    }
+    for cy in 0..ch {
+        let u_row: u64 = cy * u_stride
+        let v_row: u64 = cy * v_stride
+        for cx in cw..u_stride {
+            assert u_pad[u_row + cx] == canary
+        }
+        for cx in cw..v_stride {
+            assert v_pad[v_row + cx] == canary
+        }
+    }
+}
+
+priv fn check_size_differential(width: u64, height: u64) fails { YuvError } {
+    let pixels: u64 = width * height
+    let cw: u64 = (width + 1u64) / 2u64
+    let ch: u64 = (height + 1u64) / 2u64
+    let chroma_pixels: u64 = cw * ch
+    let rgba_len: u64 = pixels * 4u64
+
+    let y: Vec<u8> = Vec.filled(pixels, 0u8)
+    let u: Vec<u8> = Vec.filled(chroma_pixels, 0u8)
+    let v: Vec<u8> = Vec.filled(chroma_pixels, 0u8)
+    let base_layout = tight_yuv420_layout(width, height, .Bt709, .Limited, .Left)?
+    fill_yuv_pattern(
+        mut y.slice_mut(0u64, pixels),
+        mut u.slice_mut(0u64, chroma_pixels),
+        mut v.slice_mut(0u64, chroma_pixels),
+        base_layout,
+    )
+
+    let matrices: [ColorMatrix; 2] = [.Bt601, .Bt709]
+    let ranges: [ColorRange; 2] = [.Limited, .Full]
+    let chromas: [ChromaLocation; 2] = [.Left, .Center]
+    for matrix in matrices {
+        for range in ranges {
+            for chroma in chromas {
+                let layout = tight_yuv420_layout(width, height, matrix, range, chroma)?
+                let scalar_out: Vec<u8> = Vec.filled(rgba_len, 0u8)
+                let simd_out: Vec<u8> = Vec.filled(rgba_len, 0u8)
+                yuv420p_to_rgba8_scalar(
+                    layout,
+                    y.view_of(),
+                    u.view_of(),
+                    v.view_of(),
+                    mut scalar_out.slice_mut(0u64, rgba_len),
+                )?
+                yuv420p_to_rgba8_simd(
+                    layout,
+                    y.view_of(),
+                    u.view_of(),
+                    v.view_of(),
+                    mut simd_out.slice_mut(0u64, rgba_len),
+                )?
+                assert_rgba_close(scalar_out.view_of(), simd_out.view_of(), pixels)
+            }
+        }
+    }
+}
+
+test "yuv420p handles odd dimensions and scalar tails" {
+    check_size_differential(1u64, 1u64)?
+    check_size_differential(3u64, 5u64)?
+    check_size_differential(7u64, 9u64)?
+    check_size_differential(15u64, 17u64)?
+    check_size_differential(17u64, 13u64)?
+    check_size_differential(33u64, 19u64)?
+    check_size_differential(321u64, 181u64)?
+}
+
+test "chroma location changes transition pixels" {
+    let width: u64 = 8u64
+    let height: u64 = 4u64
+    let cw: u64 = width / 2u64
+    let ch: u64 = height / 2u64
+    let pixels: u64 = width * height
+    let chroma_pixels: u64 = cw * ch
+    let rgba_len: u64 = pixels * 4u64
+
+    let y: Vec<u8> = Vec.filled(pixels, 128u8)
+    let u: Vec<u8> = Vec.filled(chroma_pixels, 0u8)
+    let v: Vec<u8> = Vec.filled(chroma_pixels, 128u8)
+    for cy in 0..ch {
+        let row: u64 = cy * cw
+        for cx in 0..cw {
+            u[row + cx] = if cx % 2u64 == 0u64 { 40u8 } else { 220u8 }
+        }
+    }
+
+    let left_layout = tight_yuv420_layout(width, height, .Bt709, .Limited, .Left)?
+    let center_layout = tight_yuv420_layout(width, height, .Bt709, .Limited, .Center)?
+    let left_scalar: Vec<u8> = Vec.filled(rgba_len, 0u8)
+    let center_scalar: Vec<u8> = Vec.filled(rgba_len, 0u8)
+    let left_simd: Vec<u8> = Vec.filled(rgba_len, 0u8)
+    let center_simd: Vec<u8> = Vec.filled(rgba_len, 0u8)
+
+    yuv420p_to_rgba8_scalar(
+        left_layout,
+        y.view_of(),
+        u.view_of(),
+        v.view_of(),
+        mut left_scalar.slice_mut(0u64, rgba_len),
+    )?
+    yuv420p_to_rgba8_scalar(
+        center_layout,
+        y.view_of(),
+        u.view_of(),
+        v.view_of(),
+        mut center_scalar.slice_mut(0u64, rgba_len),
+    )?
+    yuv420p_to_rgba8_simd(
+        left_layout,
+        y.view_of(),
+        u.view_of(),
+        v.view_of(),
+        mut left_simd.slice_mut(0u64, rgba_len),
+    )?
+    yuv420p_to_rgba8_simd(
+        center_layout,
+        y.view_of(),
+        u.view_of(),
+        v.view_of(),
+        mut center_simd.slice_mut(0u64, rgba_len),
+    )?
+    assert rgba_differ(left_scalar.view_of(), center_scalar.view_of())
+    assert rgba_differ(left_simd.view_of(), center_simd.view_of())
+}
+
+priv fn scalar_error_code(
+    layout: Yuv420Layout,
+    y: [u8],
+    u: [u8],
+    v: [u8],
+    mut dst: [u8],
+) -> u8 {
+    let code: u8 = 0u8
+    yuv420p_to_rgba8_scalar(layout, y, u, v, mut dst) catch {
+        YuvError.InvalidDimensions => {
+            code = 1u8
+            ()
+        }
+        YuvError.InvalidStride => {
+            code = 2u8
+            ()
+        }
+        YuvError.BufferTooSmall => {
+            code = 3u8
+            ()
+        }
+    }
+    code
+}
+
+priv fn simd_error_code(
+    layout: Yuv420Layout,
+    y: [u8],
+    u: [u8],
+    v: [u8],
+    mut dst: [u8],
+) -> u8 {
+    let code: u8 = 0u8
+    yuv420p_to_rgba8_simd(layout, y, u, v, mut dst) catch {
+        YuvError.InvalidDimensions => {
+            code = 1u8
+            ()
+        }
+        YuvError.InvalidStride => {
+            code = 2u8
+            ()
+        }
+        YuvError.BufferTooSmall => {
+            code = 3u8
+            ()
+        }
+    }
+    code
+}
+
+priv fn layout_error_code(width: u64, height: u64) -> u8 {
+    let _layout = tight_yuv420_layout(width, height, .Bt709, .Limited, .Left) catch {
+        YuvError.InvalidDimensions => return 1u8,
+        YuvError.InvalidStride => return 2u8,
+        YuvError.BufferTooSmall => return 3u8,
+    }
+    0u8
+}
+
+test "yuv420p rejects invalid dimensions strides and buffers" {
+    assert layout_error_code(0u64, 4u64) == 1u8
+    assert layout_error_code(4u64, 0u64) == 1u8
+    assert layout_error_code(8193u64, 4u64) == 1u8
+    assert layout_error_code(4u64, 8193u64) == 1u8
+
+    let ok_layout = Yuv420Layout {
+        width: 4u64,
+        height: 4u64,
+        y_stride: 4u64,
+        u_stride: 2u64,
+        v_stride: 2u64,
+        matrix: .Bt709,
+        range: .Limited,
+        chroma: .Left,
+    }
+    let y: Vec<u8> = Vec.filled(16u64, 0u8)
+    let u: Vec<u8> = Vec.filled(4u64, 0u8)
+    let v: Vec<u8> = Vec.filled(4u64, 0u8)
+    let dst: Vec<u8> = Vec.filled(64u64, 0u8)
+
+    let bad_y_stride = Yuv420Layout {
+        width: 4u64,
+        height: 4u64,
+        y_stride: 3u64,
+        u_stride: 2u64,
+        v_stride: 2u64,
+    }
+    assert scalar_error_code(bad_y_stride, y.view_of(), u.view_of(), v.view_of(), mut dst.slice_mut(0u64, 64u64)) == 2u8
+    assert simd_error_code(bad_y_stride, y.view_of(), u.view_of(), v.view_of(), mut dst.slice_mut(0u64, 64u64)) == 2u8
+
+    let bad_u_stride = Yuv420Layout {
+        width: 4u64,
+        height: 4u64,
+        y_stride: 4u64,
+        u_stride: 1u64,
+        v_stride: 2u64,
+    }
+    assert scalar_error_code(bad_u_stride, y.view_of(), u.view_of(), v.view_of(), mut dst.slice_mut(0u64, 64u64)) == 2u8
+    assert simd_error_code(bad_u_stride, y.view_of(), u.view_of(), v.view_of(), mut dst.slice_mut(0u64, 64u64)) == 2u8
+
+    let bad_v_stride = Yuv420Layout {
+        width: 4u64,
+        height: 4u64,
+        y_stride: 4u64,
+        u_stride: 2u64,
+        v_stride: 1u64,
+    }
+    assert scalar_error_code(bad_v_stride, y.view_of(), u.view_of(), v.view_of(), mut dst.slice_mut(0u64, 64u64)) == 2u8
+    assert simd_error_code(bad_v_stride, y.view_of(), u.view_of(), v.view_of(), mut dst.slice_mut(0u64, 64u64)) == 2u8
+
+    assert scalar_error_code(ok_layout, y.view_of()[0u64..15u64], u.view_of(), v.view_of(), mut dst.slice_mut(0u64, 64u64)) == 3u8
+    assert simd_error_code(ok_layout, y.view_of()[0u64..15u64], u.view_of(), v.view_of(), mut dst.slice_mut(0u64, 64u64)) == 3u8
+    assert scalar_error_code(ok_layout, y.view_of(), u.view_of()[0u64..3u64], v.view_of(), mut dst.slice_mut(0u64, 64u64)) == 3u8
+    assert simd_error_code(ok_layout, y.view_of(), u.view_of()[0u64..3u64], v.view_of(), mut dst.slice_mut(0u64, 64u64)) == 3u8
+    assert scalar_error_code(ok_layout, y.view_of(), u.view_of(), v.view_of()[0u64..3u64], mut dst.slice_mut(0u64, 64u64)) == 3u8
+    assert simd_error_code(ok_layout, y.view_of(), u.view_of(), v.view_of()[0u64..3u64], mut dst.slice_mut(0u64, 64u64)) == 3u8
+    assert scalar_error_code(ok_layout, y.view_of(), u.view_of(), v.view_of(), mut dst.slice_mut(0u64, 63u64)) == 3u8
+    assert simd_error_code(ok_layout, y.view_of(), u.view_of(), v.view_of(), mut dst.slice_mut(0u64, 63u64)) == 3u8
+
+    let short_packed: Vec<u8> = Vec.filled(23u64, 0u8)
+    let code: u8 = 0u8
+    yuv420p_packed_to_rgba8_simd(
+        4u64,
+        4u64,
+        short_packed.view_of(),
+        .Bt709,
+        .Limited,
+        .Left,
+        mut dst.slice_mut(0u64, 64u64),
+    ) catch {
+        YuvError.BufferTooSmall => {
+            code = 3u8
+            ()
+        }
+        YuvError.InvalidDimensions | YuvError.InvalidStride => {
+            code = 9u8
+            ()
+        }
+    }
+    assert code == 3u8
+}
+
+test "centered chroma blends right edge of odd-width pictures like cropped even width" {
+    let y3: [u8; 3] = [128u8, 128u8, 128u8]
+    let y4: [u8; 4] = [128u8, 128u8, 128u8, 128u8]
+    let u2: [u8; 2] = [48u8, 208u8]
+    let v2: [u8; 2] = [128u8, 128u8]
+
+    let lay3 = tight_yuv420_layout(3u64, 1u64, .Bt709, .Full, .Center)?
+    let lay4 = tight_yuv420_layout(4u64, 1u64, .Bt709, .Full, .Center)?
+    let out3_s: Vec<u8> = Vec.filled(12u64, 0u8)
+    let out4_s: Vec<u8> = Vec.filled(16u64, 0u8)
+    let out3_v: Vec<u8> = Vec.filled(12u64, 0u8)
+    let out4_v: Vec<u8> = Vec.filled(16u64, 0u8)
+
+    yuv420p_to_rgba8_scalar(lay3, y3, u2, v2, mut out3_s.slice_mut(0u64, 12u64))?
+    yuv420p_to_rgba8_scalar(lay4, y4, u2, v2, mut out4_s.slice_mut(0u64, 16u64))?
+    yuv420p_to_rgba8_simd(lay3, y3, u2, v2, mut out3_v.slice_mut(0u64, 12u64))?
+    yuv420p_to_rgba8_simd(lay4, y4, u2, v2, mut out4_v.slice_mut(0u64, 16u64))?
+
+    for i in 0..12u64 {
+        assert out3_s[i] == out4_s[i]
+        assert out3_v[i] == out4_v[i]
+    }
+}
+

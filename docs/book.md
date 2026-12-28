@@ -52,10 +52,10 @@ point.
   lockfile (`ui` and `ui.app` from Blood `v0.0.25`, plus the ALSA C shim).
 - `main.blood`: owns the desktop `ui.app.Runner` event loop, keyboard
   bindings, pattern image upload and replacement, CLI parsing, and the
-  pattern-check, window-demo, tone, and sync-demo commands.
+  pattern-check, window-demo, tone, sync-demo, and ffv1-demo commands.
 - `main_tests.blood`: runs the `ui.app.Runner` lifecycle headlessly through
   `Runner.open_headless`, including image upload, replacement, pixel readback,
-  release, quit teardown, and sync-demo CLI parsing.
+  release, quit teardown, and sync-demo and ffv1-demo CLI parsing.
 - `fit.blood` / `fit_tests.blood`: zero-allocation aspect-ratio fit for
   letterbox, pillarbox, non-square SAR, and rotation.
 - `pattern.blood` / `pattern_tests.blood`: zero-allocation RGBA8 quadrant
@@ -81,6 +81,22 @@ point.
   replacement without starting audio. Pause, resume, seek-timeout fallback, and
   timed-out commands anchor the clock at a fresh timestamp after worker join or
   wait. Bridge updates are gated by the playback generation.
+- `video/ffv1.blood` / `video/ffv1_tests.blood`: FFV1 v3 4:2:0 stream encoder
+  and decoder wrappers, profile size validation, and the planar YUV420p sync
+  test frame generator.
+- `video/yuv.blood` / `video/yuv_tests.blood`: BT.601/BT.709 YUV420p to RGBA8
+  conversion with Q16 scalar reference and `f32x8` SIMD paths.
+- `resample/stereo.blood` / `resample/stereo_tests.blood`: streaming interleaved
+  stereo sample-rate resampler with filter-tail flush.
+- `pipeline/queue.blood` / `pipeline/queue_tests.blood`: bounded packet,
+  picture, and PCM queues with byte caps, blocked-interrupt close, and stats.
+- `pipeline/ffv1_demo.blood` / `pipeline/ffv1_demo_tests.blood`: compressed
+  FFV1 v3 video plus 44.1 kHz to device-rate resampled stereo audio playback
+  with per-generation scoped encode, decode, and audio workers, bounded queues
+  under a 256 MiB video-buffer ceiling, corrupt-packet recovery limited to one
+  injection across seeks, pre-flight lossless and SIMD checks, paused-seek
+  target display, silent video fallback on replacement audio failure, and
+  telemetry.
 - `audio/output.blood` / `audio/output_tests.blood`: audio output service
   contract, tone generation, fake output layer (deterministic by default with
   opt-in real-time pacing, a bounded queue, and interruptible waits), and
@@ -143,6 +159,34 @@ Run from the repository root after `blood build`:
   verifies the played position and underruns before each write; the UI thread
   joins the worker before releasing channels or shared state, and seek-timeout
   fallback finalizes after that join.
+- `./bobine --ffv1-demo [--width W] [--height H] [--duration-ms N] [--device NAME] [--headless] [--corrupt-once]`
+  opens a window and plays generated 60 fps frames encoded as FFV1 v3 4:2:0
+  packets, decoded back into reusable YUV420p buffers, converted to RGBA8 with
+  SIMD, and uploaded once then replaced. `--width` and `--height` default to
+  320×180 and must be 16 to 4096, divisible by 4. Audio is generated at
+  44.1 kHz and streamed through the stereo resampler into the negotiated device
+  rate; the runner accounts for resampler delay and verifies the 250 ms PCM
+  queue cap with non-blocking writes and `Channel.recv_timeout` pacing, without
+  blocking poll on pool tasks. A pre-flight check verifies byte-for-byte FFV1
+  frame 0 losslessness and reports the maximum SIMD versus scalar channel
+  difference. `--corrupt-once` injects one flipped payload byte on frame 2 at
+  most once across the whole run to exercise checksum rejection and decoder
+  reset recovery. `Space` pauses and resumes, `Left` and `Right` seek and
+  replace all three worker tasks with fresh queues; a paused seek renders the
+  target frame without starting audio, and a failed replacement audio open or
+  start joins the old workers and continues with a silent video epoch on the
+  monotonic clock. Picture queue capacity shrinks with frame size so worker YUV
+  and RGBA buffers plus queued and pending pictures stay within 256 MiB.
+  Resampler lookahead is reported, while the clock treats emitted sample zero as
+  aligned and advances identically at startup and after seek. `F` toggles
+  fullscreen, `Esc` leaves fullscreen before closing, and `Q` closes cleanly.
+  The report includes frames encoded, decoded, rendered,
+  and dropped, rejected corrupt packets, lossless and SIMD checks, resampler
+  rates and frame totals, decode/convert/upload timings, audio underruns,
+  internal A/V offsets, CPU, RSS, and the 40 ms sync verdict. The report keeps
+  internal A/V offsets separate from external hardware capture. `--headless`
+  uses an offscreen window and the real-time-paced fake audio layer; the
+  visible path uses ALSA.
 - `./scripts/build-ffmpeg-lgpl.sh --help` lists the FFmpeg download, build,
   and audit options documented in `third_party/ffmpeg/README.md`.
 - `nix flake check --no-build` evaluates `flake.nix` and

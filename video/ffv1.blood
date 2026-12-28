@@ -1,0 +1,342 @@
+namespace bobine.video
+
+pub const FFV1_MIN_DIM: u64 = 16
+pub const FFV1_MAX_DIM: u64 = 4096
+
+@derive(Copy, Eq, Show)
+pub enum Ffv1Error {
+    InvalidProfileSize
+    InvalidBuffer
+    ChecksumMismatch
+    Truncated
+    Malformed
+    Unsupported
+}
+
+priv const FLASH_INTERVAL: u64 = 60
+priv const BG_Y: u8 = 32
+priv const BG_U: u8 = 120
+priv const BG_V: u8 = 136
+priv const SWEEP_Y: u8 = 164
+priv const SWEEP_U: u8 = 167
+priv const SWEEP_V: u8 = 60
+priv const WHITE_Y: u8 = 235
+priv const WHITE_U: u8 = 128
+priv const WHITE_V: u8 = 128
+
+priv const BAR_Y: [u8; 8] = [63, 173, 32, 219, 78, 188, 141, 38]
+priv const BAR_U: [u8; 8] = [102, 42, 240, 16, 214, 154, 59, 237]
+priv const BAR_V: [u8; 8] = [240, 26, 118, 138, 230, 16, 189, 185]
+
+// Five-by-seven digit rows, most significant bit is the leftmost column.
+priv const DIGIT_ROWS: [u8; 70] = [
+    0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E,
+    0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E,
+    0x0E, 0x11, 0x01, 0x02, 0x04, 0x08, 0x1F,
+    0x0E, 0x11, 0x01, 0x06, 0x01, 0x11, 0x0E,
+    0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02,
+    0x1F, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E,
+    0x06, 0x08, 0x10, 0x1E, 0x11, 0x11, 0x0E,
+    0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08,
+    0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E,
+    0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x0C,
+]
+
+priv const COLUMN_MASKS: [u8; 5] = [0x10, 0x08, 0x04, 0x02, 0x01]
+
+pub fn validate_ffv1_size(width: u64, height: u64) -> ffv1.Size fails { Ffv1Error } {
+    if width < FFV1_MIN_DIM
+        || width > FFV1_MAX_DIM
+        || height < FFV1_MIN_DIM
+        || height > FFV1_MAX_DIM
+    {
+        fail .InvalidProfileSize
+    }
+    if width % 4u64 != 0u64 || height % 4u64 != 0u64 {
+        fail .InvalidProfileSize
+    }
+    ffv1.Size { width, height }
+}
+
+pub fn ffv1_yuv420p_byte_len(width: u64, height: u64) -> u64 fails { Ffv1Error } {
+    let _size = validate_ffv1_size(width, height)?
+    let luma: u64 = width * height
+    let chroma: u64 = (width / 2u64) * (height / 2u64)
+    luma + 2u64 * chroma
+}
+
+priv fn fill_yuv_rect(
+    mut dst: [u8],
+    width: u64,
+    height: u64,
+    x: u64,
+    y: u64,
+    rect_w: u64,
+    rect_h: u64,
+    yv: u8,
+    uv: u8,
+    vv: u8,
+) {
+    if rect_w == 0u64 || rect_h == 0u64 || x >= width || y >= height {
+        return
+    }
+    let x_end: u64 = std.num.min(width, x + rect_w)
+    let y_end: u64 = std.num.min(height, y + rect_h)
+    let y_len: u64 = width * height
+    let cw: u64 = width / 2u64
+    let ch: u64 = height / 2u64
+    let v_base: u64 = y_len + cw * ch
+
+    for py in y..y_end {
+        let row: u64 = py * width
+        for px in x..x_end {
+            dst[row + px] = yv
+        }
+    }
+
+    let cx0: u64 = x / 2u64
+    let cx1: u64 = std.num.min(cw, (x_end + 1u64) / 2u64)
+    let cy0: u64 = y / 2u64
+    let cy1: u64 = std.num.min(ch, (y_end + 1u64) / 2u64)
+    for cy in cy0..cy1 {
+        let row: u64 = cy * cw
+        for cx in cx0..cx1 {
+            let idx: u64 = row + cx
+            dst[y_len + idx] = uv
+            dst[v_base + idx] = vv
+        }
+    }
+}
+
+/// Fills a planar YUV420p sync test frame: chroma bars, sweep bar, flash, and frame number.
+pub fn fill_sync_frame_yuv420p(
+    mut dst: [u8],
+    width: u64,
+    height: u64,
+    frame_index: u64,
+) fails { Ffv1Error } {
+    let byte_len: u64 = ffv1_yuv420p_byte_len(width, height)?
+    if dst.len() != byte_len {
+        fail .InvalidBuffer
+    }
+
+    let y_len: u64 = width * height
+    let cw: u64 = width / 2u64
+    let ch: u64 = height / 2u64
+    let u_len: u64 = cw * ch
+    let v_base: u64 = y_len + u_len
+    for i in 0..y_len {
+        dst[i] = BG_Y
+    }
+    for i in 0..u_len {
+        dst[y_len + i] = BG_U
+        dst[v_base + i] = BG_V
+    }
+
+    let bar_y: u64 = height / 4u64
+    let bar_h: u64 = height / 2u64
+    for i in 0..8u64 {
+        let x0: u64 = (i * width) / 8u64
+        let x1: u64 = ((i + 1u64) * width) / 8u64
+        fill_yuv_rect(
+            mut dst,
+            width,
+            height,
+            x0,
+            bar_y,
+            x1 - x0,
+            bar_h,
+            BAR_Y[i],
+            BAR_U[i],
+            BAR_V[i],
+        )
+    }
+
+    let sweep_x: u64 = ((frame_index % FLASH_INTERVAL) * width) / FLASH_INTERVAL
+    let bar_w: u64 = std.num.max(4u64, width / 40u64)
+    fill_yuv_rect(mut dst, width, height, sweep_x, 0u64, bar_w, height, SWEEP_Y, SWEEP_U, SWEEP_V)
+
+    if frame_index % FLASH_INTERVAL == 0u64 {
+        let band_h: u64 = std.num.max(1u64, height / 4u64)
+        fill_yuv_rect(
+            mut dst,
+            width,
+            height,
+            0u64,
+            height - band_h,
+            width,
+            band_h,
+            WHITE_Y,
+            WHITE_U,
+            WHITE_V,
+        )
+
+        let border: u64 = std.num.min(
+            std.num.max(2u64, std.num.min(width, height) / 120u64),
+            std.num.min(width, height),
+        )
+        let right_x: u64 = std.u64.saturating_sub(width, border)
+        let bottom_y: u64 = std.u64.saturating_sub(height, border)
+        fill_yuv_rect(mut dst, width, height, 0u64, 0u64, width, border, WHITE_Y, WHITE_U, WHITE_V)
+        fill_yuv_rect(mut dst, width, height, 0u64, bottom_y, width, border, WHITE_Y, WHITE_U, WHITE_V)
+        fill_yuv_rect(mut dst, width, height, 0u64, 0u64, border, height, WHITE_Y, WHITE_U, WHITE_V)
+        fill_yuv_rect(mut dst, width, height, right_x, 0u64, border, height, WHITE_Y, WHITE_U, WHITE_V)
+    }
+
+    let digits: [u8; 6] = [0u8; 6]
+    let value: u64 = frame_index % 1_000_000u64
+    let remaining: u64 = value
+    for i in 0..6u64 {
+        let slot: u64 = 5u64 - i
+        digits[slot] = (remaining % 10u64).to_u8()
+        remaining = remaining / 10u64
+    }
+
+    let cell: u64 = std.num.max(2u64, height / 60u64)
+    let advance: u64 = cell * 6u64
+    let total_w: u64 = advance * 6u64 - cell
+    let x0: u64 = if width > total_w { (width - total_w) / 2u64 } else { 0u64 }
+    let y0: u64 = height / 12u64
+
+    for pos in 0..6u64 {
+        let digit: u64 = digits[pos].to_u64()
+        let glyph_x: u64 = x0 + pos * advance
+        for row in 0..7u64 {
+            let bits: u8 = DIGIT_ROWS[digit * 7u64 + row]
+            for col in 0..5u64 {
+                if (bits & COLUMN_MASKS[col]) != 0u8 {
+                    let px: u64 = glyph_x + col * cell
+                    let py: u64 = y0 + row * cell
+                    fill_yuv_rect(mut dst, width, height, px, py, cell, cell, WHITE_Y, WHITE_U, WHITE_V)
+                }
+            }
+        }
+    }
+}
+
+priv fn map_ffv1_error(err: ffv1.Error) -> Ffv1Error {
+    match err {
+        .Truncated => .Truncated
+        .Malformed => .Malformed
+        .ChecksumMismatch => .ChecksumMismatch
+        .Unsupported => .Unsupported
+        .InvalidSize => .InvalidProfileSize
+        .InvalidBuffer => .InvalidBuffer
+    }
+}
+
+pub struct Ffv1StreamEncoder {
+    priv inner: ffv1.Encoder,
+    pub width: u64,
+    pub height: u64,
+}
+
+pub fn Ffv1StreamEncoder.new(width: u64, height: u64) -> Ffv1StreamEncoder fails { Ffv1Error } {
+    let size = validate_ffv1_size(width, height)?
+    let options = ffv1.EncoderOptions {
+        format: .Yuv420p,
+        cols: 2u64,
+        rows: 2u64,
+        crc: true,
+        gop: 1u64,
+    }
+    let inner = ffv1.Encoder.new(size, options) catch {
+        err => fail map_ffv1_error(err)
+    }
+    Ffv1StreamEncoder { inner, width, height }
+}
+
+pub fn Ffv1StreamEncoder.configuration(e: Ffv1StreamEncoder) -> Vec<u8> {
+    ffv1.Encoder.configuration(e.inner)
+}
+
+pub fn Ffv1StreamEncoder.frame_bytes(e: Ffv1StreamEncoder) -> u64 {
+    ffv1.Encoder.frame_bytes(e.inner)
+}
+
+pub fn Ffv1StreamEncoder.encode_into(
+    mut e: Ffv1StreamEncoder,
+    yuv420p: [u8],
+    mut packet: Vec<u8>,
+) fails { Ffv1Error } {
+    let expected: u64 = ffv1.Encoder.frame_bytes(e.inner)
+    if yuv420p.len() != expected {
+        fail .InvalidBuffer
+    }
+    ffv1.Encoder.encode_into(mut e.inner, yuv420p, mut packet) catch {
+        err => fail map_ffv1_error(err)
+    }
+}
+
+pub fn Ffv1StreamEncoder.encode(
+    mut e: Ffv1StreamEncoder,
+    yuv420p: [u8],
+) -> Vec<u8> fails { Ffv1Error } {
+    let expected: u64 = ffv1.Encoder.frame_bytes(e.inner)
+    if yuv420p.len() != expected {
+        fail .InvalidBuffer
+    }
+    ffv1.Encoder.encode(mut e.inner, yuv420p) catch {
+        err => fail map_ffv1_error(err)
+    }
+}
+
+pub struct Ffv1StreamDecoder {
+    priv inner: ffv1.Decoder,
+    pub width: u64,
+    pub height: u64,
+}
+
+priv fn ffv1_record_matches(actual: [u8], expected: [u8]) -> bool {
+    if actual.len() != expected.len() {
+        return false
+    }
+    for i in 0..actual.len() {
+        if actual[i] != expected[i] {
+            return false
+        }
+    }
+    true
+}
+
+pub fn Ffv1StreamDecoder.new(
+    width: u64,
+    height: u64,
+    record: [u8],
+) -> Ffv1StreamDecoder fails { Ffv1Error } {
+    let size = validate_ffv1_size(width, height)?
+    // Enforce the complete pinned profile (v3, 8-bit 4:2:0, 2x2 CRC slices, intra).
+    let expected = ffv1.configuration()
+    if !ffv1_record_matches(record, expected.view_of()) {
+        fail .Unsupported
+    }
+    let inner = ffv1.Decoder.new(size, record) catch {
+        err => fail map_ffv1_error(err)
+    }
+    if !(ffv1.Decoder.format(inner) is .Yuv420p) {
+        fail .Unsupported
+    }
+    Ffv1StreamDecoder { inner, width, height }
+}
+
+pub fn Ffv1StreamDecoder.frame_bytes(d: Ffv1StreamDecoder) -> u64 {
+    ffv1.Decoder.frame_bytes(d.inner)
+}
+
+pub fn Ffv1StreamDecoder.reset(mut d: Ffv1StreamDecoder) {
+    ffv1.Decoder.reset(mut d.inner)
+}
+
+pub fn Ffv1StreamDecoder.decode_into(
+    mut d: Ffv1StreamDecoder,
+    packet: [u8],
+    mut yuv420p: [u8],
+) fails { Ffv1Error } {
+    let expected: u64 = ffv1.Decoder.frame_bytes(d.inner)
+    if yuv420p.len() != expected {
+        fail .InvalidBuffer
+    }
+    ffv1.Decoder.decode_into(mut d.inner, packet, mut yuv420p) catch {
+        err => fail map_ffv1_error(err)
+    }
+}

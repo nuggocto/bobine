@@ -1,0 +1,2350 @@
+namespace bobine.pipeline
+
+priv layer bobine.audio.AudioOutput.DelayedOpen(open_ns: u64): bobine.audio.AudioOutput
+    needs { std.tasks.Tasks } {
+    fn open(
+        device: str,
+        cfg: bobine.audio.OutputConfig,
+    ) -> bobine.audio.OutputConfig fails { bobine.audio.AudioError } {
+        let _ = device
+        let slept: Result<(), std.tasks.Cancelled> =
+            try std.tasks.sleep(std.time.nanos(open_ns))
+        match slept {
+            .Ok(_) => ()
+            .Err(_) => ()
+        }
+        cfg
+    }
+
+    fn write_f32(samples: [f32]) -> u64 fails { bobine.audio.AudioError } {
+        let _ = samples
+        0u64
+    }
+
+    fn wait_ready(timeout_ms: u32) -> bool fails { bobine.audio.AudioError } {
+        let _ = timeout_ms
+        true
+    }
+
+    fn query_position() -> bobine.audio.OutputPosition fails { bobine.audio.AudioError } {
+        bobine.audio.OutputPosition {}
+    }
+
+    fn pause() fails { bobine.audio.AudioError } {
+    }
+
+    fn resume() fails { bobine.audio.AudioError } {
+    }
+
+    fn drain() fails { bobine.audio.AudioError } {
+    }
+
+    fn discard() fails { bobine.audio.AudioError } {
+    }
+
+    fn close() {
+    }
+}
+
+priv layer bobine.audio.AudioOutput.DelayedOpenNoWrite(open_ns: u64): bobine.audio.AudioOutput
+    needs { std.tasks.Tasks } {
+    fn open(
+        device: str,
+        cfg: bobine.audio.OutputConfig,
+    ) -> bobine.audio.OutputConfig fails { bobine.audio.AudioError } {
+        let _ = device
+        let slept: Result<(), std.tasks.Cancelled> =
+            try std.tasks.sleep(std.time.nanos(open_ns))
+        match slept {
+            .Ok(_) => ()
+            .Err(_) => ()
+        }
+        cfg
+    }
+
+    fn write_f32(samples: [f32]) -> u64 fails { bobine.audio.AudioError } {
+        let _ = samples
+        fail .DeviceLost
+    }
+
+    fn wait_ready(timeout_ms: u32) -> bool fails { bobine.audio.AudioError } {
+        let _ = timeout_ms
+        true
+    }
+
+    fn query_position() -> bobine.audio.OutputPosition fails { bobine.audio.AudioError } {
+        bobine.audio.OutputPosition {}
+    }
+
+    fn pause() fails { bobine.audio.AudioError } {
+    }
+
+    fn resume() fails { bobine.audio.AudioError } {
+    }
+
+    fn drain() fails { bobine.audio.AudioError } {
+    }
+
+    fn discard() fails { bobine.audio.AudioError } {
+    }
+
+    fn close() {
+    }
+}
+
+priv layer bobine.audio.AudioOutput.DelayedTimeoutOpen(open_ns: u64): bobine.audio.AudioOutput
+    needs { std.tasks.Tasks } {
+    fn open(
+        device: str,
+        cfg: bobine.audio.OutputConfig,
+    ) -> bobine.audio.OutputConfig fails { bobine.audio.AudioError } {
+        let _ = device
+        let slept: Result<(), std.tasks.Cancelled> =
+            try std.tasks.sleep(std.time.nanos(open_ns))
+        match slept {
+            .Ok(_) => ()
+            .Err(_) => ()
+        }
+        cfg
+    }
+
+    fn write_f32(samples: [f32]) -> u64 fails { bobine.audio.AudioError } {
+        let _ = samples
+        0u64
+    }
+
+    fn wait_ready(timeout_ms: u32) -> bool fails { bobine.audio.AudioError } {
+        let _ = timeout_ms
+        true
+    }
+
+    fn query_position() -> bobine.audio.OutputPosition fails { bobine.audio.AudioError } {
+        fail .Timeout
+    }
+
+    fn pause() fails { bobine.audio.AudioError } {
+    }
+
+    fn resume() fails { bobine.audio.AudioError } {
+    }
+
+    fn drain() fails { bobine.audio.AudioError } {
+    }
+
+    fn discard() fails { bobine.audio.AudioError } {
+    }
+
+    fn close() {
+    }
+}
+
+priv struct Ffv1CaptureState {
+    active: bool = false
+    paused: bool = false
+    config: bobine.audio.OutputConfig = bobine.audio.OutputConfig {}
+    capture: Vec<f32> = []
+    buffered_frames: u64 = 0u64
+    frames_played: u64 = 0u64
+    frames_written: u64 = 0u64
+    open_count: u64 = 0u64
+    close_count: u64 = 0u64
+    pause_count: u64 = 0u64
+    resume_count: u64 = 0u64
+}
+
+priv struct Ffv1CaptureHandle {
+    priv state: std.sync.Shared<std.sync.Mutex<Ffv1CaptureState>>
+}
+
+priv fn ffv1_capture_new() -> Ffv1CaptureHandle {
+    Ffv1CaptureHandle {
+        state: std.sync.Shared.new_mutex<Ffv1CaptureState>(Ffv1CaptureState {})
+    }
+}
+
+priv fn ffv1_capture_take(
+    move handle: Ffv1CaptureHandle,
+) -> std.sync.Shared<std.sync.Mutex<Ffv1CaptureState>> {
+    let Ffv1CaptureHandle { state } = move handle
+    state
+}
+
+priv fn ffv1_capture_release_state(
+    move state: std.sync.Shared<std.sync.Mutex<Ffv1CaptureState>>,
+) {
+    std.sync.Shared.release_mutex_with<Ffv1CaptureState>(
+        move state,
+        |move st: Ffv1CaptureState| {
+            std.Vec.truncate(mut st.capture, 0u64)
+        },
+    )
+}
+
+priv shareable service Ffv1Capture {
+    fn captured() -> Vec<f32>
+    fn captured_frames() -> u64
+    fn advance_played(frames: u64) -> u64
+    fn pause_count() -> u64
+    fn resume_count() -> u64
+    fn open_count() -> u64
+    fn close_count() -> u64
+    fn active_handles() -> u64
+}
+
+priv layer bobine.audio.AudioOutput.Recording(
+    move handle: Ffv1CaptureHandle,
+): bobine.audio.AudioOutput, Ffv1Capture {
+    let state: std.sync.Shared<std.sync.Mutex<Ffv1CaptureState>> = ffv1_capture_take(move handle)
+    defer ffv1_capture_release_state(move state)
+
+    fn open(
+        device: str,
+        cfg: bobine.audio.OutputConfig,
+    ) -> bobine.audio.OutputConfig fails { bobine.audio.AudioError } {
+        let _ = device
+        let _ = cfg
+        let actual: bobine.audio.OutputConfig = bobine.audio.OutputConfig {}
+        let err_out: Option<bobine.audio.AudioError> = .None
+        std.sync.Shared.with_mutex<Ffv1CaptureState, ()>(state, |mut st: Ffv1CaptureState| {
+            if st.active {
+                err_out = .Some(.InvalidConfig)
+                return
+            }
+            actual = bobine.audio.OutputConfig {
+                sample_rate: 48_000u32
+                channels: 2u16
+                format: .F32Le
+                buffer_frames: 3_840u32
+                period_frames: 960u32
+                can_pause: false
+            }
+            st.active = true
+            st.paused = false
+            st.config = actual
+            st.capture.clear()
+            st.buffered_frames = 0u64
+            st.frames_played = 0u64
+            st.frames_written = 0u64
+            st.pause_count = 0u64
+            st.resume_count = 0u64
+            st.open_count += 1u64
+        })
+        if err_out is .Some(err) {
+            fail err
+        }
+        actual
+    }
+
+    fn write_f32(samples: [f32]) -> u64 fails { bobine.audio.AudioError } {
+        let written: u64 = 0u64
+        let err_out: Option<bobine.audio.AudioError> = .None
+        std.sync.Shared.with_mutex<Ffv1CaptureState, ()>(state, |mut st: Ffv1CaptureState| {
+            if !st.active {
+                err_out = .Some(.InvalidConfig)
+                return
+            }
+            if st.paused {
+                err_out = .Some(.InvalidConfig)
+                return
+            }
+            if samples.len() % 2u64 != 0u64 {
+                err_out = .Some(.InvalidConfig)
+                return
+            }
+            let frames: u64 = samples.len() / 2u64
+            let cap: u64 = st.config.buffer_frames.to_u64()
+            let space: u64 = std.u64.saturating_sub(cap, st.buffered_frames)
+            if space == 0u64 {
+                return
+            }
+            let take: u64 = std.num.min(frames, space)
+            let sample_count: u64 = take * 2u64
+            for i in 0..sample_count {
+                st.capture.push(samples[i])
+            }
+            st.buffered_frames += take
+            st.frames_written += take
+            written = take
+        })
+        if err_out is .Some(err) {
+            fail err
+        }
+        written
+    }
+
+    fn wait_ready(timeout_ms: u32) -> bool fails { bobine.audio.AudioError } {
+        let _ = timeout_ms
+        true
+    }
+
+    fn query_position() -> bobine.audio.OutputPosition fails { bobine.audio.AudioError } {
+        let pos: bobine.audio.OutputPosition = bobine.audio.OutputPosition {}
+        let err_out: Option<bobine.audio.AudioError> = .None
+        std.sync.Shared.with_mutex<Ffv1CaptureState, ()>(state, |mut st: Ffv1CaptureState| {
+            if !st.active {
+                err_out = .Some(.InvalidConfig)
+                return
+            }
+            pos = bobine.audio.OutputPosition {
+                frames_written: st.frames_written
+                delay_frames: st.buffered_frames
+                frames_played: st.frames_played
+                underruns: 0u64
+            }
+        })
+        if err_out is .Some(err) {
+            fail err
+        }
+        pos
+    }
+
+    fn pause() fails { bobine.audio.AudioError } {
+        let err_out: Option<bobine.audio.AudioError> = .None
+        std.sync.Shared.with_mutex<Ffv1CaptureState, ()>(state, |mut st: Ffv1CaptureState| {
+            if !st.active {
+                err_out = .Some(.InvalidConfig)
+                return
+            }
+            if st.paused {
+                return
+            }
+            if !st.config.can_pause {
+                std.Vec.truncate(mut st.capture, st.frames_played * 2u64)
+                st.buffered_frames = 0u64
+            }
+            st.paused = true
+            st.pause_count += 1u64
+        })
+        if err_out is .Some(err) {
+            fail err
+        }
+    }
+
+    fn resume() fails { bobine.audio.AudioError } {
+        let err_out: Option<bobine.audio.AudioError> = .None
+        std.sync.Shared.with_mutex<Ffv1CaptureState, ()>(state, |mut st: Ffv1CaptureState| {
+            if !st.active {
+                err_out = .Some(.InvalidConfig)
+                return
+            }
+            if !st.paused {
+                return
+            }
+            st.paused = false
+            st.resume_count += 1u64
+        })
+        if err_out is .Some(err) {
+            fail err
+        }
+    }
+
+    fn drain() fails { bobine.audio.AudioError } {
+        let err_out: Option<bobine.audio.AudioError> = .None
+        std.sync.Shared.with_mutex<Ffv1CaptureState, ()>(state, |mut st: Ffv1CaptureState| {
+            if !st.active {
+                err_out = .Some(.InvalidConfig)
+                return
+            }
+            st.frames_played += st.buffered_frames
+            st.buffered_frames = 0u64
+            st.paused = false
+        })
+        if err_out is .Some(err) {
+            fail err
+        }
+    }
+
+    fn discard() fails { bobine.audio.AudioError } {
+        let err_out: Option<bobine.audio.AudioError> = .None
+        std.sync.Shared.with_mutex<Ffv1CaptureState, ()>(state, |mut st: Ffv1CaptureState| {
+            if !st.active {
+                err_out = .Some(.InvalidConfig)
+                return
+            }
+            std.Vec.truncate(mut st.capture, st.frames_played * 2u64)
+            st.buffered_frames = 0u64
+            st.paused = false
+        })
+        if err_out is .Some(err) {
+            fail err
+        }
+    }
+
+    fn close() {
+        std.sync.Shared.with_mutex<Ffv1CaptureState, ()>(state, |mut st: Ffv1CaptureState| {
+            if !st.active {
+                return
+            }
+            st.active = false
+            st.paused = false
+            st.buffered_frames = 0u64
+            st.close_count += 1u64
+        })
+    }
+
+    fn captured() -> Vec<f32> {
+        std.sync.Shared.with_mutex<Ffv1CaptureState, Vec<f32>>(state, |mut st: Ffv1CaptureState| -> Vec<f32> {
+            let out: Vec<f32> = std.Vec.with_capacity(st.capture.len())
+            for i in 0..st.capture.len() {
+                out.push(st.capture.view_of()[i])
+            }
+            out
+        })
+    }
+
+    fn captured_frames() -> u64 {
+        std.sync.Shared.with_mutex<Ffv1CaptureState, u64>(state, |mut st: Ffv1CaptureState| -> u64 {
+            st.capture.len() / 2u64
+        })
+    }
+
+    fn advance_played(frames: u64) -> u64 {
+        std.sync.Shared.with_mutex<Ffv1CaptureState, u64>(state, |mut st: Ffv1CaptureState| -> u64 {
+            let total: u64 = st.capture.len() / 2u64
+            let target: u64 = std.num.min(frames, total)
+            if target > st.frames_played {
+                st.frames_played = target
+            }
+            st.buffered_frames = std.u64.saturating_sub(total, st.frames_played)
+            st.frames_played
+        })
+    }
+
+    fn pause_count() -> u64 {
+        std.sync.Shared.with_mutex<Ffv1CaptureState, u64>(state, |mut st: Ffv1CaptureState| -> u64 {
+            st.pause_count
+        })
+    }
+
+    fn resume_count() -> u64 {
+        std.sync.Shared.with_mutex<Ffv1CaptureState, u64>(state, |mut st: Ffv1CaptureState| -> u64 {
+            st.resume_count
+        })
+    }
+
+    fn open_count() -> u64 {
+        std.sync.Shared.with_mutex<Ffv1CaptureState, u64>(state, |mut st: Ffv1CaptureState| -> u64 {
+            st.open_count
+        })
+    }
+
+    fn close_count() -> u64 {
+        std.sync.Shared.with_mutex<Ffv1CaptureState, u64>(state, |mut st: Ffv1CaptureState| -> u64 {
+            st.close_count
+        })
+    }
+
+    fn active_handles() -> u64 {
+        std.sync.Shared.with_mutex<Ffv1CaptureState, u64>(state, |mut st: Ffv1CaptureState| -> u64 {
+            if st.active { 1u64 } else { 0u64 }
+        })
+    }
+}
+
+priv fn ffv1_test_sleep_ms(ms: u64) needs { std.tasks.Tasks } {
+    let slept: Result<(), std.tasks.Cancelled> =
+        try std.tasks.sleep(std.time.nanos(ms * 1_000_000u64))
+    match slept {
+        .Ok(_) => ()
+        .Err(_) => ()
+    }
+}
+
+priv fn ffv1_test_wait_captured(min_frames: u64) -> bool needs {
+    std.tasks.Tasks,
+    Ffv1Capture,
+} {
+    let ready: bool = false
+    let tries: u32 = 0u32
+    while !ready && tries < 4_000u32 {
+        if Ffv1Capture.captured_frames() >= min_frames {
+            ready = true
+        } else {
+            ffv1_test_sleep_ms(1u64)
+            tries += 1u32
+        }
+    }
+    ready
+}
+
+priv fn ffv1_test_start_audio(
+    cmd_ch: std.sync.Channel<Ffv1AudioCmd>,
+    reply_ch: std.sync.Channel<Ffv1AudioReply>,
+) -> bool {
+    match reply_ch.recv_timeout(2_000_000_000u64) {
+        .Ok(reply) => {
+            match reply {
+                .Opened { config, .. } => {
+                    if config.sample_rate != 48_000u32 || config.can_pause {
+                        return false
+                    }
+                    let _ = ffv1_queue_cmd(cmd_ch, .Start { seq: 1u64, generation: 1u64 })
+                    match ffv1_recv_reply_for_seq(reply_ch, 1u64, 1_000_000_000u64) {
+                        .Some(.Started { .. }) => true
+                        _ => false
+                    }
+                }
+                _ => false
+            }
+        }
+        .Err(_) => false,
+    }
+}
+
+priv fn ffv1_test_stop_audio(
+    cmd_ch: std.sync.Channel<Ffv1AudioCmd>,
+    played_frame: u64,
+) -> bool needs { std.tasks.Tasks, Ffv1Capture } {
+    if !ffv1_test_wait_captured(played_frame) {
+        return false
+    }
+    if Ffv1Capture.advance_played(played_frame) < played_frame {
+        return false
+    }
+    ffv1_queue_cmd(cmd_ch, .Stop)
+}
+
+priv fn ffv1_test_pause_resume_at(
+    cmd_ch: std.sync.Channel<Ffv1AudioCmd>,
+    reply_ch: std.sync.Channel<Ffv1AudioReply>,
+    played_frame: u64,
+    seq_base: u64,
+) -> bool needs { std.tasks.Tasks, Ffv1Capture } {
+    if !ffv1_test_wait_captured(played_frame) {
+        return false
+    }
+    if Ffv1Capture.advance_played(played_frame) < played_frame {
+        return false
+    }
+    let _ = ffv1_queue_cmd(cmd_ch, .Pause { seq: seq_base })
+    let paused = match ffv1_recv_reply_for_seq(reply_ch, seq_base, 1_000_000_000u64) {
+        .Some(.Paused { .. }) => true
+        _ => false
+    }
+    if !paused {
+        return false
+    }
+    let resume_seq: u64 = seq_base + 1u64
+    let _ = ffv1_queue_cmd(cmd_ch, .Resume { seq: resume_seq })
+    match ffv1_recv_reply_for_seq(reply_ch, resume_seq, 1_000_000_000u64) {
+        .Some(.Resumed { .. }) => true
+        _ => false
+    }
+}
+
+priv fn ffv1_test_run_reference_audio(
+    target_ns: i64,
+    frames: u64,
+) -> Vec<f32> needs {
+    std.tasks.Tasks,
+    bobine.audio.AudioOutput,
+    Ffv1Capture,
+} {
+    let cmd_ch = std.sync.Channel.new<Ffv1AudioCmd>(16u64)
+    let reply_ch = std.sync.Channel.new<Ffv1AudioReply>(16u64)
+    let bridge = std.sync.Shared.new_mutex<Ffv1AudioBridge>(Ffv1AudioBridge {})
+    let workers_done = std.sync.Shared.new_mutex<Ffv1EpochWorkersDone>(Ffv1EpochWorkersDone {})
+    let summary = Ffv1AudioSummary {}
+    scope {
+        let task = fork {
+            ffv1_audio_worker(
+                bridge.share(),
+                cmd_ch,
+                reply_ch,
+                "default",
+                target_ns,
+                false,
+                1u64,
+                workers_done.share(),
+            )
+        }
+        assert ffv1_test_start_audio(cmd_ch, reply_ch)
+        assert ffv1_test_stop_audio(cmd_ch, frames)
+        summary = std.tasks.Task.join_ok(move task)
+    }
+    std.sync.Channel.release<Ffv1AudioCmd>(move cmd_ch)
+    std.sync.Channel.release<Ffv1AudioReply>(move reply_ch)
+    ffv1_release_bridge(move bridge)
+    ffv1_release_workers_done(move workers_done)
+    assert summary.opened
+    assert summary.total_out_frames > frames
+    Ffv1Capture.captured()
+}
+
+priv fn ffv1_test_run_paused_audio(
+    target_ns: i64,
+    frames: u64,
+) -> Vec<f32> needs {
+    std.tasks.Tasks,
+    bobine.audio.AudioOutput,
+    Ffv1Capture,
+} {
+    let cmd_ch = std.sync.Channel.new<Ffv1AudioCmd>(16u64)
+    let reply_ch = std.sync.Channel.new<Ffv1AudioReply>(16u64)
+    let bridge = std.sync.Shared.new_mutex<Ffv1AudioBridge>(Ffv1AudioBridge {})
+    let workers_done = std.sync.Shared.new_mutex<Ffv1EpochWorkersDone>(Ffv1EpochWorkersDone {})
+    let summary = Ffv1AudioSummary {}
+    scope {
+        let task = fork {
+            ffv1_audio_worker(
+                bridge.share(),
+                cmd_ch,
+                reply_ch,
+                "default",
+                target_ns,
+                false,
+                1u64,
+                workers_done.share(),
+            )
+        }
+        assert ffv1_test_start_audio(cmd_ch, reply_ch)
+        assert ffv1_test_pause_resume_at(cmd_ch, reply_ch, 160u64, 10u64)
+        assert ffv1_test_pause_resume_at(cmd_ch, reply_ch, 161u64, 20u64)
+        assert ffv1_test_pause_resume_at(cmd_ch, reply_ch, 960u64, 30u64)
+        assert ffv1_test_pause_resume_at(cmd_ch, reply_ch, 961u64, 40u64)
+        // Double pause inside the replayed window before the replay drains.
+        assert ffv1_test_wait_captured(1_200u64)
+        assert ffv1_test_pause_resume_at(cmd_ch, reply_ch, 961u64, 50u64)
+        assert ffv1_test_stop_audio(cmd_ch, frames)
+        summary = std.tasks.Task.join_ok(move task)
+    }
+    std.sync.Channel.release<Ffv1AudioCmd>(move cmd_ch)
+    std.sync.Channel.release<Ffv1AudioReply>(move reply_ch)
+    ffv1_release_bridge(move bridge)
+    ffv1_release_workers_done(move workers_done)
+    assert summary.opened
+    assert summary.total_out_frames > frames
+    Ffv1Capture.captured()
+}
+
+@timeout(ms: 8000)
+test "headless ffv1 pipeline plays encoded video and resampled audio" {
+    provide {
+        ui.WindowHost,
+        std.tasks.PoolTasks,
+        std.sys.HostTelemetry.Live,
+    } {
+        let cfg = Ffv1DemoConfig {
+            width: 320u64
+            height: 180u64
+            duration_ms: 400u64
+            headless: true
+        }
+        let report = run_ffv1_demo_fake_headless(cfg)?
+        assert report.lossless_roundtrip_ok
+        assert report.simd_max_channel_diff <= 1u8
+        assert report.frames_encoded > 1u64
+        assert report.frames_decoded > 1u64
+        assert report.frames_rendered > 1u64
+        assert report.resampled_in_frames > 0u64
+        assert report.resampled_out_frames > 0u64
+        assert report.audio_frames_played > 0u64
+        assert report.corrupt_packets_rejected == 0u64
+        assert !(report.sync_verdict is .Unmeasured)
+    }
+}
+
+@timeout(ms: 8000)
+test "headless ffv1 pipeline rejects injected corrupt packet and recovers" {
+    provide {
+        ui.WindowHost,
+        std.tasks.PoolTasks,
+        std.sys.HostTelemetry.Live,
+    } {
+        let cfg = Ffv1DemoConfig {
+            width: 320u64
+            height: 180u64
+            duration_ms: 400u64
+            headless: true
+            corrupt_once: true
+        }
+        let report = run_ffv1_demo_fake_headless(cfg)?
+        assert report.corrupt_packets_rejected >= 1u64
+        assert report.frames_decoded > 1u64
+        assert report.frames_rendered > 1u64
+        assert report.lossless_roundtrip_ok
+    }
+}
+
+@timeout(ms: 8000)
+test "ffv1 demo teardown closes device under saturated queues" {
+    let wake = bobine.audio.FakeWakeState.new()
+    let wake_output = wake.share()
+    provide {
+        ui.WindowHost,
+        std.tasks.PoolTasks,
+        std.sys.HostTelemetry.Live,
+        bobine.audio.AudioOutput.Fake(move wake_output),
+        bobine.audio.AudioWake.Fake(move wake),
+    } {
+        bobine.audio.FakeAudio.set_realtime_pacing(true)
+        let cfg = Ffv1DemoConfig {
+            width: 320u64
+            height: 180u64
+            duration_ms: 300u64
+            headless: true
+        }
+        let report = run_ffv1_demo(cfg)?
+        assert report.frames_rendered > 0u64
+        assert bobine.audio.FakeAudio.active_handles() == 0u64
+        assert bobine.audio.FakeAudio.close_count() == 1u64
+        assert bobine.audio.FakeAudio.open_count() == 1u64
+    }
+}
+
+priv fn ffv1_assert_video_memory_budget(width: u64, height: u64) {
+    let capacity = ffv1_picture_queue_capacity(width, height)
+    let pair = match capacity {
+        .Some(value) => value
+        .None => (0u64, 0u64)
+    }
+    let max_items: u64 = pair.0
+    let max_bytes: u64 = pair.1
+    assert max_items >= 1u64
+    assert max_items <= MAX_READY_PICTURES
+
+    let yuv_opt: Option<u64> = try {
+        .Some(bobine.video.ffv1_yuv420p_byte_len(width, height)?)
+    } catch {
+        bobine.video.Ffv1Error.InvalidProfileSize
+        | bobine.video.Ffv1Error.InvalidBuffer
+        | bobine.video.Ffv1Error.ChecksumMismatch
+        | bobine.video.Ffv1Error.Truncated
+        | bobine.video.Ffv1Error.Malformed
+        | bobine.video.Ffv1Error.Unsupported => .None
+    }
+    let yuv_bytes: u64 = match yuv_opt {
+        .Some(value) => value
+        .None => 0u64
+    }
+    let rgba_bytes: u64 = width * height * 4u64
+    let peak_bytes: u64 = 2u64 * yuv_bytes + (max_items + 2u64) * rgba_bytes
+    assert yuv_bytes > 0u64
+    assert peak_bytes <= MAX_VIDEO_MEMORY_BYTES
+    assert max_bytes == max_items * rgba_bytes
+}
+
+test "ffv1 video buffer budget caps ready pictures" {
+    ffv1_assert_video_memory_budget(320u64, 180u64)
+    ffv1_assert_video_memory_budget(1920u64, 1080u64)
+    ffv1_assert_video_memory_budget(3840u64, 2160u64)
+    ffv1_assert_video_memory_budget(4096u64, 4096u64)
+    let hd = ffv1_picture_queue_capacity(320u64, 180u64)
+    assert hd is .Some((3u64, 691_200u64))
+    let uhd = ffv1_picture_queue_capacity(4096u64, 4096u64)
+    assert uhd is .Some((1u64, 67_108_864u64))
+}
+
+test "ffv1 clock advances one second per 48000 frames at startup and after seek" {
+    let rate: u32 = 48_000u32
+    let start_now: u64 = 1_000_000_000u64
+    let start_clock = ffv1_make_media_clock(rate, start_now)
+    let sample0 = ffv1_clock_sample(0u64, rate)
+    assert sample0.resampler_delay_frames == 0u64
+
+    let start_update: Result<i64, bobine.playback.ClockError> =
+        try bobine.playback.update_audio(
+            mut start_clock,
+            ffv1_clock_sample(48_000u64, rate),
+            std.u64.saturating_add(start_now, 1_000_000_000u64),
+        )
+    let start_media_ns: i64 = match start_update {
+        .Ok(v) => v
+        .Err(_) => -1i64
+    }
+    assert start_media_ns == 1_000_000_000i64
+
+    let seek_target: i64 = 5_000_000_000i64
+    let start_frame: u64 = ffv1_media_ns_to_sample_frame(seek_target, rate)
+    let base_clock = ffv1_make_media_clock(rate, start_now)
+    let seek_clock = ffv1_anchor_seek_clock(
+        mut base_clock,
+        seek_target,
+        rate,
+        start_frame,
+        std.u64.saturating_add(start_now, 2_000_000_000u64),
+    )
+    let seek_update: Result<i64, bobine.playback.ClockError> =
+        try bobine.playback.update_audio(
+            mut seek_clock,
+            ffv1_clock_sample(start_frame + 48_000u64, rate),
+            std.u64.saturating_add(start_now, 3_000_000_000u64),
+        )
+    let seek_media_ns: i64 = match seek_update {
+        .Ok(v) => v
+        .Err(_) => -1i64
+    }
+    assert seek_media_ns == seek_target + 1_000_000_000i64
+}
+
+@timeout(ms: 8000)
+test "paused seek renders target picture without starting audio" {
+    let wake = bobine.audio.FakeWakeState.new()
+    let wake_output = wake.share()
+    provide {
+        ui.WindowHost,
+        std.tasks.PoolTasks,
+        std.sys.HostTelemetry.Live,
+        bobine.audio.AudioOutput.Fake(move wake_output),
+        bobine.audio.AudioWake.Fake(move wake),
+    } {
+        bobine.audio.FakeAudio.set_realtime_pacing(true)
+        let cfg = Ffv1DemoConfig {
+            width: 320u64
+            height: 180u64
+            duration_ms: 500u64
+            pause_at_ms: 150u64
+            seek_at_ms: 250u64
+            seek_delta_us: 1_000_000i64
+            headless: true
+        }
+        let runner = ui.app.Runner.open_headless<Ffv1WinId, Ffv1Msg>(.Scale1x)
+        let session = bobine.playback.PlaybackSession.new()
+        let open_id = bobine.playback.begin_open(mut session)
+        let baseline = std.sys.HostTelemetry.sample()
+        let baseline_wall: u64 = std.perf.now_ns()
+        let state = Ffv1DemoState {
+            session: session
+            clock: ffv1_make_media_clock(48_000u32, baseline_wall)
+            open_id: open_id
+            img_w: cfg.width
+            img_h: cfg.height
+            frame_id: ui.ImageId.none()
+            vp_w: cfg.width.to_f32()
+            vp_h: cfg.height.to_f32()
+            scale: 1.0f32
+            last_cpu_ns: baseline.proc_cpu_ns
+            last_wall_ns: baseline_wall
+        }
+
+        let first = ffv1_run_epoch(mut runner, mut state, cfg, 0i64, false, 0u64)
+        let target_ns: i64 = match first {
+            .Seek { target_ns } => target_ns
+            _ => 0i64
+        }
+        assert first is .Seek { .. }
+        assert target_ns > 0i64
+
+        let rendered_before: u64 = state.frames_rendered
+        let played_before: u64 = state.audio_frames_played
+        let gen: u64 = state.session.generation
+        let second = ffv1_run_epoch(mut runner, mut state, cfg, target_ns, true, gen)
+        assert second is .Quit
+        assert state.frames_rendered == rendered_before + 1u64
+        assert state.audio_frames_played == played_before
+        let target_index: u64 = ffv1_frame_index_for_ns(target_ns)
+        assert match state.last_shown_frame {
+            .Some(index) => index == target_index
+            .None => false
+        }
+        assert bobine.audio.FakeAudio.position().frames_written == 0u64
+        assert bobine.audio.FakeAudio.position().frames_played == 0u64
+        assert bobine.audio.FakeAudio.open_count() == 2u64
+        assert bobine.audio.FakeAudio.close_count() == 2u64
+        assert bobine.audio.FakeAudio.active_handles() == 0u64
+
+        ffv1_begin_close(mut state)
+        if !state.frame_id.is_none() {
+            let id: ui.ImageId = state.frame_id
+            if runner.is_open(.Main) {
+                let _ = runner.with_window(.Main, { mut w => w.release_image(id) })
+            }
+            state.frame_id = ui.ImageId.none()
+        }
+        if state.session.state is .Closing {
+            let _ = bobine.playback.finish_close(mut state.session)
+        }
+        runner.close()
+    }
+}
+
+@timeout(ms: 3000)
+test "mid-run device loss enters silent fallback and invalidates sync verdict" {
+    let wake = bobine.audio.FakeWakeState.new()
+    provide { ui.WindowHost, bobine.audio.AudioWake.Fake(move wake) } {
+        let runner = ui.app.Runner.open_headless<Ffv1WinId, Ffv1Msg>(.Scale1x)
+        let session = bobine.playback.PlaybackSession.new()
+        let open_id = bobine.playback.begin_open(mut session)
+        assert bobine.playback.probe_succeeded(mut session, open_id, 0i64)
+        let gen: u64 = session.generation
+        assert bobine.playback.buffering_ready(mut session, gen)
+
+        let now_ns: u64 = std.perf.now_ns()
+        let pic_q = picture_queue(4096u64)?
+        let bridge = std.sync.Shared.new_mutex<Ffv1AudioBridge>(Ffv1AudioBridge {
+            opened: true
+            sample_rate: 48_000u32
+            generation: gen
+            frames_played: 48_000u64
+            device_frames_consumed: 48_000u64
+            last_update_mono_ns: now_ns
+        })
+        let cmd_ch = std.sync.Channel.new<Ffv1AudioCmd>(4u64)
+        let cfg = Ffv1DemoConfig {
+            width: 320u64
+            height: 180u64
+            headless: true
+        }
+        let state = Ffv1DemoState {
+            session: session
+            clock: ffv1_make_media_clock(48_000u32, now_ns)
+            open_id: open_id
+            img_w: 320u64
+            img_h: 180u64
+            frame_id: ui.ImageId.none()
+            vp_w: 320.0f32
+            vp_h: 180.0f32
+            scale: 1.0f32
+            last_shown_frame: .Some(100u64)
+            clock_anchored: true
+            frames_rendered: 40u64
+            av_offsets_us: [500i64, 600i64]
+            last_cpu_ns: 0u64
+            last_wall_ns: now_ns
+            audio_frames_played: 48_000u64
+            audio_device_frames_consumed: 48_000u64
+            playback_end_ns: now_ns
+            last_audio_snapshot: Ffv1AudioBridge {
+                opened: true
+                sample_rate: 48_000u32
+                generation: gen
+                frames_played: 48_000u64
+                device_frames_consumed: 48_000u64
+                last_update_mono_ns: now_ns
+            }
+        }
+        let clean = ffv1_build_report(cfg, state)
+        assert clean.sync_verdict is .WithinTarget
+        assert clean.within_40ms_sync
+        assert !clean.audio_interrupted
+
+        ffv1_bridge_mark_device_lost(bridge)
+        assert ffv1_playback_step(mut runner, mut state, bridge, cmd_ch, pic_q)
+        let report = ffv1_build_report(cfg, state)
+        assert report.audio_interrupted
+        assert report.silent_fallback
+        assert report.sync_verdict is .Unmeasured
+        assert !report.within_40ms_sync
+
+        ffv1_begin_close(mut state)
+        if state.session.state is .Closing {
+            let _ = bobine.playback.finish_close(mut state.session)
+        }
+        runner.close()
+        std.sync.Channel.release<Ffv1AudioCmd>(move cmd_ch)
+        BoundedQueue.release(move pic_q)
+        ffv1_release_bridge(move bridge)
+    }
+}
+
+@timeout(ms: 8000)
+test "stalled audio device at startup marks interrupted and unmeasured" {
+    let wake = bobine.audio.FakeWakeState.new()
+    let wake_output = wake.share()
+    provide {
+        ui.WindowHost,
+        std.tasks.PoolTasks,
+        std.sys.HostTelemetry.Live,
+        bobine.audio.AudioOutput.Fake(move wake_output),
+        bobine.audio.AudioWake.Fake(move wake),
+    } {
+        bobine.audio.FakeAudio.set_realtime_pacing(true)
+        bobine.audio.FakeAudio.set_stalled(true)
+        let cfg = Ffv1DemoConfig {
+            width: 320u64
+            height: 180u64
+            duration_ms: 250u64
+            headless: true
+        }
+        let report = run_ffv1_demo(cfg)?
+        assert report.audio_frames_played == 0u64
+        assert report.audio_interrupted
+        assert report.sync_verdict is .Unmeasured
+        assert !report.within_40ms_sync
+        assert bobine.audio.FakeAudio.active_handles() == 0u64
+        assert bobine.audio.FakeAudio.close_count() == 1u64
+    }
+}
+
+@timeout(ms: 8000)
+test "seek with failing replacement audio continues in silent fallback" {
+    let wake = bobine.audio.FakeWakeState.new()
+    let wake_output = wake.share()
+    provide {
+        ui.WindowHost,
+        std.tasks.PoolTasks,
+        std.sys.HostTelemetry.Live,
+        bobine.audio.AudioOutput.Fake(move wake_output),
+        bobine.audio.AudioWake.Fake(move wake),
+    } {
+        bobine.audio.FakeAudio.set_realtime_pacing(true)
+        let cfg = Ffv1DemoConfig {
+            width: 320u64
+            height: 180u64
+            duration_ms: 600u64
+            seek_at_ms: 200u64
+            seek_delta_us: 1_000_000i64
+            headless: true
+        }
+        let runner = ui.app.Runner.open_headless<Ffv1WinId, Ffv1Msg>(.Scale1x)
+        let session = bobine.playback.PlaybackSession.new()
+        let open_id = bobine.playback.begin_open(mut session)
+        let baseline = std.sys.HostTelemetry.sample()
+        let baseline_wall: u64 = std.perf.now_ns()
+        let state = Ffv1DemoState {
+            session: session
+            clock: ffv1_make_media_clock(48_000u32, baseline_wall)
+            open_id: open_id
+            img_w: cfg.width
+            img_h: cfg.height
+            frame_id: ui.ImageId.none()
+            vp_w: cfg.width.to_f32()
+            vp_h: cfg.height.to_f32()
+            scale: 1.0f32
+            last_cpu_ns: baseline.proc_cpu_ns
+            last_wall_ns: baseline_wall
+        }
+
+        let first = ffv1_run_epoch(mut runner, mut state, cfg, 0i64, false, 0u64)
+        let target_ns: i64 = match first {
+            .Seek { target_ns } => target_ns
+            _ => 0i64
+        }
+        assert first is .Seek { .. }
+        assert target_ns > 0i64
+        assert bobine.audio.FakeAudio.close_count() == 1u64
+        assert bobine.audio.FakeAudio.active_handles() == 0u64
+
+        bobine.audio.FakeAudio.inject_open_error(.Some(.Timeout))
+        let gen: u64 = state.session.generation
+        let second = ffv1_run_epoch(mut runner, mut state, cfg, target_ns, false, gen)
+        assert second is .RestartSilent
+        assert state.audio_worker_stopped
+        assert state.audio_interrupted
+        assert state.session.audio_silent_fallback
+        assert state.clock.source is .MonotonicFallback
+        assert state.session.state is .Playing
+        assert bobine.audio.FakeAudio.active_handles() == 0u64
+        let rendered_before_silent: u64 = state.frames_rendered
+
+        let third = ffv1_run_silent_epoch(mut runner, mut state, cfg)
+        assert third is .Quit
+        assert state.frames_rendered > rendered_before_silent
+        assert state.frames_decoded > 1u64
+        let report = ffv1_build_report(cfg, state)
+        assert report.silent_fallback
+        assert report.audio_interrupted
+        assert report.sync_verdict is .Unmeasured
+        assert !report.within_40ms_sync
+        assert report.frames_rendered > 1u64
+        assert report.frames_decoded > 1u64
+        assert bobine.audio.FakeAudio.open_count() == 1u64
+        assert bobine.audio.FakeAudio.close_count() == 1u64
+        assert bobine.audio.FakeAudio.active_handles() == 0u64
+
+        ffv1_begin_close(mut state)
+        if !state.frame_id.is_none() {
+            let id: ui.ImageId = state.frame_id
+            if runner.is_open(.Main) {
+                let _ = runner.with_window(.Main, { mut w => w.release_image(id) })
+            }
+            state.frame_id = ui.ImageId.none()
+        }
+        if state.session.state is .Closing {
+            let _ = bobine.playback.finish_close(mut state.session)
+        }
+        runner.close()
+    }
+}
+
+@timeout(ms: 8000)
+test "software pause preserves cumulative resampled frame totals" {
+    let wake = bobine.audio.FakeWakeState.new()
+    let wake_output = wake.share()
+    provide {
+        ui.WindowHost,
+        std.tasks.PoolTasks,
+        std.sys.HostTelemetry.Live,
+        bobine.audio.AudioOutput.Fake(move wake_output),
+        bobine.audio.AudioWake.Fake(move wake),
+    } {
+        bobine.audio.FakeAudio.set_realtime_pacing(true)
+        bobine.audio.FakeAudio.set_can_pause(false)
+        let cfg = Ffv1DemoConfig {
+            width: 320u64
+            height: 180u64
+            duration_ms: 900u64
+            pause_at_ms: 350u64
+            pause_ms: 300u64
+            headless: true
+        }
+        let report = run_ffv1_demo(cfg)?
+        assert report.audio_frames_played > 0u64
+        assert !report.silent_fallback
+        assert report.resampled_in_frames > 15_000u64
+        assert report.resampled_out_frames > 0u64
+        assert bobine.audio.FakeAudio.pause_count() == 1u64
+        assert bobine.audio.FakeAudio.resume_count() == 1u64
+        assert bobine.audio.FakeAudio.active_handles() == 0u64
+    }
+}
+
+@timeout(ms: 3000)
+test "device loss before pending seek survives healthy replacement epoch" {
+    let wake = bobine.audio.FakeWakeState.new()
+    provide {
+        ui.WindowHost,
+        std.sys.HostTelemetry.Live,
+        bobine.audio.AudioWake.Fake(move wake),
+    } {
+        let runner = ui.app.Runner.open_headless<Ffv1WinId, Ffv1Msg>(.Scale1x)
+        let session = bobine.playback.PlaybackSession.new()
+        let open_id = bobine.playback.begin_open(mut session)
+        assert bobine.playback.probe_succeeded(mut session, open_id, 0i64)
+        let gen: u64 = session.generation
+        assert bobine.playback.buffering_ready(mut session, gen)
+
+        let now_ns: u64 = std.perf.now_ns()
+        let pic_q = picture_queue(4096u64)?
+        let bridge = std.sync.Shared.new_mutex<Ffv1AudioBridge>(Ffv1AudioBridge {
+            opened: true
+            sample_rate: 48_000u32
+            generation: gen
+            frames_played: 48_000u64
+            device_frames_consumed: 48_000u64
+            last_update_mono_ns: now_ns
+        })
+        let cmd_ch = std.sync.Channel.new<Ffv1AudioCmd>(4u64)
+        let reply_ch = std.sync.Channel.new<Ffv1AudioReply>(4u64)
+        let cfg = Ffv1DemoConfig {
+            width: 320u64
+            height: 180u64
+            headless: true
+        }
+        let state = Ffv1DemoState {
+            session: session
+            clock: ffv1_make_media_clock(48_000u32, now_ns)
+            open_id: open_id
+            img_w: 320u64
+            img_h: 180u64
+            frame_id: ui.ImageId.none()
+            vp_w: 320.0f32
+            vp_h: 180.0f32
+            scale: 1.0f32
+            audio_started: true
+            last_shown_frame: .Some(100u64)
+            clock_anchored: true
+            frames_rendered: 40u64
+            av_offsets_us: [500i64, 600i64]
+            last_cpu_ns: 0u64
+            last_wall_ns: now_ns
+            audio_frames_played: 48_000u64
+            audio_device_frames_consumed: 48_000u64
+            playback_end_ns: now_ns
+            last_audio_snapshot: Ffv1AudioBridge {
+                opened: true
+                sample_rate: 48_000u32
+                generation: gen
+                frames_played: 48_000u64
+                device_frames_consumed: 48_000u64
+                last_update_mono_ns: now_ns
+            }
+        }
+
+        ffv1_bridge_mark_device_lost(bridge)
+        state.pending_seek_delta_us = 1_000_000i64
+        let step = ffv1_step(mut runner, mut state, bridge, cmd_ch, reply_ch, pic_q)
+        assert step is .Seek { .. }
+        assert state.audio_interrupted
+        let target_ns: i64 = match step {
+            .Seek { target_ns } => target_ns
+            _ => 0i64
+        }
+
+        let new_gen: u64 = state.session.generation
+        assert bobine.playback.complete_seek(mut state.session, new_gen, target_ns)
+        let replacement_now: u64 = std.perf.now_ns()
+        let healthy = std.sync.Shared.new_mutex<Ffv1AudioBridge>(Ffv1AudioBridge {
+            opened: true
+            sample_rate: 48_000u32
+            generation: new_gen
+            frames_played: 48_000u64
+            device_frames_consumed: 48_000u64
+            last_update_mono_ns: replacement_now
+        })
+        let _ = ffv1_observe_audio_health(mut state, healthy, replacement_now)
+        let report = ffv1_build_report(cfg, state)
+        assert !state.last_audio_snapshot.device_lost
+        assert report.audio_interrupted
+        assert report.sync_verdict is .Unmeasured
+        assert !report.within_40ms_sync
+
+        ffv1_begin_close(mut state)
+        if state.session.state is .Closing {
+            let _ = bobine.playback.finish_close(mut state.session)
+        }
+        runner.close()
+        std.sync.Channel.release<Ffv1AudioCmd>(move cmd_ch)
+        std.sync.Channel.release<Ffv1AudioReply>(move reply_ch)
+        BoundedQueue.release(move pic_q)
+        ffv1_release_bridge(move healthy)
+        ffv1_release_bridge(move bridge)
+    }
+}
+
+@timeout(ms: 8000)
+test "startup stall before seek survives healthy replacement epoch" {
+    let wake = bobine.audio.FakeWakeState.new()
+    let wake_output = wake.share()
+    provide {
+        ui.WindowHost,
+        std.tasks.PoolTasks,
+        std.sys.HostTelemetry.Live,
+        bobine.audio.AudioOutput.Fake(move wake_output),
+        bobine.audio.AudioWake.Fake(move wake),
+    } {
+        bobine.audio.FakeAudio.set_realtime_pacing(true)
+        bobine.audio.FakeAudio.set_stalled(true)
+        let runner = ui.app.Runner.open_headless<Ffv1WinId, Ffv1Msg>(.Scale1x)
+        let session = bobine.playback.PlaybackSession.new()
+        let open_id = bobine.playback.begin_open(mut session)
+        let baseline = std.sys.HostTelemetry.sample()
+        let baseline_wall: u64 = std.perf.now_ns()
+        let state = Ffv1DemoState {
+            session: session
+            clock: ffv1_make_media_clock(48_000u32, baseline_wall)
+            open_id: open_id
+            img_w: 320u64
+            img_h: 180u64
+            frame_id: ui.ImageId.none()
+            vp_w: 320.0f32
+            vp_h: 180.0f32
+            scale: 1.0f32
+            last_cpu_ns: baseline.proc_cpu_ns
+            last_wall_ns: baseline_wall
+        }
+
+        let cfg_stall = Ffv1DemoConfig {
+            width: 320u64
+            height: 180u64
+            duration_ms: 700u64
+            seek_at_ms: 180u64
+            seek_delta_us: 1_000_000i64
+            headless: true
+        }
+        let first = ffv1_run_epoch(mut runner, mut state, cfg_stall, 0i64, false, 0u64)
+        let target_ns: i64 = match first {
+            .Seek { target_ns } => target_ns
+            _ => -1i64
+        }
+        assert first is .Seek { .. }
+        assert state.audio_stalled
+        assert state.audio_interrupted
+
+        bobine.audio.FakeAudio.set_stalled(false)
+        let gen: u64 = state.session.generation
+        let played_before: u64 = state.audio_frames_played
+        let cfg_healthy = Ffv1DemoConfig {
+            width: 320u64
+            height: 180u64
+            duration_ms: 350u64
+            headless: true
+        }
+        let second = ffv1_run_epoch(mut runner, mut state, cfg_healthy, target_ns, false, gen)
+        assert second is .Quit
+        let report = ffv1_build_report(cfg_healthy, state)
+        assert !report.silent_fallback
+        assert report.audio_interrupted
+        assert report.sync_verdict is .Unmeasured
+        assert !report.within_40ms_sync
+        assert report.frames_rendered > 0u64
+        assert report.audio_frames_played > played_before
+
+        ffv1_begin_close(mut state)
+        if !state.frame_id.is_none() {
+            let id: ui.ImageId = state.frame_id
+            if runner.is_open(.Main) {
+                let _ = runner.with_window(.Main, { mut w => w.release_image(id) })
+            }
+            state.frame_id = ui.ImageId.none()
+        }
+        if state.session.state is .Closing {
+            let _ = bobine.playback.finish_close(mut state.session)
+        }
+        runner.close()
+    }
+}
+
+@timeout(ms: 3000)
+test "paused seek with empty picture queue exits promptly" {
+    let wake = bobine.audio.FakeWakeState.new()
+    provide {
+        ui.WindowHost,
+        std.tasks.PoolTasks,
+        std.sys.HostTelemetry.Live,
+        bobine.audio.AudioWake.Fake(move wake),
+    } {
+        let runner = ui.app.Runner.open_headless<Ffv1WinId, Ffv1Msg>(.Scale1x)
+        let session = bobine.playback.PlaybackSession.new()
+        let open_id = bobine.playback.begin_open(mut session)
+        assert bobine.playback.probe_succeeded(mut session, open_id, 0i64)
+        let gen: u64 = session.generation
+        assert bobine.playback.buffering_ready(mut session, gen)
+        assert bobine.playback.PlaybackSession.pause(mut session)
+
+        let now_ns: u64 = std.perf.now_ns()
+        let state = Ffv1DemoState {
+            session: session
+            clock: ffv1_make_media_clock(48_000u32, now_ns)
+            open_id: open_id
+            img_w: 320u64
+            img_h: 180u64
+            frame_id: ui.ImageId.none()
+            vp_w: 320.0f32
+            vp_h: 180.0f32
+            scale: 1.0f32
+            last_cpu_ns: 0u64
+            last_wall_ns: now_ns
+            paused_target_pending: true
+            paused_target_deadline_ns: std.u64.saturating_add(
+                now_ns,
+                FFV1_TARGET_PICTURE_TIMEOUT_NS,
+            )
+            paused_target_retry_ns: .Some(now_ns)
+        }
+        let pkt_q = packet_queue()?
+        defer { BoundedQueue.release(move pkt_q) }
+        let pic_q = picture_queue(4096u64)?
+        let bridge = std.sync.Shared.new_mutex<Ffv1AudioBridge>(Ffv1AudioBridge {})
+        let cmd_ch = std.sync.Channel.new<Ffv1AudioCmd>(4u64)
+        let reply_ch = std.sync.Channel.new<Ffv1AudioReply>(4u64)
+        let workers_done = std.sync.Shared.new_mutex<Ffv1EpochWorkersDone>(
+            Ffv1EpochWorkersDone {
+                audio_done: true
+                encode_done: true
+                decode_done: true
+            },
+        )
+        let cfg = Ffv1DemoConfig {
+            width: 320u64
+            height: 180u64
+            duration_ms: 20u64
+            headless: true
+        }
+        let started: u64 = std.perf.now_ns()
+        let outcome = ffv1_event_loop(
+            mut runner,
+            mut state,
+            bridge,
+            cmd_ch,
+            reply_ch,
+            pkt_q,
+            pic_q,
+            workers_done,
+            cfg,
+        )
+        let elapsed_ns: u64 = std.u64.saturating_sub(std.perf.now_ns(), started)
+        assert outcome is .Quit
+        assert elapsed_ns < 250_000_000u64
+
+        ffv1_begin_close(mut state)
+        if state.session.state is .Closing {
+            let _ = bobine.playback.finish_close(mut state.session)
+        }
+        runner.close()
+        std.sync.Channel.release<Ffv1AudioCmd>(move cmd_ch)
+        std.sync.Channel.release<Ffv1AudioReply>(move reply_ch)
+        ffv1_release_workers_done(move workers_done)
+        BoundedQueue.release(move pic_q)
+        ffv1_release_bridge(move bridge)
+    }
+}
+
+@timeout(ms: 15000)
+test "large paused seek keeps healthy audio on startup and replacement open" {
+    let wake = bobine.audio.FakeWakeState.new()
+    let wake_output = wake.share()
+    provide {
+        ui.WindowHost,
+        std.tasks.PoolTasks,
+        std.sys.HostTelemetry.Live,
+        bobine.audio.AudioOutput.Fake(move wake_output),
+        bobine.audio.AudioWake.Fake(move wake),
+    } {
+        bobine.audio.FakeAudio.set_realtime_pacing(true)
+        let cfg = Ffv1DemoConfig {
+            width: 1280u64
+            height: 720u64
+            duration_ms: 1200u64
+            pause_at_ms: 100u64
+            seek_at_ms: 200u64
+            seek_delta_us: 1_000_000i64
+            headless: true
+        }
+        let runner = ui.app.Runner.open_headless<Ffv1WinId, Ffv1Msg>(.Scale1x)
+        let session = bobine.playback.PlaybackSession.new()
+        let open_id = bobine.playback.begin_open(mut session)
+        let baseline = std.sys.HostTelemetry.sample()
+        let baseline_wall: u64 = std.perf.now_ns()
+        let state = Ffv1DemoState {
+            session: session
+            clock: ffv1_make_media_clock(48_000u32, baseline_wall)
+            open_id: open_id
+            img_w: cfg.width
+            img_h: cfg.height
+            frame_id: ui.ImageId.none()
+            vp_w: cfg.width.to_f32()
+            vp_h: cfg.height.to_f32()
+            scale: 1.0f32
+            last_cpu_ns: baseline.proc_cpu_ns
+            last_wall_ns: baseline_wall
+        }
+
+        let first = ffv1_run_epoch(mut runner, mut state, cfg, 0i64, false, 0u64)
+        let target_ns: i64 = match first {
+            .Seek { target_ns } => target_ns
+            _ => 0i64
+        }
+        assert first is .Seek { .. }
+        assert target_ns > 0i64
+        assert !state.session.audio_silent_fallback
+
+        let rendered_before: u64 = state.frames_rendered
+        let played_before: u64 = state.audio_frames_played
+        let gen: u64 = state.session.generation
+        let second = ffv1_run_epoch(mut runner, mut state, cfg, target_ns, true, gen)
+        assert second is .Quit
+        assert !state.session.audio_silent_fallback
+        assert !state.audio_worker_stopped
+        assert state.frames_rendered == rendered_before + 1u64
+        assert state.audio_frames_played == played_before
+        let target_index: u64 = ffv1_frame_index_for_ns(target_ns)
+        assert match state.last_shown_frame {
+            .Some(index) => index == target_index
+            .None => false
+        }
+        assert bobine.audio.FakeAudio.open_count() == 2u64
+        assert bobine.audio.FakeAudio.close_count() == 2u64
+        assert bobine.audio.FakeAudio.active_handles() == 0u64
+
+        ffv1_begin_close(mut state)
+        if !state.frame_id.is_none() {
+            let id: ui.ImageId = state.frame_id
+            if runner.is_open(.Main) {
+                let _ = runner.with_window(.Main, { mut w => w.release_image(id) })
+            }
+            state.frame_id = ui.ImageId.none()
+        }
+        if state.session.state is .Closing {
+            let _ = bobine.playback.finish_close(mut state.session)
+        }
+        runner.close()
+    }
+}
+
+@timeout(ms: 3000)
+test "paused seek exits promptly while slow audio open is pending" {
+    let wake = bobine.audio.FakeWakeState.new()
+    provide {
+        ui.WindowHost,
+        std.tasks.PoolTasks,
+        std.sys.HostTelemetry.Live,
+        bobine.audio.AudioOutput.DelayedOpen(350_000_000u64),
+        bobine.audio.AudioWake.Fake(move wake),
+    } {
+        let runner = ui.app.Runner.open_headless<Ffv1WinId, Ffv1Msg>(.Scale1x)
+        let session = bobine.playback.PlaybackSession.new()
+        let open_id = bobine.playback.begin_open(mut session)
+        assert bobine.playback.probe_succeeded(mut session, open_id, 0i64)
+        let gen: u64 = session.generation
+        assert bobine.playback.buffering_ready(mut session, gen)
+        assert bobine.playback.PlaybackSession.pause(mut session)
+        let target_ns: i64 = 5_000_000_000i64
+        let seek_gen: u64 = match bobine.playback.begin_seek(mut session, target_ns) {
+            .Some(g) => g
+            .None => 0u64
+        }
+        assert seek_gen == gen + 1u64
+
+        let now_ns: u64 = std.perf.now_ns()
+        let cfg = Ffv1DemoConfig {
+            width: 320u64
+            height: 180u64
+            duration_ms: 20u64
+            headless: true
+        }
+        let state = Ffv1DemoState {
+            session: session
+            clock: ffv1_make_media_clock(48_000u32, now_ns)
+            open_id: open_id
+            img_w: cfg.width
+            img_h: cfg.height
+            frame_id: ui.ImageId.none()
+            vp_w: cfg.width.to_f32()
+            vp_h: cfg.height.to_f32()
+            scale: 1.0f32
+            last_cpu_ns: 0u64
+            last_wall_ns: now_ns
+        }
+        let started: u64 = std.perf.now_ns()
+        let outcome = ffv1_run_epoch(mut runner, mut state, cfg, target_ns, true, seek_gen)
+        assert outcome is .Quit
+        assert state.playback_end_ns >= started
+        assert std.u64.saturating_sub(state.playback_end_ns, started) < 150_000_000u64
+
+        ffv1_begin_close(mut state)
+        if !state.frame_id.is_none() {
+            let id: ui.ImageId = state.frame_id
+            if runner.is_open(.Main) {
+                let _ = runner.with_window(.Main, { mut w => w.release_image(id) })
+            }
+            state.frame_id = ui.ImageId.none()
+        }
+        if state.session.state is .Closing {
+            let _ = bobine.playback.finish_close(mut state.session)
+        }
+        runner.close()
+    }
+}
+
+@timeout(ms: 8000)
+test "corrupt-once injects a single corrupt packet across seeks" {
+    let wake = bobine.audio.FakeWakeState.new()
+    let wake_output = wake.share()
+    provide {
+        ui.WindowHost,
+        std.tasks.PoolTasks,
+        std.sys.HostTelemetry.Live,
+        bobine.audio.AudioOutput.Fake(move wake_output),
+        bobine.audio.AudioWake.Fake(move wake),
+    } {
+        bobine.audio.FakeAudio.set_realtime_pacing(true)
+        let cfg = Ffv1DemoConfig {
+            width: 320u64
+            height: 180u64
+            duration_ms: 700u64
+            seek_at_ms: 250u64
+            seek_delta_us: 1_000_000i64
+            headless: true
+            corrupt_once: true
+        }
+        let report = run_ffv1_demo(cfg)?
+        assert report.corrupt_packets_rejected == 1u64
+        assert report.frames_decoded > 1u64
+        assert report.frames_rendered > 1u64
+        assert report.lossless_roundtrip_ok
+        assert bobine.audio.FakeAudio.open_count() == 2u64
+        assert bobine.audio.FakeAudio.close_count() == 2u64
+        assert bobine.audio.FakeAudio.active_handles() == 0u64
+    }
+}
+
+@timeout(ms: 8000)
+test "resumed paused seek replacement epoch plays without a paused clock" {
+    let wake = bobine.audio.FakeWakeState.new()
+    let wake_output = wake.share()
+    provide {
+        ui.WindowHost,
+        std.tasks.PoolTasks,
+        std.sys.HostTelemetry.Live,
+        bobine.audio.AudioOutput.Fake(move wake_output),
+        bobine.audio.AudioWake.Fake(move wake),
+    } {
+        bobine.audio.FakeAudio.set_realtime_pacing(true)
+        let cfg = Ffv1DemoConfig {
+            width: 320u64
+            height: 180u64
+            duration_ms: 400u64
+            headless: true
+        }
+        let runner = ui.app.Runner.open_headless<Ffv1WinId, Ffv1Msg>(.Scale1x)
+        let session = bobine.playback.PlaybackSession.new()
+        let open_id = bobine.playback.begin_open(mut session)
+        assert bobine.playback.probe_succeeded(mut session, open_id, 0i64)
+        let first_gen: u64 = session.generation
+        assert bobine.playback.buffering_ready(mut session, first_gen)
+        assert bobine.playback.PlaybackSession.pause(mut session)
+        let first_target: i64 = 5_000_000_000i64
+        let paused_gen: u64 = match bobine.playback.begin_seek(mut session, first_target) {
+            .Some(g) => g
+            .None => 0u64
+        }
+        assert paused_gen == first_gen + 1u64
+        let now_ns: u64 = std.perf.now_ns()
+        let baseline = std.sys.HostTelemetry.sample()
+        let clock = ffv1_make_media_clock(48_000u32, now_ns)
+        // Mirror a paused seek whose clock paused, then resume and seek again before audio opens.
+        let paused_res: Result<(), bobine.playback.ClockError> =
+            try bobine.playback.MediaClock.pause(mut clock, now_ns)
+        match paused_res {
+            .Ok(_) => ()
+            .Err(_) => ()
+        }
+        assert bobine.playback.PlaybackSession.resume(mut session)
+        let second_target: i64 = 6_000_000_000i64
+        let play_gen: u64 = match bobine.playback.begin_seek(mut session, second_target) {
+            .Some(g) => g
+            .None => 0u64
+        }
+        assert play_gen == paused_gen + 1u64
+        let state = Ffv1DemoState {
+            session: session
+            clock: clock
+            open_id: open_id
+            img_w: cfg.width
+            img_h: cfg.height
+            frame_id: ui.ImageId.none()
+            vp_w: cfg.width.to_f32()
+            vp_h: cfg.height.to_f32()
+            scale: 1.0f32
+            last_cpu_ns: baseline.proc_cpu_ns
+            last_wall_ns: now_ns
+        }
+        let outcome = ffv1_run_epoch(mut runner, mut state, cfg, second_target, false, play_gen)
+        assert outcome is .Quit
+        assert !state.clock.paused
+        assert !state.session.audio_silent_fallback
+        assert state.frames_rendered > 1u64
+        let start_frame: u64 = ffv1_media_ns_to_sample_frame(second_target, 48_000u32)
+        assert state.audio_frames_played > start_frame
+
+        ffv1_begin_close(mut state)
+        if !state.frame_id.is_none() {
+            let id: ui.ImageId = state.frame_id
+            if runner.is_open(.Main) {
+                let _ = runner.with_window(.Main, { mut w => w.release_image(id) })
+            }
+            state.frame_id = ui.ImageId.none()
+        }
+        if state.session.state is .Closing {
+            let _ = bobine.playback.finish_close(mut state.session)
+        }
+        runner.close()
+    }
+}
+
+@timeout(ms: 8000)
+test "consecutive seeks during delayed audio open accumulate from seek target" {
+    let wake = bobine.audio.FakeWakeState.new()
+    provide {
+        ui.WindowHost,
+        std.tasks.PoolTasks,
+        std.sys.HostTelemetry.Live,
+        bobine.audio.AudioOutput.DelayedOpen(200_000_000u64),
+        bobine.audio.AudioWake.Fake(move wake),
+    } {
+        let cfg = Ffv1DemoConfig {
+            width: 320u64
+            height: 180u64
+            duration_ms: 900u64
+            seek_at_ms: 150u64
+            seek_delta_us: 1_000_000i64
+            headless: true
+        }
+        let runner = ui.app.Runner.open_headless<Ffv1WinId, Ffv1Msg>(.Scale1x)
+        let session = bobine.playback.PlaybackSession.new()
+        let open_id = bobine.playback.begin_open(mut session)
+        let baseline = std.sys.HostTelemetry.sample()
+        let baseline_wall: u64 = std.perf.now_ns()
+        let state = Ffv1DemoState {
+            session: session
+            clock: ffv1_make_media_clock(48_000u32, baseline_wall)
+            open_id: open_id
+            img_w: cfg.width
+            img_h: cfg.height
+            frame_id: ui.ImageId.none()
+            vp_w: cfg.width.to_f32()
+            vp_h: cfg.height.to_f32()
+            scale: 1.0f32
+            last_cpu_ns: baseline.proc_cpu_ns
+            last_wall_ns: baseline_wall
+        }
+        let first = ffv1_run_epoch(mut runner, mut state, cfg, 0i64, false, 0u64)
+        let target_one: i64 = match first {
+            .Seek { target_ns } => target_ns
+            _ => -1i64
+        }
+        assert first is .Seek { .. }
+        assert target_one >= 1_000_000_000i64
+
+        state.pending_seek_delta_us = 1_000_000i64
+        let gen: u64 = state.session.generation
+        let second = ffv1_run_epoch(mut runner, mut state, cfg, target_one, false, gen)
+        let target_two: i64 = match second {
+            .Seek { target_ns } => target_ns
+            _ => -1i64
+        }
+        assert second is .Seek { .. }
+        assert target_two == target_one + 1_000_000_000i64
+
+        ffv1_begin_close(mut state)
+        if !state.frame_id.is_none() {
+            let id: ui.ImageId = state.frame_id
+            if runner.is_open(.Main) {
+                let _ = runner.with_window(.Main, { mut w => w.release_image(id) })
+            }
+            state.frame_id = ui.ImageId.none()
+        }
+        if state.session.state is .Closing {
+            let _ = bobine.playback.finish_close(mut state.session)
+        }
+        runner.close()
+    }
+}
+
+@timeout(ms: 8000)
+test "pausing during a playing seek completes paused without starting audio" {
+    let wake = bobine.audio.FakeWakeState.new()
+    provide {
+        ui.WindowHost,
+        std.tasks.PoolTasks,
+        std.sys.HostTelemetry.Live,
+        bobine.audio.AudioOutput.DelayedOpenNoWrite(150_000_000u64),
+        bobine.audio.AudioWake.Fake(move wake),
+    } {
+        let cfg = Ffv1DemoConfig {
+            width: 320u64
+            height: 180u64
+            duration_ms: 700u64
+            headless: true
+        }
+        let runner = ui.app.Runner.open_headless<Ffv1WinId, Ffv1Msg>(.Scale1x)
+        let session = bobine.playback.PlaybackSession.new()
+        let open_id = bobine.playback.begin_open(mut session)
+        assert bobine.playback.probe_succeeded(mut session, open_id, 0i64)
+        let gen: u64 = session.generation
+        assert bobine.playback.buffering_ready(mut session, gen)
+        let target_ns: i64 = 5_000_000_000i64
+        let seek_gen: u64 = match bobine.playback.begin_seek(mut session, target_ns) {
+            .Some(g) => g
+            .None => 0u64
+        }
+        assert seek_gen == gen + 1u64
+        let baseline = std.sys.HostTelemetry.sample()
+        let baseline_wall: u64 = std.perf.now_ns()
+        let state = Ffv1DemoState {
+            session: session
+            clock: ffv1_make_media_clock(48_000u32, baseline_wall)
+            open_id: open_id
+            img_w: cfg.width
+            img_h: cfg.height
+            frame_id: ui.ImageId.none()
+            vp_w: cfg.width.to_f32()
+            vp_h: cfg.height.to_f32()
+            scale: 1.0f32
+            pending_pause: true
+            last_cpu_ns: baseline.proc_cpu_ns
+            last_wall_ns: baseline_wall
+        }
+        let outcome = ffv1_run_epoch(mut runner, mut state, cfg, target_ns, false, seek_gen)
+        assert outcome is .Quit
+        assert state.frames_rendered == 1u64
+        assert state.phase_paused
+        assert !state.session.audio_silent_fallback
+        assert !state.audio_worker_stopped
+        assert !state.audio_interrupted
+        let target_index: u64 = ffv1_frame_index_for_ns(target_ns)
+        assert match state.last_shown_frame {
+            .Some(index) => index == target_index
+            .None => false
+        }
+
+        ffv1_begin_close(mut state)
+        if !state.frame_id.is_none() {
+            let id: ui.ImageId = state.frame_id
+            if runner.is_open(.Main) {
+                let _ = runner.with_window(.Main, { mut w => w.release_image(id) })
+            }
+            state.frame_id = ui.ImageId.none()
+        }
+        if state.session.state is .Closing {
+            let _ = bobine.playback.finish_close(mut state.session)
+        }
+        runner.close()
+    }
+}
+
+@timeout(ms: 3000)
+test "resume during slow audio open keeps exit timer prompt when query times out" {
+    let wake = bobine.audio.FakeWakeState.new()
+    provide {
+        ui.WindowHost,
+        std.tasks.PoolTasks,
+        std.sys.HostTelemetry.Live,
+        bobine.audio.AudioOutput.DelayedTimeoutOpen(150_000_000u64),
+        bobine.audio.AudioWake.Fake(move wake),
+    } {
+        let cfg = Ffv1DemoConfig {
+            width: 320u64
+            height: 180u64
+            duration_ms: 230u64
+            headless: true
+        }
+        let runner = ui.app.Runner.open_headless<Ffv1WinId, Ffv1Msg>(.Scale1x)
+        let session = bobine.playback.PlaybackSession.new()
+        let open_id = bobine.playback.begin_open(mut session)
+        assert bobine.playback.probe_succeeded(mut session, open_id, 0i64)
+        let gen: u64 = session.generation
+        assert bobine.playback.buffering_ready(mut session, gen)
+        assert bobine.playback.PlaybackSession.pause(mut session)
+        let target_ns: i64 = 5_000_000_000i64
+        let seek_gen: u64 = match bobine.playback.begin_seek(mut session, target_ns) {
+            .Some(g) => g
+            .None => 0u64
+        }
+        assert seek_gen == gen + 1u64
+        let baseline = std.sys.HostTelemetry.sample()
+        let baseline_wall: u64 = std.perf.now_ns()
+        let state = Ffv1DemoState {
+            session: session
+            clock: ffv1_make_media_clock(48_000u32, baseline_wall)
+            open_id: open_id
+            img_w: cfg.width
+            img_h: cfg.height
+            frame_id: ui.ImageId.none()
+            vp_w: cfg.width.to_f32()
+            vp_h: cfg.height.to_f32()
+            scale: 1.0f32
+            pending_resume: true
+            last_cpu_ns: baseline.proc_cpu_ns
+            last_wall_ns: baseline_wall
+        }
+        let started: u64 = std.perf.now_ns()
+        let outcome = ffv1_run_epoch(mut runner, mut state, cfg, target_ns, true, seek_gen)
+        assert outcome is .Quit
+        assert state.playback_end_ns >= started
+        let elapsed: u64 = std.u64.saturating_sub(state.playback_end_ns, started)
+        assert elapsed < 350_000_000u64
+
+        ffv1_begin_close(mut state)
+        if !state.frame_id.is_none() {
+            let id: ui.ImageId = state.frame_id
+            if runner.is_open(.Main) {
+                let _ = runner.with_window(.Main, { mut w => w.release_image(id) })
+            }
+            state.frame_id = ui.ImageId.none()
+        }
+        if state.session.state is .Closing {
+            let _ = bobine.playback.finish_close(mut state.session)
+        }
+        runner.close()
+    }
+}
+
+@timeout(ms: 3000)
+test "ordinary pause after playing seek Started still renders target while paused" {
+    let wake = bobine.audio.FakeWakeState.new()
+    provide {
+        ui.WindowHost,
+        std.sys.HostTelemetry.Live,
+        bobine.audio.AudioWake.Fake(move wake),
+    } {
+        let runner = ui.app.Runner.open_headless<Ffv1WinId, Ffv1Msg>(.Scale1x)
+        let session = bobine.playback.PlaybackSession.new()
+        let open_id = bobine.playback.begin_open(mut session)
+        assert bobine.playback.probe_succeeded(mut session, open_id, 0i64)
+        let gen: u64 = session.generation
+        assert bobine.playback.buffering_ready(mut session, gen)
+        let target_ns: i64 = 5_000_000_000i64
+        let seek_gen: u64 = match bobine.playback.begin_seek(mut session, target_ns) {
+            .Some(g) => g
+            .None => 0u64
+        }
+        assert seek_gen == gen + 1u64
+        let now_ns: u64 = std.perf.now_ns()
+        let state = Ffv1DemoState {
+            session: session
+            clock: ffv1_make_media_clock(48_000u32, now_ns)
+            open_id: open_id
+            img_w: 320u64
+            img_h: 180u64
+            frame_id: ui.ImageId.none()
+            vp_w: 320.0f32
+            vp_h: 180.0f32
+            scale: 1.0f32
+            audio_started: true
+            clock_anchored: true
+            seek_target_ns: target_ns
+            last_cpu_ns: 0u64
+            last_wall_ns: now_ns
+        }
+        runner.wake_now()
+        assert runner.next(mut state, ffv1_declare_shell, ffv1_draw_window, ffv1_handle_msg)
+
+        let start_media_frame: u64 = ffv1_media_ns_to_sample_frame(target_ns, 48_000u32)
+        let pic_q = picture_queue(4096u64)?
+        let bridge = std.sync.Shared.new_mutex<Ffv1AudioBridge>(Ffv1AudioBridge {
+            opened: true
+            audio_init_done: true
+            sample_rate: 48_000u32
+            generation: seek_gen
+            frames_played: start_media_frame
+            last_update_mono_ns: now_ns
+        })
+        let cmd_ch = std.sync.Channel.new<Ffv1AudioCmd>(4u64)
+        let reply_ch = std.sync.Channel.new<Ffv1AudioReply>(4u64)
+        let seq: u64 = 1u64
+        state.audio_pending = .WaitSeekStart {
+            seq: seq
+            start_media_frame: start_media_frame
+            sample_rate: 48_000u32
+        }
+        state.audio_pending_deadline_ns =
+            std.u64.saturating_add(now_ns, FFV1_AUDIO_REPLY_TIMEOUT_NS)
+        let _ = reply_ch.try_send(.Started { seq: seq })
+        let started_outcome = ffv1_poll_audio_pending(
+            runner,
+            mut state,
+            bridge,
+            cmd_ch,
+            reply_ch,
+        )
+        assert started_outcome is .Ok
+        assert state.session.state is .Playing
+        assert state.last_shown_frame is .None
+
+        let cmds = ui.Cmds.new<Ffv1Msg>()
+        ffv1_handle_msg(mut state, .TogglePause, mut cmds)
+        let pause_outcome = ffv1_process_pending_actions(runner, mut state, bridge, cmd_ch)
+        assert pause_outcome is .Ok
+        assert state.session.state is .Paused
+        assert state.paused_target_pending
+
+        let rendered_before: u64 = state.frames_rendered
+        let target_index: u64 = ffv1_frame_index_for_ns(target_ns)
+        let pic = ReadyPicture {
+            generation: seek_gen
+            frame_index: target_index
+            pts_ns: target_ns
+            width: 16u64
+            height: 16u64
+            rgba: std.Vec.filled(16u64 * 16u64 * 4u64, 0u8)
+        }
+        let _ = pic_q.try_send(move pic, 16u64 * 16u64 * 4u64)
+        assert ffv1_playback_step(mut runner, mut state, bridge, cmd_ch, pic_q)
+        assert state.frames_rendered == rendered_before + 1u64
+        assert match state.last_shown_frame {
+            .Some(index) => index == target_index
+            .None => false
+        }
+        assert !state.paused_target_pending
+
+        ffv1_begin_close(mut state)
+        if !state.frame_id.is_none() {
+            let id: ui.ImageId = state.frame_id
+            if runner.is_open(.Main) {
+                let _ = runner.with_window(.Main, { mut w => w.release_image(id) })
+            }
+            state.frame_id = ui.ImageId.none()
+        }
+        if state.session.state is .Closing {
+            let _ = bobine.playback.finish_close(mut state.session)
+        }
+        runner.close()
+        std.sync.Channel.release<Ffv1AudioCmd>(move cmd_ch)
+        std.sync.Channel.release<Ffv1AudioReply>(move reply_ch)
+        BoundedQueue.release(move pic_q)
+        ffv1_release_bridge(move bridge)
+    }
+}
+
+@timeout(ms: 3000)
+test "second seek during slow audio open keeps exit timer prompt during teardown" {
+    let wake = bobine.audio.FakeWakeState.new()
+    provide {
+        ui.WindowHost,
+        std.tasks.PoolTasks,
+        std.sys.HostTelemetry.Live,
+        bobine.audio.AudioOutput.DelayedOpen(350_000_000u64),
+        bobine.audio.AudioWake.Fake(move wake),
+    } {
+        let runner = ui.app.Runner.open_headless<Ffv1WinId, Ffv1Msg>(.Scale1x)
+        let session = bobine.playback.PlaybackSession.new()
+        let open_id = bobine.playback.begin_open(mut session)
+        assert bobine.playback.probe_succeeded(mut session, open_id, 0i64)
+        let gen: u64 = session.generation
+        assert bobine.playback.buffering_ready(mut session, gen)
+        assert bobine.playback.PlaybackSession.pause(mut session)
+        let target_ns: i64 = 5_000_000_000i64
+        let seek_gen: u64 = match bobine.playback.begin_seek(mut session, target_ns) {
+            .Some(g) => g
+            .None => 0u64
+        }
+        assert seek_gen == gen + 1u64
+        let now_ns: u64 = std.perf.now_ns()
+        let cfg = Ffv1DemoConfig {
+            width: 320u64
+            height: 180u64
+            duration_ms: 80u64
+            seek_at_ms: 20u64
+            seek_delta_us: 1_000_000i64
+            headless: true
+        }
+        let state = Ffv1DemoState {
+            session: session
+            clock: ffv1_make_media_clock(48_000u32, now_ns)
+            open_id: open_id
+            img_w: cfg.width
+            img_h: cfg.height
+            frame_id: ui.ImageId.none()
+            vp_w: cfg.width.to_f32()
+            vp_h: cfg.height.to_f32()
+            scale: 1.0f32
+            last_cpu_ns: 0u64
+            last_wall_ns: now_ns
+        }
+        let started: u64 = std.perf.now_ns()
+        let outcome = ffv1_run_epoch(mut runner, mut state, cfg, target_ns, true, seek_gen)
+        assert outcome is .Quit
+        assert state.playback_end_ns >= started
+        assert std.u64.saturating_sub(state.playback_end_ns, started) < 260_000_000u64
+        assert state.session.position_ns == 6_000_000_000i64
+        assert state.session.intent is .Pause
+
+        ffv1_begin_close(mut state)
+        if !state.frame_id.is_none() {
+            let id: ui.ImageId = state.frame_id
+            if runner.is_open(.Main) {
+                let _ = runner.with_window(.Main, { mut w => w.release_image(id) })
+            }
+            state.frame_id = ui.ImageId.none()
+        }
+        if state.session.state is .Closing {
+            let _ = bobine.playback.finish_close(mut state.session)
+        }
+        runner.close()
+    }
+}
+
+@timeout(ms: 3000)
+test "multiple keyboard actions in one turn accumulate seek delta and cancel toggles" {
+    let wake = bobine.audio.FakeWakeState.new()
+    provide {
+        ui.WindowHost,
+        std.sys.HostTelemetry.Live,
+        bobine.audio.AudioWake.Fake(move wake),
+    } {
+        let runner = ui.app.Runner.open_headless<Ffv1WinId, Ffv1Msg>(.Scale1x)
+        let session = bobine.playback.PlaybackSession.new()
+        let open_id = bobine.playback.begin_open(mut session)
+        assert bobine.playback.probe_succeeded(mut session, open_id, 0i64)
+        let gen: u64 = session.generation
+        assert bobine.playback.buffering_ready(mut session, gen)
+        assert bobine.playback.PlaybackSession.pause(mut session)
+        let target_ns: i64 = 5_000_000_000i64
+        let seek_gen: u64 = match bobine.playback.begin_seek(mut session, target_ns) {
+            .Some(g) => g
+            .None => 0u64
+        }
+        assert seek_gen == gen + 1u64
+        let now_ns: u64 = std.perf.now_ns()
+        let state = Ffv1DemoState {
+            session: session
+            clock: ffv1_make_media_clock(48_000u32, now_ns)
+            open_id: open_id
+            img_w: 320u64
+            img_h: 180u64
+            frame_id: ui.ImageId.none()
+            vp_w: 320.0f32
+            vp_h: 180.0f32
+            scale: 1.0f32
+            last_cpu_ns: 0u64
+            last_wall_ns: now_ns
+        }
+        let bridge = std.sync.Shared.new_mutex<Ffv1AudioBridge>(Ffv1AudioBridge {})
+        let cmd_ch = std.sync.Channel.new<Ffv1AudioCmd>(4u64)
+        let cmds = ui.Cmds.new<Ffv1Msg>()
+        ffv1_handle_msg(mut state, .SeekForward, mut cmds)
+        ffv1_handle_msg(mut state, .SeekForward, mut cmds)
+        ffv1_handle_msg(mut state, .TogglePause, mut cmds)
+        ffv1_handle_msg(mut state, .TogglePause, mut cmds)
+        assert state.pending_seek_delta_us == 2_000_000i64
+        assert !state.pending_toggle_pause
+        let outcome = ffv1_process_pending_actions(runner, mut state, bridge, cmd_ch)
+        let seek_target: i64 = match outcome {
+            .Seek { target_ns } => target_ns
+            _ => -1i64
+        }
+        assert seek_target == 7_000_000_000i64
+        assert state.session.intent is .Pause
+
+        ffv1_begin_close(mut state)
+        if state.session.state is .Closing {
+            let _ = bobine.playback.finish_close(mut state.session)
+        }
+        runner.close()
+        std.sync.Channel.release<Ffv1AudioCmd>(move cmd_ch)
+        ffv1_release_bridge(move bridge)
+    }
+}
+
+@timeout(ms: 3000)
+test "quitting during seek teardown reports prior underrun once" {
+    let session = bobine.playback.PlaybackSession.new()
+    let open_id = bobine.playback.begin_open(mut session)
+    assert bobine.playback.probe_succeeded(mut session, open_id, 0i64)
+    let gen: u64 = session.generation
+    assert bobine.playback.buffering_ready(mut session, gen)
+
+    let now_ns: u64 = std.perf.now_ns()
+    let bridge = std.sync.Shared.new_mutex<Ffv1AudioBridge>(Ffv1AudioBridge {
+        opened: true
+        sample_rate: 48_000u32
+        generation: gen
+        frames_played: 48_000u64
+        device_frames_consumed: 48_000u64
+        underruns: 1u64
+        last_update_mono_ns: now_ns
+    })
+    let state = Ffv1DemoState {
+        session: session
+        clock: ffv1_make_media_clock(48_000u32, now_ns)
+        open_id: open_id
+        img_w: 320u64
+        img_h: 180u64
+        frame_id: ui.ImageId.none()
+        vp_w: 320.0f32
+        vp_h: 180.0f32
+        scale: 1.0f32
+        audio_started: true
+        last_cpu_ns: 0u64
+        last_wall_ns: now_ns
+    }
+
+    let target = ffv1_prepare_seek(mut state, bridge, 1_000_000i64)
+    assert target is .Some(_)
+    let teardown_now: u64 =
+        std.u64.saturating_add(now_ns, 200_000_000u64)
+    let _ = ffv1_observe_audio_health(mut state, bridge, teardown_now)
+    state.playback_end_ns = teardown_now
+    let cfg = Ffv1DemoConfig {
+        width: 320u64
+        height: 180u64
+        headless: true
+    }
+    let report = ffv1_build_report(cfg, state)
+    assert report.audio_underruns == 1u64
+    ffv1_release_bridge(move bridge)
+}
+
+@timeout(ms: 3000)
+test "quitting during seek teardown after healthy generation does not stall" {
+    let session = bobine.playback.PlaybackSession.new()
+    let open_id = bobine.playback.begin_open(mut session)
+    assert bobine.playback.probe_succeeded(mut session, open_id, 0i64)
+    let gen: u64 = session.generation
+    assert bobine.playback.buffering_ready(mut session, gen)
+
+    let now_ns: u64 = std.perf.now_ns()
+    let bridge = std.sync.Shared.new_mutex<Ffv1AudioBridge>(Ffv1AudioBridge {
+        opened: true
+        sample_rate: 48_000u32
+        generation: gen
+        frames_played: 48_000u64
+        device_frames_consumed: 48_000u64
+        last_update_mono_ns: now_ns
+    })
+    let state = Ffv1DemoState {
+        session: session
+        clock: ffv1_make_media_clock(48_000u32, now_ns)
+        open_id: open_id
+        img_w: 320u64
+        img_h: 180u64
+        frame_id: ui.ImageId.none()
+        vp_w: 320.0f32
+        vp_h: 180.0f32
+        scale: 1.0f32
+        audio_started: true
+        frames_rendered: 40u64
+        av_offsets_us: [500i64, 600i64]
+        last_cpu_ns: 0u64
+        last_wall_ns: now_ns
+    }
+
+    let target = ffv1_prepare_seek(mut state, bridge, 1_000_000i64)
+    assert target is .Some(_)
+    // A delayed device close leaves the old-generation snapshot untouched past the stall threshold.
+    let delayed_now: u64 =
+        std.u64.saturating_add(now_ns, FFV1_AUDIO_STALL_THRESHOLD_NS + 200_000_000u64)
+    let _ = ffv1_observe_audio_health(mut state, bridge, delayed_now)
+    state.playback_end_ns = delayed_now
+    let cfg = Ffv1DemoConfig {
+        width: 320u64
+        height: 180u64
+        headless: true
+    }
+    let report = ffv1_build_report(cfg, state)
+    assert !report.audio_interrupted
+    assert report.sync_verdict is .WithinTarget
+    assert report.within_40ms_sync
+    ffv1_release_bridge(move bridge)
+}
+
+@timeout(ms: 3000)
+test "old generation device loss after seek does not interrupt healthy teardown" {
+    let session = bobine.playback.PlaybackSession.new()
+    let open_id = bobine.playback.begin_open(mut session)
+    assert bobine.playback.probe_succeeded(mut session, open_id, 0i64)
+    let gen: u64 = session.generation
+    assert bobine.playback.buffering_ready(mut session, gen)
+
+    let now_ns: u64 = std.perf.now_ns()
+    let bridge = std.sync.Shared.new_mutex<Ffv1AudioBridge>(Ffv1AudioBridge {
+        opened: true
+        sample_rate: 48_000u32
+        generation: gen
+        frames_played: 48_000u64
+        device_frames_consumed: 48_000u64
+        last_update_mono_ns: now_ns
+    })
+    let state = Ffv1DemoState {
+        session: session
+        clock: ffv1_make_media_clock(48_000u32, now_ns)
+        open_id: open_id
+        img_w: 320u64
+        img_h: 180u64
+        frame_id: ui.ImageId.none()
+        vp_w: 320.0f32
+        vp_h: 180.0f32
+        scale: 1.0f32
+        audio_started: true
+        frames_rendered: 40u64
+        av_offsets_us: [500i64, 600i64]
+        last_cpu_ns: 0u64
+        last_wall_ns: now_ns
+    }
+
+    let target = ffv1_prepare_seek(mut state, bridge, 1_000_000i64)
+    assert target is .Some(_)
+    ffv1_bridge_mark_device_lost(bridge)
+    let delayed_now: u64 =
+        std.u64.saturating_add(now_ns, FFV1_AUDIO_STALL_THRESHOLD_NS + 200_000_000u64)
+    let _ = ffv1_observe_audio_health(mut state, bridge, delayed_now)
+    state.playback_end_ns = delayed_now
+    let cfg = Ffv1DemoConfig {
+        width: 320u64
+        height: 180u64
+        headless: true
+    }
+    let report = ffv1_build_report(cfg, state)
+    assert !report.audio_interrupted
+    assert report.sync_verdict is .WithinTarget
+    assert report.within_40ms_sync
+    ffv1_release_bridge(move bridge)
+}
+
+@timeout(ms: 15000)
+test "software pause resumes bit-exact across fractional resampling boundaries" {
+    let capture = ffv1_capture_new()
+    provide {
+        std.tasks.PoolTasks,
+        bobine.audio.AudioOutput.Recording(move capture),
+    } {
+        let target_ns: i64 = 1_000_023_000i64
+        let play_frames: u64 = 1_500u64
+        let reference: Vec<f32> = ffv1_test_run_reference_audio(target_ns, play_frames)
+        assert reference.len() == play_frames * 2u64
+
+        let captured: Vec<f32> = ffv1_test_run_paused_audio(target_ns, play_frames)
+        assert captured.len() == play_frames * 2u64
+        assert Ffv1Capture.pause_count() == 5u64
+        assert Ffv1Capture.resume_count() == 5u64
+        assert Ffv1Capture.open_count() == 2u64
+        assert Ffv1Capture.close_count() == 2u64
+        assert Ffv1Capture.active_handles() == 0u64
+
+        for i in 0..captured.len() {
+            assert captured.view_of()[i] == reference.view_of()[i]
+        }
+    }
+}
+
+@timeout(ms: 3000)
+test "cancelled audio pause does not mark device lost" {
+    let wake = bobine.audio.FakeWakeState.new()
+    let wake_output = wake.share()
+    provide {
+        bobine.audio.AudioOutput.Fake(move wake_output),
+        bobine.audio.AudioWake.Fake(move wake),
+    } {
+        bobine.audio.FakeAudio.set_negotiated_rate(.Some(48_000u32))
+        let _ = bobine.audio.AudioOutput.open(
+            "default",
+            bobine.audio.OutputConfig { sample_rate: 48_000u32, channels: 2u16 },
+        )?
+        let bridge = std.sync.Shared.new_mutex<Ffv1AudioBridge>(Ffv1AudioBridge {})
+        ffv1_bridge_set_want_stop(bridge)
+        let reply_ch = std.sync.Channel.new<Ffv1AudioReply>(4u64)
+        let cmd_ch = std.sync.Channel.new<Ffv1AudioCmd>(4u64)
+        let st = Ffv1AudioState { sample_rate: 48_000u32, can_pause: true }
+        ffv1_audio_pause(mut st, bridge, reply_ch, cmd_ch, 1u64)
+        assert st.stop
+        assert !st.device_failed
+        let snap = ffv1_bridge_snapshot(bridge)
+        assert !snap.device_lost
+        bobine.audio.AudioOutput.close()
+        std.sync.Channel.release<Ffv1AudioCmd>(move cmd_ch)
+        std.sync.Channel.release<Ffv1AudioReply>(move reply_ch)
+        ffv1_release_bridge(move bridge)
+    }
+}
+
+@timeout(ms: 3000)
+test "extreme scripted seek deltas clamp and saturate without trapping" {
+    let session = bobine.playback.PlaybackSession.new()
+    let open_id = bobine.playback.begin_open(mut session)
+    assert bobine.playback.probe_succeeded(mut session, open_id, 0i64)
+    let gen: u64 = session.generation
+    assert bobine.playback.buffering_ready(mut session, gen)
+    let _ = bobine.playback.begin_seek(mut session, 0i64)
+
+    let now_ns: u64 = std.perf.now_ns()
+    let bridge = std.sync.Shared.new_mutex<Ffv1AudioBridge>(Ffv1AudioBridge {})
+    let state = Ffv1DemoState {
+        session: session
+        clock: ffv1_make_media_clock(48_000u32, now_ns)
+        open_id: open_id
+        img_w: 320u64
+        img_h: 180u64
+        frame_id: ui.ImageId.none()
+        vp_w: 320.0f32
+        vp_h: 180.0f32
+        scale: 1.0f32
+        last_cpu_ns: 0u64
+        last_wall_ns: now_ns
+    }
+
+    let min_target: i64 = match ffv1_prepare_seek(mut state, bridge, std.i64.MIN) {
+        .Some(v) => v
+        .None => -1i64
+    }
+    assert min_target == 0i64
+    let max_target: i64 = match ffv1_prepare_seek(mut state, bridge, std.i64.MAX) {
+        .Some(v) => v
+        .None => -1i64
+    }
+    assert max_target == std.i64.MAX
+
+    state.pending_seek_delta_us = std.i64.MIN
+    state.session.position_ns = 0i64
+    let teardown_min: Option<Ffv1LoopOutcome> = .None
+    ffv1_teardown_pending_actions(mut state, mut teardown_min)
+    let min_teardown: i64 = match teardown_min {
+        .Some(.Seek { target_ns }) => target_ns
+        _ => -1i64
+    }
+    assert min_teardown == 0i64
+    assert state.seek_target_ns == 0i64
+
+    state.pending_seek_delta_us = std.i64.MAX
+    state.session.position_ns = 0i64
+    let teardown_max: Option<Ffv1LoopOutcome> = .None
+    ffv1_teardown_pending_actions(mut state, mut teardown_max)
+    let max_teardown: i64 = match teardown_max {
+        .Some(.Seek { target_ns }) => target_ns
+        _ => -1i64
+    }
+    assert max_teardown == std.i64.MAX
+    assert state.seek_target_ns == std.i64.MAX
+    ffv1_release_bridge(move bridge)
+}

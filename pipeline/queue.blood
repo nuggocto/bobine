@@ -1,0 +1,564 @@
+namespace bobine.pipeline
+
+pub const MAX_PACKETS_PER_TRACK: u64 = 64
+pub const MAX_COMPRESSED_BYTES: u64 = 67_108_864
+pub const MAX_SINGLE_PACKET_BYTES: u64 = 33_554_432
+pub const MAX_READY_PICTURES: u64 = 3
+pub const MAX_QUEUED_PCM_MS: u64 = 250
+
+priv const QUEUE_WAIT_SLICE_NS: u64 = 50_000_000
+priv const PCM_CHANNEL_BYTES: u64 = 4
+
+pub struct CompressedPacket {
+    pub generation: u64
+    pub frame_index: u64
+    pub pts_ns: i64
+    pub data: Vec<u8>
+}
+
+pub struct ReadyPicture {
+    pub generation: u64
+    pub frame_index: u64
+    pub pts_ns: i64
+    pub width: u64
+    pub height: u64
+    pub rgba: Vec<u8>
+}
+
+pub struct PcmChunk {
+    pub generation: u64
+    pub start_frame: u64
+    pub sample_rate: u32
+    pub samples: Vec<f32>
+}
+
+@derive(Copy, Eq, Show)
+pub enum QueueConfigError {
+    InvalidCapacity
+}
+
+@derive(Copy, Eq, Show)
+pub enum QueueSendError {
+    Full
+    Closed
+    Oversized
+}
+
+@derive(Copy, Eq, Show)
+pub enum QueueRecvError {
+    Empty
+    Closed
+}
+
+@derive(Copy, Eq, Show)
+pub struct QueueStats {
+    pub items: u64
+    pub bytes: u64
+    pub max_items: u64
+    pub max_bytes: u64
+    pub closed: bool
+    pub dropped_on_close: u64
+    pub dropped_bytes_on_close: u64
+}
+
+priv struct QueueInner<T> {
+    in_stack: Vec<(T, u64)>
+    out_stack: Vec<(T, u64)>
+    len: u64
+    cur_bytes: u64
+    max_items: u64
+    max_bytes: u64
+    max_item_bytes: u64
+    closed: bool
+    dropped_on_close: u64
+    dropped_bytes_on_close: u64
+    not_full: std.sync.Shared<std.sync.WaitFlag>
+    not_empty: std.sync.Shared<std.sync.WaitFlag>
+    waiter_changed: std.sync.Shared<std.sync.WaitFlag>
+    send_waiters: u64
+    recv_waiters: u64
+}
+
+// Swap in a fresh WaitFlag after notifying so later waiters do not see a stale set flag.
+priv fn queue_notify_not_full<T: std.Portable + std.Storable>(mut st: QueueInner<T>) {
+    st.not_full.with { f => f.notify_all() }
+    let next_flag = std.sync.Shared.new<std.sync.WaitFlag>(std.sync.WaitFlag.new())
+    let old_flag = std.mem.replace(mut st.not_full, move next_flag)
+    std.sync.Shared.release<std.sync.WaitFlag>(move old_flag)
+}
+
+priv fn queue_notify_not_empty<T: std.Portable + std.Storable>(mut st: QueueInner<T>) {
+    st.not_empty.with { f => f.notify_all() }
+    let next_flag = std.sync.Shared.new<std.sync.WaitFlag>(std.sync.WaitFlag.new())
+    let old_flag = std.mem.replace(mut st.not_empty, move next_flag)
+    std.sync.Shared.release<std.sync.WaitFlag>(move old_flag)
+}
+
+priv fn queue_notify_waiter_changed<T: std.Portable + std.Storable>(mut st: QueueInner<T>) {
+    st.waiter_changed.with { f => f.notify_all() }
+    let next_flag = std.sync.Shared.new<std.sync.WaitFlag>(std.sync.WaitFlag.new())
+    let old_flag = std.mem.replace(mut st.waiter_changed, move next_flag)
+    std.sync.Shared.release<std.sync.WaitFlag>(move old_flag)
+}
+
+priv fn queue_push_locked<T: std.Portable + std.Storable>(mut st: QueueInner<T>, move item: T, item_bytes: u64) {
+    st.in_stack.push((item, item_bytes))
+    st.len += 1u64
+    st.cur_bytes += item_bytes
+}
+
+priv fn queue_prepare_front_locked<T: std.Portable + std.Storable>(mut st: QueueInner<T>) {
+    if st.out_stack.is_empty() && st.len > 0u64 {
+        while true {
+            match move st.in_stack.try_pop() {
+                .Some(entry) => st.out_stack.push(entry)
+                .None => break
+            }
+        }
+    }
+}
+
+priv fn queue_pop_locked<T: std.Portable + std.Storable>(mut st: QueueInner<T>) -> Option<T> {
+    if st.len == 0u64 {
+        return .None
+    }
+    queue_prepare_front_locked(mut st)
+    match move st.out_stack.try_pop() {
+        .Some(entry) => {
+            let (item, bytes) = entry
+            st.len -= 1u64
+            st.cur_bytes -= bytes
+            .Some(item)
+        }
+        .None => .None
+    }
+}
+
+priv fn queue_release_inner<T: std.Portable + std.Storable>(move st: QueueInner<T>) {
+    let QueueInner {
+        in_stack,
+        out_stack,
+        not_full,
+        not_empty,
+        waiter_changed,
+        ..
+    } = move st
+    in_stack.clear()
+    out_stack.clear()
+    std.sync.Shared.release<std.sync.WaitFlag>(move not_full)
+    std.sync.Shared.release<std.sync.WaitFlag>(move not_empty)
+    std.sync.Shared.release<std.sync.WaitFlag>(move waiter_changed)
+}
+
+pub struct BoundedQueue<T> {
+    priv state: std.sync.Shared<std.sync.Mutex<QueueInner<T>>>
+}
+
+pub fn BoundedQueue.new<T: std.Portable + std.Storable>(
+    max_items: u64,
+    max_bytes: u64,
+    max_item_bytes: u64,
+) -> BoundedQueue<T> fails { QueueConfigError } {
+    if max_items == 0u64 || max_bytes == 0u64 || max_item_bytes == 0u64
+        || max_item_bytes > max_bytes {
+        fail .InvalidCapacity
+    }
+    let inner = QueueInner<T> {
+        in_stack: Vec.with_capacity<(T, u64)>(max_items)
+        out_stack: Vec.with_capacity<(T, u64)>(max_items)
+        len: 0u64
+        cur_bytes: 0u64
+        max_items: max_items
+        max_bytes: max_bytes
+        max_item_bytes: max_item_bytes
+        closed: false
+        dropped_on_close: 0u64
+        dropped_bytes_on_close: 0u64
+        not_full: std.sync.Shared.new<std.sync.WaitFlag>(std.sync.WaitFlag.new())
+        not_empty: std.sync.Shared.new<std.sync.WaitFlag>(std.sync.WaitFlag.new())
+        waiter_changed: std.sync.Shared.new<std.sync.WaitFlag>(std.sync.WaitFlag.new())
+        send_waiters: 0u64
+        recv_waiters: 0u64
+    }
+    BoundedQueue { state: std.sync.Shared.new_mutex<QueueInner<T>>(inner) }
+}
+
+pub fn BoundedQueue.share<T: std.Portable + std.Storable>(q: BoundedQueue<T>) -> BoundedQueue<T> {
+    BoundedQueue { state: q.state.share() }
+}
+
+pub fn BoundedQueue.release<T: std.Portable + std.Storable>(move q: BoundedQueue<T>) {
+    let BoundedQueue { state } = move q
+    std.sync.Shared.release_mutex_with<QueueInner<T>>(move state, |move st: QueueInner<T>| {
+        queue_release_inner(move st)
+    })
+}
+
+pub fn BoundedQueue.try_send<T: std.Portable + std.Storable>(
+    q: BoundedQueue<T>,
+    move item: T,
+    item_bytes: u64,
+) -> Result<(), QueueSendError> {
+    let pending: Option<T> = .Some(item)
+    std.sync.Shared.with_mutex<QueueInner<T>, Result<(), QueueSendError>>(
+        q.state,
+        |mut st: QueueInner<T>| -> Result<(), QueueSendError> {
+            if st.closed {
+                return .Err(.Closed)
+            }
+            if item_bytes > st.max_item_bytes || item_bytes > st.max_bytes {
+                return .Err(.Oversized)
+            }
+            let room: u64 = std.u64.saturating_sub(st.max_bytes, st.cur_bytes)
+            if st.len >= st.max_items || item_bytes > room {
+                return .Err(.Full)
+            }
+            match std.mem.take(mut pending) {
+                .Some(payload) => {
+                    queue_push_locked(mut st, move payload, item_bytes)
+                    queue_notify_not_empty(mut st)
+                    .Ok(())
+                }
+                .None => .Err(.Closed)
+            }
+        },
+    )
+}
+
+pub fn BoundedQueue.send<T: std.Portable + std.Storable>(
+    q: BoundedQueue<T>,
+    move item: T,
+    item_bytes: u64,
+) -> Result<(), QueueSendError> {
+    let pending: Option<T> = .Some(item)
+    let outcome: Result<(), QueueSendError> = .Ok(())
+    let done: bool = false
+    let returning_from_wait: bool = false
+
+    while !done {
+        let wait_flag: Option<std.sync.Shared<std.sync.WaitFlag>> =
+            std.sync.Shared.with_mutex<QueueInner<T>, Option<std.sync.Shared<std.sync.WaitFlag>>>(
+                q.state,
+                |mut st: QueueInner<T>| -> Option<std.sync.Shared<std.sync.WaitFlag>> {
+                    if returning_from_wait {
+                        if st.send_waiters > 0u64 {
+                            st.send_waiters -= 1u64
+                        }
+                        returning_from_wait = false
+                    }
+                    if st.closed {
+                        outcome = .Err(.Closed)
+                        done = true
+                        return .None
+                    }
+                    if item_bytes > st.max_item_bytes || item_bytes > st.max_bytes {
+                        outcome = .Err(.Oversized)
+                        done = true
+                        return .None
+                    }
+                    let room: u64 = std.u64.saturating_sub(st.max_bytes, st.cur_bytes)
+                    if st.len < st.max_items && item_bytes <= room {
+                        match std.mem.take(mut pending) {
+                            .Some(payload) => {
+                                queue_push_locked(mut st, move payload, item_bytes)
+                                queue_notify_not_empty(mut st)
+                                outcome = .Ok(())
+                            }
+                            .None => {
+                                outcome = .Err(.Closed)
+                            }
+                        }
+                        done = true
+                        return .None
+                    }
+                    st.send_waiters += 1u64
+                    queue_notify_waiter_changed(mut st)
+                    .Some(st.not_full.share())
+                },
+            )
+
+        match move wait_flag {
+            .Some(flag) => {
+                let _ = flag.with { f => f.wait_timeout(QUEUE_WAIT_SLICE_NS) }
+                std.sync.Shared.release<std.sync.WaitFlag>(move flag)
+                returning_from_wait = true
+            }
+            .None => ()
+        }
+    }
+    outcome
+}
+
+pub fn BoundedQueue.try_recv<T: std.Portable + std.Storable>(q: BoundedQueue<T>) -> Result<T, QueueRecvError> {
+    std.sync.Shared.with_mutex<QueueInner<T>, Result<T, QueueRecvError>>(
+        q.state,
+        |mut st: QueueInner<T>| -> Result<T, QueueRecvError> {
+            if st.closed {
+                return .Err(.Closed)
+            }
+            match move queue_pop_locked(mut st) {
+                .Some(value) => {
+                    queue_notify_not_full(mut st)
+                    .Ok(value)
+                }
+                .None => .Err(.Empty)
+            }
+        },
+    )
+}
+
+priv fn queue_front_picture_pts_locked(mut st: QueueInner<ReadyPicture>) -> Option<i64> {
+    queue_prepare_front_locked(mut st)
+    if st.len == 0u64 {
+        return .None
+    }
+    match st.out_stack.get_view(st.out_stack.len() - 1u64) {
+        .Some(entry) => .Some(entry.0.pts_ns)
+        .None => .None
+    }
+}
+
+pub fn peek_picture_pts(q: BoundedQueue<ReadyPicture>) -> Result<i64, QueueRecvError> {
+    std.sync.Shared.with_mutex<QueueInner<ReadyPicture>, Result<i64, QueueRecvError>>(
+        q.state,
+        |mut st: QueueInner<ReadyPicture>| -> Result<i64, QueueRecvError> {
+            if st.closed {
+                return .Err(.Closed)
+            }
+            match queue_front_picture_pts_locked(mut st) {
+                .Some(pts) => .Ok(pts)
+                .None => .Err(.Empty)
+            }
+        },
+    )
+}
+
+pub fn try_recv_due_picture(
+    q: BoundedQueue<ReadyPicture>,
+    media_ns: i64,
+) -> Result<(ReadyPicture, u64), QueueRecvError> {
+    std.sync.Shared.with_mutex<
+        QueueInner<ReadyPicture>,
+        Result<(ReadyPicture, u64), QueueRecvError>,
+    >(
+        q.state,
+        |mut st: QueueInner<ReadyPicture>| -> Result<(ReadyPicture, u64), QueueRecvError> {
+            if st.closed {
+                return .Err(.Closed)
+            }
+            let front_pts: i64 = match queue_front_picture_pts_locked(mut st) {
+                .Some(pts) => pts
+                .None => return .Err(.Empty)
+            }
+            if front_pts > media_ns {
+                return .Err(.Empty)
+            }
+
+            let chosen: Option<ReadyPicture> = queue_pop_locked(mut st)
+            let dropped: u64 = 0u64
+            let scanning: bool = true
+            while scanning && st.len > 0u64 {
+                match queue_front_picture_pts_locked(mut st) {
+                    .Some(next_pts) => {
+                        if next_pts > media_ns {
+                            scanning = false
+                        } else {
+                            // Drop the older due buffer before popping the newer one.
+                            chosen = .None
+                            match move queue_pop_locked(mut st) {
+                                .Some(next) => {
+                                    dropped += 1u64
+                                    chosen = .Some(next)
+                                }
+                                .None => scanning = false
+                            }
+                        }
+                    }
+                    .None => scanning = false
+                }
+            }
+            queue_notify_not_full(mut st)
+            match move chosen {
+                .Some(pic) => .Ok((pic, dropped))
+                .None => .Err(.Empty)
+            }
+        },
+    )
+}
+
+pub fn BoundedQueue.recv<T: std.Portable + std.Storable>(q: BoundedQueue<T>) -> Result<T, QueueRecvError> {
+    let output: Option<Result<T, QueueRecvError>> = .None
+    let done: bool = false
+    let returning_from_wait: bool = false
+
+    while !done {
+        let wait_flag: Option<std.sync.Shared<std.sync.WaitFlag>> =
+            std.sync.Shared.with_mutex<QueueInner<T>, Option<std.sync.Shared<std.sync.WaitFlag>>>(
+                q.state,
+                |mut st: QueueInner<T>| -> Option<std.sync.Shared<std.sync.WaitFlag>> {
+                    if returning_from_wait {
+                        if st.recv_waiters > 0u64 {
+                            st.recv_waiters -= 1u64
+                        }
+                        returning_from_wait = false
+                    }
+                    if st.closed {
+                        output = .Some(.Err(.Closed))
+                        done = true
+                        return .None
+                    }
+                    match move queue_pop_locked(mut st) {
+                        .Some(value) => {
+                            output = .Some(.Ok(value))
+                            queue_notify_not_full(mut st)
+                            done = true
+                            return .None
+                        }
+                        .None => ()
+                    }
+                    st.recv_waiters += 1u64
+                    queue_notify_waiter_changed(mut st)
+                    .Some(st.not_empty.share())
+                },
+            )
+
+        match move wait_flag {
+            .Some(flag) => {
+                let _ = flag.with { f => f.wait_timeout(QUEUE_WAIT_SLICE_NS) }
+                std.sync.Shared.release<std.sync.WaitFlag>(move flag)
+                returning_from_wait = true
+            }
+            .None => ()
+        }
+    }
+    match move output {
+        .Some(result) => result
+        .None => .Err(.Closed)
+    }
+}
+
+pub fn BoundedQueue.close<T: std.Portable + std.Storable>(q: BoundedQueue<T>) {
+    std.sync.Shared.with_mutex<QueueInner<T>, ()>(q.state, |mut st: QueueInner<T>| {
+        if st.closed {
+            return
+        }
+        st.closed = true
+        st.dropped_on_close += st.len
+        st.dropped_bytes_on_close += st.cur_bytes
+        st.in_stack.clear()
+        st.out_stack.clear()
+        st.len = 0u64
+        st.cur_bytes = 0u64
+        queue_notify_not_full(mut st)
+        queue_notify_not_empty(mut st)
+        queue_notify_waiter_changed(mut st)
+    })
+}
+
+pub fn BoundedQueue.stats<T: std.Portable + std.Storable>(q: BoundedQueue<T>) -> QueueStats {
+    std.sync.Shared.with_mutex<QueueInner<T>, QueueStats>(
+        q.state,
+        |mut st: QueueInner<T>| -> QueueStats {
+            QueueStats {
+                items: st.len
+                bytes: st.cur_bytes
+                max_items: st.max_items
+                max_bytes: st.max_bytes
+                closed: st.closed
+                dropped_on_close: st.dropped_on_close
+                dropped_bytes_on_close: st.dropped_bytes_on_close
+            }
+        },
+    )
+}
+
+priv fn queue_wait_for_blocked<T: std.Portable + std.Storable>(
+    q: BoundedQueue<T>,
+    want_sender: bool,
+    timeout_ms: u32,
+) -> bool {
+    let timeout_ns: u64 = timeout_ms.to_u64() * 1_000_000u64
+    let deadline: u64 = std.u64.saturating_add(std.perf.now_ns(), timeout_ns)
+    let found: bool = false
+    let polling: bool = true
+
+    while polling {
+        let flag_opt: Option<std.sync.Shared<std.sync.WaitFlag>> =
+            std.sync.Shared.with_mutex<QueueInner<T>, Option<std.sync.Shared<std.sync.WaitFlag>>>(
+                q.state,
+                |mut st: QueueInner<T>| -> Option<std.sync.Shared<std.sync.WaitFlag>> {
+                    let waiting: u64 = if want_sender { st.send_waiters } else { st.recv_waiters }
+                    let full: bool = st.len >= st.max_items || st.cur_bytes >= st.max_bytes
+                    // A stale waiter count must not report blocked while the queue has room or items.
+                    let blocked: bool = waiting > 0u64
+                        && if want_sender { full } else { st.len == 0u64 }
+                    if blocked {
+                        found = true
+                        return .None
+                    }
+                    if st.closed {
+                        return .None
+                    }
+                    .Some(st.waiter_changed.share())
+                },
+            )
+
+        match move flag_opt {
+            .None => {
+                polling = false
+            }
+            .Some(flag) => {
+                let now: u64 = std.perf.now_ns()
+                if now >= deadline {
+                    std.sync.Shared.release<std.sync.WaitFlag>(move flag)
+                    polling = false
+                } else {
+                    let remaining: u64 = deadline - now
+                    let _ = flag.with { f => f.wait_timeout(remaining) }
+                    std.sync.Shared.release<std.sync.WaitFlag>(move flag)
+                }
+            }
+        }
+    }
+    found
+}
+
+priv fn wait_for_blocked_sender<T: std.Portable + std.Storable>(
+    q: BoundedQueue<T>,
+    timeout_ms: u32,
+) -> bool {
+    queue_wait_for_blocked(q, true, timeout_ms)
+}
+
+priv fn wait_for_blocked_receiver<T: std.Portable + std.Storable>(
+    q: BoundedQueue<T>,
+    timeout_ms: u32,
+) -> bool {
+    queue_wait_for_blocked(q, false, timeout_ms)
+}
+
+pub fn packet_queue() -> BoundedQueue<CompressedPacket> fails { QueueConfigError } {
+    BoundedQueue.new<CompressedPacket>(
+        MAX_PACKETS_PER_TRACK,
+        MAX_COMPRESSED_BYTES,
+        MAX_SINGLE_PACKET_BYTES,
+    )?
+}
+
+pub fn picture_queue(max_bytes: u64) -> BoundedQueue<ReadyPicture> fails { QueueConfigError } {
+    picture_queue_capped(MAX_READY_PICTURES, max_bytes, max_bytes)?
+}
+
+pub fn picture_queue_capped(
+    max_items: u64,
+    max_bytes: u64,
+    max_item_bytes: u64,
+) -> BoundedQueue<ReadyPicture> fails { QueueConfigError } {
+    BoundedQueue.new<ReadyPicture>(max_items, max_bytes, max_item_bytes)?
+}
+
+priv fn pcm_queue(sample_rate: u32, channels: u16) -> BoundedQueue<PcmChunk> fails { QueueConfigError } {
+    let frames: u64 = (sample_rate.to_u64() * MAX_QUEUED_PCM_MS) / 1_000u64
+    let budget_bytes: u64 = frames * channels.to_u64() * PCM_CHANNEL_BYTES
+    BoundedQueue.new<PcmChunk>(MAX_PACKETS_PER_TRACK, budget_bytes, budget_bytes)?
+}

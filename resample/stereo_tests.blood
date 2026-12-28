@@ -1,0 +1,433 @@
+namespace bobine.resample
+
+priv fn make_stereo_signal(
+    sr: u32,
+    frames: u64,
+    left_hz: f64,
+    right_hz: f64,
+    amp: f32,
+) -> Vec<f32> {
+    let out: Vec<f32> = Vec.filled(frames * 2u64, 0.0f32)
+    let rate: f64 = sr.to_f64()
+    let gain: f64 = amp.to_f64()
+    for k in 0..frames {
+        let t: f64 = k.to_f64() / rate
+        out[k * 2u64] = (gain * std.f64.sin(std.f64.TAU * left_hz * t)).to_f32()
+        out[k * 2u64 + 1u64] = (gain * std.f64.sin(std.f64.TAU * right_hz * t)).to_f32()
+    }
+    out
+}
+
+priv fn make_mixed_stereo(sr: u32, frames: u64, amp: f32) -> Vec<f32> {
+    let out: Vec<f32> = Vec.filled(frames * 2u64, 0.0f32)
+    let rate: f64 = sr.to_f64()
+    let gain: f64 = amp.to_f64()
+    for k in 0..frames {
+        let t: f64 = k.to_f64() / rate
+        out[k * 2u64] = (gain * std.f64.sin(std.f64.TAU * 440.0 * t)).to_f32()
+        out[k * 2u64 + 1u64] = (gain * std.f64.cos(std.f64.TAU * 880.0 * t)).to_f32()
+    }
+    out
+}
+
+priv fn max_abs_channel(samples: [f32], channel: u64) -> f32 {
+    let peak: f32 = 0.0f32
+    let frames: u64 = samples.len() / 2u64
+    for frame in 0..frames {
+        let v: f32 = samples[frame * 2u64 + channel]
+        let a: f32 = if v < 0.0f32 { -v } else { v }
+        if a > peak {
+            peak = a
+        }
+    }
+    peak
+}
+
+priv fn peak_index(samples: [f32], channel: u64) -> u64 {
+    let best: u64 = 0u64
+    let best_abs: f32 = -1.0f32
+    let frames: u64 = samples.len() / 2u64
+    for frame in 0..frames {
+        let v: f32 = samples[frame * 2u64 + channel]
+        let a: f32 = if v < 0.0f32 { -v } else { v }
+        if a > best_abs {
+            best_abs = a
+            best = frame
+        }
+    }
+    best
+}
+
+priv fn run_reference(in_sr: u32, out_sr: u32, input: [f32]) -> Vec<f32> fails { ResampleError } {
+    let r = StereoResampler.new(in_sr, out_sr)?
+    let in_frames: u64 = input.len() / 2u64
+    let cap_frames: u64 = in_frames * 2u64 + 4096u64
+    let buf: Vec<f32> = Vec.filled(cap_frames * 2u64, 0.0f32)
+    let counts = r.process_interleaved(input, mut buf.slice_mut(0u64, cap_frames * 2u64))?
+
+    let out: Vec<f32> = []
+    for i in 0..counts.frames_produced * 2u64 {
+        out.push(buf[i])
+    }
+
+    let flushed = r.flush_interleaved(mut buf.slice_mut(0u64, cap_frames * 2u64))?
+    for i in 0..flushed * 2u64 {
+        out.push(buf[i])
+    }
+    assert r.flush_interleaved(mut buf.slice_mut(0u64, 2u64))? == 0u64
+    out
+}
+
+priv fn stream_into(
+    mut r: StereoResampler,
+    input: [f32],
+    in_chunks: [u64],
+    out_chunks: [u64],
+) -> Vec<f32> fails { ResampleError } {
+    let got: Vec<f32> = []
+    let in_frames: u64 = input.len() / 2u64
+    let in_pos: u64 = 0u64
+    let ci: u64 = 0u64
+    let oi: u64 = 0u64
+
+    while in_pos < in_frames {
+        let take = std.num.min(in_chunks[ci % in_chunks.len()], in_frames - in_pos)
+        let chunk_end: u64 = (in_pos + take) * 2u64
+        let off_frames: u64 = 0u64
+
+        while off_frames < take {
+            let cap = out_chunks[oi % out_chunks.len()]
+            oi += 1u64
+            let buf: Vec<f32> = Vec.filled(cap * 2u64, 0.0f32)
+            let start: u64 = (in_pos + off_frames) * 2u64
+            let counts = r.process_interleaved(
+                input[start..chunk_end],
+                mut buf.slice_mut(0u64, cap * 2u64),
+            )?
+            for i in 0..counts.frames_produced * 2u64 {
+                got.push(buf[i])
+            }
+            assert counts.frames_consumed > 0u64 || counts.frames_produced > 0u64
+            off_frames += counts.frames_consumed
+        }
+
+        in_pos += take
+        ci += 1u64
+    }
+
+    let flush_caps: [u64; 5] = [1u64, 3u64, 17u64, 64u64, 512u64]
+    let fi: u64 = 0u64
+    while true {
+        let cap = flush_caps[fi % 5u64]
+        fi += 1u64
+        let buf: Vec<f32> = Vec.filled(cap * 2u64, 0.0f32)
+        let flushed = r.flush_interleaved(mut buf.slice_mut(0u64, cap * 2u64))?
+        for i in 0..flushed * 2u64 {
+            got.push(buf[i])
+        }
+        if flushed == 0u64 {
+            break
+        }
+        assert fi < 100_000u64
+    }
+    got
+}
+
+priv fn run_streaming(
+    in_sr: u32,
+    out_sr: u32,
+    input: [f32],
+    in_chunks: [u64],
+    out_chunks: [u64],
+) -> Vec<f32> fails { ResampleError } {
+    let r = StereoResampler.new(in_sr, out_sr)?
+    let got = stream_into(mut r, input, in_chunks, out_chunks)?
+    got
+}
+
+priv fn check_streaming_case(
+    in_sr: u32,
+    out_sr: u32,
+    frames: u64,
+    in_chunks: [u64],
+    out_chunks: [u64],
+) fails { ResampleError } {
+    let r = StereoResampler.new(in_sr, out_sr)?
+    assert r.input_rate() == in_sr && r.output_rate() == out_sr
+    if in_sr == out_sr {
+        assert !stereo_is_active(r) && r.latency_frames() == 0u64
+    } else {
+        assert stereo_is_active(r) && r.latency_frames() > 0u64
+    }
+
+    let input = make_stereo_signal(in_sr, frames, 440.0, 660.0, 0.5f32)
+    let reference = run_reference(in_sr, out_sr, input.view_of())?
+    let streamed = run_streaming(in_sr, out_sr, input.view_of(), in_chunks, out_chunks)?
+
+    assert streamed.len() == reference.len()
+    for i in 0..reference.len() {
+        assert streamed[i].is_finite()
+        let diff: f32 = streamed[i] - reference[i]
+        let mag: f32 = if diff < 0.0f32 { -diff } else { diff }
+        assert mag < 1.0e-5f32
+    }
+}
+
+test "streaming resampling matches single-shot across irregular chunk boundaries" {
+    let in_chunks: [u64; 9] = [1u64, 5u64, 13u64, 37u64, 101u64, 257u64, 7u64, 64u64, 19u64]
+    let out_chunks: [u64; 4] = [3u64, 17u64, 64u64, 512u64]
+
+    check_streaming_case(44_100u32, 48_000u32, 1024u64, in_chunks, out_chunks)?
+    check_streaming_case(48_000u32, 44_100u32, 1024u64, in_chunks, out_chunks)?
+    check_streaming_case(24_000u32, 48_000u32, 1024u64, in_chunks, out_chunks)?
+    check_streaming_case(48_000u32, 48_000u32, 1024u64, in_chunks, out_chunks)?
+}
+
+test "large stereo slices are chunked through scratch without losing samples" {
+    let in_chunks: [u64; 4] = [257u64, 64u64, 512u64, 19u64]
+    let out_chunks: [u64; 3] = [512u64, 1024u64, 4096u64]
+    let frames: u64 = 5_000u64
+
+    check_streaming_case(44_100u32, 48_000u32, frames, in_chunks, out_chunks)?
+    check_streaming_case(48_000u32, 44_100u32, frames, in_chunks, out_chunks)?
+}
+
+test "channel alignment keeps left and right independent with zero crosstalk" {
+    let in_chunks: [u64; 9] = [1u64, 5u64, 13u64, 37u64, 101u64, 257u64, 7u64, 64u64, 19u64]
+    let out_chunks: [u64; 4] = [3u64, 17u64, 64u64, 512u64]
+
+    let frames: u64 = 1024u64
+    let dual = make_mixed_stereo(44_100u32, frames, 0.5f32)
+    let left_only: Vec<f32> = Vec.filled(frames * 2u64, 0.0f32)
+    let right_only: Vec<f32> = Vec.filled(frames * 2u64, 0.0f32)
+    for k in 0..frames {
+        left_only[k * 2u64] = dual[k * 2u64]
+        right_only[k * 2u64 + 1u64] = dual[k * 2u64 + 1u64]
+    }
+
+    let dual_out = run_streaming(44_100u32, 48_000u32, dual.view_of(), in_chunks, out_chunks)?
+    let left_out = run_streaming(44_100u32, 48_000u32, left_only.view_of(), in_chunks, out_chunks)?
+    let right_out = run_streaming(44_100u32, 48_000u32, right_only.view_of(), in_chunks, out_chunks)?
+
+    assert dual_out.len() == left_out.len() && dual_out.len() == right_out.len()
+    assert max_abs_channel(left_out, 1u64) == 0.0f32
+    assert max_abs_channel(right_out, 0u64) == 0.0f32
+    assert max_abs_channel(left_out, 0u64) > 0.1f32
+    assert max_abs_channel(right_out, 1u64) > 0.1f32
+
+    for frame in 0..(dual_out.len() / 2u64) {
+        assert dual_out[frame * 2u64] == left_out[frame * 2u64]
+        assert dual_out[frame * 2u64 + 1u64] == right_out[frame * 2u64 + 1u64]
+    }
+
+    let impulse_frames: u64 = 256u64
+    let left_impulse: Vec<f32> = Vec.filled(impulse_frames * 2u64, 0.0f32)
+    let right_impulse: Vec<f32> = Vec.filled(impulse_frames * 2u64, 0.0f32)
+    left_impulse[50u64 * 2u64] = 1.0f32
+    right_impulse[77u64 * 2u64 + 1u64] = 1.0f32
+
+    let left_impulse_out =
+        run_streaming(44_100u32, 48_000u32, left_impulse.view_of(), in_chunks, out_chunks)?
+    let right_impulse_out =
+        run_streaming(44_100u32, 48_000u32, right_impulse.view_of(), in_chunks, out_chunks)?
+
+    assert max_abs_channel(left_impulse_out, 1u64) == 0.0f32
+    assert max_abs_channel(right_impulse_out, 0u64) == 0.0f32
+    assert max_abs_channel(left_impulse_out, 0u64) > 0.5f32
+    assert max_abs_channel(right_impulse_out, 1u64) > 0.5f32
+}
+
+priv fn check_latency_case(in_sr: u32, out_sr: u32) fails { ResampleError } {
+    let r = StereoResampler.new(in_sr, out_sr)?
+    let mono = audio.MonoResampler.new(in_sr, out_sr)
+    let latency = r.latency_frames()
+    assert latency == mono.latency_samples()
+    assert latency > 0u64
+
+    let zeros: Vec<f32> = Vec.filled(latency * 2u64, 0.25f32)
+    let probe_out: Vec<f32> = Vec.filled(256u64 * 2u64, 0.0f32)
+    let before = r.process_interleaved(
+        zeros.view_of(),
+        mut probe_out.slice_mut(0u64, probe_out.len()),
+    )?
+    assert before.frames_consumed == latency
+    assert before.frames_produced == 0u64
+
+    let next: [f32; 2] = [0.25f32, 0.25f32]
+    let after = r.process_interleaved(next, mut probe_out.slice_mut(0u64, probe_out.len()))?
+    assert after.frames_consumed == 1u64 && after.frames_produced > 0u64
+
+    let frames: u64 = 1024u64
+    let impulse_frame: u64 = 400u64
+    let signal: Vec<f32> = Vec.filled(frames * 2u64, 0.0f32)
+    signal[impulse_frame * 2u64] = 1.0f32
+    signal[impulse_frame * 2u64 + 1u64] = 1.0f32
+
+    let out = run_reference(in_sr, out_sr, signal.view_of())?
+    let left_peak = peak_index(out.view_of(), 0u64)
+    let right_peak = peak_index(out.view_of(), 1u64)
+    let expected = (impulse_frame * out_sr.to_u64() + in_sr.to_u64() / 2u64) / in_sr.to_u64()
+    let diff = if left_peak > expected { left_peak - expected } else { expected - left_peak }
+    assert diff <= 1u64
+    assert left_peak == right_peak
+}
+
+test "latency matches mono lookahead and impulse group delay" {
+    check_latency_case(44_100u32, 48_000u32)?
+    check_latency_case(48_000u32, 44_100u32)?
+}
+
+test "reset restores initial state and clears frame totals" {
+    let in_chunks: [u64; 5] = [13u64, 64u64, 7u64, 1u64, 101u64]
+    let out_chunks: [u64; 4] = [17u64, 3u64, 64u64, 512u64]
+
+    let r = StereoResampler.new(44_100u32, 48_000u32)?
+    let loud = make_stereo_signal(44_100u32, 400u64, 300.0, 900.0, 0.9f32)
+    let loud_out = stream_into(mut r, loud.view_of(), in_chunks, out_chunks)?
+    assert r.total_in_frames() == 400u64
+    assert r.total_out_frames() == loud_out.len() / 2u64
+    assert max_abs_channel(loud_out.view_of(), 0u64) > 0.1f32
+
+    stereo_reset(mut r)
+    assert r.total_in_frames() == 0u64
+    assert r.total_out_frames() == 0u64
+
+    let quiet = make_stereo_signal(44_100u32, 300u64, 523.0, 784.0, 0.3f32)
+    let got = stream_into(mut r, quiet.view_of(), in_chunks, out_chunks)?
+
+    let fresh = StereoResampler.new(44_100u32, 48_000u32)?
+    let expected = stream_into(mut fresh, quiet.view_of(), in_chunks, out_chunks)?
+
+    assert got.len() == expected.len()
+    for i in 0..expected.len() {
+        assert got[i] == expected[i]
+    }
+    assert r.total_in_frames() == fresh.total_in_frames()
+    assert r.total_out_frames() == fresh.total_out_frames()
+    assert r.total_in_frames() == 300u64
+    assert r.total_out_frames() == expected.len() / 2u64
+}
+
+test "flush drains a finite tail once and repeats as zero" {
+    let r = StereoResampler.new(44_100u32, 48_000u32)?
+    let input = make_stereo_signal(44_100u32, 333u64, 440.0, 660.0, 0.5f32)
+    let out: Vec<f32> = Vec.filled(1024u64 * 2u64, 0.0f32)
+    let counts = r.process_interleaved(input.view_of(), mut out.slice_mut(0u64, out.len()))?
+    assert counts.frames_consumed == 333u64
+    assert counts.frames_produced > 0u64
+
+    let caps: [u64; 5] = [1u64, 3u64, 17u64, 64u64, 512u64]
+    let tail: Vec<f32> = Vec.filled(512u64 * 2u64, 0.0f32)
+    let total: u64 = 0u64
+    let guard: u64 = 0u64
+    while true {
+        let cap = caps[guard % 5u64]
+        let n = r.flush_interleaved(mut tail.slice_mut(0u64, cap * 2u64))?
+        for i in 0..n * 2u64 {
+            assert tail[i].is_finite()
+        }
+        total += n
+        if n == 0u64 {
+            break
+        }
+        guard += 1u64
+        assert guard < 100_000u64
+    }
+    assert total > 0u64
+    assert r.flush_interleaved(mut tail.slice_mut(0u64, 64u64 * 2u64))? == 0u64
+
+    let fresh = StereoResampler.new(44_100u32, 48_000u32)?
+    assert fresh.flush_interleaved(mut tail.slice_mut(0u64, 32u64 * 2u64))? == 0u64
+}
+
+priv fn new_error(in_sr: u32, out_sr: u32) -> Option<ResampleError> {
+    let res: Result<StereoResampler, ResampleError> = try StereoResampler.new(in_sr, out_sr)
+    match res {
+        .Ok(_) => .None,
+        .Err(err) => .Some(err)
+    }
+}
+
+test "resampler rejects invalid rates and odd stereo slices" {
+    assert new_error(0u32, 48_000u32) == .Some(.InvalidSampleRate)
+    assert new_error(48_000u32, 0u32) == .Some(.InvalidSampleRate)
+    assert new_error(0u32, 0u32) == .Some(.InvalidSampleRate)
+    assert new_error(768_001u32, 48_000u32) == .Some(.InvalidSampleRate)
+    assert new_error(48_000u32, 768_001u32) == .Some(.InvalidSampleRate)
+    assert new_error(std.u32.MAX, 48_000u32) == .Some(.InvalidSampleRate)
+    assert new_error(768_000u32, 768_000u32) == .None
+
+    let r = StereoResampler.new(44_100u32, 48_000u32)?
+
+    let odd_in: Vec<f32> = Vec.filled(5u64, 0.25f32)
+    let even_out: Vec<f32> = Vec.filled(8u64, 0.0f32)
+    let bad_in: Result<StereoCounts, ResampleError> =
+        try r.process_interleaved(odd_in.view_of(), mut even_out.slice_mut(0u64, 8u64))
+    assert match bad_in {
+        .Err(.InvalidStereoSlice) => true
+        _ => false
+    }
+
+    let even_in: Vec<f32> = Vec.filled(6u64, 0.25f32)
+    let odd_out: Vec<f32> = Vec.filled(5u64, 0.0f32)
+    let bad_out: Result<StereoCounts, ResampleError> =
+        try r.process_interleaved(even_in.view_of(), mut odd_out.slice_mut(0u64, 5u64))
+    assert match bad_out {
+        .Err(.InvalidStereoSlice) => true
+        _ => false
+    }
+
+    let odd_flush: Vec<f32> = Vec.filled(3u64, 0.0f32)
+    let bad_flush: Result<u64, ResampleError> =
+        try r.flush_interleaved(mut odd_flush.slice_mut(0u64, 3u64))
+    assert match bad_flush {
+        .Err(.InvalidStereoSlice) => true
+        _ => false
+    }
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn stereo_hot_step(
+    mut r: StereoResampler,
+    input: [f32],
+    mut output: [f32],
+    mut tail: [f32],
+) -> (u64, u64) fails { ResampleError } {
+    let counts = r.process_interleaved(input, mut output)?
+    let flushed = r.flush_interleaved(mut tail)?
+    (counts.frames_produced, flushed)
+}
+
+test "warmed process and flush stay zero-allocation" {
+    let r = StereoResampler.new(44_100u32, 48_000u32)?
+    let input = make_stereo_signal(44_100u32, 64u64, 440.0, 660.0, 0.5f32)
+    let out: Vec<f32> = Vec.filled(128u64 * 2u64, 0.0f32)
+    let tail: Vec<f32> = Vec.filled(128u64 * 2u64, 0.0f32)
+
+    let warm = stereo_hot_step(
+        mut r,
+        input.view_of(),
+        mut out.slice_mut(0u64, out.len()),
+        mut tail.slice_mut(0u64, tail.len()),
+    )?
+
+    stereo_reset(mut r)
+    let first = stereo_hot_step(
+        mut r,
+        input.view_of(),
+        mut out.slice_mut(0u64, out.len()),
+        mut tail.slice_mut(0u64, tail.len()),
+    )?
+
+    stereo_reset(mut r)
+    let second = stereo_hot_step(
+        mut r,
+        input.view_of(),
+        mut out.slice_mut(0u64, out.len()),
+        mut tail.slice_mut(0u64, tail.len()),
+    )?
+
+    assert first.0 == warm.0 && first.1 == warm.1
+    assert second.0 == warm.0 && second.1 == warm.1
+    assert first.0 > 0u64
+}
