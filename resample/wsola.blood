@@ -1,0 +1,749 @@
+namespace bobine.resample
+
+pub const MIN_SPEED_MILLI: u32 = 250u32
+pub const MAX_SPEED_MILLI: u32 = 4000u32
+pub const NORMAL_SPEED_MILLI: u32 = 1000u32
+
+@derive(Copy, Eq, Show)
+pub enum WsolaError {
+    InvalidSampleRate
+    InvalidRate
+    OddInputLength
+}
+
+/// Stereo-linked WSOLA time-scaler whose staging buffers are allocated once in `new`.
+pub struct WsolaScaler {
+    priv rate_milli: u32
+    priv window_frames: u64
+    priv synth_hop: u64
+    priv search_radius: u64
+    priv input_capacity_frames: u64
+
+    priv hann_window: Vec<f32>
+    priv input_buf: Vec<f32>
+    priv overlap_buf: Vec<f32>
+    priv mono_search: Vec<f32>
+
+    priv input_base_frame: u64
+    priv input_head: u64
+    priv nominal_whole: u64
+    priv nominal_milli: u64
+    priv prev_grain_start: u64
+    priv have_overlap: bool
+    priv total_received_frames: u64
+    priv total_emitted_frames: u64
+    priv linear_active: bool
+    priv linear_blend_total: u64
+    priv linear_blend_pos: u64
+    priv flush_active: bool
+    priv flush_tail_pos: u64
+}
+
+pub fn WsolaScaler.new(sample_rate: u32, rate_milli: u32) -> WsolaScaler fails { WsolaError } {
+    if sample_rate == 0u32 || sample_rate > 768_000u32 {
+        fail .InvalidSampleRate
+    }
+    if rate_milli < MIN_SPEED_MILLI || rate_milli > MAX_SPEED_MILLI {
+        fail .InvalidRate
+    }
+
+    let raw_window: u64 = (sample_rate.to_u64() * 21u64) / 1000u64
+    let clamped: u64 = std.num.max(256u64, std.num.min(2048u64, raw_window))
+    let window_frames: u64 = if clamped % 2u64 == 0u64 { clamped } else { clamped - 1u64 }
+    let synth_hop: u64 = window_frames / 2u64
+    let search_radius: u64 = window_frames / 4u64
+    let input_capacity_frames: u64 =
+        std.num.max(4_096u64, window_frames * 4u64) + window_frames
+
+    let hann_window: Vec<f32> = Vec.with_capacity<f32>(window_frames)
+    for i in 0..window_frames {
+        let phase: f32 = std.f32.TAU * i.to_f32() / window_frames.to_f32()
+        hann_window.push(0.5f32 - 0.5f32 * std.f32.cos(phase))
+    }
+
+    let w = WsolaScaler {
+        rate_milli: rate_milli
+        window_frames: window_frames
+        synth_hop: synth_hop
+        search_radius: search_radius
+        input_capacity_frames: input_capacity_frames
+        hann_window: hann_window
+        input_buf: Vec.with_capacity<f32>(input_capacity_frames * 4u64)
+        overlap_buf: Vec.filled(synth_hop * 2u64, 0.0f32)
+        mono_search: Vec.filled(synth_hop, 0.0f32)
+        input_base_frame: 0u64
+        input_head: 0u64
+        nominal_whole: 0u64
+        nominal_milli: 0u64
+        prev_grain_start: 0u64
+        have_overlap: false
+        total_received_frames: 0u64
+        total_emitted_frames: 0u64
+        linear_active: false
+        linear_blend_total: 0u64
+        linear_blend_pos: 0u64
+        flush_active: false
+        flush_tail_pos: 0u64
+    }
+    w.reset()
+    w
+}
+
+pub fn WsolaScaler.rate_milli(w: WsolaScaler) -> u32 {
+    w.rate_milli
+}
+
+pub fn WsolaScaler.synth_hop_frames(w: WsolaScaler) -> u64 {
+    w.synth_hop
+}
+
+pub fn WsolaScaler.total_received_frames(w: WsolaScaler) -> u64 {
+    w.total_received_frames
+}
+
+pub fn WsolaScaler.total_emitted_frames(w: WsolaScaler) -> u64 {
+    w.total_emitted_frames
+}
+
+/// Returns the algorithmic delay in output-domain frames at WSOLA's sample
+/// rate. The sibling player already rescales output to device frames, so this
+/// value must not be divided by `rate_milli` again.
+pub fn WsolaScaler.delay_frames(w: WsolaScaler) -> u64 {
+    if w.rate_milli <= NORMAL_SPEED_MILLI {
+        return 0u64
+    }
+    if w.total_received_frames == 0u64 && w.total_emitted_frames == 0u64
+        && !w.have_overlap && wsola_live_frames(w) == 0u64 {
+        return 0u64
+    }
+    let rate: u64 = w.rate_milli.to_u64()
+    (w.synth_hop * (rate - 1000u64)) / rate
+}
+
+pub fn WsolaScaler.reset(mut w: WsolaScaler) {
+    w.input_buf.clear()
+    for i in 0..w.overlap_buf.len() {
+        w.overlap_buf[i] = 0.0f32
+    }
+    w.input_base_frame = 0u64
+    w.input_head = 0u64
+    w.nominal_whole = 0u64
+    w.nominal_milli = 0u64
+    w.prev_grain_start = 0u64
+    w.have_overlap = false
+    w.total_received_frames = 0u64
+    w.total_emitted_frames = 0u64
+    w.linear_active = false
+    w.linear_blend_total = 0u64
+    w.linear_blend_pos = 0u64
+    w.flush_active = false
+    w.flush_tail_pos = 0u64
+}
+
+pub fn WsolaScaler.set_rate_milli(mut w: WsolaScaler, rate_milli: u32) fails { WsolaError } {
+    if rate_milli < MIN_SPEED_MILLI || rate_milli > MAX_SPEED_MILLI {
+        fail .InvalidRate
+    }
+    if rate_milli == w.rate_milli {
+        return
+    }
+    if w.linear_active {
+        // Keep buffered frames as ordinary unread input when leaving 1x.
+        w.nominal_whole = w.input_base_frame
+        w.nominal_milli = 0u64
+        w.prev_grain_start = w.input_base_frame
+        w.linear_active = false
+        w.linear_blend_total = 0u64
+        w.linear_blend_pos = 0u64
+        w.have_overlap = false
+    }
+    w.flush_active = false
+    w.flush_tail_pos = 0u64
+    let received_end: u64 = std.u64.saturating_add(
+        w.input_base_frame,
+        wsola_live_frames(w),
+    )
+    let unread_input: u64 = std.u64.saturating_sub(received_end, w.nominal_whole)
+    w.rate_milli = rate_milli
+    w.total_received_frames = unread_input
+    w.total_emitted_frames = 0u64
+}
+
+priv fn wsola_pending(w: WsolaScaler) -> bool {
+    w.have_overlap || wsola_live_frames(w) > 0u64
+}
+
+priv fn wsola_target_out(w: WsolaScaler) -> u64 {
+    let wide = std.u64.mul_wide(w.total_received_frames, 1000u64)
+    let qr = std.u64.div_rem_wide(wide, w.rate_milli.to_u64()) catch {
+        std.DivByZero { .. } | std.Overflow { .. } => return 0u64,
+    }
+    qr.0
+}
+
+priv fn wsola_live_frames(w: WsolaScaler) -> u64 {
+    let physical: u64 = w.input_buf.len() / 2u64
+    std.u64.saturating_sub(physical, w.input_head)
+}
+
+priv fn wsola_compact(mut w: WsolaScaler) {
+    if w.input_head == 0u64 {
+        return
+    }
+    let live_frames: u64 = wsola_live_frames(w)
+    let off: u64 = w.input_head * 2u64
+    let rem: u64 = live_frames * 2u64
+    if off >= rem {
+        if rem > 0u64 {
+            std.Vec.copy_within(mut w.input_buf, 0u64, off, rem)
+        }
+        std.Vec.truncate(mut w.input_buf, rem)
+        w.input_head = 0u64
+    }
+}
+
+@inline
+priv fn wsola_src_at(w: WsolaScaler, abs_frame: u64, channel: u64) -> f32 {
+    if abs_frame < w.input_base_frame {
+        return 0.0f32
+    }
+    let rel: u64 = abs_frame - w.input_base_frame
+    let frames: u64 = wsola_live_frames(w)
+    if rel >= frames {
+        return 0.0f32
+    }
+    w.input_buf[(w.input_head + rel) * 2u64 + channel]
+}
+
+priv fn wsola_advance_nominal(mut w: WsolaScaler) {
+    let step_milli: u64 = w.synth_hop * w.rate_milli.to_u64()
+    let total: u64 = w.nominal_milli + step_milli
+    w.nominal_whole += total / 1000u64
+    w.nominal_milli = total % 1000u64
+}
+
+priv fn wsola_retain_frame(w: WsolaScaler, p: u64) -> u64 {
+    let natural: u64 = p + w.synth_hop
+    let future_lower: u64 = if w.nominal_whole > w.search_radius {
+        w.nominal_whole - w.search_radius
+    } else {
+        0u64
+    }
+    if natural < future_lower { natural } else { future_lower }
+}
+
+priv fn wsola_drop_before(mut w: WsolaScaler, retain: u64) {
+    let buffered: u64 = wsola_live_frames(w)
+    let available_end: u64 = w.input_base_frame + buffered
+    let target: u64 = if retain < available_end { retain } else { available_end }
+    if target <= w.input_base_frame {
+        return
+    }
+    let drop_frames: u64 = target - w.input_base_frame
+    w.input_base_frame = target
+    w.input_head += drop_frames
+    let remaining: u64 = buffered - drop_frames
+    if w.input_head >= remaining {
+        wsola_compact(mut w)
+    }
+}
+
+priv fn wsola_grain_emit(mut w: WsolaScaler, p: u64, mut out: Vec<f32>) {
+    let hs: u64 = w.synth_hop
+    let first: bool = !w.have_overlap
+    for j in 0..hs {
+        if first {
+            out.push(wsola_src_at(w, p + j, 0u64))
+            out.push(wsola_src_at(w, p + j, 1u64))
+        } else {
+            let h: f32 = w.hann_window[j]
+            let head_l: f32 = wsola_src_at(w, p + j, 0u64) * h
+            let head_r: f32 = wsola_src_at(w, p + j, 1u64) * h
+            let out_l: f32 = w.overlap_buf[j * 2u64] + head_l
+            let out_r: f32 = w.overlap_buf[j * 2u64 + 1u64] + head_r
+            out.push(out_l)
+            out.push(out_r)
+        }
+    }
+
+    for j in 0..hs {
+        let n: u64 = hs + j
+        let h: f32 = w.hann_window[n]
+        let tail_l: f32 = wsola_src_at(w, p + n, 0u64) * h
+        let tail_r: f32 = wsola_src_at(w, p + n, 1u64) * h
+        w.overlap_buf[j * 2u64] = tail_l
+        w.overlap_buf[j * 2u64 + 1u64] = tail_r
+    }
+
+    w.prev_grain_start = p
+    w.have_overlap = true
+    w.total_emitted_frames += hs
+    wsola_advance_nominal(mut w)
+    let retain: u64 = wsola_retain_frame(w, p)
+    wsola_drop_before(mut w, retain)
+}
+
+priv fn wsola_pick_candidate_process(mut w: WsolaScaler, nominal: u64) -> u64 {
+    let hs: u64 = w.synth_hop
+    let radius: u64 = w.search_radius
+    let base: u64 = w.input_base_frame
+    let raw_lo: u64 = if nominal > radius { nominal - radius } else { 0u64 }
+    let lo: u64 = if raw_lo < base { base } else { raw_lo }
+    let hi: u64 = nominal + radius
+
+    let natural_start: u64 = w.prev_grain_start + hs
+    let natural_off: u64 = (w.input_head + (natural_start - base)) * 2u64
+    for i in 0..hs {
+        let l: f32 = w.input_buf[natural_off + i * 2u64]
+        let r: f32 = w.input_buf[natural_off + i * 2u64 + 1u64]
+        w.mono_search[i] = (l + r) * 0.5f32
+    }
+
+    let best: u64 = lo
+    let best_score: f32 = 0.0f32
+    let cand: u64 = lo
+    while cand <= hi {
+        let cand_off: u64 = (w.input_head + (cand - base)) * 2u64
+        let score: f32 = 0.0f32
+        for i in 0..hs {
+            let l: f32 = w.input_buf[cand_off + i * 2u64]
+            let r: f32 = w.input_buf[cand_off + i * 2u64 + 1u64]
+            let mono: f32 = (l + r) * 0.5f32
+            score += w.mono_search[i] * mono
+        }
+        if cand == lo || score > best_score {
+            best_score = score
+            best = cand
+        }
+        cand += 1u64
+    }
+    best
+}
+
+priv fn wsola_search_best(mut w: WsolaScaler, lo: u64, hi: u64) -> u64 {
+    let hs: u64 = w.synth_hop
+    let natural_start: u64 = w.prev_grain_start + hs
+    for i in 0..hs {
+        let l: f32 = wsola_src_at(w, natural_start + i, 0u64)
+        let r: f32 = wsola_src_at(w, natural_start + i, 1u64)
+        w.mono_search[i] = (l + r) * 0.5f32
+    }
+
+    let best: u64 = lo
+    let best_score: f32 = 0.0f32
+    let cand: u64 = lo
+    while cand <= hi {
+        let score: f32 = 0.0f32
+        for i in 0..hs {
+            let l: f32 = wsola_src_at(w, cand + i, 0u64)
+            let r: f32 = wsola_src_at(w, cand + i, 1u64)
+            let mono: f32 = (l + r) * 0.5f32
+            score += w.mono_search[i] * mono
+        }
+        if cand == lo || score > best_score {
+            best_score = score
+            best = cand
+        }
+        cand += 1u64
+    }
+    best
+}
+
+priv fn wsola_pick_candidate_flush(mut w: WsolaScaler, nominal: u64) -> u64 {
+    let radius: u64 = w.search_radius
+    let base: u64 = w.input_base_frame
+    let buffered: u64 = wsola_live_frames(w)
+    let available_end: u64 = base + buffered
+    let max_cand: u64 = if buffered >= w.window_frames {
+        available_end - w.window_frames
+    } else {
+        base
+    }
+
+    let raw_hi: u64 = nominal + radius
+    let hi: u64 = if raw_hi < max_cand { raw_hi } else { max_cand }
+    let raw_lo: u64 = if nominal > radius { nominal - radius } else { 0u64 }
+    let lo0: u64 = if raw_lo < base { base } else { raw_lo }
+    let lo: u64 = if lo0 > hi { hi } else { lo0 }
+    wsola_search_best(mut w, lo, hi)
+}
+
+priv fn wsola_drain_grains_capped(
+    mut w: WsolaScaler,
+    max_out_frames: u64,
+    mut out: Vec<f32>,
+) {
+    let target: u64 = wsola_target_out(w)
+    while true {
+        let emitted_this_call: u64 = out.len() / 2u64
+        if emitted_this_call > max_out_frames
+            || max_out_frames - emitted_this_call < w.synth_hop {
+            break
+        }
+        if w.total_emitted_frames >= target
+            || target - w.total_emitted_frames < w.synth_hop {
+            break
+        }
+        let buffered: u64 = wsola_live_frames(w)
+        if buffered == 0u64 {
+            break
+        }
+        let available_end: u64 = w.input_base_frame + buffered
+        if !w.have_overlap {
+            if buffered < w.window_frames {
+                break
+            }
+            let p: u64 = w.input_base_frame
+            wsola_grain_emit(mut w, p, mut out)
+            continue
+        }
+        let nominal: u64 = w.nominal_whole
+        let needed_end: u64 = nominal + w.search_radius + w.window_frames
+        if available_end < needed_end {
+            break
+        }
+        let p: u64 = wsola_pick_candidate_process(mut w, nominal)
+        wsola_grain_emit(mut w, p, mut out)
+    }
+}
+
+priv fn wsola_linear_finish(mut w: WsolaScaler) {
+    w.input_buf.clear()
+    for i in 0..w.overlap_buf.len() {
+        w.overlap_buf[i] = 0.0f32
+    }
+    w.input_base_frame = 0u64
+    w.input_head = 0u64
+    w.nominal_whole = 0u64
+    w.nominal_milli = 0u64
+    w.prev_grain_start = 0u64
+    w.have_overlap = false
+    w.linear_active = false
+    w.linear_blend_total = 0u64
+    w.linear_blend_pos = 0u64
+    w.flush_active = false
+    w.flush_tail_pos = 0u64
+}
+
+priv fn wsola_linear_begin_transition(mut w: WsolaScaler) {
+    let hs: u64 = w.synth_hop
+    let buffered_end: u64 = w.input_base_frame + wsola_live_frames(w)
+    let raw_start: u64 = if w.have_overlap {
+        w.nominal_whole
+    } else {
+        w.input_base_frame
+    }
+    let start: u64 = if raw_start < w.input_base_frame {
+        w.input_base_frame
+    } else if raw_start > buffered_end {
+        buffered_end
+    } else {
+        raw_start
+    }
+    wsola_drop_before(mut w, start)
+    let buffered_avail: u64 = wsola_live_frames(w)
+    w.linear_blend_total = if w.have_overlap { hs } else { 0u64 }
+    w.linear_blend_pos = 0u64
+    w.linear_active = true
+    w.have_overlap = false
+    w.total_received_frames = buffered_avail
+    w.total_emitted_frames = 0u64
+    w.flush_active = false
+    w.flush_tail_pos = 0u64
+}
+
+priv fn wsola_linear_emit(
+    mut w: WsolaScaler,
+    max_out_frames: u64,
+    mut out: Vec<f32>,
+) {
+    let emitted_so_far: u64 = out.len() / 2u64
+    if emitted_so_far >= max_out_frames {
+        return
+    }
+    let room: u64 = max_out_frames - emitted_so_far
+    let live: u64 = wsola_live_frames(w)
+    let take: u64 = std.num.min(live, room)
+    let start_abs: u64 = w.input_base_frame
+    let consumed: u64 = 0u64
+    while consumed < take {
+        let abs_frame: u64 = start_abs + consumed
+        let sl: f32 = wsola_src_at(w, abs_frame, 0u64)
+        let sr: f32 = wsola_src_at(w, abs_frame, 1u64)
+        if w.linear_blend_pos < w.linear_blend_total {
+            let j: u64 = w.linear_blend_pos
+            let h: f32 = w.hann_window[j]
+            out.push(w.overlap_buf[j * 2u64] + sl * h)
+            out.push(w.overlap_buf[j * 2u64 + 1u64] + sr * h)
+            w.linear_blend_pos += 1u64
+        } else {
+            out.push(sl)
+            out.push(sr)
+        }
+        consumed += 1u64
+    }
+    if consumed > 0u64 {
+        wsola_drop_before(mut w, start_abs + consumed)
+        w.total_emitted_frames += consumed
+    }
+}
+
+priv fn wsola_linear_step(
+    mut w: WsolaScaler,
+    input: [f32],
+    max_out_frames: u64,
+    mut out: Vec<f32>,
+) {
+    let in_frames: u64 = input.len() / 2u64
+    let in_pos: u64 = 0u64
+    while true {
+        wsola_linear_emit(mut w, max_out_frames, mut out)
+        if out.len() / 2u64 >= max_out_frames {
+            break
+        }
+        if in_pos >= in_frames {
+            break
+        }
+        let buffered: u64 = wsola_live_frames(w)
+        let free: u64 = if w.input_capacity_frames > buffered {
+            w.input_capacity_frames - buffered
+        } else {
+            0u64
+        }
+        if free == 0u64 {
+            break
+        }
+        let take: u64 = std.num.min(in_frames - in_pos, free)
+        let src_base: u64 = in_pos * 2u64
+        for j in 0..take {
+            let idx: u64 = src_base + j * 2u64
+            w.input_buf.push(input[idx])
+            w.input_buf.push(input[idx + 1u64])
+        }
+        w.total_received_frames += take
+        in_pos += take
+    }
+    if in_pos < in_frames {
+        let rem: u64 = in_frames - in_pos
+        let src_base: u64 = in_pos * 2u64
+        for j in 0..rem {
+            let idx: u64 = src_base + j * 2u64
+            w.input_buf.push(input[idx])
+            w.input_buf.push(input[idx + 1u64])
+        }
+        w.total_received_frames += rem
+    }
+    if wsola_live_frames(w) == 0u64 {
+        wsola_linear_finish(mut w)
+    }
+}
+
+priv fn wsola_can_drain_hop(w: WsolaScaler) -> bool {
+    let target: u64 = wsola_target_out(w)
+    if w.total_emitted_frames >= target
+        || target - w.total_emitted_frames < w.synth_hop {
+        return false
+    }
+    let buffered: u64 = wsola_live_frames(w)
+    if buffered == 0u64 {
+        return false
+    }
+    if !w.have_overlap {
+        return buffered >= w.window_frames
+    }
+    let available_end: u64 = w.input_base_frame + buffered
+    let needed_end: u64 = w.nominal_whole + w.search_radius + w.window_frames
+    available_end >= needed_end
+}
+
+/// True when WSOLA can emit at least one more hop from buffered input without
+/// new input, or has remaining bounded flush work.
+pub fn WsolaScaler.has_pending_work(w: WsolaScaler) -> bool {
+    if w.rate_milli == NORMAL_SPEED_MILLI {
+        if w.linear_active {
+            return wsola_live_frames(w) > 0u64
+        }
+        return wsola_pending(w)
+    }
+    if w.flush_active && w.total_emitted_frames < wsola_target_out(w) {
+        return true
+    }
+    wsola_can_drain_hop(w)
+}
+
+pub fn WsolaScaler.process_bounded(
+    mut w: WsolaScaler,
+    input: [f32],
+    max_out_frames: u64,
+    mut out: Vec<f32>,
+) -> u64 fails { WsolaError } {
+    if input.len() % 2u64 != 0u64 {
+        fail .OddInputLength
+    }
+    out.clear()
+    let in_frames: u64 = input.len() / 2u64
+
+    if w.rate_milli == NORMAL_SPEED_MILLI {
+        if !w.linear_active && wsola_pending(w) {
+            wsola_linear_begin_transition(mut w)
+        }
+        if !w.linear_active {
+            let direct: u64 = std.num.min(in_frames, max_out_frames)
+            let direct_samples: u64 = direct * 2u64
+            for i in 0..direct_samples {
+                out.push(input[i])
+            }
+            w.total_received_frames += direct
+            w.total_emitted_frames += direct
+            if direct == in_frames {
+                return out.len() / 2u64
+            }
+            let rem: u64 = in_frames - direct
+            let src_base: u64 = direct_samples
+            for j in 0..rem {
+                let idx: u64 = src_base + j * 2u64
+                w.input_buf.push(input[idx])
+                w.input_buf.push(input[idx + 1u64])
+            }
+            w.total_received_frames += rem
+            w.linear_blend_total = 0u64
+            w.linear_blend_pos = 0u64
+            w.linear_active = true
+            return out.len() / 2u64
+        }
+        wsola_linear_step(mut w, input, max_out_frames, mut out)
+        return out.len() / 2u64
+    }
+
+    let in_pos: u64 = 0u64
+    while in_pos < in_frames {
+        wsola_drain_grains_capped(mut w, max_out_frames, mut out)
+        if out.len() / 2u64 >= max_out_frames {
+            break
+        }
+        let buffered: u64 = wsola_live_frames(w)
+        let free: u64 = if w.input_capacity_frames > buffered {
+            w.input_capacity_frames - buffered
+        } else {
+            0u64
+        }
+        if free == 0u64 {
+            break
+        }
+        let take: u64 = std.num.min(in_frames - in_pos, free)
+        let src_base: u64 = in_pos * 2u64
+        for j in 0..take {
+            let idx: u64 = src_base + j * 2u64
+            w.input_buf.push(input[idx])
+            w.input_buf.push(input[idx + 1u64])
+        }
+        w.total_received_frames += take
+        in_pos += take
+    }
+    if in_pos < in_frames {
+        let rem: u64 = in_frames - in_pos
+        let src_base: u64 = in_pos * 2u64
+        for j in 0..rem {
+            let idx: u64 = src_base + j * 2u64
+            w.input_buf.push(input[idx])
+            w.input_buf.push(input[idx + 1u64])
+        }
+        w.total_received_frames += rem
+    }
+    wsola_drain_grains_capped(mut w, max_out_frames, mut out)
+    out.len() / 2u64
+}
+
+pub fn WsolaScaler.flush_bounded(
+    mut w: WsolaScaler,
+    max_out_frames: u64,
+    mut out: Vec<f32>,
+) -> (u64, bool) {
+    out.clear()
+    if w.rate_milli == NORMAL_SPEED_MILLI {
+        if !w.linear_active && wsola_pending(w) {
+            wsola_linear_begin_transition(mut w)
+        }
+        if w.linear_active {
+            wsola_linear_emit(mut w, max_out_frames, mut out)
+            if wsola_live_frames(w) == 0u64 {
+                wsola_linear_finish(mut w)
+                return (out.len() / 2u64, true)
+            }
+            return (out.len() / 2u64, false)
+        }
+        w.reset()
+        return (0u64, true)
+    }
+
+    let target: u64 = wsola_target_out(w)
+    if w.total_emitted_frames >= target {
+        w.reset()
+        return (0u64, true)
+    }
+    w.flush_active = true
+
+    while w.total_emitted_frames < target {
+        let remaining: u64 = target - w.total_emitted_frames
+        let emitted_this_call: u64 = out.len() / 2u64
+        let room: u64 = if emitted_this_call < max_out_frames {
+            max_out_frames - emitted_this_call
+        } else {
+            0u64
+        }
+        if remaining > w.synth_hop {
+            if room < w.synth_hop {
+                break
+            }
+            let nominal: u64 = w.nominal_whole
+            let p: u64 = wsola_pick_candidate_flush(mut w, nominal)
+            wsola_grain_emit(mut w, p, mut out)
+            continue
+        }
+        if room == 0u64 {
+            break
+        }
+        let take: u64 = std.num.min(remaining, room)
+        let offset: u64 = w.flush_tail_pos
+        if w.have_overlap {
+            let base_start: u64 = w.prev_grain_start + w.synth_hop
+            for j in 0..take {
+                let idx: u64 = offset + j
+                let h: f32 = w.hann_window[idx]
+                let head_l: f32 = wsola_src_at(w, base_start + idx, 0u64) * h
+                let head_r: f32 = wsola_src_at(w, base_start + idx, 1u64) * h
+                out.push(w.overlap_buf[idx * 2u64] + head_l)
+                out.push(w.overlap_buf[idx * 2u64 + 1u64] + head_r)
+            }
+        } else {
+            let base_start: u64 = w.input_base_frame
+            for j in 0..take {
+                let idx: u64 = offset + j
+                out.push(wsola_src_at(w, base_start + idx, 0u64))
+                out.push(wsola_src_at(w, base_start + idx, 1u64))
+            }
+        }
+        w.total_emitted_frames += take
+        w.flush_tail_pos += take
+    }
+
+    let produced: u64 = out.len() / 2u64
+    if w.total_emitted_frames >= target {
+        w.reset()
+        return (produced, true)
+    }
+    (produced, false)
+}
+
+pub fn WsolaScaler.process(
+    mut w: WsolaScaler,
+    input: [f32],
+    mut out: Vec<f32>,
+) -> u64 fails { WsolaError } {
+    w.process_bounded(input, std.u64.MAX, mut out)?
+}
+
+pub fn WsolaScaler.flush(mut w: WsolaScaler, mut out: Vec<f32>) -> u64 {
+    let result: (u64, bool) = w.flush_bounded(std.u64.MAX, mut out)
+    result.0
+}

@@ -1,0 +1,687 @@
+namespace bobine.demux
+
+priv fn mp4_read_top_header(
+    mut tmp: std.bytes.Bytes,
+    offset: u64,
+    parent_end: u64,
+) -> Mp4BoxHeader needs { bobine.io.MediaReader } fails { DemuxError } {
+    if offset >= parent_end {
+        fail .Truncated
+    }
+    let available: u64 = parent_end - offset
+    let want: u64 = if available < 16u64 { available } else { 16u64 }
+    if want < 8u64 {
+        fail .Truncated
+    }
+    let got: u64 = bobine.io.MediaReader.read_at(offset, want, mut tmp) catch {
+        err => fail .Io { err: err },
+    }
+    if got < 8u64 {
+        fail .Truncated
+    }
+    let raw: [u8] = tmp.view_of()
+    let size32: u32 = std.bytes.load_u32_be(raw, 0u64)
+    let box_type: u32 = std.bytes.load_u32_be(raw, 4u64)
+    let header_len: u64 = if size32 == 1u32 { 16u64 } else { 8u64 }
+    if got < header_len {
+        fail .Truncated
+    }
+    let size: u64 = if size32 == 1u32 {
+        let largesize: u64 = std.bytes.load_u64_be(raw, 8u64)
+        if largesize < header_len {
+            fail .InvalidBox
+        }
+        largesize
+    } else if size32 == 0u32 {
+        parent_end - offset
+    } else {
+        let declared: u64 = size32.to_u64()
+        if declared < header_len {
+            fail .InvalidBox
+        }
+        declared
+    }
+    let end = std.u64.checked_add(offset, size) catch {
+        std.Overflow { .. } => fail .InvalidBox,
+    }
+    if end > parent_end {
+        fail .Truncated
+    }
+    let payload_len: u64 = size - header_len
+    let payload_offset: u64 = end - payload_len
+    Mp4BoxHeader {
+        box_type: box_type
+        offset: offset
+        size: size
+        header_len: header_len
+        payload_offset: payload_offset
+        payload_len: payload_len
+        end: end
+    }
+}
+
+priv fn mp4_slice_header(
+    raw: [u8],
+    pos: u64,
+    limit: u64,
+) -> Mp4BoxHeader fails { DemuxError } {
+    if pos >= limit || limit - pos < 8u64 {
+        fail .InvalidBox
+    }
+    let size32: u32 = std.bytes.load_u32_be(raw, pos)
+    let box_type: u32 = std.bytes.load_u32_be(raw, pos + 4u64)
+    if size32 == 0u32 {
+        fail .InvalidBox
+    }
+    let header_len: u64 = if size32 == 1u32 { 16u64 } else { 8u64 }
+    if limit - pos < header_len {
+        fail .InvalidBox
+    }
+    let size: u64 = if size32 == 1u32 {
+        std.bytes.load_u64_be(raw, pos + 8u64)
+    } else {
+        size32.to_u64()
+    }
+    if size < header_len {
+        fail .InvalidBox
+    }
+    if size > limit - pos {
+        fail .InvalidBox
+    }
+    let end: u64 = pos + size
+    let payload_len: u64 = size - header_len
+    let payload_offset: u64 = end - payload_len
+    Mp4BoxHeader {
+        box_type: box_type
+        offset: pos
+        size: size
+        header_len: header_len
+        payload_offset: payload_offset
+        payload_len: payload_len
+        end: end
+    }
+}
+
+priv fn mp4_parse_moov(
+    mut d: Mp4Demuxer,
+    raw: [u8],
+    mut state: Mp4OpenState,
+) -> () fails { DemuxError } {
+    mp4_check_depth(d, 1u64)?
+    let pos: u64 = 0u64
+    while pos < raw.len() {
+        let hdr = mp4_slice_header(raw, pos, raw.len())?
+        mp4_check_depth(d, 2u64)?
+        if hdr.box_type == MP4_MVHD && !state.has_mvhd {
+            mp4_parse_mvhd(raw, hdr, mut state)?
+        } else if hdr.box_type == MP4_MVEX {
+            state.saw_mvex = true
+        }
+        pos = hdr.end
+    }
+    if !state.has_mvhd || state.movie_timescale == 0u32 {
+        fail .MissingInfo
+    }
+
+    pos = 0u64
+    while pos < raw.len() {
+        let hdr = mp4_slice_header(raw, pos, raw.len())?
+        mp4_check_depth(d, 2u64)?
+        if hdr.box_type == MP4_TRAK {
+            if state.trak_count >= d.limits.max_tracks {
+                fail .TooManyTracks
+            }
+            state.trak_count += 1u64
+            mp4_parse_trak(mut d, raw, hdr, 2u64, mut state)?
+        } else if hdr.box_type != MP4_MVHD {
+            mp4_skip_box_or_container(mut d, raw, hdr, 2u64)?
+        }
+        pos = hdr.end
+    }
+}
+
+priv fn mp4_parse_mvhd(
+    raw: [u8],
+    hdr: Mp4BoxHeader,
+    mut state: Mp4OpenState,
+) -> () fails { DemuxError } {
+    mp4_box_need(hdr, 20u64)?
+    let p: u64 = hdr.payload_offset
+    let version: u8 = raw[p]
+    let timescale: u32 = 0u32
+    let duration: u64 = 0u64
+    if version == 0u8 {
+        mp4_box_need(hdr, 20u64)?
+        timescale = std.bytes.load_u32_be(raw, p + 12u64)
+        duration = std.bytes.load_u32_be(raw, p + 16u64).to_u64()
+    } else if version == 1u8 {
+        mp4_box_need(hdr, 32u64)?
+        timescale = std.bytes.load_u32_be(raw, p + 20u64)
+        duration = std.bytes.load_u64_be(raw, p + 24u64)
+    } else {
+        fail .InvalidBox
+    }
+    if timescale == 0u32 {
+        fail .InvalidBox
+    }
+    state.movie_timescale = timescale
+    state.movie_duration_ticks = duration
+    state.has_mvhd = true
+}
+
+priv fn mp4_decode_language(packed: u16) -> str {
+    let value: u32 = packed.to_u32() & 0x7FFFu32
+    if value == 0u32 {
+        return "und"
+    }
+    let c1: u32 = ((value >> 10u32) & 0x1Fu32) + 0x60u32
+    let c2: u32 = ((value >> 5u32) & 0x1Fu32) + 0x60u32
+    let c3: u32 = (value & 0x1Fu32) + 0x60u32
+    if c1 < 0x61u32 || c1 > 0x7Au32 || c2 < 0x61u32 || c2 > 0x7Au32
+        || c3 < 0x61u32 || c3 > 0x7Au32 {
+        return "und"
+    }
+    let out = std.bytes.Bytes.with_capacity(3u64)
+    out.push_byte(c1.to_u8())
+    out.push_byte(c2.to_u8())
+    out.push_byte(c3.to_u8())
+    out.to_str_ascii() catch {
+        std.Malformed { .. } => return "und",
+    }
+}
+
+priv fn mp4_track_kind_from_handler(handler: u32) -> TrackKind {
+    if handler == MP4_VIDE {
+        .Video
+    } else if handler == MP4_SOUN {
+        .Audio
+    } else if handler == MP4_SUBT || handler == MP4_TEXT {
+        .Subtitle
+    } else {
+        .Other
+    }
+}
+
+priv fn mp4_trak_kind(raw: [u8], trak: Mp4BoxHeader) -> TrackKind fails { DemuxError } {
+    let pos: u64 = trak.payload_offset
+    while pos < trak.end {
+        let child = mp4_slice_header(raw, pos, trak.end)?
+        if child.box_type == MP4_MDIA {
+            let p2: u64 = child.payload_offset
+            while p2 < child.end {
+                let c2 = mp4_slice_header(raw, p2, child.end)?
+                if c2.box_type == MP4_HDLR {
+                    mp4_box_need(c2, 12u64)?
+                    let handler: u32 = std.bytes.load_u32_be(raw, c2.payload_offset + 8u64)
+                    return mp4_track_kind_from_handler(handler)
+                }
+                p2 = c2.end
+            }
+        }
+        pos = child.end
+    }
+    .Other
+}
+
+priv fn mp4_parse_mdia(
+    mut d: Mp4Demuxer,
+    raw: [u8],
+    hdr: Mp4BoxHeader,
+    depth: u64,
+    index: u64,
+    mut b: Mp4TrackBuild,
+) -> () fails { DemuxError } {
+    mp4_check_depth(d, depth)?
+    let pos: u64 = hdr.payload_offset
+    while pos < hdr.end {
+        let child = mp4_slice_header(raw, pos, hdr.end)?
+        let child_depth: u64 = depth + 1u64
+        mp4_check_depth(d, child_depth)?
+        if child.box_type == MP4_MDHD {
+            mp4_parse_mdhd(mut d, raw, child, index, mut b)?
+        } else if child.box_type == MP4_HDLR {
+            mp4_parse_hdlr(mut d, raw, child, index, mut b)?
+        } else if child.box_type == MP4_MINF {
+            mp4_parse_minf(mut d, raw, child, child_depth, index, mut b)?
+        } else {
+            mp4_skip_box_or_container(mut d, raw, child, child_depth)?
+        }
+        pos = child.end
+    }
+}
+
+priv fn mp4_parse_mdhd(
+    mut d: Mp4Demuxer,
+    raw: [u8],
+    hdr: Mp4BoxHeader,
+    index: u64,
+    mut b: Mp4TrackBuild,
+) -> () fails { DemuxError } {
+    if b.has_mdhd {
+        fail .InvalidBox
+    }
+    mp4_box_need(hdr, 4u64)?
+    let p: u64 = hdr.payload_offset
+    let version: u8 = raw[p]
+    let timescale: u32 = 0u32
+    let packed_language: u16 = 0u16
+    if version == 0u8 {
+        mp4_box_need(hdr, 24u64)?
+        timescale = std.bytes.load_u32_be(raw, p + 12u64)
+        packed_language = std.bytes.load_u16_be(raw, p + 20u64)
+    } else if version == 1u8 {
+        mp4_box_need(hdr, 36u64)?
+        timescale = std.bytes.load_u32_be(raw, p + 20u64)
+        packed_language = std.bytes.load_u16_be(raw, p + 32u64)
+    } else {
+        fail .InvalidBox
+    }
+    if timescale == 0u32 {
+        fail .InvalidBox
+    }
+    let language: str = mp4_decode_language(packed_language)
+    mp4_charge(mut d, language.len())?
+    d.tracks[index].language = language
+    d.tables[index].timescale = timescale
+    b.has_mdhd = true
+}
+
+priv fn mp4_parse_hdlr(
+    mut d: Mp4Demuxer,
+    raw: [u8],
+    hdr: Mp4BoxHeader,
+    index: u64,
+    mut b: Mp4TrackBuild,
+) -> () fails { DemuxError } {
+    if b.has_hdlr {
+        fail .InvalidBox
+    }
+    mp4_box_need(hdr, 12u64)?
+    let p: u64 = hdr.payload_offset
+    let handler: u32 = std.bytes.load_u32_be(raw, p + 8u64)
+    d.tracks[index].kind = mp4_track_kind_from_handler(handler)
+    b.has_hdlr = true
+}
+
+priv fn mp4_parse_minf(
+    mut d: Mp4Demuxer,
+    raw: [u8],
+    hdr: Mp4BoxHeader,
+    depth: u64,
+    index: u64,
+    mut b: Mp4TrackBuild,
+) -> () fails { DemuxError } {
+    mp4_check_depth(d, depth)?
+    let pos: u64 = hdr.payload_offset
+    while pos < hdr.end {
+        let child = mp4_slice_header(raw, pos, hdr.end)?
+        let child_depth: u64 = depth + 1u64
+        mp4_check_depth(d, child_depth)?
+        if child.box_type == MP4_STBL {
+            mp4_parse_stbl(mut d, raw, child, child_depth, index, mut b)?
+        } else {
+            mp4_skip_box_or_container(mut d, raw, child, child_depth)?
+        }
+        pos = child.end
+    }
+}
+
+priv fn mp4_parse_stbl(
+    mut d: Mp4Demuxer,
+    raw: [u8],
+    hdr: Mp4BoxHeader,
+    depth: u64,
+    index: u64,
+    mut b: Mp4TrackBuild,
+) -> () fails { DemuxError } {
+    mp4_check_depth(d, depth)?
+    let pos: u64 = hdr.payload_offset
+    while pos < hdr.end {
+        let child = mp4_slice_header(raw, pos, hdr.end)?
+        let child_depth: u64 = depth + 1u64
+        mp4_check_depth(d, child_depth)?
+        if child.box_type == MP4_STSD {
+            mp4_parse_stsd(mut d, raw, child, child_depth, index, mut b)?
+        } else if child.box_type == MP4_STTS {
+            mp4_parse_stts(mut d, raw, child, index, mut b)?
+        } else if child.box_type == MP4_CTTS {
+            mp4_parse_ctts(mut d, raw, child, index, mut b)?
+        } else if child.box_type == MP4_STSS {
+            mp4_parse_stss(mut d, raw, child, index, mut b)?
+        } else if child.box_type == MP4_STSC {
+            mp4_parse_stsc(mut d, raw, child, index, mut b)?
+        } else if child.box_type == MP4_STSZ {
+            mp4_parse_stsz(mut d, raw, child, index, mut b)?
+        } else if child.box_type == MP4_STZ2 {
+            mp4_parse_stz2(mut d, raw, child, index, mut b)?
+        } else if child.box_type == MP4_STCO {
+            mp4_parse_stco(mut d, raw, child, index, mut b, false)?
+        } else if child.box_type == MP4_CO64 {
+            mp4_parse_stco(mut d, raw, child, index, mut b, true)?
+        } else {
+            mp4_skip_box_or_container(mut d, raw, child, child_depth)?
+        }
+        pos = child.end
+    }
+}
+
+priv fn mp4_parse_stsd(
+    mut d: Mp4Demuxer,
+    raw: [u8],
+    hdr: Mp4BoxHeader,
+    depth: u64,
+    index: u64,
+    mut b: Mp4TrackBuild,
+) -> () fails { DemuxError } {
+    if b.has_stsd {
+        fail .InvalidBox
+    }
+    mp4_box_need(hdr, 8u64)?
+    let p: u64 = hdr.payload_offset
+    if raw[p] != 0u8 {
+        fail .InvalidBox
+    }
+    let entry_count: u64 = std.bytes.load_u32_be(raw, p + 4u64).to_u64()
+    if entry_count == 0u64 {
+        fail .InvalidBox
+    }
+    let kind: TrackKind = d.tracks[index].kind
+    let entries: Vec<Mp4ParsedSampleEntry> = []
+    let pos: u64 = p + 8u64
+    let i: u64 = 0u64
+    while i < entry_count {
+        if pos >= hdr.end {
+            fail .InvalidBox
+        }
+        let entry = mp4_slice_header(raw, pos, hdr.end)?
+        let entry_depth: u64 = depth + 1u64
+        mp4_check_depth(d, entry_depth)?
+        mp4_charge(mut d, std.mem.size_of<Mp4ParsedSampleEntry>())?
+        let parsed = Mp4ParsedSampleEntry {}
+        mp4_parse_sample_entry(mut d, raw, entry, entry_depth, kind, mut parsed)?
+        entries.push(move parsed)
+        pos = entry.end
+        i += 1u64
+    }
+    if pos != hdr.end {
+        fail .InvalidBox
+    }
+    b.has_stsd = true
+    b.stsd_entries = entries
+    b.stsd_entry_count = entry_count.to_u32()
+}
+
+priv fn mp4_parse_sample_entry(
+    mut d: Mp4Demuxer,
+    raw: [u8],
+    entry: Mp4BoxHeader,
+    depth: u64,
+    kind: TrackKind,
+    mut out: Mp4ParsedSampleEntry,
+) -> () fails { DemuxError } {
+    mp4_check_depth(d, depth)?
+    let entry_type: u32 = entry.box_type
+    if entry_type == MP4_ENCV || entry_type == MP4_ENCA {
+        fail .EncryptedOrCompressedTrack
+    }
+    if entry_type == MP4_AVC1 || entry_type == MP4_AVC3 {
+        mp4_parse_avc_entry(mut d, raw, entry, depth, mut out)?
+        return
+    }
+    if entry_type == MP4_MP4A {
+        mp4_parse_mp4a_entry(mut d, raw, entry, depth, mut out)?
+        return
+    }
+    if kind is .Video {
+        mp4_parse_unknown_video_entry(mut d, raw, entry, depth, mut out)?
+        return
+    }
+    if kind is .Audio {
+        mp4_parse_unknown_audio_entry(mut d, raw, entry, depth, mut out)?
+        return
+    }
+    fail .InvalidBox
+}
+
+priv fn mp4_parse_video_header(
+    raw: [u8],
+    entry: Mp4BoxHeader,
+    mut out: Mp4ParsedSampleEntry,
+    limits: DemuxLimits,
+) -> () fails { DemuxError } {
+    if entry.payload_len < 78u64 {
+        fail .InvalidBox
+    }
+    let p: u64 = entry.payload_offset
+    let width: u32 = std.bytes.load_u16_be(raw, p + 24u64).to_u32()
+    let height: u32 = std.bytes.load_u16_be(raw, p + 26u64).to_u32()
+    if width == 0u32 || height == 0u32 {
+        fail .InvalidDimensions
+    }
+    if width > limits.max_video_dim || height > limits.max_video_dim {
+        fail .DimensionsTooLarge
+    }
+    out.video_width = width
+    out.video_height = height
+}
+
+priv fn mp4_parse_avc_entry(
+    mut d: Mp4Demuxer,
+    raw: [u8],
+    entry: Mp4BoxHeader,
+    depth: u64,
+    mut out: Mp4ParsedSampleEntry,
+) -> () fails { DemuxError } {
+    mp4_parse_video_header(raw, entry, mut out, d.limits)?
+    out.codec_id = .H264
+    mp4_charge(mut d, 4u64)?
+    if entry.box_type == MP4_AVC1 {
+        out.codec_id_str = "avc1"
+    } else {
+        out.codec_id_str = "avc3"
+    }
+    let pos: u64 = entry.payload_offset + 78u64
+    while pos < entry.end {
+        let child = mp4_slice_header(raw, pos, entry.end)?
+        let child_depth: u64 = depth + 1u64
+        mp4_check_depth(d, child_depth)?
+        if child.box_type == MP4_AVCC {
+            if child.payload_len == 0u64 || out.codec_private.len() != 0u64 {
+                fail .InvalidBox
+            }
+            mp4_charge(mut d, child.payload_len)?
+            let priv_bytes: Vec<u8> = []
+            priv_bytes.push_bytes(
+                raw[child.payload_offset..child.payload_offset + child.payload_len],
+            )
+            out.codec_private = priv_bytes
+        } else if child.box_type == MP4_PASP {
+            mp4_parse_pasp(raw, child, mut out)?
+        } else if child.box_type == MP4_COLR {
+            mp4_parse_colr(raw, child, mut out)?
+        } else {
+            mp4_skip_box_or_container(mut d, raw, child, child_depth)?
+        }
+        pos = child.end
+    }
+    if out.codec_private.len() == 0u64 {
+        fail .InvalidBox
+    }
+}
+
+priv fn mp4_parse_unknown_video_entry(
+    mut d: Mp4Demuxer,
+    raw: [u8],
+    entry: Mp4BoxHeader,
+    depth: u64,
+    mut out: Mp4ParsedSampleEntry,
+) -> () fails { DemuxError } {
+    mp4_parse_video_header(raw, entry, mut out, d.limits)?
+    let codec_name: str = mp4_fourcc_str(entry.box_type)
+    mp4_charge(mut d, codec_name.len())?
+    out.codec_id_str = codec_name
+    let pos: u64 = entry.payload_offset + 78u64
+    while pos < entry.end {
+        let child = mp4_slice_header(raw, pos, entry.end)?
+        let child_depth: u64 = depth + 1u64
+        mp4_check_depth(d, child_depth)?
+        mp4_skip_box_or_container(mut d, raw, child, child_depth)?
+        pos = child.end
+    }
+}
+
+priv fn mp4_parse_mp4a_entry(
+    mut d: Mp4Demuxer,
+    raw: [u8],
+    entry: Mp4BoxHeader,
+    depth: u64,
+    mut out: Mp4ParsedSampleEntry,
+) -> () fails { DemuxError } {
+    if entry.payload_len < 28u64 {
+        fail .InvalidBox
+    }
+    let p: u64 = entry.payload_offset
+    let version: u16 = std.bytes.load_u16_be(raw, p + 8u64)
+    let child_start: u64 = 0u64
+    if version == 0u16 {
+        child_start = p + 28u64
+    } else if version == 1u16 {
+        if entry.payload_len < 44u64 {
+            fail .InvalidBox
+        }
+        child_start = p + 44u64
+    } else {
+        fail .InvalidBox
+    }
+    let channels: u32 = std.bytes.load_u16_be(raw, p + 16u64).to_u32()
+    let sample_size: u32 = std.bytes.load_u16_be(raw, p + 18u64).to_u32()
+    let fixed_rate: u32 = std.bytes.load_u32_be(raw, p + 24u64)
+    let sample_rate: u32 = fixed_rate >> 16u32
+    out.audio_bit_depth = if sample_size > 0u32 { .Some(sample_size) } else { .None }
+    mp4_charge(mut d, 4u64)?
+    out.codec_id_str = "mp4a"
+    let pos: u64 = child_start
+    while pos < entry.end {
+        let child = mp4_slice_header(raw, pos, entry.end)?
+        let child_depth: u64 = depth + 1u64
+        mp4_check_depth(d, child_depth)?
+        if child.box_type == MP4_ESDS {
+            out.has_esds = true
+            mp4_parse_esds(mut d, raw, child, mut out)?
+        } else {
+            mp4_skip_box_or_container(mut d, raw, child, child_depth)?
+        }
+        pos = child.end
+    }
+    if !out.has_esds {
+        fail .InvalidBox
+    }
+    if out.codec_id is .Aac && out.codec_private.len() == 0u64 {
+        fail .InvalidBox
+    }
+    if out.codec_id is .Aac {
+        let asc_view: [u8] = out.codec_private.view_of()
+        match mp4_decode_asc(asc_view) {
+            .Some(info) => {
+                if info.0 > 0u32 {
+                    sample_rate = info.0
+                }
+                if channels == 0u32 && info.1 > 0u32 {
+                    channels = info.1
+                }
+            }
+            .None => ()
+        }
+    }
+    out.audio_channels = channels
+    out.audio_sample_rate = sample_rate.to_f64()
+}
+
+priv fn mp4_parse_unknown_audio_entry(
+    mut d: Mp4Demuxer,
+    raw: [u8],
+    entry: Mp4BoxHeader,
+    depth: u64,
+    mut out: Mp4ParsedSampleEntry,
+) -> () fails { DemuxError } {
+    if entry.payload_len < 28u64 {
+        fail .InvalidBox
+    }
+    let p: u64 = entry.payload_offset
+    let version: u16 = std.bytes.load_u16_be(raw, p + 8u64)
+    let child_start: u64 = 0u64
+    if version == 0u16 {
+        child_start = p + 28u64
+    } else if version == 1u16 {
+        if entry.payload_len < 44u64 {
+            fail .InvalidBox
+        }
+        child_start = p + 44u64
+    } else {
+        fail .InvalidBox
+    }
+    let channels: u32 = std.bytes.load_u16_be(raw, p + 16u64).to_u32()
+    let sample_size: u32 = std.bytes.load_u16_be(raw, p + 18u64).to_u32()
+    let fixed_rate: u32 = std.bytes.load_u32_be(raw, p + 24u64)
+    let sample_rate: u32 = fixed_rate >> 16u32
+    if channels == 0u32 || sample_rate == 0u32 {
+        fail .InvalidBox
+    }
+    out.audio_channels = channels
+    out.audio_sample_rate = sample_rate.to_f64()
+    out.audio_bit_depth = if sample_size > 0u32 { .Some(sample_size) } else { .None }
+    let codec_name: str = mp4_fourcc_str(entry.box_type)
+    mp4_charge(mut d, codec_name.len())?
+    out.codec_id_str = codec_name
+    let pos: u64 = child_start
+    while pos < entry.end {
+        let child = mp4_slice_header(raw, pos, entry.end)?
+        let child_depth: u64 = depth + 1u64
+        mp4_check_depth(d, child_depth)?
+        mp4_skip_box_or_container(mut d, raw, child, child_depth)?
+        pos = child.end
+    }
+}
+
+priv fn mp4_box_is_container(box_type: u32) -> bool {
+    box_type == MP4_MOOV || box_type == MP4_TRAK || box_type == MP4_EDTS
+        || box_type == MP4_MDIA || box_type == MP4_MINF || box_type == MP4_STBL
+        || box_type == MP4_UDTA || box_type == MP4_META || box_type == MP4_ILST
+        || box_type == MP4_DINF || box_type == MP4_MVEX || box_type == MP4_TREF
+        || box_type == MP4_WAVE || box_type == MP4_SCHI || box_type == MP4_TRAF
+        || box_type == MP4_MFRA || box_type == MP4_MOOF
+}
+
+
+priv fn mp4_skip_box_or_container(
+    mut d: Mp4Demuxer,
+    raw: [u8],
+    hdr: Mp4BoxHeader,
+    depth: u64,
+) -> () fails { DemuxError } {
+    mp4_check_depth(d, depth)?
+    if hdr.box_type == MP4_SINF {
+        fail .EncryptedOrCompressedTrack
+    }
+    if !mp4_box_is_container(hdr.box_type) {
+        return
+    }
+    let start: u64 = if hdr.box_type == MP4_META {
+        if hdr.payload_len < 4u64 {
+            fail .InvalidBox
+        }
+        hdr.payload_offset + 4u64
+    } else {
+        hdr.payload_offset
+    }
+    let pos: u64 = start
+    while pos < hdr.end {
+        let child = mp4_slice_header(raw, pos, hdr.end)?
+        let child_depth: u64 = depth + 1u64
+        mp4_check_depth(d, child_depth)?
+        if mp4_box_is_container(child.box_type) {
+            mp4_skip_box_or_container(mut d, raw, child, child_depth)?
+        }
+        pos = child.end
+    }
+}

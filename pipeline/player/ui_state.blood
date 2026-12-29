@@ -15,6 +15,11 @@ priv enum PlayerMsg {
     OpenSecondAt
     MuteAt
     VolumeStepAt
+    SpeedAt
+    SecondSpeedAt
+    StepAt
+    AudioTrackAt
+    SecondAudioTrackAt
     DurationTimer
     ExitTimer
     ProbePoll
@@ -25,9 +30,19 @@ priv enum PlayerMsg {
     VolumeDown
     ToggleMute
     ToggleFullscreen
+    SpeedUp
+    SpeedDown
+    NextAudioTrack
+    StepFrame
     Escape
     Quit
     Changed { info: ui.WindowInfo }
+}
+
+@derive(Copy, Eq)
+priv enum PlayerAudioTrackAction {
+    Off
+    Track { track_number: u64 }
 }
 
 @derive(Copy, Eq)
@@ -64,6 +79,20 @@ priv enum PlayerPresentOutcome {
     ImageFailed
 }
 
+@derive(Copy, Eq)
+priv enum PlayerPausedStepOutcome {
+    Stepped
+    Empty
+    Eof
+    ImageFailed
+}
+
+@derive(Copy, Eq)
+priv struct PlayerPendingSpeedChange {
+    seq: u64
+    rate_milli: u32
+}
+
 priv struct PlayerState {
     session: bobine.playback.PlaybackSession
     clock: bobine.playback.MediaClock
@@ -71,6 +100,12 @@ priv struct PlayerState {
     display_path: str = ""
     img_w: u64 = 320u64
     img_h: u64 = 180u64
+    display_width: u64 = 320u64
+    display_height: u64 = 180u64
+    rotation: bobine.Rotation = .Deg0
+    format: bobine.demux.ContainerFormat = .Mkv
+    video_edit_start_ns: Option<i64> = .None
+    video_edit_end_ns: Option<i64> = .None
     sar_num: u64 = 1u64
     sar_den: u64 = 1u64
     duration_ns: Option<u64> = .None
@@ -139,17 +174,43 @@ priv struct PlayerState {
     volume: bobine.audio.VolumeControl = bobine.audio.VolumeControl {}
     seek_target_ns: i64 = 0i64
     seek_start_paused: bool = false
+    first_picture_after_seek: bool = false
     next_cmd_seq: u64 = 0u64
     video_eof: bool = false
     audio_eof: bool = false
+    audio_final_media_ns: Option<i64> = .None
     reached_ended: bool = false
     last_shown_pts_ns: Option<i64> = .None
+    last_shown_end_ns: Option<i64> = .None
     frames_rendered: u64 = 0u64
     gen_frames_rendered: u64 = 0u64
     frames_dropped: u64 = 0u64
     seeks_completed: u64 = 0u64
     second_open_succeeded: bool = false
     second_open_failed: bool = false
+    speed_milli: u32 = 1000u32
+    speed_changes: u64 = 0u64
+    speed_at_ns: Option<u64> = .None
+    second_speed_at_ns: Option<u64> = .None
+    scripted_speed_milli: u32 = 1000u32
+    scripted_second_speed_milli: u32 = 1000u32
+    step_at_ns: Option<u64> = .None
+    scripted_step_count: u64 = 0u64
+    pending_speed_milli: Option<u32> = .None
+    pending_speed_change: Option<PlayerPendingSpeedChange> = .None
+    available_audio_tracks: Vec<PlayerAudioTrackInfo> = []
+    active_audio_track: Option<u64> = .None
+    audio_track_switches: u64 = 0u64
+    audio_track_switch_rejected: bool = false
+    audio_track_at_ns: Option<u64> = .None
+    second_audio_track_at_ns: Option<u64> = .None
+    scripted_audio_track_number: Option<u64> = .None
+    scripted_second_audio_track_number: Option<u64> = .None
+    pending_audio_track: Option<PlayerAudioTrackAction> = .None
+    pending_switch_track: Option<PlayerAudioTrackAction> = .None
+    pending_step_forward_count: u64 = 0u64
+    paused_step_realign_ns: Option<i64> = .None
+    paused_step_pts_ns: Vec<i64> = []
     av_offsets_ns: Vec<i64> = []
     last_audio_snapshot: PlayerShared = PlayerShared {}
     last_cpu_ns: u64 = 0u64
@@ -163,6 +224,8 @@ priv struct PlayerState {
 }
 
 priv fn player_begin_close(mut state: PlayerState) {
+    state.pending_step_forward_count = 0u64
+    state.paused_step_realign_ns = .None
     if !(state.session.state is .Closed) && !(state.session.state is .Closing) {
         let _ = bobine.playback.begin_close(mut state.session)
     }
@@ -235,6 +298,46 @@ priv fn player_arm_scripted_timers(mut state: PlayerState, cfg: PlayerConfig, ba
         state.volume_step_at_ns = .Some(std.u64.saturating_add(base_ns, delta))
         state.scripted_volume_step_up = cfg.volume_step_up
     }
+    match cfg.script_speed_at_ms {
+        .Some(ms) => {
+            let delta: u64 = std.u64.saturating_mul(ms, 1_000_000u64)
+            state.speed_at_ns = .Some(std.u64.saturating_add(base_ns, delta))
+            state.scripted_speed_milli = cfg.script_speed_milli
+        }
+        .None => ()
+    }
+    match cfg.script_second_speed_at_ms {
+        .Some(ms) => {
+            let delta: u64 = std.u64.saturating_mul(ms, 1_000_000u64)
+            state.second_speed_at_ns = .Some(std.u64.saturating_add(base_ns, delta))
+            state.scripted_second_speed_milli = cfg.script_second_speed_milli
+        }
+        .None => ()
+    }
+    match cfg.script_step_at_ms {
+        .Some(ms) => {
+            let delta: u64 = std.u64.saturating_mul(ms, 1_000_000u64)
+            state.step_at_ns = .Some(std.u64.saturating_add(base_ns, delta))
+            state.scripted_step_count = cfg.script_step_count
+        }
+        .None => ()
+    }
+    match cfg.script_audio_track_at_ms {
+        .Some(ms) => {
+            let delta: u64 = std.u64.saturating_mul(ms, 1_000_000u64)
+            state.audio_track_at_ns = .Some(std.u64.saturating_add(base_ns, delta))
+            state.scripted_audio_track_number = cfg.script_audio_track_number
+        }
+        .None => ()
+    }
+    match cfg.script_second_audio_track_at_ms {
+        .Some(ms) => {
+            let delta: u64 = std.u64.saturating_mul(ms, 1_000_000u64)
+            state.second_audio_track_at_ns = .Some(std.u64.saturating_add(base_ns, delta))
+            state.scripted_second_audio_track_number = cfg.script_second_audio_track_number
+        }
+        .None => ()
+    }
 }
 
 priv fn player_declare_shell(state: PlayerState, mut sh: ui.app.Shell<PlayerWinId, PlayerMsg>) {
@@ -286,6 +389,26 @@ priv fn player_declare_shell(state: PlayerState, mut sh: ui.app.Shell<PlayerWinI
             .Some(deadline) => sh.at("player-volume-step", deadline, .VolumeStepAt)
             .None => ()
         }
+        match state.speed_at_ns {
+            .Some(deadline) => sh.at("player-speed", deadline, .SpeedAt)
+            .None => ()
+        }
+        match state.second_speed_at_ns {
+            .Some(deadline) => sh.at("player-speed2", deadline, .SecondSpeedAt)
+            .None => ()
+        }
+        match state.step_at_ns {
+            .Some(deadline) => sh.at("player-step", deadline, .StepAt)
+            .None => ()
+        }
+        match state.audio_track_at_ns {
+            .Some(deadline) => sh.at("player-track", deadline, .AudioTrackAt)
+            .None => ()
+        }
+        match state.second_audio_track_at_ns {
+            .Some(deadline) => sh.at("player-track2", deadline, .SecondAudioTrackAt)
+            .None => ()
+        }
         match state.duration_at_ns {
             .Some(deadline) => sh.at("player-duration", deadline, .DurationTimer)
             .None => ()
@@ -312,7 +435,7 @@ priv fn player_draw_window(_id: PlayerWinId, state: PlayerState, mut v: ui.View<
                 state.img_h,
                 state.sar_num,
                 state.sar_den,
-                .Deg0,
+                state.rotation,
             )
             if rect.w > 0.0 && rect.h > 0.0 {
                 v.image("frame", ui.Size { w: rect.w, h: rect.h }, state.frame_id)
@@ -337,6 +460,11 @@ priv fn player_draw_window(_id: PlayerWinId, state: PlayerState, mut v: ui.View<
         v.key(ui.KeyIn.Char { ch: 113u32 }, ui.Mods {}, .Quit)
         v.key(ui.KeyIn.Char { ch: 81u32 }, ui.Mods {}, .Quit)
         v.key(ui.KeyIn.Char { ch: 81u32 }, ui.Mods { shift: true }, .Quit)
+        v.key(ui.KeyIn.Char { ch: 91u32 }, ui.Mods {}, .SpeedDown)
+        v.key(ui.KeyIn.Char { ch: 93u32 }, ui.Mods {}, .SpeedUp)
+        v.key(ui.KeyIn.Char { ch: 65u32 }, ui.Mods {}, .NextAudioTrack)
+        v.key(ui.KeyIn.Char { ch: 97u32 }, ui.Mods {}, .NextAudioTrack)
+        v.key(ui.KeyIn.Char { ch: 46u32 }, ui.Mods {}, .StepFrame)
         v.key(ui.KeyIn.Escape, ui.Mods {}, .Escape)
     }
 }
@@ -420,6 +548,49 @@ priv fn player_handle_msg(
                 state.pending_volume_down = true
             }
         }
+        .SpeedAt => {
+            state.speed_at_ns = .None
+            state.pending_speed_milli = .Some(state.scripted_speed_milli)
+        }
+        .SecondSpeedAt => {
+            state.second_speed_at_ns = .None
+            state.pending_speed_milli = .Some(state.scripted_second_speed_milli)
+        }
+        .StepAt => {
+            state.step_at_ns = .None
+            let remaining_steps: u64 = state.scripted_step_count
+            state.scripted_step_count = 0u64
+            let step_i: u64 = 0u64
+            while step_i < remaining_steps {
+                if state.session.state is .Playing {
+                    state.pending_pause = true
+                }
+                state.pending_step_forward_count += 1u64
+                step_i += 1u64
+            }
+        }
+        .AudioTrackAt => {
+            state.audio_track_at_ns = .None
+            match state.scripted_audio_track_number {
+                .Some(number) => {
+                    state.pending_audio_track = .Some(.Track { track_number: number })
+                }
+                .None => {
+                    state.pending_audio_track = .Some(.Off)
+                }
+            }
+        }
+        .SecondAudioTrackAt => {
+            state.second_audio_track_at_ns = .None
+            match state.scripted_second_audio_track_number {
+                .Some(number) => {
+                    state.pending_audio_track = .Some(.Track { track_number: number })
+                }
+                .None => {
+                    state.pending_audio_track = .Some(.Off)
+                }
+            }
+        }
         .DurationTimer => {
             state.duration_at_ns = .None
             state.exit_at_ns = .None
@@ -465,6 +636,50 @@ priv fn player_handle_msg(
         }
         .ToggleMute => {
             state.pending_mute_toggle = true
+        }
+        .SpeedUp => {
+            let next_rate: u32 = player_speed_preset_step(state.speed_milli, true)
+            state.pending_speed_milli = .Some(next_rate)
+        }
+        .SpeedDown => {
+            let next_rate: u32 = player_speed_preset_step(state.speed_milli, false)
+            state.pending_speed_milli = .Some(next_rate)
+        }
+        .NextAudioTrack => {
+            let count: u64 = state.available_audio_tracks.len()
+            if count > 1u64 {
+                let current: Option<u64> = state.active_audio_track
+                let current_index: u64 = 0u64
+                let found: bool = false
+                let i: u64 = 0u64
+                while i < count {
+                    match current {
+                        .Some(number) => {
+                            if state.available_audio_tracks[i].track_number == number {
+                                current_index = i
+                                found = true
+                                break
+                            }
+                        }
+                        .None => ()
+                    }
+                    i += 1u64
+                }
+                let next_index: u64 = if found {
+                    (current_index + 1u64) % count
+                } else {
+                    0u64
+                }
+                state.pending_audio_track = .Some(.Track {
+                    track_number: state.available_audio_tracks[next_index].track_number
+                })
+            }
+        }
+        .StepFrame => {
+            if state.session.state is .Playing {
+                state.pending_pause = true
+            }
+            state.pending_step_forward_count += 1u64
         }
         .ToggleFullscreen => {
             state.fullscreen = !state.fullscreen

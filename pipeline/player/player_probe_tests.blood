@@ -1,0 +1,186 @@
+namespace bobine.pipeline
+
+priv fn player_probe_test_audio_budget(
+    path: std.path.OsPath,
+    env_dir: str,
+    track_number: u64,
+    max_packets: u64,
+) -> Result<(u64, bool), PlayerError> needs {
+    std.sys.Fs,
+    bobine.codec.FfmpegRaw,
+} {
+    let file_result: Result<bobine.io.MediaFile, bobine.io.MediaIoError> =
+        try bobine.io.MediaFile.open(path)
+    let file = match file_result {
+        .Ok(value) => value
+        .Err(err) => return .Err(.Io { err: err })
+    }
+    let measured: Result<(u64, bool), PlayerError> = try {
+        provide {
+            bobine.io.MediaReader.File(move file),
+            bobine.codec.AudioDecoder.Ffmpeg,
+        } {
+            let open_result: Result<bobine.demux.MediaDemuxer, bobine.demux.DemuxError> =
+                try bobine.demux.MediaDemuxer.open(bobine.demux.DemuxLimits {})
+            let demuxer = match open_result {
+                .Ok(value) => value
+                .Err(err) => fail PlayerError.Demux { err: err }
+            }
+            let track_rate: u32 = 0u32
+            let track_channels: u32 = 0u32
+            let track_private: Vec<u8> = []
+            let tracks = bobine.demux.media_tracks(demuxer)
+            for track in tracks {
+                if track.track_number == track_number && track.kind is .Audio {
+                    track_private = track.codec_private.clone()
+                    match track.audio {
+                        .Some(info) => {
+                            track_rate = info.sample_rate.to_u32()
+                            track_channels = info.channels
+                        }
+                        .None => ()
+                    }
+                }
+            }
+            let (validation, inspected) = player_probe_validate_audio_track_counted(
+                mut demuxer,
+                track_number,
+                track_rate,
+                track_channels,
+                track_private,
+                env_dir,
+                max_packets,
+            )
+            let ok: bool = match validation {
+                .Ok(_) => true
+                .Err(_) => false
+            }
+            (inspected, ok)
+        }
+    }
+    measured
+}
+
+@timeout(ms: 12000)
+test "live unsupported alternate audio track is omitted during probe" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        ui.WindowHost,
+        std.tasks.PoolTasks,
+        std.sys.HostTelemetry.Live,
+        bobine.codec.FfmpegRaw,
+    } {
+        let env_dir: str = player_test_env_lib_dir()
+        if env_dir.len() == 0u64 {
+            assert env_dir.len() == 0u64
+        } else {
+            let temp = std.test.TempDir.with_prefix("bobine-player-extra-audio")?
+            defer std.test.TempDir.close_quiet(move temp)
+            let dir_path: str = std.test.TempDir.path(temp)
+            let film_path = player_test_write_mkv(
+                dir_path,
+                "extra-audio.mkv",
+                PlayerMkvSpec {
+                    max_video_ns: 1_000_000_000i64
+                    max_audio_ns: 1_000_000_000i64
+                    extra_audio_track: true
+                    extra_audio_channels: 6u64
+                    extra_audio_corrupt_extradata: true
+                },
+            )?
+            let probed = player_probe_film(film_path, env_dir)?
+            assert probed.has_audio
+            assert probed.audio_tracks.len() == 1u64
+            assert probed.audio_tracks[0u64].track_number == 2u64
+            assert probed.audio_tracks[0u64].channels == 2u16
+            assert probed.active_audio_track is .Some(2u64)
+            let report = run_player_fake_headless(PlayerConfig {
+                path: film_path
+                ffmpeg_lib_dir: env_dir
+                headless: true
+                duration_ms: 900u64
+            })?
+            assert report.has_audio
+            assert report.active_audio_track is .Some(2u64)
+            assert report.frames_rendered > 0u64
+            assert report.audio_frames_played > 0u64
+            assert report.underruns == 0u64
+            assert !report.silent_fallback
+        }
+    }
+}
+
+@timeout(ms: 8000)
+test "audio probe counts every inspected packet toward its budget" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        bobine.codec.FfmpegRaw,
+    } {
+        let env_dir: str = player_test_env_lib_dir()
+        if env_dir.len() == 0u64 {
+            assert env_dir.len() == 0u64
+        } else {
+            let temp = std.test.TempDir.with_prefix("bobine-player-audio-budget")?
+            defer std.test.TempDir.close_quiet(move temp)
+            let dir_path: str = std.test.TempDir.path(temp)
+            let film_path = player_test_write_mkv(
+                dir_path,
+                "bounded-audio.mkv",
+                PlayerMkvSpec {
+                    max_video_ns: 1_000_000_000i64
+                    max_audio_ns: 1_000_000_000i64
+                    extra_audio_track: true
+                    extra_audio_channels: 2u64
+                    extra_audio_corrupt_extradata: false
+                },
+            )?
+            let (inspected, ok) = player_probe_test_audio_budget(
+                film_path,
+                env_dir,
+                3u64,
+                5u64,
+            )?
+            assert !ok
+            assert inspected == 5u64
+        }
+    }
+}
+
+@timeout(ms: 8000)
+test "MKV audio probe budget stops before a delayed secondary track" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        bobine.codec.FfmpegRaw,
+    } {
+        let env_dir: str = player_test_env_lib_dir()
+        if env_dir.len() == 0u64 {
+            assert env_dir.len() == 0u64
+        } else {
+            let temp = std.test.TempDir.with_prefix("bobine-player-delayed-secondary")?
+            defer std.test.TempDir.close_quiet(move temp)
+            let dir_path: str = std.test.TempDir.path(temp)
+            let film_path = player_test_write_mkv(
+                dir_path,
+                "delayed-secondary.mkv",
+                PlayerMkvSpec {
+                    max_video_ns: 1_000_000_000i64
+                    max_audio_ns: 1_000_000_000i64
+                    extra_audio_track: true
+                    extra_audio_channels: 2u64
+                    extra_audio_corrupt_extradata: false
+                },
+            )?
+            let (inspected, ok) = player_probe_test_audio_budget(
+                film_path,
+                env_dir,
+                3u64,
+                2u64,
+            )?
+            assert !ok
+            assert inspected == 2u64
+        }
+    }
+}

@@ -1,0 +1,757 @@
+namespace bobine.pipeline
+
+priv const PLAYER_MP4_REFERENCE_FIXTURE: str = "fixtures/reference-h264-aac.mp4"
+priv const PLAYER_MP4_MULTI_AUDIO_FIXTURE: str = "fixtures/multi-audio-mixed-sr.mp4"
+priv const PLAYER_MP4_SILENT_FIXTURE: str = "fixtures/silent-h264.mp4"
+priv const PLAYER_MP4_ROTATED_FIXTURE: str = "fixtures/rotated-90-vfr.mp4"
+
+@timeout(ms: 15000)
+test "live MP4 reference film plays to natural EOF in sync" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        ui.WindowHost,
+        std.tasks.PoolTasks,
+        std.sys.HostTelemetry.Live,
+        bobine.codec.FfmpegRaw,
+    } {
+        let env_dir: str = player_test_env_lib_dir()
+        if env_dir.len() == 0u64 {
+            assert env_dir.len() == 0u64
+        } else {
+            let report = run_player_fake_headless(PlayerConfig {
+                path: std.path.OsPath.from_str(PLAYER_MP4_REFERENCE_FIXTURE)
+                ffmpeg_lib_dir: env_dir
+                headless: true
+                play_to_end: true
+            })?
+            assert report.format is .Mp4
+            assert report.has_audio
+            assert report.video_eof
+            assert report.audio_eof
+            assert report.reached_ended
+            assert report.end_advances == 1u64
+            assert report.frames_decoded >= 170u64
+            assert report.frames_rendered > 0u64
+            assert report.rotation is .Deg0
+            assert report.display_width == 320u64
+            assert report.display_height == 180u64
+            assert report.active_audio_track is .Some(2u64)
+            assert report.underruns == 0u64
+            assert !report.audio_interrupted
+            assert !report.silent_fallback
+            assert report.sync_verdict is .WithinTarget
+            assert report.last_shown_pts_ns is .Some(_)
+        }
+    }
+}
+
+@timeout(ms: 12000)
+test "live MP4 reference bidirectional seek completes each target" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        ui.WindowHost,
+        std.tasks.PoolTasks,
+        std.sys.HostTelemetry.Live,
+        bobine.codec.FfmpegRaw,
+    } {
+        let env_dir: str = player_test_env_lib_dir()
+        if env_dir.len() == 0u64 {
+            assert env_dir.len() == 0u64
+        } else {
+            let forward = run_player_fake_headless(PlayerConfig {
+                path: std.path.OsPath.from_str(PLAYER_MP4_REFERENCE_FIXTURE)
+                ffmpeg_lib_dir: env_dir.clone()
+                headless: true
+                seek_at_ms: 150u64
+                seek_target_ns: .Some(1_500_000_000i64)
+                second_seek_at_ms: 550u64
+                second_seek_target_ns: .Some(4_200_000_000i64)
+                duration_ms: 1_050u64
+            })?
+            assert forward.seeks_completed == 2u64
+            assert forward.last_shown_pts_ns is .Some(pts)
+                && pts >= 4_200_000_000i64
+                && pts < 5_100_000_000i64
+            assert forward.frames_rendered > 0u64
+            assert forward.audio_frames_played > 0u64
+            assert !forward.reached_ended
+            assert !forward.silent_fallback
+
+            let backward = run_player_fake_headless(PlayerConfig {
+                path: std.path.OsPath.from_str(PLAYER_MP4_REFERENCE_FIXTURE)
+                ffmpeg_lib_dir: env_dir
+                headless: true
+                seek_at_ms: 150u64
+                seek_target_ns: .Some(4_200_000_000i64)
+                second_seek_at_ms: 550u64
+                second_seek_target_ns: .Some(500_000_000i64)
+                duration_ms: 1_050u64
+            })?
+            assert backward.seeks_completed == 2u64
+            assert backward.last_shown_pts_ns is .Some(pts)
+                && pts >= 500_000_000i64
+                && pts < 1_200_000_000i64
+            assert backward.frames_rendered > 0u64
+            assert backward.audio_frames_played > 0u64
+            assert !backward.reached_ended
+            assert !backward.silent_fallback
+        }
+    }
+}
+
+@timeout(ms: 20000)
+test "live MP4 multi-audio switches between 48 kHz and 44.1 kHz tracks" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        ui.WindowHost,
+        std.tasks.PoolTasks,
+        std.sys.HostTelemetry.Live,
+        bobine.codec.FfmpegRaw,
+    } {
+        let env_dir: str = player_test_env_lib_dir()
+        if env_dir.len() == 0u64 {
+            assert env_dir.len() == 0u64
+        } else {
+            let report = run_player_fake_headless(PlayerConfig {
+                path: std.path.OsPath.from_str(PLAYER_MP4_MULTI_AUDIO_FIXTURE)
+                ffmpeg_lib_dir: env_dir
+                headless: true
+                script_audio_track_at_ms: .Some(500u64)
+                script_audio_track_number: .Some(3u64)
+                script_second_audio_track_at_ms: .Some(1_300u64)
+                script_second_audio_track_number: .Some(2u64)
+                duration_ms: 2_200u64
+            })?
+            assert report.format is .Mp4
+            assert report.active_audio_track is .Some(2u64)
+            assert report.audio_track_switches == 2u64
+            assert !report.audio_track_switch_rejected
+            assert report.has_audio
+            assert report.frames_rendered > 0u64
+            assert report.audio_frames_played > 0u64
+            assert report.device_frames_consumed > 0u64
+            assert report.underruns == 0u64
+            assert !report.audio_interrupted
+            assert !report.silent_fallback
+            assert report.sync_verdict is .WithinTarget
+        }
+    }
+}
+
+@timeout(ms: 10000)
+test "live MP4 silent film plays to natural EOF without audio" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        ui.WindowHost,
+        std.tasks.PoolTasks,
+        std.sys.HostTelemetry.Live,
+        bobine.codec.FfmpegRaw,
+    } {
+        let env_dir: str = player_test_env_lib_dir()
+        if env_dir.len() == 0u64 {
+            assert env_dir.len() == 0u64
+        } else {
+            let report = run_player_fake_headless(PlayerConfig {
+                path: std.path.OsPath.from_str(PLAYER_MP4_SILENT_FIXTURE)
+                ffmpeg_lib_dir: env_dir
+                headless: true
+                play_to_end: true
+            })?
+            assert report.format is .Mp4
+            assert !report.has_audio
+            assert report.active_audio_track is .None
+            assert report.video_eof
+            assert report.audio_eof
+            assert report.reached_ended
+            assert report.end_advances == 1u64
+            assert report.frames_decoded >= 80u64
+            assert report.frames_decoded == report.frames_rendered
+            assert report.underruns == 0u64
+            assert !report.audio_interrupted
+            assert !report.silent_fallback
+        }
+    }
+}
+
+@timeout(ms: 12000)
+test "live rotated 90 VFR MP4 plays all frames upright" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        ui.WindowHost,
+        std.tasks.PoolTasks,
+        std.sys.HostTelemetry.Live,
+        bobine.codec.FfmpegRaw,
+    } {
+        let env_dir: str = player_test_env_lib_dir()
+        if env_dir.len() == 0u64 {
+            assert env_dir.len() == 0u64
+        } else {
+            let report = run_player_fake_headless(PlayerConfig {
+                path: std.path.OsPath.from_str(PLAYER_MP4_ROTATED_FIXTURE)
+                ffmpeg_lib_dir: env_dir
+                headless: true
+                play_to_end: true
+            })?
+            assert report.format is .Mp4
+            assert !report.has_audio
+            assert report.rotation is .Deg90
+            assert report.width == 320u64
+            assert report.height == 180u64
+            assert report.display_width == 180u64
+            assert report.display_height == 320u64
+            assert report.video_eof
+            assert report.reached_ended
+            assert report.end_advances == 1u64
+            assert report.frames_decoded == 68u64
+            assert report.frames_rendered == 68u64
+            assert report.last_shown_pts_ns is .Some(pts) && pts >= 2_900_000_000i64
+        }
+    }
+}
+
+@timeout(ms: 15000)
+test "live MP4 plays at one and a half times speed to EOF in sync" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        ui.WindowHost,
+        std.tasks.PoolTasks,
+        std.sys.HostTelemetry.Live,
+        bobine.codec.FfmpegRaw,
+    } {
+        let env_dir: str = player_test_env_lib_dir()
+        if env_dir.len() == 0u64 {
+            assert env_dir.len() == 0u64
+        } else {
+            let report = run_player_fake_headless(PlayerConfig {
+                path: std.path.OsPath.from_str(PLAYER_MP4_REFERENCE_FIXTURE)
+                ffmpeg_lib_dir: env_dir
+                headless: true
+                initial_speed_milli: 1_500u32
+                play_to_end: true
+            })?
+            assert report.speed_milli == 1_500u32
+            assert report.speed_changes == 0u64
+            assert report.reached_ended
+            assert report.end_advances == 1u64
+            assert report.video_eof
+            assert report.audio_eof
+            assert report.frames_decoded >= 170u64
+            assert report.frames_rendered > 0u64
+            assert report.audio_frames_played >= 150_000u64
+            assert report.audio_frames_played <= 260_000u64
+            assert report.underruns == 0u64
+            assert !report.audio_interrupted
+            assert !report.silent_fallback
+            assert report.sync_verdict is .WithinTarget
+        }
+    }
+}
+
+@timeout(ms: 25000)
+test "live MP4 plays at half speed to EOF in sync" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        ui.WindowHost,
+        std.tasks.PoolTasks,
+        std.sys.HostTelemetry.Live,
+        bobine.codec.FfmpegRaw,
+    } {
+        let env_dir: str = player_test_env_lib_dir()
+        if env_dir.len() == 0u64 {
+            assert env_dir.len() == 0u64
+        } else {
+            let report = run_player_fake_headless(PlayerConfig {
+                path: std.path.OsPath.from_str(PLAYER_MP4_REFERENCE_FIXTURE)
+                ffmpeg_lib_dir: env_dir
+                headless: true
+                initial_speed_milli: 500u32
+                play_to_end: true
+            })?
+            assert report.speed_milli == 500u32
+            assert report.speed_changes == 0u64
+            assert report.reached_ended
+            assert report.end_advances == 1u64
+            assert report.video_eof
+            assert report.audio_eof
+            assert report.frames_decoded >= 170u64
+            assert report.frames_rendered > 0u64
+            assert report.audio_frames_played >= 500_000u64
+            assert report.audio_frames_played <= 650_000u64
+            assert report.underruns == 0u64
+            assert !report.audio_interrupted
+            assert !report.silent_fallback
+            assert report.sync_verdict is .WithinTarget
+        }
+    }
+}
+
+@timeout(ms: 12000)
+test "live MP4 mid-playback speed changes stay in sync" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        ui.WindowHost,
+        std.tasks.PoolTasks,
+        std.sys.HostTelemetry.Live,
+        bobine.codec.FfmpegRaw,
+    } {
+        let env_dir: str = player_test_env_lib_dir()
+        if env_dir.len() == 0u64 {
+            assert env_dir.len() == 0u64
+        } else {
+            let report = run_player_fake_headless(PlayerConfig {
+                path: std.path.OsPath.from_str(PLAYER_MP4_REFERENCE_FIXTURE)
+                ffmpeg_lib_dir: env_dir
+                headless: true
+                script_speed_at_ms: .Some(250u64)
+                script_speed_milli: 1_500u32
+                script_second_speed_at_ms: .Some(850u64)
+                script_second_speed_milli: 1_000u32
+                duration_ms: 1_400u64
+            })?
+            assert report.speed_milli == 1_000u32
+            assert report.speed_changes == 2u64
+            assert report.frames_rendered > 0u64
+            assert report.audio_frames_played > 0u64
+            assert report.underruns == 0u64
+            assert !report.audio_interrupted
+            assert !report.silent_fallback
+            assert report.sync_verdict is .WithinTarget
+            assert report.last_shown_pts_ns is .Some(pts) && pts >= 1_100_000_000i64
+        }
+    }
+}
+
+@timeout(ms: 10000)
+test "live MP4 rejects an invalid audio track switch without interruption" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        ui.WindowHost,
+        std.tasks.PoolTasks,
+        std.sys.HostTelemetry.Live,
+        bobine.codec.FfmpegRaw,
+    } {
+        let env_dir: str = player_test_env_lib_dir()
+        if env_dir.len() == 0u64 {
+            assert env_dir.len() == 0u64
+        } else {
+            let report = run_player_fake_headless(PlayerConfig {
+                path: std.path.OsPath.from_str(PLAYER_MP4_MULTI_AUDIO_FIXTURE)
+                ffmpeg_lib_dir: env_dir
+                headless: true
+                script_audio_track_at_ms: .Some(300u64)
+                script_audio_track_number: .Some(99u64)
+                duration_ms: 900u64
+            })?
+            assert report.audio_track_switch_rejected
+            assert report.audio_track_switches == 0u64
+            assert report.active_audio_track is .Some(2u64)
+            assert report.frames_rendered > 0u64
+            assert report.audio_frames_played > 0u64
+            assert report.underruns == 0u64
+            assert !report.audio_interrupted
+            assert !report.silent_fallback
+            assert report.last_shown_pts_ns is .Some(_)
+        }
+    }
+}
+
+priv struct PlayerMp4RgbaFrame {
+    rgba: Vec<u8>
+    width: u64
+    height: u64
+    pts_ns: Option<i64>
+}
+
+priv fn player_mp4_decode_rgba_at(
+    path: std.path.OsPath,
+    target_ns: i64,
+    lib_dir: str,
+) -> Result<PlayerMp4RgbaFrame, PlayerError> needs {
+    std.sys.Fs,
+    bobine.codec.FfmpegRaw,
+} {
+    let open_result: Result<bobine.io.MediaFile, bobine.io.MediaIoError> =
+        try bobine.io.MediaFile.open(path)
+    let file = match open_result {
+        .Ok(value) => value
+        .Err(err) => return .Err(.Io { err: err })
+    }
+    let decoded: Result<PlayerMp4RgbaFrame, PlayerError> = try {
+        provide { bobine.io.MediaReader.File(move file) } {
+            let demux_result: Result<bobine.demux.MediaDemuxer, bobine.demux.DemuxError> =
+                try bobine.demux.MediaDemuxer.open(bobine.demux.DemuxLimits {})
+            let demuxer = match demux_result {
+                .Ok(value) => value
+                .Err(err) => fail PlayerError.Demux { err: err }
+            }
+            let primary = match bobine.demux.media_primary_video_track(demuxer) {
+                .Some(value) => value
+                .None => fail PlayerError.Decoder { err: .UnsupportedFormat }
+            }
+            let width: u32 = 0u32
+            let height: u32 = 0u32
+            let extradata: Vec<u8> = []
+            let colour: bobine.demux.ColourInfo = bobine.demux.ColourInfo {}
+            for track in bobine.demux.media_tracks(demuxer) {
+                if track.track_number == primary
+                    && track.kind is .Video
+                    && track.codec_id is .H264 {
+                    if track.video is .Some(info) {
+                        width = info.pixel_width
+                        height = info.pixel_height
+                        extradata = track.codec_private.clone()
+                        colour = bobine.demux.ColourInfo {
+                            matrix_coefficients: info.colour.matrix_coefficients
+                            transfer_characteristics: info.colour.transfer_characteristics
+                            primaries: info.colour.primaries
+                            range: info.colour.range
+                            chroma_siting_horz: info.colour.chroma_siting_horz
+                            chroma_siting_vert: info.colour.chroma_siting_vert
+                        }
+                    }
+                }
+            }
+            if width == 0u32 || height == 0u32 {
+                fail PlayerError.Decoder { err: .UnsupportedFormat }
+            }
+            let w64: u64 = width.to_u64()
+            let h64: u64 = height.to_u64()
+            let cw: u64 = (w64 + 1u64) / 2u64
+            let ch: u64 = (h64 + 1u64) / 2u64
+            let cfg = bobine.codec.VideoDecoderConfig {
+                width: width
+                height: height
+                timebase_num: 1i32
+                timebase_den: 1_000_000_000i32
+                extradata: extradata
+                lib_dir: lib_dir.clone()
+                container_colour: colour
+            }
+            provide { bobine.codec.VideoDecoder.Ffmpeg } {
+                let open_video: Result<(), bobine.codec.DecoderError> =
+                    try bobine.codec.VideoDecoder.open(cfg)
+                if open_video is .Err(err) {
+                    fail PlayerError.Decoder { err: err }
+                }
+                defer bobine.codec.VideoDecoder.close()
+                let y: Vec<u8> = Vec.filled(w64 * h64, 0u8)
+                let u: Vec<u8> = Vec.filled(cw * ch, 0u8)
+                let v: Vec<u8> = Vec.filled(cw * ch, 0u8)
+                let found: Option<PlayerMp4RgbaFrame> = .None
+                let done: bool = false
+                while !done {
+                    let next_result: Result<Option<bobine.demux.DemuxPacket>, bobine.demux.DemuxError> =
+                        try bobine.demux.media_next_packet(mut demuxer)
+                    let maybe_packet = match next_result {
+                        .Ok(value) => value
+                        .Err(err) => fail PlayerError.Demux { err: err }
+                    }
+                    let packet = match maybe_packet {
+                        .Some(value) => value
+                        .None => break,
+                    }
+                    if packet.track_number != primary {
+                        continue
+                    }
+                    let meta = bobine.codec.PacketMeta {
+                        pts_ns: packet.pts_ns
+                        dts_ns: .None
+                        keyframe: packet.keyframe
+                    }
+                    let sent: bool = false
+                    while !sent && !done {
+                        let send_result: Result<bobine.codec.SendOutcome, bobine.codec.DecoderError> =
+                            try bobine.codec.VideoDecoder.send(packet.data.view_of(), meta)
+                        let send_outcome = match send_result {
+                            .Ok(value) => value
+                            .Err(err) => fail PlayerError.Decoder { err: err }
+                        }
+                        match send_outcome {
+                            .Eof => {
+                                sent = true
+                                done = true
+                            }
+                            .Accepted | .NeedOutput => {
+                                if send_outcome is .Accepted {
+                                    sent = true
+                                }
+                                let receiving: bool = true
+                                while receiving && !done {
+                                    let recv_result: Result<bobine.codec.ReceiveOutcome<bobine.codec.VideoFrameInfo>, bobine.codec.DecoderError> =
+                                        try bobine.codec.VideoDecoder.receive(mut y, mut u, mut v)
+                                    let recv_outcome = match recv_result {
+                                        .Ok(value) => value
+                                        .Err(err) => fail PlayerError.Decoder { err: err }
+                                    }
+                                    match recv_outcome {
+                                        .Frame { value: info } => {
+                                            let pts: i64 = info.pts_ns ?? 0i64
+                                            if target_ns <= 0i64 || pts >= target_ns {
+                                                let layout_result: Result<bobine.video.Yuv420Layout, bobine.video.YuvError> =
+                                                    try bobine.video.tight_yuv420_layout(
+                                                        info.width.to_u64(),
+                                                        info.height.to_u64(),
+                                                        info.matrix,
+                                                        info.range,
+                                                        info.chroma,
+                                                    )
+                                                let layout = match layout_result {
+                                                    .Ok(value) => value
+                                                    .Err(err) => fail PlayerError.Decoder { err: .Internal }
+                                                }
+                                                let len: u64 =
+                                                    info.width.to_u64()
+                                                    * info.height.to_u64()
+                                                    * 4u64
+                                                let mut_rgba: Vec<u8> =
+                                                    Vec.filled(len, 0u8)
+                                                let convert: Result<(), bobine.video.YuvError> =
+                                                    try bobine.video.yuv420p_to_rgba8_simd(
+                                                        layout,
+                                                        y.view_of(),
+                                                        u.view_of(),
+                                                        v.view_of(),
+                                                        mut mut_rgba.slice_mut(0u64, len),
+                                                    )
+                                                if convert is .Err(err) {
+                                                    fail PlayerError.Decoder { err: .Internal }
+                                                }
+                                                found = .Some(PlayerMp4RgbaFrame {
+                                                    rgba: mut_rgba
+                                                    width: info.width.to_u64()
+                                                    height: info.height.to_u64()
+                                                    pts_ns: info.pts_ns
+                                                })
+                                                done = true
+                                                receiving = false
+                                            }
+                                        }
+                                        .NeedInput => {
+                                            receiving = false
+                                        }
+                                        .Eof => {
+                                            receiving = false
+                                            done = true
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                match found {
+                    .Some(frame) => frame
+                    .None => fail PlayerError.Decoder { err: .UnsupportedFormat }
+                }
+            }
+        }
+    }
+    decoded
+}
+
+priv fn player_mp4_pixel_bright(rgba: [u8], width: u64, height: u64, x: u64, y: u64) -> u8 {
+    let off: u64 = (y * width + x) * 4u64
+    let r: u64 = rgba[off].to_u64()
+    let g: u64 = rgba[off + 1u64].to_u64()
+    let b: u64 = rgba[off + 2u64].to_u64()
+    ((r + g + b) / 3u64).to_u8()
+}
+
+@timeout(ms: 12000)
+test "MP4 reference flashes decode bright and rotated fixture shows yellow top bar" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        bobine.codec.FfmpegRaw,
+    } {
+        let env_dir: str = player_test_env_lib_dir()
+        if env_dir.len() == 0u64 {
+            assert env_dir.len() == 0u64
+        } else {
+            let dark = player_mp4_decode_rgba_at(
+                std.path.OsPath.from_str(PLAYER_MP4_REFERENCE_FIXTURE),
+                500_000_000i64,
+                env_dir,
+            )?
+            assert dark.width == 320u64 && dark.height == 180u64
+            let dark_center: u8 = player_mp4_pixel_bright(
+                dark.rgba.view_of(),
+                320u64,
+                180u64,
+                160u64,
+                90u64,
+            )
+            assert dark_center < 100u8
+
+            let bright = player_mp4_decode_rgba_at(
+                std.path.OsPath.from_str(PLAYER_MP4_REFERENCE_FIXTURE),
+                1_200_000_000i64,
+                env_dir,
+            )?
+            let bright_center: u8 = player_mp4_pixel_bright(
+                bright.rgba.view_of(),
+                320u64,
+                180u64,
+                160u64,
+                90u64,
+            )
+            assert bright_center > 220u8
+
+            let rotated = player_mp4_decode_rgba_at(
+                std.path.OsPath.from_str(PLAYER_MP4_ROTATED_FIXTURE),
+                0i64,
+                env_dir,
+            )?
+            assert rotated.width == 320u64 && rotated.height == 180u64
+            let upright: Vec<u8> = []
+            let (up_w, up_h) = bobine.video.rotate_rgba8(
+                rotated.rgba.view_of(),
+                320u64,
+                180u64,
+                .Deg90,
+                mut upright,
+            )?
+            assert up_w == 180u64 && up_h == 320u64
+            let top_off: u64 = (10u64 * up_w + up_w / 2u64) * 4u64
+            let top_r: u8 = upright[top_off]
+            let top_g: u8 = upright[top_off + 1u64]
+            let top_b: u8 = upright[top_off + 2u64]
+            assert top_r > 180u8 && top_g > 150u8 && top_b < 100u8
+            let bottom_bright: u8 = player_mp4_pixel_bright(
+                upright.view_of(),
+                up_w,
+                up_h,
+                up_w / 2u64,
+                up_h - 10u64,
+            )
+            assert bottom_bright < 100u8
+        }
+    }
+}
+
+@timeout(ms: 25000)
+test "live MP4 mid-playback speed changes preserve every audio frame" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        ui.WindowHost,
+        std.tasks.PoolTasks,
+        std.sys.HostTelemetry.Live,
+        bobine.codec.FfmpegRaw,
+    } {
+        let env_dir: str = player_test_env_lib_dir()
+        if env_dir.len() == 0u64 {
+            assert env_dir.len() == 0u64
+        } else {
+            let control = run_player_fake_headless(PlayerConfig {
+                path: std.path.OsPath.from_str(PLAYER_MP4_REFERENCE_FIXTURE)
+                ffmpeg_lib_dir: env_dir.clone()
+                headless: true
+                play_to_end: true
+            })?
+            let changed = run_player_fake_headless(PlayerConfig {
+                path: std.path.OsPath.from_str(PLAYER_MP4_REFERENCE_FIXTURE)
+                ffmpeg_lib_dir: env_dir
+                headless: true
+                play_to_end: true
+                script_speed_at_ms: .Some(500u64)
+                script_speed_milli: 1_001u32
+                script_second_speed_at_ms: .Some(1_500u64)
+                script_second_speed_milli: 1_000u32
+            })?
+            assert control.reached_ended && changed.reached_ended
+            assert changed.speed_milli == 1_000u32
+            assert changed.speed_changes == 2u64
+            assert changed.audio_eof && changed.video_eof
+            assert changed.underruns == 0u64
+            assert !changed.audio_interrupted
+            assert !changed.silent_fallback
+            assert changed.sync_verdict is .WithinTarget
+            let frame_diff: u64 = if changed.audio_frames_played >= control.audio_frames_played {
+                changed.audio_frames_played - control.audio_frames_played
+            } else {
+                control.audio_frames_played - changed.audio_frames_played
+            }
+            assert frame_diff <= 500u64
+        }
+    }
+}
+
+@timeout(ms: 8000)
+test "live paused frame steps queue and render distinct frames in order" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        ui.WindowHost,
+        std.tasks.PoolTasks,
+        std.sys.HostTelemetry.Live,
+        bobine.codec.FfmpegRaw,
+    } {
+        let env_dir: str = player_test_env_lib_dir()
+        if env_dir.len() == 0u64 {
+            assert env_dir.len() == 0u64
+        } else {
+            let report = run_player_fake_headless(PlayerConfig {
+                path: std.path.OsPath.from_str(PLAYER_MP4_REFERENCE_FIXTURE)
+                ffmpeg_lib_dir: env_dir
+                headless: true
+                pause_at_ms: 120u64
+                pause_ms: 1_200u64
+                script_step_at_ms: .Some(250u64)
+                script_step_count: 4u64
+                duration_ms: 600u64
+            })?
+            assert report.paused_step_pts_ns.len() == 4u64
+            assert report.paused_step_pts_ns[0u64] < report.paused_step_pts_ns[1u64]
+            assert report.paused_step_pts_ns[1u64] < report.paused_step_pts_ns[2u64]
+            assert report.paused_step_pts_ns[2u64] < report.paused_step_pts_ns[3u64]
+            assert report.frames_rendered >= 4u64
+            assert !report.silent_fallback
+        }
+    }
+}
+
+@timeout(ms: 10000)
+test "live paused frame steps realign audio on resume" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        ui.WindowHost,
+        std.tasks.PoolTasks,
+        std.sys.HostTelemetry.Live,
+        bobine.codec.FfmpegRaw,
+    } {
+        let env_dir: str = player_test_env_lib_dir()
+        if env_dir.len() == 0u64 {
+            assert env_dir.len() == 0u64
+        } else {
+            let report = run_player_fake_headless(PlayerConfig {
+                path: std.path.OsPath.from_str(PLAYER_MP4_REFERENCE_FIXTURE)
+                ffmpeg_lib_dir: env_dir
+                headless: true
+                pause_at_ms: 150u64
+                pause_ms: 300u64
+                script_step_at_ms: .Some(250u64)
+                script_step_count: 3u64
+                duration_ms: 1_300u64
+            })?
+            assert report.paused_step_pts_ns.len() == 3u64
+            assert report.seeks_completed >= 1u64
+            assert report.frames_rendered > 0u64
+            assert report.audio_frames_played > 0u64
+            assert report.underruns == 0u64
+            assert !report.audio_interrupted
+            assert !report.silent_fallback
+            assert report.sync_verdict is .WithinTarget
+        }
+    }
+}

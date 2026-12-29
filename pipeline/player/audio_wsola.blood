@@ -1,0 +1,645 @@
+namespace bobine.pipeline
+
+priv fn player_audio_decoded_pending_frames(st: PlayerAudioState) -> u64 {
+    let total_frames: u64 = st.decoded_pending.len() / 2u64
+    std.u64.saturating_sub(total_frames, st.decoded_head_frames)
+}
+
+priv fn player_audio_decoded_append(mut st: PlayerAudioState, src: [f32]) {
+    let total_frames: u64 = st.decoded_pending.len() / 2u64
+    if st.decoded_head_frames > 0u64 && st.decoded_head_frames >= total_frames {
+        st.decoded_pending.clear()
+        st.decoded_head_frames = 0u64
+    }
+    for value in src {
+        st.decoded_pending.push(value)
+    }
+}
+
+priv fn player_audio_ceil_scaled(value: u64, mul: u64, div: u64) -> u64 {
+    if div == 0u64 || value == 0u64 || mul == 0u64 {
+        return 0u64
+    }
+    let wide = std.u64.mul_wide(value, mul)
+    let qr = std.u64.div_rem_wide(wide, div) catch {
+        std.DivByZero { .. } | std.Overflow { .. } => return std.u64.MAX
+    }
+    if qr.1 > 0u64 {
+        std.u64.saturating_add(qr.0, 1u64)
+    } else {
+        qr.0
+    }
+}
+
+priv fn player_audio_room_dev(st: PlayerAudioState) -> u64 {
+    std.u64.saturating_sub(st.max_queued_frames, player_audio_pending_frames(st))
+}
+
+priv fn player_audio_max_wsola_out(
+    room_dev: u64,
+    src_rate: u32,
+    out_rate: u32,
+) -> u64 {
+    if room_dev <= 2u64 || src_rate == 0u32 || out_rate == 0u32 {
+        return 0u64
+    }
+    let usable: u64 = room_dev - 2u64
+    player_audio_scale_u64(usable, src_rate.to_u64(), out_rate.to_u64())
+}
+
+priv fn player_audio_restore_decoded(
+    mut st: PlayerAudioState,
+    move decoded: Vec<f32>,
+    head: u64,
+) {
+    let total_frames: u64 = decoded.len() / 2u64
+    let remaining: u64 = std.u64.saturating_sub(total_frames, head)
+    if remaining == 0u64 {
+        decoded.clear()
+        st.decoded_pending = decoded
+        st.decoded_head_frames = 0u64
+        return
+    }
+    if head > 0u64 {
+        let off: u64 = head * 2u64
+        let rem: u64 = remaining * 2u64
+        if off >= rem {
+            std.Vec.copy_within(mut decoded, 0u64, off, rem)
+            std.Vec.truncate(mut decoded, rem)
+            st.decoded_pending = decoded
+            st.decoded_head_frames = 0u64
+            return
+        }
+    }
+    st.decoded_pending = decoded
+    st.decoded_head_frames = head
+}
+
+priv fn player_audio_wsola_pending_work(st: PlayerAudioState) -> bool {
+    match st.wsola {
+        .Some(scaler) => scaler.has_pending_work()
+        .None => false
+    }
+}
+
+/// Moves decoded source-rate audio through WSOLA and the resampler only while
+/// the device queue stays within `max_queued_frames`.
+priv fn player_audio_pump_decoded_budget(
+    mut st: PlayerAudioState,
+    mut out_buf: Vec<f32>,
+    bridge: std.sync.Shared<std.sync.Mutex<PlayerShared>>,
+) -> Result<(), PlayerError> {
+    let total_frames: u64 = st.decoded_pending.len() / 2u64
+    let head: u64 = std.num.min(st.decoded_head_frames, total_frames)
+    let decoded = std.mem.replace(mut st.decoded_pending, [])
+    if head >= total_frames {
+        if decoded.len() > 0u64 {
+            decoded.clear()
+        }
+        head = 0u64
+    } else if head > 0u64 {
+        let off: u64 = head * 2u64
+        let rem: u64 = (total_frames - head) * 2u64
+        if off >= rem {
+            std.Vec.copy_within(mut decoded, 0u64, off, rem)
+            std.Vec.truncate(mut decoded, rem)
+            head = 0u64
+        }
+    }
+    total_frames = decoded.len() / 2u64
+
+    let src_rate: u32 = st.decoded_rate
+    let out_rate: u32 = st.out_rate
+    if src_rate == 0u32 || out_rate == 0u32 || st.wsola is .None
+        || (total_frames - head == 0u64 && !player_audio_wsola_pending_work(st)) {
+        player_audio_restore_decoded(mut st, move decoded, head)
+        return .Ok(())
+    }
+
+    let scaler_opt = std.mem.replace(mut st.wsola, .None)
+    let scaler = match scaler_opt {
+        .Some(value) => value
+        .None => {
+            player_audio_restore_decoded(mut st, move decoded, head)
+            return .Ok(())
+        }
+    }
+    let wsola_out = std.mem.replace(mut st.wsola_out, [])
+
+    let running: bool = true
+    while running {
+        if player_bridge_want_stop(bridge) || player_bridge_audio_stop(bridge) {
+            break
+        }
+        let room_dev: u64 = player_audio_room_dev(st)
+        if room_dev == 0u64 {
+            break
+        }
+        let max_out: u64 = player_audio_max_wsola_out(room_dev, src_rate, out_rate)
+        if max_out == 0u64 {
+            break
+        }
+        let rate: u32 = scaler.rate_milli()
+        let hop: u64 = scaler.synth_hop_frames()
+        if rate != bobine.resample.NORMAL_SPEED_MILLI && max_out < hop {
+            break
+        }
+
+        let progress: u64 = 0u64
+        if scaler.has_pending_work() {
+            let rate_u: u64 = rate.to_u64()
+            let needed_now: u64 = std.u64.saturating_sub(
+                player_audio_scale_u64(
+                    scaler.total_received_frames(),
+                    1000u64,
+                    rate_u,
+                ),
+                scaler.total_emitted_frames(),
+            )
+            let use_full: bool = rate != bobine.resample.NORMAL_SPEED_MILLI
+                && needed_now <= max_out
+            let process_result: Result<u64, bobine.resample.WsolaError> =
+                if use_full {
+                    try scaler.process([], mut wsola_out)
+                } else {
+                    try scaler.process_bounded([], max_out, mut wsola_out)
+                }
+            match process_result {
+                .Ok(produced) => {
+                    if produced > 0u64 {
+                        let produced_len: u64 = produced * 2u64
+                        let append_result: Result<(), PlayerError> =
+                            player_audio_resample_append(
+                                mut st,
+                                mut out_buf,
+                                wsola_out.view_of()[0u64..produced_len],
+                            )
+                        match append_result {
+                            .Ok(_) => progress = produced
+                            .Err(err) => {
+                                st.wsola = .Some(scaler)
+                                st.wsola_out = wsola_out
+                                player_audio_restore_decoded(mut st, move decoded, head)
+                                return .Err(err)
+                            }
+                        }
+                    }
+                }
+                .Err(_) => {
+                    st.wsola = .Some(scaler)
+                    st.wsola_out = wsola_out
+                    player_audio_restore_decoded(mut st, move decoded, head)
+                    return .Err(.Decoder { err: .Internal })
+                }
+            }
+        }
+        if progress > 0u64 {
+            continue
+        }
+
+        let decoded_avail: u64 = total_frames - head
+        if decoded_avail == 0u64 {
+            break
+        }
+        let slice_frames: u64 = std.num.min(decoded_avail, PLAYER_PCM_CHUNK_FRAMES)
+        let sample_from: u64 = head * 2u64
+        let sample_to: u64 = (head + slice_frames) * 2u64
+        let slice: [f32] = decoded.view_of()[sample_from..sample_to]
+        let rate_u: u64 = rate.to_u64()
+        let target_after: u64 = player_audio_scale_u64(
+            std.u64.saturating_add(scaler.total_received_frames(), slice_frames),
+            1000u64,
+            rate_u,
+        )
+        let needed_after: u64 = std.u64.saturating_sub(
+            target_after,
+            scaler.total_emitted_frames(),
+        )
+        let use_full: bool = rate != bobine.resample.NORMAL_SPEED_MILLI
+            && needed_after <= max_out
+        let process_result: Result<u64, bobine.resample.WsolaError> =
+            if use_full {
+                try scaler.process(slice, mut wsola_out)
+            } else {
+                try scaler.process_bounded(slice, max_out, mut wsola_out)
+            }
+        match process_result {
+            .Ok(produced) => {
+                head += slice_frames
+                if produced > 0u64 {
+                    let produced_len: u64 = produced * 2u64
+                    let append_result: Result<(), PlayerError> =
+                        player_audio_resample_append(
+                            mut st,
+                            mut out_buf,
+                            wsola_out.view_of()[0u64..produced_len],
+                        )
+                    match append_result {
+                        .Ok(_) => ()
+                        .Err(err) => {
+                            st.wsola = .Some(scaler)
+                            st.wsola_out = wsola_out
+                            player_audio_restore_decoded(mut st, move decoded, head)
+                            return .Err(err)
+                        }
+                    }
+                }
+            }
+            .Err(_) => {
+                st.wsola = .Some(scaler)
+                st.wsola_out = wsola_out
+                player_audio_restore_decoded(mut st, move decoded, head)
+                return .Err(.Decoder { err: .Internal })
+            }
+        }
+    }
+
+    st.wsola = .Some(scaler)
+    st.wsola_out = wsola_out
+    player_audio_restore_decoded(mut st, move decoded, head)
+    .Ok(())
+}
+
+priv fn player_audio_scale_u64(value: u64, mul: u64, div: u64) -> u64 {
+    if div == 0u64 {
+        return 0u64
+    }
+    let wide = std.u64.mul_wide(value, mul)
+    let qr = std.u64.div_rem_wide(wide, div) catch {
+        std.DivByZero { .. } | std.Overflow { .. } => return 0u64
+    }
+    qr.0
+}
+
+priv fn player_wsola_opt(
+    sample_rate: u32,
+    rate_milli: u32,
+) -> Option<bobine.resample.WsolaScaler> {
+    try {
+        .Some(bobine.resample.WsolaScaler.new(sample_rate, rate_milli)?)
+    } catch {
+        bobine.resample.WsolaError.InvalidRate
+        | bobine.resample.WsolaError.InvalidSampleRate
+        | bobine.resample.WsolaError.OddInputLength => .None
+    }
+}
+
+priv fn player_wsola_nominal_delay_frames(sample_rate: u32, rate_milli: u32) -> u64 {
+    if sample_rate == 0u32 || rate_milli <= 1000u32 {
+        return 0u64
+    }
+    let raw_window: u64 = (sample_rate.to_u64() * 21u64) / 1000u64
+    let clamped: u64 = std.num.max(256u64, std.num.min(2048u64, raw_window))
+    let window_frames: u64 = if clamped % 2u64 == 0u64 { clamped } else { clamped - 1u64 }
+    let synth_hop: u64 = window_frames / 2u64
+    (synth_hop * (rate_milli.to_u64() - 1000u64)) / rate_milli.to_u64()
+}
+
+priv fn player_audio_resampler_delay_frames_inner(
+    st: PlayerAudioState,
+    active_rate_delay: bool,
+) -> u64 {
+    let source_rate: u32 = st.decoded_rate
+    if source_rate == 0u32 || st.out_rate == 0u32 {
+        return 0u64
+    }
+    let source_frames: u64 = 0u64
+    match st.wsola {
+        .Some(scaler) => {
+            let rate: u32 = scaler.rate_milli()
+            let measured: u64 = scaler.delay_frames()
+            let wsola_frames: u64 = if active_rate_delay && rate > 1000u32 && measured == 0u64 {
+                player_wsola_nominal_delay_frames(source_rate, rate)
+            } else {
+                measured
+            }
+            source_frames = std.u64.saturating_add(source_frames, wsola_frames)
+        }
+        .None => ()
+    }
+    match st.resampler {
+        .Some(resampler) => {
+            let latency: u64 = bobine.resample.StereoResampler.latency_frames(resampler)
+            source_frames = std.u64.saturating_add(source_frames, latency)
+        }
+        .None => ()
+    }
+    player_audio_scale_u64(source_frames, st.out_rate.to_u64(), source_rate.to_u64())
+}
+
+priv fn player_audio_resampler_delay_frames(st: PlayerAudioState) -> u64 {
+    player_audio_resampler_delay_frames_inner(st, !st.input_finished)
+}
+
+priv fn player_audio_resample_append(
+    mut st: PlayerAudioState,
+    mut out_buf: Vec<f32>,
+    input: [f32],
+) -> Result<(), PlayerError> {
+    let total_frames: u64 = input.len() / 2u64
+    let resampler = match std.mem.replace(mut st.resampler, .None) {
+        .Some(value) => value
+        .None => return .Err(.Decoder { err: .Internal })
+    }
+    let out_cap: u64 = st.out_cap_frames
+    let out_samples: u64 = out_cap * 2u64
+    let offset: u64 = 0u64
+    while offset < total_frames {
+        let chunk: u64 = std.num.min(total_frames - offset, PLAYER_PCM_CHUNK_FRAMES)
+        let sample_from: u64 = offset * 2u64
+        let sample_to: u64 = sample_from + chunk * 2u64
+        let input_slice: [f32] = input[sample_from..sample_to]
+        let process_result: Result<bobine.resample.StereoCounts, bobine.resample.ResampleError> =
+            try bobine.resample.StereoResampler.process_interleaved(
+                mut resampler,
+                input_slice,
+                mut out_buf.slice_mut(0u64, out_samples),
+            )
+        match process_result {
+            .Ok(counts) => {
+                if counts.frames_produced > 0u64 {
+                    let produced_len: u64 = counts.frames_produced * 2u64
+                    player_audio_pending_append(
+                        mut st,
+                        out_buf.view_of()[0u64..produced_len],
+                    )
+                }
+                if counts.frames_consumed == 0u64 {
+                    break
+                }
+                offset += counts.frames_consumed
+            }
+            .Err(_) => {
+                st.resampler = .Some(resampler)
+                return .Err(.Decoder { err: .Internal })
+            }
+        }
+    }
+    st.resampler = .Some(resampler)
+    .Ok(())
+}
+
+priv fn player_audio_resampler_tail_bound(
+    resampler: bobine.resample.StereoResampler,
+) -> u64 {
+    let in_rate: u32 = bobine.resample.StereoResampler.input_rate(resampler)
+    let out_rate: u32 = bobine.resample.StereoResampler.output_rate(resampler)
+    if in_rate == 0u32 || out_rate == 0u32 {
+        return 1u64
+    }
+    let latency: u64 = bobine.resample.StereoResampler.latency_frames(resampler)
+    let scaled: u64 = player_audio_ceil_scaled(
+        latency,
+        out_rate.to_u64(),
+        in_rate.to_u64(),
+    )
+    std.num.max(1u64, scaled)
+}
+
+priv fn player_audio_wsola_flush_step(
+    mut st: PlayerAudioState,
+    mut out_buf: Vec<f32>,
+) -> Result<bool, PlayerError> {
+    if st.wsola_eof_flushed {
+        return .Ok(true)
+    }
+    if st.wsola is .None {
+        st.wsola_eof_flushed = true
+        return .Ok(true)
+    }
+    let src_rate: u32 = st.decoded_rate
+    let out_rate: u32 = st.out_rate
+    if src_rate == 0u32 || out_rate == 0u32 {
+        st.wsola_eof_flushed = true
+        return .Ok(true)
+    }
+    let room_dev: u64 = player_audio_room_dev(st)
+    if room_dev == 0u64 {
+        return .Ok(false)
+    }
+    let max_out: u64 = player_audio_max_wsola_out(room_dev, src_rate, out_rate)
+    if max_out == 0u64 {
+        return .Ok(false)
+    }
+
+    let scaler_opt = std.mem.replace(mut st.wsola, .None)
+    let scaler = match scaler_opt {
+        .Some(value) => value
+        .None => {
+            st.wsola_eof_flushed = true
+            return .Ok(true)
+        }
+    }
+    let wsola_out = std.mem.replace(mut st.wsola_out, [])
+    let rate: u32 = scaler.rate_milli()
+    let rate_u: u64 = rate.to_u64()
+    let remaining: u64 = std.u64.saturating_sub(
+        player_audio_scale_u64(scaler.total_received_frames(), 1000u64, rate_u),
+        scaler.total_emitted_frames(),
+    )
+    let use_full: bool = rate != bobine.resample.NORMAL_SPEED_MILLI
+        && remaining <= max_out
+    let flush_result: (u64, bool) = if use_full {
+        let produced_full: u64 = scaler.flush(mut wsola_out)
+        (produced_full, true)
+    } else {
+        scaler.flush_bounded(max_out, mut wsola_out)
+    }
+    let produced: u64 = flush_result.0
+    let done: bool = flush_result.1
+    if produced > 0u64 {
+        let produced_len: u64 = produced * 2u64
+        let append_result: Result<(), PlayerError> =
+            player_audio_resample_append(
+                mut st,
+                mut out_buf,
+                wsola_out.view_of()[0u64..produced_len],
+            )
+        match append_result {
+            .Ok(_) => ()
+            .Err(err) => {
+                st.wsola = .Some(scaler)
+                st.wsola_out = wsola_out
+                return .Err(err)
+            }
+        }
+    }
+    st.wsola = .Some(scaler)
+    st.wsola_out = wsola_out
+    if done {
+        st.wsola_eof_flushed = true
+    }
+    .Ok(done)
+}
+
+priv fn player_audio_resampler_flush_step(
+    mut st: PlayerAudioState,
+    mut out_buf: Vec<f32>,
+) -> Result<bool, PlayerError> {
+    if st.resampler_eof_flushed {
+        return .Ok(true)
+    }
+    if st.resampler is .None {
+        st.resampler_eof_flushed = true
+        return .Ok(true)
+    }
+    let resampler_opt = std.mem.replace(mut st.resampler, .None)
+    let resampler = match resampler_opt {
+        .Some(value) => value
+        .None => {
+            st.resampler_eof_flushed = true
+            return .Ok(true)
+        }
+    }
+    let room_dev: u64 = player_audio_room_dev(st)
+    let tail_bound: u64 = player_audio_resampler_tail_bound(resampler)
+    if room_dev < tail_bound || st.out_cap_frames == 0u64 {
+        st.resampler = .Some(resampler)
+        return .Ok(false)
+    }
+    let allowed_frames: u64 = std.num.min(room_dev, st.out_cap_frames)
+    let out_samples: u64 = allowed_frames * 2u64
+    let flush_result: Result<u64, bobine.resample.ResampleError> =
+        try bobine.resample.StereoResampler.flush_interleaved(
+            mut resampler,
+            mut out_buf.slice_mut(0u64, out_samples),
+        )
+    match flush_result {
+        .Ok(flushed) => {
+            if flushed > 0u64 {
+                let written_len: u64 = flushed * 2u64
+                player_audio_pending_append(
+                    mut st,
+                    out_buf.view_of()[0u64..written_len],
+                )
+            }
+            st.resampler = .Some(resampler)
+            if flushed == 0u64 {
+                st.resampler_eof_flushed = true
+                return .Ok(true)
+            }
+            .Ok(false)
+        }
+        .Err(_) => {
+            st.resampler = .Some(resampler)
+            .Err(.Decoder { err: .Internal })
+        }
+    }
+}
+
+priv fn player_audio_reset_processors(mut st: PlayerAudioState) {
+    match std.mem.replace(mut st.wsola, .None) {
+        .Some(scaler) => {
+            let local_scaler = scaler
+            bobine.resample.WsolaScaler.reset(mut local_scaler)
+            st.wsola = .Some(local_scaler)
+        }
+        .None => ()
+    }
+    match std.mem.replace(mut st.resampler, .None) {
+        .Some(resampler) => {
+            let local_resampler = resampler
+            bobine.resample.StereoResampler.reset(mut local_resampler)
+            st.resampler = .Some(local_resampler)
+        }
+        .None => ()
+    }
+}
+
+/// Drains buffered pre-gap WSOLA and resampler tails within the PCM budget, then resets them.
+priv fn player_audio_flush_gap_tail_step(
+    mut st: PlayerAudioState,
+    mut out_buf: Vec<f32>,
+    bridge: std.sync.Shared<std.sync.Mutex<PlayerShared>>,
+) -> Result<bool, PlayerError> {
+    if st.gap_hold_tail_flushed {
+        return .Ok(true)
+    }
+    if player_audio_decoded_pending_frames(st) > 0u64 {
+        let pump_res: Result<(), PlayerError> =
+            player_audio_pump_decoded_budget(mut st, mut out_buf, bridge)
+        match pump_res {
+            .Ok(_) => ()
+            .Err(err) => return .Err(err)
+        }
+        if player_audio_decoded_pending_frames(st) > 0u64 {
+            return .Ok(false)
+        }
+    }
+    let wsola_res: Result<bool, PlayerError> =
+        player_audio_wsola_flush_step(mut st, mut out_buf)
+    match wsola_res {
+        .Err(err) => return .Err(err)
+        .Ok(false) => return .Ok(false)
+        .Ok(true) => ()
+    }
+    let resampler_res: Result<bool, PlayerError> =
+        player_audio_resampler_flush_step(mut st, mut out_buf)
+    match resampler_res {
+        .Err(err) => return .Err(err)
+        .Ok(false) => return .Ok(false)
+        .Ok(true) => ()
+    }
+    player_audio_reset_processors(mut st)
+    st.wsola_eof_flushed = false
+    st.resampler_eof_flushed = false
+    st.gap_hold_tail_flushed = true
+    .Ok(true)
+}
+
+priv fn player_audio_apply_speed(
+    mut st: PlayerAudioState,
+    new_rate: u32,
+    new_seq: u64,
+    bridge: std.sync.Shared<std.sync.Mutex<PlayerShared>>,
+) {
+    if new_rate < bobine.resample.MIN_SPEED_MILLI
+        || new_rate > bobine.resample.MAX_SPEED_MILLI {
+        st.applied_speed_seq = new_seq
+        player_bridge_note_speed_applied(bridge, st.generation, new_seq)
+        return
+    }
+    if new_rate == st.speed_milli {
+        st.applied_speed_seq = new_seq
+        player_bridge_note_speed_applied(bridge, st.generation, new_seq)
+        return
+    }
+    let old_delay: u64 = player_audio_resampler_delay_frames(st)
+    match std.mem.replace(mut st.wsola, .None) {
+        .Some(scaler) => {
+            let local_scaler = scaler
+            let set_result: Result<(), bobine.resample.WsolaError> =
+                try local_scaler.set_rate_milli(new_rate)
+            match set_result {
+                .Err(_) => {
+                    st.wsola = .Some(local_scaler)
+                    st.applied_speed_seq = new_seq
+                    player_bridge_note_speed_applied(bridge, st.generation, new_seq)
+                    return
+                }
+                .Ok(_) => st.wsola = .Some(local_scaler)
+            }
+        }
+        .None => ()
+    }
+    st.speed_milli = new_rate
+    st.applied_speed_seq = new_seq
+    if !st.start_anchor_known && st.device_frames_written == 0u64 {
+        player_bridge_note_speed_applied(bridge, st.generation, new_seq)
+        return
+    }
+    let switch_frame: u64 = std.u64.saturating_add(
+        st.media_base_frame,
+        st.device_frames_written,
+    )
+    player_bridge_push_speed_transition(
+        bridge,
+        PlayerSpeedTransition {
+            generation: st.generation
+            seq: new_seq
+            switch_frame: switch_frame
+            rate_milli: new_rate
+            old_delay_frames: old_delay
+        },
+    )
+}

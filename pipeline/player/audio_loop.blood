@@ -60,7 +60,8 @@ priv fn player_audio_ensure_rate(
         return .Err(.Decoder { err: .UnsupportedFormat })
     }
     let needs_resampler: bool = st.decoded_rate != decoded_rate || st.resampler is .None
-    if !needs_resampler {
+    let needs_wsola: bool = st.decoded_rate != decoded_rate || st.wsola is .None
+    if !needs_resampler && !needs_wsola {
         return .Ok(())
     }
     let first_rate: bool = st.decoded_rate == 0u32
@@ -69,8 +70,17 @@ priv fn player_audio_ensure_rate(
         .Some(value) => value
         .None => return .Err(.Decoder { err: .UnsupportedFormat })
     }
+    let wsola_opt = player_wsola_opt(decoded_rate, st.speed_milli)
+    let wsola = match wsola_opt {
+        .Some(value) => value
+        .None => return .Err(.Decoder { err: .UnsupportedFormat })
+    }
     st.resampler = .Some(resampler)
+    st.wsola = .Some(wsola)
     st.decoded_rate = decoded_rate
+    if st.wsola_out.len() == 0u64 {
+        st.wsola_out = Vec.with_capacity<f32>(PLAYER_WSOLA_OUT_CAP_FRAMES * 2u64)
+    }
     let out_cap: u64 = std.num.max(
         16u64,
         std.u64.saturating_add(
@@ -91,6 +101,78 @@ priv fn player_audio_ensure_rate(
         st.ring = player_replay_ring_new(replay_cap)
     }
     .Ok(())
+}
+
+priv fn player_audio_scale_and_resample(
+    mut st: PlayerAudioState,
+    mut out_buf: Vec<f32>,
+    input: [f32],
+) -> Result<(), PlayerError> {
+    let scaler_opt = std.mem.replace(mut st.wsola, .None)
+    let scaler = match scaler_opt {
+        .Some(value) => value
+        .None => return .Err(.Decoder { err: .Internal })
+    }
+    let wsola_out = std.mem.replace(mut st.wsola_out, [])
+    let total_frames: u64 = input.len() / 2u64
+    let offset: u64 = 0u64
+    while offset < total_frames {
+        let chunk: u64 = std.num.min(total_frames - offset, PLAYER_PCM_CHUNK_FRAMES)
+        let sample_from: u64 = offset * 2u64
+        let sample_to: u64 = sample_from + chunk * 2u64
+        let source_slice: [f32] = input[sample_from..sample_to]
+        let process_result: Result<u64, bobine.resample.WsolaError> =
+            try scaler.process(source_slice, mut wsola_out)
+        match process_result {
+            .Ok(produced) => {
+                if produced > 0u64 {
+                    let produced_len: u64 = produced * 2u64
+                    let append_result: Result<(), PlayerError> =
+                        player_audio_resample_append(
+                            mut st,
+                            mut out_buf,
+                            wsola_out.view_of()[0u64..produced_len],
+                        )
+                    match append_result {
+                        .Ok(_) => ()
+                        .Err(err) => {
+                            st.wsola = .Some(scaler)
+                            st.wsola_out = wsola_out
+                            return .Err(err)
+                        }
+                    }
+                }
+                offset += chunk
+            }
+            .Err(_) => {
+                st.wsola = .Some(scaler)
+                st.wsola_out = wsola_out
+                return .Err(.Decoder { err: .Internal })
+            }
+        }
+    }
+    st.wsola = .Some(scaler)
+    st.wsola_out = wsola_out
+    .Ok(())
+}
+
+priv fn player_audio_release_gap_hold(
+    mut st: PlayerAudioState,
+    mut out_buf: Vec<f32>,
+    bridge: std.sync.Shared<std.sync.Mutex<PlayerShared>>,
+) -> Result<(), PlayerError> {
+    if !st.gap_hold_tail_flushed {
+        player_audio_reset_processors(mut st)
+        st.wsola_eof_flushed = false
+        st.resampler_eof_flushed = false
+        st.gap_hold_tail_flushed = true
+    }
+    let held: Vec<f32> = std.mem.replace(mut st.gap_hold_raw, [])
+    if held.len() == 0u64 {
+        return .Ok(())
+    }
+    player_audio_decoded_append(mut st, held.view_of())
+    player_audio_pump_decoded_budget(mut st, mut out_buf, bridge)
 }
 
 priv fn player_audio_consume_frame(
@@ -129,9 +211,17 @@ priv fn player_audio_consume_frame(
             }
         }
     }
+    let prev_expected_ns: i64 = st.expected_audio_ns
+    let raw_scale_tol_ns: i64 = if st.timestamp_scale_ns > std.i64.MAX.to_u64() {
+        std.i64.MAX
+    } else {
+        st.timestamp_scale_ns.to_i64()
+    }
+    let scale_tol_ns: i64 = std.num.min(raw_scale_tol_ns, 10_000_000i64)
+    let gap_tol_ns: i64 =
+        std.num.max(PLAYER_AUDIO_FIRST_GAP_TOL_NS, scale_tol_ns)
     let gap_detected: bool = if st.have_running_sample_pos {
-        std.i64.saturating_sub(raw_pts_ns, st.expected_audio_ns)
-            > PLAYER_AUDIO_GAP_THRESHOLD_NS
+        std.i64.saturating_sub(raw_pts_ns, st.expected_audio_ns) > gap_tol_ns
     } else {
         false
     }
@@ -146,8 +236,12 @@ priv fn player_audio_consume_frame(
     } else {
         player_audio_snap_pts_sample(st, raw_sample, total_frames, frame_rate)
     }
+    let trim_start_ns: i64 = match st.edit_start_ns {
+        .Some(edit_start) => std.num.max(st.target_ns, edit_start)
+        .None => st.target_ns
+    }
     if !st.have_target_sample || st.target_sample_rate != frame_rate {
-        st.target_sample = player_signed_ns_to_samples_round(st.target_ns, frame_rate)
+        st.target_sample = player_signed_ns_to_samples_round(trim_start_ns, frame_rate)
         st.target_sample_rate = frame_rate
         st.have_target_sample = true
     }
@@ -200,25 +294,48 @@ priv fn player_audio_consume_frame(
     }
     let first_kept_sample: i64 = std.i64.saturating_add(frame_start_sample, front_i64)
     let first_ts_ns: i64 = player_samples_to_ns(first_kept_sample, frame_rate)
-    let scale_tol_ns: i64 = if st.timestamp_scale_ns > std.i64.MAX.to_u64() {
-        std.i64.MAX
-    } else {
-        st.timestamp_scale_ns.to_i64()
+    let explicit_edit_gap: bool = match st.edit_start_ns {
+        .Some(edit_start) => edit_start > st.target_ns && first_ts_ns >= edit_start
+        .None => false
     }
-    let first_gap_tol_ns: i64 =
-        std.num.max(PLAYER_AUDIO_FIRST_GAP_TOL_NS, scale_tol_ns)
     let first_gap_detected: bool = !st.have_retained_frame
-        && std.i64.saturating_sub(first_ts_ns, st.target_ns) > first_gap_tol_ns
+        && (explicit_edit_gap
+            || std.i64.saturating_sub(first_ts_ns, st.target_ns) > gap_tol_ns)
     st.have_retained_frame = true
     let holding_gap: bool = (gap_detected || first_gap_detected)
         && !st.gap_hold_active
     if holding_gap {
+        let is_mid_stream: bool = gap_detected && st.start_anchor_known
+        let gap_ns: i64 = if is_mid_stream {
+            std.num.max(0i64, std.i64.saturating_sub(first_ts_ns, prev_expected_ns))
+        } else {
+            0i64
+        }
+        let credit_ns: i64 = if is_mid_stream {
+            std.num.min(gap_ns, st.gap_debt_ns)
+        } else {
+            0i64
+        }
         st.gap_hold_active = true
         st.gap_hold_pts_ns = first_ts_ns
+        st.gap_hold_mid_stream = is_mid_stream
+        st.gap_hold_tail_flushed = !is_mid_stream
+        if is_mid_stream {
+            st.wsola_eof_flushed = false
+            st.resampler_eof_flushed = false
+        }
+        st.gap_hold_target_ns = std.i64.saturating_sub(gap_ns, credit_ns)
+        st.gap_hold_credit_ns = credit_ns
+        st.gap_hold_elapsed_ns = 0i64
+        st.gap_hold_last_mono_ns = 0u64
+        st.gap_hold_drain_eta_mono_ns = 0u64
         st.gap_hold_resume_receive = true
-        st.gap_hold_out.clear()
-        st.waiting_for_packets = true
-        player_bridge_set_audio_waiting(bridge, true)
+        st.gap_hold_raw.clear()
+        // Mid-stream gaps stay in AudioMaster until pre-gap device PCM drains.
+        if !is_mid_stream {
+            st.waiting_for_packets = true
+            player_bridge_set_audio_waiting(bridge, true)
+        }
     } else if !st.start_anchor_known {
         st.start_media_ns = first_ts_ns
         st.media_base_frame = player_media_ns_to_out_frames(first_ts_ns, st.out_rate)
@@ -227,49 +344,25 @@ priv fn player_audio_consume_frame(
         player_bridge_note_start_anchor(bridge, first_ts_ns, st.media_base_frame)
     }
 
-    let resampler = match std.mem.replace(mut st.resampler, .None) {
-        .Some(value) => value
-        .None => return .Err(.Decoder { err: .Internal })
-    }
-    let out_cap: u64 = st.out_cap_frames
-    let out_samples: u64 = out_cap * 2u64
-    let offset: u64 = 0u64
-    while offset < kept {
-        let chunk: u64 = std.num.min(kept - offset, PLAYER_PCM_CHUNK_FRAMES)
-        let sample_from: u64 = (total_front + offset) * 2u64
-        let sample_to: u64 = sample_from + chunk * 2u64
-        let input_slice: [f32] = pcm[sample_from..sample_to]
-        let process_result: Result<bobine.resample.StereoCounts, bobine.resample.ResampleError> =
-            try bobine.resample.StereoResampler.process_interleaved(
-                mut resampler,
-                input_slice,
-                mut out_buf.slice_mut(0u64, out_samples),
-            )
-        match process_result {
-            .Ok(counts) => {
-                if counts.frames_produced > 0u64 {
-                    let produced_len: u64 = counts.frames_produced * 2u64
-                    if holding_gap {
-                        for value in out_buf.view_of()[0u64..produced_len] {
-                            st.gap_hold_out.push(value)
-                        }
-                    } else {
-                        player_audio_pending_append(mut st, out_buf.view_of()[0u64..produced_len])
-                    }
-                }
-                if counts.frames_consumed == 0u64 {
-                    break
-                }
-                offset += counts.frames_consumed
-            }
-            .Err(_) => {
-                st.resampler = .Some(resampler)
-                return .Err(.Decoder { err: .Internal })
-            }
+    let sample_from: u64 = total_front * 2u64
+    let sample_to: u64 = sample_from + kept * 2u64
+    let raw_slice: [f32] = pcm[sample_from..sample_to]
+    if holding_gap {
+        for value in raw_slice {
+            st.gap_hold_raw.push(value)
         }
+        return .Ok(true)
     }
-    st.resampler = .Some(resampler)
-    .Ok(holding_gap)
+    player_audio_decoded_append(mut st, raw_slice)
+    let pump_result: Result<(), PlayerError> = player_audio_pump_decoded_budget(
+        mut st,
+        mut out_buf,
+        bridge,
+    )
+    match pump_result {
+        .Ok(_) => .Ok(false)
+        .Err(err) => .Err(err)
+    }
 }
 
 priv fn player_audio_receive_frames(
@@ -382,7 +475,7 @@ priv fn player_audio_feed_packet(
     .Ok(sent)
 }
 
-priv fn player_audio_drain_decoder(
+priv fn player_audio_drain_decoder_source(
     mut st: PlayerAudioState,
     mut out_buf: Vec<f32>,
     mut pcm: Vec<f32>,
@@ -427,37 +520,6 @@ priv fn player_audio_drain_decoder(
     if !saw_eof {
         return .Err(.Decoder { err: .Internal })
     }
-
-    if st.resampler is .None {
-        return .Ok(true)
-    }
-    let out_samples: u64 = st.out_cap_frames * 2u64
-    let resampler = match std.mem.replace(mut st.resampler, .None) {
-        .Some(value) => value
-        .None => return .Ok(true)
-    }
-    let flushing: bool = true
-    while flushing {
-        let flush_result: Result<u64, bobine.resample.ResampleError> =
-            try bobine.resample.StereoResampler.flush_interleaved(
-                mut resampler,
-                mut out_buf.slice_mut(0u64, out_samples),
-            )
-        match flush_result {
-            .Ok(flushed) => {
-                if flushed == 0u64 {
-                    flushing = false
-                } else {
-                    player_audio_pending_append(mut st, out_buf.view_of()[0u64..flushed * 2u64])
-                }
-            }
-            .Err(_) => {
-                st.resampler = .Some(resampler)
-                return .Err(.Decoder { err: .Internal })
-            }
-        }
-    }
-    st.resampler = .Some(resampler)
     .Ok(true)
 }
 
@@ -512,7 +574,7 @@ priv fn player_audio_refresh_played(
 }
 
 priv fn player_audio_worker_cleanup(
-    move audio_pkt_q: Option<BoundedQueue<PlayerPacketItem>>,
+    move audio_pkt_q: Option<BoundedQueue<PlayerPacket>>,
     move shared: std.sync.Shared<std.sync.Mutex<PlayerShared>>,
     eof: bool,
 ) needs {
@@ -557,6 +619,54 @@ priv fn player_audio_after_write_error(
     }
 }
 
+priv fn player_audio_try_finish_eof(
+    mut st: PlayerAudioState,
+    mut out_buf: Vec<f32>,
+    bridge: std.sync.Shared<std.sync.Mutex<PlayerShared>>,
+    reply_ch: std.sync.Channel<PlayerAudioReply>,
+) -> Result<(), PlayerError> {
+    if !st.source_eof_drained || st.input_finished {
+        return .Ok(())
+    }
+    if player_audio_decoded_pending_frames(st) > 0u64 {
+        return .Ok(())
+    }
+    let wsola_result: Result<bool, PlayerError> =
+        player_audio_wsola_flush_step(mut st, mut out_buf)
+    let wsola_done: bool = match wsola_result {
+        .Ok(done) => done
+        .Err(err) => return .Err(err)
+    }
+    if !wsola_done {
+        return .Ok(())
+    }
+    let resampler_result: Result<bool, PlayerError> =
+        player_audio_resampler_flush_step(mut st, mut out_buf)
+    let resampler_done: bool = match resampler_result {
+        .Ok(done) => done
+        .Err(err) => return .Err(err)
+    }
+    if !resampler_done {
+        return .Ok(())
+    }
+    if player_audio_pending_frames(st) > 0u64 {
+        return .Ok(())
+    }
+    st.input_finished = true
+    st.waiting_for_packets = false
+    if !st.start_anchor_known {
+        st.start_anchor_known = true
+        st.last_media_frames = st.media_base_frame
+        player_bridge_note_start_anchor(
+            bridge,
+            st.start_media_ns,
+            st.media_base_frame,
+        )
+    }
+    player_audio_flush_pending_replies(mut st, bridge, reply_ch)
+    .Ok(())
+}
+
 priv fn player_audio_handle_eof(
     mut st: PlayerAudioState,
     mut out_buf: Vec<f32>,
@@ -568,7 +678,7 @@ priv fn player_audio_handle_eof(
     std.tasks.Tasks,
 } {
     let drain_out: Result<bool, PlayerError> =
-        player_audio_drain_decoder(
+        player_audio_drain_decoder_source(
             mut st,
             mut out_buf,
             mut pcm,
@@ -577,23 +687,21 @@ priv fn player_audio_handle_eof(
     match drain_out {
         .Ok(ok) => {
             if ok {
-                st.input_finished = true
-                st.waiting_for_packets = false
-                if !st.start_anchor_known {
-                    st.start_anchor_known = true
-                    st.last_media_frames = st.media_base_frame
-                    player_bridge_note_start_anchor(
+                st.source_eof_drained = true
+                let finish_out: Result<(), PlayerError> =
+                    player_audio_try_finish_eof(
+                        mut st,
+                        mut out_buf,
                         bridge,
-                        st.start_media_ns,
-                        st.media_base_frame,
+                        reply_ch,
                     )
+                match finish_out {
+                    .Ok(_) => true
+                    .Err(err) => {
+                        player_bridge_fatal(bridge, err)
+                        false
+                    }
                 }
-                player_audio_flush_pending_replies(
-                    mut st,
-                    bridge,
-                    reply_ch,
-                )
-                true
             } else {
                 false
             }

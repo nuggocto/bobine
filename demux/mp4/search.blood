@@ -1,0 +1,161 @@
+namespace bobine.demux
+
+priv fn mp4_stss_contains(stss: [u64], sample_number: u64) -> bool {
+    let lo: u64 = 0u64
+    let hi: u64 = stss.len()
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2u64
+        if stss[mid] == sample_number {
+            return true
+        } else if stss[mid] < sample_number {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    false
+}
+
+
+priv fn mp4_find_sample_at_or_before(
+    data: Mp4TrackData,
+    target_ns: i64,
+) -> u64 fails { DemuxError } {
+    if data.sample_count == 0u64 || data.stts.len() == 0u64 {
+        return 0u64
+    }
+    let raw_target = std.i64.checked_sub(target_ns, data.empty_offset_ns) catch {
+        std.Overflow { .. } => fail .TimestampOverflow,
+    }
+    let raw_target = std.i64.checked_add(raw_target, data.media_time_ns) catch {
+        std.Overflow { .. } => fail .TimestampOverflow,
+    }
+
+    let runs = data.stts.view_of()
+    let lo: u64 = 0u64
+    let hi: u64 = runs.len()
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2u64
+        let run = runs[mid]
+        let start_ns: i64 = mp4_sample_dts_raw_ns(data, run.start_ticks)?
+        if start_ns <= raw_target {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    if lo == 0u64 {
+        return 0u64
+    }
+    let run = runs[lo - 1u64]
+    let offset_lo: u64 = 0u64
+    let offset_hi: u64 = run.count
+    while offset_lo < offset_hi {
+        let mid: u64 = offset_lo + (offset_hi - offset_lo) / 2u64
+        let delta_ticks = std.u64.checked_mul(mid, run.delta) catch {
+            std.Overflow { .. } => fail .TimestampOverflow,
+        }
+        let ticks = std.u64.checked_add(run.start_ticks, delta_ticks) catch {
+            std.Overflow { .. } => fail .TimestampOverflow,
+        }
+        let sample_ns: i64 = mp4_sample_dts_raw_ns(data, ticks)?
+        if sample_ns <= raw_target {
+            offset_lo = mid + 1u64
+        } else {
+            offset_hi = mid
+        }
+    }
+    if offset_lo == 0u64 {
+        run.start_sample
+    } else {
+        run.start_sample + offset_lo - 1u64
+    }
+}
+
+
+priv fn mp4_sync_entry_sample(data: Mp4TrackData, entry: u64, use_stss: bool) -> u64 {
+    if use_stss {
+        data.stss[entry] - 1u64
+    } else {
+        entry
+    }
+}
+
+
+priv fn mp4_find_sync_sample_at_or_before_pts(
+    data: Mp4TrackData,
+    target_ns: i64,
+    edit_end_ns: Option<i64>,
+) -> Option<u64> fails { DemuxError } {
+    if data.sample_count == 0u64 || data.stts.len() == 0u64 {
+        return .None
+    }
+    let raw_target_sub = std.i64.checked_sub(target_ns, data.empty_offset_ns) catch {
+        std.Overflow { .. } => fail .TimestampOverflow,
+    }
+    let raw_target = std.i64.checked_add(raw_target_sub, data.media_time_ns) catch {
+        std.Overflow { .. } => fail .TimestampOverflow,
+    }
+    let raw_end: Option<i64> = match edit_end_ns {
+        .Some(end_ns) => {
+            let end_sub = std.i64.checked_sub(end_ns, data.empty_offset_ns) catch {
+                std.Overflow { .. } => fail .TimestampOverflow,
+            }
+            let end_raw = std.i64.checked_add(end_sub, data.media_time_ns) catch {
+                std.Overflow { .. } => fail .TimestampOverflow,
+            }
+            .Some(end_raw)
+        }
+        .None => .None,
+    }
+    let use_stss: bool = data.has_stss && data.stss.len() > 0u64
+    let total: u64 = if use_stss { data.stss.len() } else { data.sample_count }
+    let lo: u64 = 0u64
+    let hi: u64 = total
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2u64
+        let sample: u64 = mp4_sync_entry_sample(data, mid, use_stss)
+        let raw_pts_ns: i64 = mp4_sample_raw_pts_ns(data, sample)?
+        let under_end: bool = match raw_end {
+            .Some(end_raw) => raw_pts_ns < end_raw
+            .None => true,
+        }
+        if raw_pts_ns <= raw_target && under_end {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    if lo > 0u64 {
+        return .Some(mp4_sync_entry_sample(data, lo - 1u64, use_stss))
+    }
+    let first: u64 = mp4_sync_entry_sample(data, 0u64, use_stss)
+    let first_raw_pts: i64 = mp4_sample_raw_pts_ns(data, first)?
+    match raw_end {
+        .Some(end_raw) => {
+            if first_raw_pts < end_raw {
+                .Some(first)
+            } else {
+                .None
+            }
+        }
+        .None => .Some(first),
+    }
+}
+
+
+priv fn mp4_has_later_sample_before(
+    data: Mp4TrackData,
+    after_index: u64,
+    end_ns: i64,
+) -> bool fails { DemuxError } {
+    let j: u64 = after_index + 1u64
+    while j < data.sample_count {
+        let pts_ns: i64 = mp4_sample_pts_ns(data, j)?
+        if pts_ns < end_ns {
+            return true
+        }
+        j += 1u64
+    }
+    false
+}

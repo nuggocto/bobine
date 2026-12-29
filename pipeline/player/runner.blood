@@ -28,13 +28,17 @@ priv fn player_epoch(
     std.tasks.Tasks,
     std.sys.HostTelemetry,
 } {
-    player_bridge_reset_epoch(bridge)
+    player_bridge_reset_epoch(bridge, start_paused)
     let now_ns: u64 = std.perf.now_ns()
     let use_audio_worker: bool =
-        film.has_audio && !force_silent && !state.session.audio_silent_fallback
+        film.has_audio
+        && film.active_audio_track is .Some(_)
+        && !force_silent
+        && !state.session.audio_silent_fallback
 
     state.video_eof = false
     state.audio_eof = !film.has_audio
+    state.audio_final_media_ns = .None
     state.reached_ended = false
     state.audio_started = false
     state.clock_anchored = false
@@ -45,7 +49,11 @@ priv fn player_epoch(
     state.paused_target_pending = false
     state.paused_target_deadline_ns = 0u64
     state.paused_target_retry_ns = .None
+    state.pending_speed_change = .None
+    state.pending_step_forward_count = 0u64
+    state.paused_step_realign_ns = .None
     state.next_frame_deadline_ns = .None
+    state.last_shown_end_ns = .None
     state.first_frame_hold = false
     state.audio_gen_device_frames_seen = 0u64
     state.audio_gen_underruns_seen = 0u64
@@ -57,9 +65,15 @@ priv fn player_epoch(
     state.audio_frames_played = 0u64
     state.last_shown_pts_ns = .None
     state.gen_frames_rendered = 0u64
-    state.has_audio = film.has_audio
+    state.has_audio = film.has_audio && film.active_audio_track is .Some(_)
+    state.available_audio_tracks = film.audio_tracks.clone()
+    state.active_audio_track = film.active_audio_track
     state.seek_target_ns = target_ns
     state.seek_start_paused = start_paused
+    state.first_picture_after_seek = state.session.state is .Seeking
+    if player_target_before_video_edit(state, target_ns) {
+        player_clear_presented_frame(mut runner, mut state)
+    }
     state.audio_worker_stopped = !use_audio_worker
     if !use_audio_worker {
         state.audio_eof = true
@@ -73,6 +87,7 @@ priv fn player_epoch(
         }
         let clk = player_make_media_clock(target_ns, now_ns, start_rate, .AudioMaster)
         clk.paused = true
+        clk.rate_milli = state.speed_milli
         state.clock = clk
         state.audio_pending = .WaitOpen
         state.audio_pending_deadline_ns =
@@ -84,18 +99,32 @@ priv fn player_epoch(
     } else {
         let clk = player_make_media_clock(target_ns, now_ns, 48_000u32, .MonotonicFallback)
         clk.paused = start_paused
+        clk.rate_milli = state.speed_milli
         state.clock = clk
         state.audio_started = true
         state.clock_anchored = false
+        let silent_leading_edit: bool = match film.video_edit_start_ns {
+            .Some(edit_start) => edit_start > target_ns
+            .None => false
+        }
         if state.session.state is .Buffering {
             let gen: u64 = state.session.generation
             let _ = bobine.playback.buffering_ready(mut state.session, gen)
-            state.phase_paused = false
-            state.first_frame_hold = true
-            state.clock.paused = true
             state.clock_anchored = true
+            if silent_leading_edit {
+                state.phase_paused = start_paused
+                state.first_frame_hold = false
+                state.clock.paused = start_paused
+            } else {
+                state.phase_paused = false
+                state.first_frame_hold = true
+                state.clock.paused = true
+            }
         } else if state.session.state is .Seeking {
             player_apply_silent_seek(mut state, target_ns, now_ns)
+            if silent_leading_edit {
+                state.clock_anchored = true
+            }
             if state.session.intent is .Play {
                 let gen: u64 = state.session.generation
                 if bobine.playback.complete_seek(mut state.session, gen, target_ns) {
@@ -114,7 +143,7 @@ priv fn player_epoch(
         .Ok(value) => value
         .Err(_) => return .Failed { err: .InvalidConfig }
     }
-    let audio_pkt_q: Option<BoundedQueue<PlayerPacketItem>> = if use_audio_worker {
+    let audio_pkt_q: Option<BoundedQueue<PlayerPacket>> = if use_audio_worker {
         match player_audio_packet_queue() {
             .Ok(value) => .Some(value)
             .Err(_) => {
@@ -125,7 +154,11 @@ priv fn player_epoch(
     } else {
         .None
     }
-    let pic_capacity = player_picture_queue_capacity(film.width, film.height)
+    let pic_capacity = player_picture_queue_capacity(
+        film.width,
+        film.height,
+        !(film.rotation is .Deg0),
+    )
     let (pic_items, pic_bytes) = match pic_capacity {
         .Some(value) => value
         .None => {
@@ -151,6 +184,8 @@ priv fn player_epoch(
 
     scope {
         // Audio starts first; demux and video workers wait on audio_init_done so slow open never blocks the UI.
+        // Seek generations gate audio output behind target-picture delivery before resuming.
+        let audio_start_paused: bool = start_paused || (state.session.state is .Seeking)
         let audio_task: Option<std.tasks.Task<(), std.tasks.NoError>> = if use_audio_worker {
             .Some(fork {
                 let local_bridge = bridge.share();
@@ -160,10 +195,11 @@ priv fn player_epoch(
                     cfg.device.clone(),
                     generation,
                     target_ns,
-                    start_paused,
+                    audio_start_paused,
                     film.audio_channels,
                     film.audio_origin_sample,
                     film.audio_frame_samples,
+                    film.audio_edit_start_ns,
                     film.timestamp_scale_ns,
                     film.audio_extradata.clone(),
                     cfg.ffmpeg_lib_dir.clone(),
@@ -188,6 +224,7 @@ priv fn player_epoch(
                 film.video_track,
                 film.audio_track,
                 use_audio_worker,
+                start_paused,
                 move local_video_q,
                 move local_audio_q,
                 move local_bridge,
@@ -211,6 +248,9 @@ priv fn player_epoch(
                 colour_chroma_vert: film.video_colour.chroma_siting_vert
                 generation: generation
                 target_ns: target_ns
+                rotation: film.rotation
+                edit_start_ns: film.video_edit_start_ns
+                edit_end_ns: film.video_edit_end_ns
                 has_audio: use_audio_worker
                 video_pkt_q: local_video_q
                 pic_q: local_pic_q
@@ -239,6 +279,7 @@ priv fn player_epoch(
         player_bridge_set_stop(bridge, true)
         player_bridge_set_audio_stop(bridge)
         player_bridge_set_demux_paused(bridge, false)
+        player_bridge_set_paused_stepping(bridge, false)
         BoundedQueue.close(video_pkt_q)
         BoundedQueue.close(pic_q)
         player_close_optional_queue(audio_pkt_q)
@@ -271,7 +312,7 @@ priv fn player_event_loop(
     cmd_ch: std.sync.Channel<PlayerAudioCmd>,
     reply_ch: std.sync.Channel<PlayerAudioReply>,
     pic_q: BoundedQueue<PlayerPictureItem>,
-    audio_pkt_q: Option<BoundedQueue<PlayerPacketItem>>,
+    audio_pkt_q: Option<BoundedQueue<PlayerPacket>>,
     film: PlayerFilm,
     cfg: PlayerConfig,
 ) -> PlayerLoopOutcome needs {
@@ -426,116 +467,6 @@ priv fn player_event_loop(
     }
 }
 
-priv fn player_apply_film_metadata(mut state: PlayerState, film: PlayerFilm) {
-    state.display_path = film.display_path.clone()
-    state.img_w = film.width
-    state.img_h = film.height
-    state.sar_num = film.sar_num
-    state.sar_den = film.sar_den
-    state.duration_ns = film.duration_ns
-    state.has_audio = film.has_audio
-}
-
-priv fn player_build_report(state: PlayerState) -> PlayerReport {
-    let av_offset_stats = bobine.sync.summarize_i64(state.av_offsets_ns.view_of())
-    let av_abs_stats = bobine.sync.summarize_abs_i64(state.av_offsets_ns.view_of())
-    let end_wall_ns: u64 = if state.playback_end_ns != 0u64 {
-        state.playback_end_ns
-    } else {
-        std.perf.now_ns()
-    }
-    let snapshot: PlayerShared = player_shared_copy(state.last_audio_snapshot)
-    let snap_current: bool = snapshot.audio_opened
-        && snapshot.generation == state.session.generation
-    let natural_audio_gap: bool = snapshot.audio_eof || snapshot.audio_waiting_for_packets
-    let live_stall: bool = snap_current
-        && !state.phase_paused
-        && !state.session.audio_silent_fallback
-        && !state.audio_worker_stopped
-        && !snapshot.device_lost
-        && !natural_audio_gap
-        && !(state.clock.source is .MonotonicFallback)
-        && snapshot.last_update_mono_ns != 0u64
-        && std.u64.saturating_sub(end_wall_ns, snapshot.last_update_mono_ns)
-            > PLAYER_AUDIO_STALL_THRESHOLD_NS
-    let stalled: bool = state.audio_stalled || live_stall
-
-    let total_underruns: u64 = std.num.max(state.audio_underruns, state.seen_audio_underruns)
-    let audio_interrupted: bool = state.audio_interrupted
-        || stalled
-        || total_underruns > 0u64
-        || (snap_current && snapshot.device_lost && !natural_audio_gap)
-
-    let active_ms: u64 = state.active_wall_ns / 1_000_000u64
-    let paused_ms: u64 = state.paused_wall_ns / 1_000_000u64
-    let elapsed_ms: u64 = (state.active_wall_ns + state.paused_wall_ns) / 1_000_000u64
-    let silent_fallback: bool = state.session.audio_silent_fallback
-    let progress_measured: bool = !stalled
-        && !audio_interrupted
-        && !silent_fallback
-        && state.has_audio
-        && total_underruns == 0u64
-        && state.frames_rendered > 0u64
-        && state.audio_device_frames_consumed > 0u64
-        && av_abs_stats.count > 0u64
-    let av_abs_us = bobine.sync.SampleStats {
-        count: av_abs_stats.count
-        min: av_abs_stats.min / 1_000i64
-        median: av_abs_stats.median / 1_000i64
-        p95: av_abs_stats.p95 / 1_000i64
-        max: (av_abs_stats.max + 999i64) / 1_000i64
-    }
-    let verdict = bobine.sync.evaluate_sync_verdict(
-        av_abs_us,
-        state.frames_rendered,
-        progress_measured,
-    )
-    let decoded_frames: u64 = state.video_frames_decoded
-    let sample_rate: u32 = if state.audio_sample_rate > 0u32 {
-        state.audio_sample_rate
-    } else {
-        snapshot.sample_rate
-    }
-    let av_offset_abs_max_ns: i64 = av_abs_stats.max
-
-    PlayerReport {
-        display_path: state.display_path.clone()
-        width: state.img_w
-        height: state.img_h
-        sar_num: state.sar_num
-        sar_den: state.sar_den
-        duration_ns: state.duration_ns
-        elapsed_ms: elapsed_ms
-        active_ms: active_ms
-        paused_ms: paused_ms
-        frames_decoded: decoded_frames
-        frames_rendered: state.frames_rendered
-        frames_dropped: state.frames_dropped
-        last_shown_pts_ns: state.last_shown_pts_ns
-        video_eof: state.video_eof
-        audio_eof: state.audio_eof
-        reached_ended: state.reached_ended
-        end_advances: state.session.end_advances
-        has_audio: state.has_audio
-        audio_sample_rate: sample_rate
-        audio_anchor_ns: state.audio_anchor_ns
-        audio_frames_played: state.audio_frames_played
-        device_frames_consumed: state.audio_device_frames_consumed
-        underruns: total_underruns
-        audio_interrupted: audio_interrupted
-        silent_fallback: silent_fallback
-        volume_percent: state.volume.percent
-        muted: state.volume.muted
-        seeks_completed: state.seeks_completed
-        second_open_succeeded: state.second_open_succeeded
-        second_open_failed: state.second_open_failed
-        sync_verdict: verdict
-        av_offset_abs_max_ns: av_offset_abs_max_ns
-        av_offset_stats: av_offset_stats
-        cpu_percent: bobine.sync.cpu_percent(state.active_cpu_ns, state.active_wall_ns)
-    }
-}
-
 priv fn player_run_ui(
     cfg: PlayerConfig,
     move initial_film: PlayerFilm,
@@ -561,6 +492,12 @@ priv fn player_run_ui(
         48_000u32
     }
     let clock = player_make_media_clock(0i64, baseline_wall, start_rate, .AudioMaster)
+    clock.rate_milli = cfg.initial_speed_milli
+    let (initial_display_w, initial_display_h) = bobine.video.rotated_dims(
+        initial_film.width,
+        initial_film.height,
+        initial_film.rotation,
+    )
     let runner: ui.app.Runner<PlayerWinId, PlayerMsg> = if cfg.headless {
         ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
     } else {
@@ -574,10 +511,19 @@ priv fn player_run_ui(
         display_path: initial_film.display_path.clone()
         img_w: initial_film.width
         img_h: initial_film.height
+        video_edit_start_ns: initial_film.video_edit_start_ns
+        video_edit_end_ns: initial_film.video_edit_end_ns
+        display_width: initial_display_w
+        display_height: initial_display_h
+        rotation: initial_film.rotation
+        format: initial_film.format
         sar_num: initial_film.sar_num
         sar_den: initial_film.sar_den
         duration_ns: initial_film.duration_ns
         has_audio: initial_film.has_audio
+        available_audio_tracks: initial_film.audio_tracks.clone()
+        active_audio_track: initial_film.active_audio_track
+        speed_milli: cfg.initial_speed_milli
         vp_w: initial_film.width.to_f32()
         vp_h: initial_film.height.to_f32()
         scale: 1.0f32
@@ -587,6 +533,7 @@ priv fn player_run_ui(
     }
     let bridge = std.sync.Shared.new_mutex<PlayerShared>(PlayerShared {
         volume: initial_volume
+        speed_milli: cfg.initial_speed_milli
     })
     let film: PlayerFilm = initial_film
     let pending_target: i64 = 0i64
@@ -661,6 +608,14 @@ priv fn player_run_ui(
                     pending_target = target_ns
                     pending_start_paused = state.session.intent is .Pause
                     pending_silent = state.session.audio_silent_fallback
+                    match state.pending_switch_track {
+                        .Some(action) => {
+                            state.pending_switch_track = .None
+                            film = player_film_apply_audio_action(film, action)
+                            player_apply_film_metadata(mut state, film)
+                        }
+                        .None => ()
+                    }
                 }
                 .Replace => {
                     let empty_film: Option<PlayerFilm> = .None
@@ -676,6 +631,7 @@ priv fn player_run_ui(
                             pending_silent = false
                             state.reached_ended = false
                             state.last_shown_pts_ns = .None
+                            state.last_shown_end_ns = .None
                         }
                         .None => {
                             loop_error = .Some(.Aborted)
@@ -724,8 +680,18 @@ priv fn player_run(cfg: PlayerConfig) -> Result<PlayerReport, PlayerError> needs
     bobine.audio.AudioOutput,
     bobine.audio.AudioWake,
 } {
+    if cfg.initial_speed_milli < bobine.resample.MIN_SPEED_MILLI
+        || cfg.initial_speed_milli > bobine.resample.MAX_SPEED_MILLI {
+        return .Err(.InvalidConfig)
+    }
     let probe_result = player_probe_film(cfg.path, cfg.ffmpeg_lib_dir)
-    let film = match probe_result {
+    let probed = match probe_result {
+        .Ok(value) => value
+        .Err(err) => return .Err(err)
+    }
+    let initial_result: Result<PlayerFilm, PlayerError> =
+        player_film_apply_initial_track(probed, cfg.initial_audio_track)
+    let film = match initial_result {
         .Ok(value) => value
         .Err(err) => return .Err(err)
     }

@@ -1,0 +1,694 @@
+namespace bobine.demux
+
+priv const MP4T_VIDE: u32 = 0x76696465u32
+
+priv const MP4T_SOUN: u32 = 0x736F756Eu32
+
+priv const MP4T_TMCD: u32 = 0x746D6364u32
+
+priv fn mp4_test_trak(
+    track: Mp4TestTrack,
+    mdat_base: u64,
+    track_data_offset: u64,
+) -> std.bytes.Bytes {
+    let payload = std.bytes.Bytes.new()
+    let tkhd = mp4_test_tkhd(track)
+    payload.push_bytes(tkhd.view_of())
+    if track.elst_kind > 0u8 {
+        let edts_payload = std.bytes.Bytes.new()
+        let elst = mp4_test_elst(track)
+        edts_payload.push_bytes(elst.view_of())
+        let edts = std.bytes.Bytes.new()
+        mp4_test_box(mut edts, MP4_EDTS, edts_payload.view_of())
+        payload.push_bytes(edts.view_of())
+    }
+    let mdia_payload = std.bytes.Bytes.new()
+    let mdhd = mp4_test_mdhd(track)
+    mdia_payload.push_bytes(mdhd.view_of())
+    let hdlr = mp4_test_hdlr(track)
+    mdia_payload.push_bytes(hdlr.view_of())
+    if track.handler == MP4T_SOUN || track.handler == MP4T_VIDE {
+        if !track.cancel_stbl {
+            let stbl = mp4_test_stbl(track, mdat_base, track_data_offset)
+            let minf_payload = std.bytes.Bytes.new()
+            minf_payload.push_bytes(stbl.view_of())
+            let minf = std.bytes.Bytes.new()
+            mp4_test_box(mut minf, MP4_MINF, minf_payload.view_of())
+            mdia_payload.push_bytes(minf.view_of())
+        }
+    }
+    let mdia = std.bytes.Bytes.new()
+    mp4_test_box(mut mdia, MP4_MDIA, mdia_payload.view_of())
+    payload.push_bytes(mdia.view_of())
+    let out = std.bytes.Bytes.new()
+    mp4_test_box(mut out, MP4_TRAK, payload.view_of())
+    out
+}
+
+priv fn mp4_test_moov(movie: Mp4TestMovie, mdat_base: u64) -> std.bytes.Bytes {
+    let payload = std.bytes.Bytes.new()
+    if !movie.omit_mvhd {
+        let mvhd = mp4_test_mvhd(movie)
+        payload.push_bytes(mvhd.view_of())
+    }
+    let track_offset: u64 = 0u64
+    for track in movie.tracks {
+        let trak = mp4_test_trak(track, mdat_base, track_offset)
+        payload.push_bytes(trak.view_of())
+        track_offset += mp4_test_track_byte_len(track)
+    }
+    if movie.saw_mvex {
+        mp4_test_box(mut payload, MP4_MVEX, [])
+    }
+    let out = std.bytes.Bytes.new()
+    mp4_test_box(mut out, MP4_MOOV, payload.view_of())
+    out
+}
+
+priv fn mp4_test_build_movie(movie: Mp4TestMovie) -> Vec<u8> {
+    let ftyp = std.bytes.Bytes.new()
+    if movie.include_ftyp {
+        mp4_test_push_ftyp(mut ftyp, movie.major_brand, movie.compat_brand)
+    }
+    let mdat_payload = std.bytes.Bytes.new()
+    for track in movie.tracks {
+        mp4_test_append_mdat_track(mut mdat_payload, track)
+    }
+    let moov_first = std.bytes.Bytes.new()
+    if !movie.omit_moov {
+        moov_first = mp4_test_moov(movie, 0u64)
+    }
+    let moof_len: u64 = if movie.saw_moof { 8u64 } else { 0u64 }
+    let mdat_header: u64 = if mdat_payload.len() > 0u64 { 8u64 } else { 0u64 }
+    let mdat_base: u64 = ftyp.len() + moov_first.len() + moof_len + mdat_header
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(ftyp.view_of())
+    if !movie.omit_moov {
+        let moov = mp4_test_moov(movie, mdat_base)
+        out.push_bytes(moov.view_of())
+    }
+    if movie.saw_moof {
+        mp4_test_box(mut out, MP4_MOOF, [])
+    }
+    if mdat_payload.len() > 0u64 {
+        mp4_test_box(mut out, MP4_MDAT, mdat_payload.view_of())
+    }
+    out.into_vec()
+}
+
+priv fn mp4_test_video_track() -> Mp4TestTrack {
+    Mp4TestTrack {
+        track_id: 1u64
+        sample_sizes: mp4_test_vec_u32([20u32, 12u32, 30u32])
+    }
+}
+
+priv fn mp4_test_audio_track(track_id: u64) -> Mp4TestTrack {
+    Mp4TestTrack {
+        track_id: track_id
+        handler: MP4T_SOUN
+        timescale: 48_000u32
+        default_delta: 1024u32
+        sample_sizes: mp4_test_vec_u32([8u32, 8u32, 8u32])
+        language: pack_language("fra")
+    }
+}
+
+priv fn pack_language(text: str) -> u16 {
+    let c0: u32 = text.byte(0u64).to_u32() - 0x60u32
+    let c1: u32 = text.byte(1u64).to_u32() - 0x60u32
+    let c2: u32 = text.byte(2u64).to_u32() - 0x60u32
+    ((c0 << 10u32) | (c1 << 5u32) | c2).to_u16()
+}
+
+priv fn open_mp4_error(data: Vec<u8>, limits: DemuxLimits) -> Option<DemuxError> {
+    provide { bobine.io.MediaReader.Memory(data) } {
+        let result: Result<Mp4Demuxer, DemuxError> = try Mp4Demuxer.open(limits)
+        match result {
+            .Ok(_) => .None
+            .Err(err) => .Some(err)
+        }
+    }
+}
+
+test "MP4 rejects out-of-range stsc sample description index" {
+    let movie = Mp4TestMovie {}
+    let video = mp4_test_video_track()
+    video.stsc_desc_index = 2u32
+    movie.tracks.push(video)
+    assert open_mp4_error(mp4_test_build_movie(movie), DemuxLimits {}) == .Some(.InvalidBox)
+}
+
+test "MP4 rejects chunk offsets outside mdat payload" {
+    let movie = Mp4TestMovie {}
+    let video = mp4_test_video_track()
+    video.bad_chunk_offset = true
+    movie.tracks.push(video)
+    assert open_mp4_error(mp4_test_build_movie(movie), DemuxLimits {}) == .Some(.InvalidBox)
+}
+
+test "MP4 rejects zero largesize extended box" {
+    let ftyp = std.bytes.Bytes.new()
+    mp4_test_push_ftyp(mut ftyp, 0x69736F6Du32, 0u32)
+    let bad = std.bytes.Bytes.new()
+    bad.push_u32_be(1u32)
+    bad.push_u32_be(0x66726565u32)
+    bad.push_u64_be(0u64)
+    ftyp.push_bytes(bad.view_of())
+    assert open_mp4_error(ftyp.into_vec(), DemuxLimits {}) == .Some(.InvalidBox)
+}
+
+test "MP4 rejects tkhd non-unit perspective matrix" {
+    let movie = Mp4TestMovie {}
+    let video = Mp4TestTrack {
+        transform_mode: 6u8
+        sample_sizes: mp4_test_vec_u32([10u32])
+    }
+    movie.tracks.push(video)
+    assert open_mp4_error(mp4_test_build_movie(movie), DemuxLimits {}) == .Some(.UnsupportedTransform)
+}
+
+test "MP4 rejects tkhd scaled display matrix" {
+    let movie = Mp4TestMovie {}
+    let video = Mp4TestTrack {
+        transform_mode: 5u8
+        sample_sizes: mp4_test_vec_u32([10u32])
+    }
+    movie.tracks.push(video)
+    assert open_mp4_error(mp4_test_build_movie(movie), DemuxLimits {}) == .Some(.UnsupportedTransform)
+}
+
+test "MP4 opens valid video and audio tracks with metadata and language" {
+    let movie = Mp4TestMovie {}
+    movie.tracks.push(mp4_test_video_track())
+    let audio = mp4_test_audio_track(2u64)
+    movie.tracks.push(audio)
+    let data = mp4_test_build_movie(movie)
+    provide { bobine.io.MediaReader.Memory(data) } {
+        let d = Mp4Demuxer.open(DemuxLimits {})?
+        let meta = Mp4Demuxer.info(d)
+        assert meta.timestamp_scale_ns == 1_000_000u64
+        assert meta.duration_ns == .Some(2_000_000_000u64)
+        assert meta.doc_type == "isom"
+        assert Mp4Demuxer.track_count(d) == 2u64
+        assert Mp4Demuxer.primary_video_track(d) == .Some(1u64)
+        assert Mp4Demuxer.primary_audio_track(d) == .Some(2u64)
+        let tracks = Mp4Demuxer.tracks(d)
+        assert tracks[0u64].language == "und"
+        assert tracks[1u64].language == "fra"
+        assert tracks[0u64].codec_id is .H264
+        assert tracks[0u64].codec_id_str == "avc1"
+        assert tracks[0u64].codec_private.len() == 4u64
+        assert tracks[0u64].default_duration_ns == .Some(40_000_000u64)
+        if tracks[0u64].video is .Some(v) {
+            assert v.pixel_width == 320u32
+            assert v.pixel_height == 180u32
+            assert v.rotation is .Deg0
+        }
+        assert tracks[1u64].codec_id is .Aac
+        assert tracks[1u64].codec_id_str == "mp4a"
+        assert tracks[1u64].codec_private.len() == 2u64
+        if tracks[1u64].audio is .Some(a) {
+            assert a.sample_rate == 48_000.0f64
+            assert a.channels == 2u32
+            assert a.bit_depth == .Some(16u32)
+        }
+    }
+}
+
+test "MP4 accepts version 1 movie track and media headers" {
+    let movie = Mp4TestMovie { mvhd_version: 1u8 }
+    let video = Mp4TestTrack {
+        tkhd_version: 1u8
+        mdhd_version: 1u8
+        sample_sizes: mp4_test_vec_u32([10u32])
+    }
+    movie.tracks.push(video)
+    let data = mp4_test_build_movie(movie)
+    provide { bobine.io.MediaReader.Memory(data) } {
+        let d = Mp4Demuxer.open(DemuxLimits {})?
+        assert Mp4Demuxer.info(d).duration_ns == .Some(2_000_000_000u64)
+        assert Mp4Demuxer.primary_video_track(d) == .Some(1u64)
+    }
+}
+
+test "MP4 decodes rotations and rejects unsupported matrices" {
+    let rotations: [bobine.Rotation; 4] = [.Deg0, .Deg90, .Deg180, .Deg270]
+    let idx: u64 = 0u64
+    while idx < 4u64 {
+        let movie = Mp4TestMovie {}
+        let video = Mp4TestTrack {
+            rotation: rotations[idx]
+            sample_sizes: mp4_test_vec_u32([10u32])
+        }
+        movie.tracks.push(video)
+        let data = mp4_test_build_movie(movie)
+        provide { bobine.io.MediaReader.Memory(data) } {
+            let d = Mp4Demuxer.open(DemuxLimits {})?
+            let tracks = Mp4Demuxer.tracks(d)
+            if tracks[0u64].video is .Some(v) {
+                assert v.rotation == rotations[idx]
+            }
+        }
+        idx += 1u64
+    }
+    let modes = [1u8, 2u8, 3u8, 4u8]
+    for mode in modes {
+        let movie = Mp4TestMovie {}
+        let video = Mp4TestTrack {
+            transform_mode: mode
+            sample_sizes: mp4_test_vec_u32([10u32])
+        }
+        movie.tracks.push(video)
+        let err = open_mp4_error(mp4_test_build_movie(movie), DemuxLimits {})
+        assert err == .Some(.UnsupportedTransform)
+    }
+}
+
+test "MP4 pasp SAR colr nclx and esds multi-byte lengths decode" {
+    let movie = Mp4TestMovie {}
+    let video = Mp4TestTrack {
+        sample_sizes: mp4_test_vec_u32([10u32])
+        pasp_h: 40u32
+        pasp_v: 33u32
+        has_colr: true
+        colr_primaries: 1u16
+        colr_transfer: 16u16
+        colr_matrix: 9u16
+        colr_full: true
+    }
+    movie.tracks.push(video)
+    let audio = Mp4TestTrack {
+        track_id: 2u64
+        handler: MP4T_SOUN
+        timescale: 48_000u32
+        default_delta: 1024u32
+        sample_sizes: mp4_test_vec_u32([4u32])
+        codec_private: mp4_test_vec_u8([0x10u8, 0x10u8])
+        esds_long_len: true
+        sample_rate: 96_000u32
+        channels: 0u32
+    }
+    movie.tracks.push(audio)
+    let data = mp4_test_build_movie(movie)
+    provide { bobine.io.MediaReader.Memory(data) } {
+        let d = Mp4Demuxer.open(DemuxLimits {})?
+        let tracks = Mp4Demuxer.tracks(d)
+        if tracks[0u64].video is .Some(v) {
+            assert v.display_width == .Some(640u32)
+            assert v.display_height == .Some(297u32)
+            assert v.colour.primaries == .Some(1u64)
+            assert v.colour.transfer_characteristics == .Some(16u64)
+            assert v.colour.matrix_coefficients == .Some(9u64)
+            assert v.colour.range == .Some(2u64)
+        }
+        if tracks[1u64].audio is .Some(a) {
+            assert a.sample_rate == 96_000.0f64
+            assert a.channels == 2u32
+        }
+        assert tracks[1u64].codec_private.len() == 2u64
+    }
+}
+
+test "MP4 edit lists shift audio and record codec delay" {
+    let movie = Mp4TestMovie {}
+    let video = mp4_test_video_track()
+    movie.tracks.push(video)
+    let audio = mp4_test_audio_track(2u64)
+    audio.elst_kind = 2u8
+    audio.elst_empty_ticks = 500u64
+    audio.elst_media_time = 1024i64
+    movie.tracks.push(audio)
+    let data = mp4_test_build_movie(movie)
+    provide { bobine.io.MediaReader.Memory(data) } {
+        let d = Mp4Demuxer.open(DemuxLimits {})?
+        let tracks = Mp4Demuxer.tracks(d)
+        assert tracks[1u64].codec_delay_ns == 21_333_333u64
+    }
+}
+
+test "MP4 rejects empty edit after media edit" {
+    let movie = Mp4TestMovie {}
+    let video = Mp4TestTrack {
+        elst_kind: 6u8
+        elst_empty_ticks: 500u64
+        elst_media_duration: 48_000u64
+        sample_sizes: mp4_test_vec_u32([10u32])
+    }
+    movie.tracks.push(video)
+    let data = mp4_test_build_movie(movie)
+    let err = open_mp4_error(data, DemuxLimits {})
+    assert err == .Some(.UnsupportedTransform)
+}
+
+test "MP4 rejects empty-only edit list" {
+    let movie = Mp4TestMovie {}
+    let video = Mp4TestTrack {
+        elst_kind: 3u8
+        elst_empty_ticks: 500u64
+        sample_sizes: mp4_test_vec_u32([10u32])
+    }
+    movie.tracks.push(video)
+    let data = mp4_test_build_movie(movie)
+    assert open_mp4_error(data, DemuxLimits {}) == .Some(.UnsupportedTransform)
+}
+
+test "MP4 rejects fragmented moof and mvex files even with initial moov samples" {
+    let movie = Mp4TestMovie { saw_moof: true }
+    movie.tracks.push(mp4_test_video_track())
+    assert open_mp4_error(mp4_test_build_movie(movie), DemuxLimits {}) == .Some(.FragmentedNotSupported)
+
+    let movie2 = Mp4TestMovie { saw_mvex: true }
+    movie2.tracks.push(mp4_test_video_track())
+    assert open_mp4_error(mp4_test_build_movie(movie2), DemuxLimits {}) == .Some(.FragmentedNotSupported)
+}
+
+test "MP4 opens with unsupported alternate audio codec" {
+    let movie = Mp4TestMovie {}
+    movie.tracks.push(mp4_test_video_track())
+    movie.tracks.push(mp4_test_audio_track(2u64))
+    let mp3 = Mp4TestTrack {
+        track_id: 3u64
+        handler: MP4T_SOUN
+        timescale: 48_000u32
+        default_delta: 1152u32
+        sample_sizes: mp4_test_vec_u32([8u32, 8u32, 8u32])
+        esds_object_type: 0x6Bu8
+    }
+    movie.tracks.push(mp3)
+    let data = mp4_test_build_movie(movie)
+    provide { bobine.io.MediaReader.Memory(data) } {
+        let d = Mp4Demuxer.open(DemuxLimits {})?
+        assert Mp4Demuxer.track_count(d) == 3u64
+        assert Mp4Demuxer.primary_audio_track(d) == .Some(2u64)
+        let tracks = Mp4Demuxer.tracks(d)
+        assert tracks[1u64].codec_id is .Aac
+        assert tracks[2u64].codec_id is .Unsupported
+        let rejected: Result<(), DemuxError> = try Mp4Demuxer.select_audio_track(mut d, 3u64)
+        assert rejected.is_err()
+        if rejected is .Err(err) {
+            assert err == .InvalidTrackSelection
+        }
+    }
+}
+
+test "MP4 resolves stsc to second sample description" {
+    let movie = Mp4TestMovie {}
+    let video = Mp4TestTrack {
+        width: 180u32
+        height: 180u32
+        sample_sizes: mp4_test_vec_u32([10u32, 10u32])
+        extra_stsd_mode: 1u8
+        second_pasp_h: 2u32
+        second_pasp_v: 1u32
+        stsc_desc_index: 2u32
+    }
+    movie.tracks.push(video)
+    let data = mp4_test_build_movie(movie)
+    provide { bobine.io.MediaReader.Memory(data) } {
+        let d = Mp4Demuxer.open(DemuxLimits {})?
+        let tracks = Mp4Demuxer.tracks(d)
+        if tracks[0u64].video is .Some(v) {
+            assert v.pixel_width == 180u32
+            assert v.pixel_height == 180u32
+            assert v.display_width == .Some(2u32)
+            assert v.display_height == .Some(1u32)
+        }
+    }
+}
+
+test "MP4 rejects malformed referenced sample description and mixed stsc" {
+    let movie = Mp4TestMovie {}
+    let malformed = Mp4TestTrack {
+        sample_sizes: mp4_test_vec_u32([10u32])
+        extra_stsd_mode: 2u8
+        stsc_desc_index: 2u32
+    }
+    movie.tracks.push(malformed)
+    assert open_mp4_error(mp4_test_build_movie(movie), DemuxLimits {}) == .Some(.InvalidBox)
+
+    let movie2 = Mp4TestMovie {}
+    let mixed = Mp4TestTrack {
+        sample_sizes: mp4_test_vec_u32([4u32, 4u32, 4u32, 4u32])
+        extra_stsd_mode: 1u8
+        second_pasp_h: 2u32
+        second_pasp_v: 1u32
+        chunk_sizes: mp4_test_vec_u32([1u32, 3u32])
+        stsc_alt_desc_index: 2u32
+    }
+    movie2.tracks.push(mixed)
+    assert open_mp4_error(mp4_test_build_movie(movie2), DemuxLimits {}) == .Some(.InvalidBox)
+}
+
+test "MP4 tracks expose edit end boundaries" {
+    let movie = Mp4TestMovie {
+        movie_timescale: 48_000u32
+        movie_duration: 48_000u64
+    }
+    let video = Mp4TestTrack {
+        sample_sizes: mp4_test_vec_u32([4u32])
+        elst_kind: 1u8
+        elst_media_duration: 48_000u64
+    }
+    movie.tracks.push(video)
+    let audio = Mp4TestTrack {
+        track_id: 2u64
+        handler: MP4T_SOUN
+        timescale: 48_000u32
+        default_delta: 1024u32
+        sample_sizes: mp4_test_vec_u32([8u32])
+        elst_kind: 1u8
+        elst_media_duration: 48_000u64
+    }
+    movie.tracks.push(audio)
+    let data = mp4_test_build_movie(movie)
+    provide { bobine.io.MediaReader.Memory(data) } {
+        let d = Mp4Demuxer.open(DemuxLimits {})?
+        let tracks = Mp4Demuxer.tracks(d)
+        if tracks[0u64].video is .Some(v) {
+            assert v.edit_end_ns == .Some(1_000_000_000i64)
+        }
+        if tracks[1u64].audio is .Some(a) {
+            assert a.edit_end_ns == .Some(1_000_000_000i64)
+        }
+    }
+}
+
+test "MP4 rejects encrypted tracks fragmented files and missing moov" {
+    let movie = Mp4TestMovie {}
+    let video = Mp4TestTrack {
+        encrypted: true
+        sample_sizes: mp4_test_vec_u32([10u32])
+    }
+    movie.tracks.push(video)
+    assert open_mp4_error(mp4_test_build_movie(movie), DemuxLimits {}) == .Some(.EncryptedOrCompressedTrack)
+
+    let movie2 = Mp4TestMovie {}
+    let video2 = Mp4TestTrack {
+        sinf_child: true
+        sample_sizes: mp4_test_vec_u32([10u32])
+    }
+    movie2.tracks.push(video2)
+    assert open_mp4_error(mp4_test_build_movie(movie2), DemuxLimits {}) == .Some(.EncryptedOrCompressedTrack)
+
+    let movie2b = Mp4TestMovie {}
+    let audio2b = Mp4TestTrack {
+        track_id: 2u64
+        handler: MP4T_SOUN
+        timescale: 48_000u32
+        default_delta: 1024u32
+        encrypted: true
+        sample_sizes: mp4_test_vec_u32([4u32])
+    }
+    movie2b.tracks.push(mp4_test_video_track())
+    movie2b.tracks.push(audio2b)
+    assert open_mp4_error(mp4_test_build_movie(movie2b), DemuxLimits {}) == .Some(.EncryptedOrCompressedTrack)
+
+    let movie3 = Mp4TestMovie { saw_moof: true }
+    movie3.tracks.push(Mp4TestTrack { sample_sizes: [] })
+    assert open_mp4_error(mp4_test_build_movie(movie3), DemuxLimits {}) == .Some(.FragmentedNotSupported)
+
+    let movie4 = Mp4TestMovie { omit_moov: true }
+    movie4.tracks.push(mp4_test_video_track())
+    assert open_mp4_error(mp4_test_build_movie(movie4), DemuxLimits {}) == .Some(.MissingMoov)
+}
+
+test "MP4 rejects oversized dimensions packets and metadata bombs" {
+    let movie = Mp4TestMovie {}
+    let video = Mp4TestTrack {
+        width: 8193u32
+        sample_sizes: mp4_test_vec_u32([10u32])
+    }
+    movie.tracks.push(video)
+    assert open_mp4_error(mp4_test_build_movie(movie), DemuxLimits {}) == .Some(.DimensionsTooLarge)
+
+    let movie2 = Mp4TestMovie {}
+    let video2 = Mp4TestTrack {
+        tkhd_width: 9000u32
+        sample_sizes: mp4_test_vec_u32([10u32])
+    }
+    movie2.tracks.push(video2)
+    assert open_mp4_error(mp4_test_build_movie(movie2), DemuxLimits {}) == .Some(.DimensionsTooLarge)
+
+    let movie3 = Mp4TestMovie {}
+    let video3 = Mp4TestTrack {
+        sample_sizes: mp4_test_vec_u32([10u32])
+        override_stsz_count: 1u32
+        override_stsz_size: 33_554_433u32
+    }
+    movie3.tracks.push(video3)
+    assert open_mp4_error(mp4_test_build_movie(movie3), DemuxLimits {}) == .Some(.PacketTooLarge)
+
+    let movie4 = Mp4TestMovie {}
+    let video4 = Mp4TestTrack {
+        sample_sizes: mp4_test_vec_u32([10u32])
+        override_stsz_count: 20_000_000u32
+    }
+    movie4.tracks.push(video4)
+    assert open_mp4_error(mp4_test_build_movie(movie4), DemuxLimits {}) == .Some(.MetadataLimitExceeded)
+
+    let movie5 = Mp4TestMovie {}
+    let video5 = mp4_test_video_track()
+    movie5.tracks.push(video5)
+    let valid_data = mp4_test_build_movie(movie5)
+    let low = open_mp4_error(valid_data, DemuxLimits { max_metadata_bytes: 128u64 })
+    assert low == .Some(.MetadataLimitExceeded)
+}
+
+test "MP4 rejects excessive nesting and enforces track limit" {
+    let ftyp = std.bytes.Bytes.new()
+    mp4_test_push_ftyp(mut ftyp, 0x69736F6Du32, 0u32)
+    let nested = std.bytes.Bytes.new()
+    mp4_test_box(mut nested, MP4_UDTA, [])
+    let i: u64 = 0u64
+    while i < 34u64 {
+        let outer = std.bytes.Bytes.new()
+        mp4_test_box(mut outer, MP4_UDTA, nested.view_of())
+        nested = outer
+        i += 1u64
+    }
+    let moov_payload = std.bytes.Bytes.new()
+    let movie = Mp4TestMovie {}
+    let mvhd = mp4_test_mvhd(movie)
+    moov_payload.push_bytes(mvhd.view_of())
+    moov_payload.push_bytes(nested.view_of())
+    let moov = std.bytes.Bytes.new()
+    mp4_test_box(mut moov, MP4_MOOV, moov_payload.view_of())
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(ftyp.view_of())
+    out.push_bytes(moov.view_of())
+    assert open_mp4_error(out.into_vec(), DemuxLimits {}) == .Some(.NestingLimitExceeded)
+
+    let many = Mp4TestMovie {}
+    let t: u64 = 0u64
+    while t < 257u64 {
+        many.tracks.push(Mp4TestTrack {
+            track_id: t + 1u64
+            handler: MP4T_TMCD
+        })
+        t += 1u64
+    }
+    assert open_mp4_error(mp4_test_build_movie(many), DemuxLimits {}) == .Some(.TooManyTracks)
+}
+
+test "MP4 rejects unsupported brands missing mvhd and truncated files" {
+    let movie = Mp4TestMovie { major_brand: 0x42414421u32 }
+    movie.tracks.push(mp4_test_video_track())
+    assert open_mp4_error(mp4_test_build_movie(movie), DemuxLimits {}) == .Some(.UnsupportedDocType)
+
+    let compat = Mp4TestMovie { major_brand: 0x42414421u32, compat_brand: 0x6D703432u32 }
+    compat.tracks.push(mp4_test_video_track())
+    let data = mp4_test_build_movie(compat)
+    provide { bobine.io.MediaReader.Memory(data) } {
+        let d = Mp4Demuxer.open(DemuxLimits {})?
+        assert Mp4Demuxer.primary_video_track(d) == .Some(1u64)
+    }
+
+    let no_mvhd = Mp4TestMovie { omit_mvhd: true }
+    no_mvhd.tracks.push(mp4_test_video_track())
+    assert open_mp4_error(mp4_test_build_movie(no_mvhd), DemuxLimits {}) == .Some(.MissingInfo)
+
+    let valid = Mp4TestMovie {}
+    valid.tracks.push(mp4_test_video_track())
+    let bytes = mp4_test_build_movie(valid)
+    let cut: u64 = bytes.len() - 4u64
+    let truncated: Vec<u8> = []
+    let j: u64 = 0u64
+    while j < cut {
+        truncated.push(bytes[j])
+        j += 1u64
+    }
+    let trunc_err = open_mp4_error(truncated, DemuxLimits {})
+    assert trunc_err.is_some()
+}
+
+test "MP4 skips non-AV tracks and supports stz2 and co64" {
+    let movie = Mp4TestMovie {}
+    let timecode = Mp4TestTrack {
+        track_id: 9u64
+        handler: MP4T_TMCD
+    }
+    movie.tracks.push(timecode)
+    let video = Mp4TestTrack {
+        sample_sizes: mp4_test_vec_u32([3u32, 4u32, 5u32])
+        stz2_field_size: 4u8
+        use_co64: true
+    }
+    movie.tracks.push(video)
+    let data = mp4_test_build_movie(movie)
+    provide { bobine.io.MediaReader.Memory(data) } {
+        let d = Mp4Demuxer.open(DemuxLimits {})?
+        assert Mp4Demuxer.track_count(d) == 1u64
+        assert Mp4Demuxer.primary_video_track(d) == .Some(1u64)
+        let p0 = Mp4Demuxer.next_packet(mut d)?
+        assert p0.is_some()
+        if p0 is .Some(pkt) {
+            assert pkt.data.len() == 3u64
+        }
+    }
+}
+
+test "MediaDemuxer detects and dispatches MKV and MP4 containers" {
+    let movie = Mp4TestMovie {}
+    movie.tracks.push(mp4_test_video_track())
+    let mp4_data = mp4_test_build_movie(movie)
+    provide { bobine.io.MediaReader.Memory(mp4_data) } {
+        assert detect_container_format()? is .Mp4
+        let d = MediaDemuxer.open(DemuxLimits {})?
+        assert media_format(d) is .Mp4
+        assert media_primary_video_track(d) == .Some(1u64)
+        assert media_info(d).duration_ns == .Some(2_000_000_000u64)
+        assert media_tracks(d).len() == 1u64
+        let p = media_next_packet(mut d)?
+        assert p.is_some()
+    }
+    let mkv_data = build_valid_mkv().into_vec()
+    provide { bobine.io.MediaReader.Memory(mkv_data) } {
+        assert detect_container_format()? is .Mkv
+        let d = MediaDemuxer.open(DemuxLimits {})?
+        assert media_format(d) is .Mkv
+        assert media_primary_video_track(d) == .Some(1u64)
+        assert media_tracks(d).len() == 2u64
+        let _seek = media_seek_to(mut d, 0i64)?
+        let p = media_next_packet(mut d)?
+        assert p.is_some()
+    }
+}
+
+test "MKV select_audio_track validates and filters alternate audio" {
+    let data = build_valid_mkv().into_vec()
+    provide { bobine.io.MediaReader.Memory(data) } {
+        let d = MkvDemuxer.open(DemuxLimits {})?
+        let invalid: Result<(), DemuxError> = try mkv_select_audio_track(mut d, 1u64)
+        assert invalid.is_err()
+        if invalid is .Err(err) {
+            assert err == .InvalidTrackSelection
+        }
+        let missing: Result<(), DemuxError> = try MkvDemuxer.select_audio_track(mut d, 99u64)
+        assert missing.is_err()
+        MkvDemuxer.select_audio_track(mut d, 2u64)?
+        assert primary_audio_track(d) == .Some(2u64)
+        let p = next_packet(mut d)?
+        assert p.is_some()
+    }
+}

@@ -1,0 +1,143 @@
+namespace bobine.pipeline
+
+priv fn player_apply_film_metadata(mut state: PlayerState, film: PlayerFilm) {
+    state.display_path = film.display_path.clone()
+    state.img_w = film.width
+    state.img_h = film.height
+    state.rotation = film.rotation
+    state.format = film.format
+    let (display_w, display_h) = bobine.video.rotated_dims(
+        film.width,
+        film.height,
+        film.rotation,
+    )
+    state.display_width = display_w
+    state.display_height = display_h
+    state.sar_num = film.sar_num
+    state.sar_den = film.sar_den
+    state.duration_ns = film.duration_ns
+    state.video_edit_start_ns = film.video_edit_start_ns
+    state.video_edit_end_ns = film.video_edit_end_ns
+    state.has_audio = film.has_audio
+    state.available_audio_tracks = film.audio_tracks.clone()
+    state.active_audio_track = film.active_audio_track
+}
+
+priv fn player_video_has_leading_edit(state: PlayerState) -> bool {
+    match state.video_edit_start_ns {
+        .Some(edit_start) => edit_start > 0i64
+        .None => false
+    }
+}
+
+priv fn player_build_report(state: PlayerState) -> PlayerReport {
+    let av_offset_stats = bobine.sync.summarize_i64(state.av_offsets_ns.view_of())
+    let av_abs_stats = bobine.sync.summarize_abs_i64(state.av_offsets_ns.view_of())
+    let end_wall_ns: u64 = if state.playback_end_ns != 0u64 {
+        state.playback_end_ns
+    } else {
+        std.perf.now_ns()
+    }
+    let snapshot: PlayerShared = player_shared_copy(state.last_audio_snapshot)
+    let snap_current: bool = snapshot.audio_opened
+        && snapshot.generation == state.session.generation
+    let natural_audio_gap: bool = snapshot.audio_eof || snapshot.audio_waiting_for_packets
+    let live_stall: bool = snap_current
+        && !state.phase_paused
+        && !state.session.audio_silent_fallback
+        && !state.audio_worker_stopped
+        && !snapshot.device_lost
+        && !natural_audio_gap
+        && !(state.clock.source is .MonotonicFallback)
+        && snapshot.last_update_mono_ns != 0u64
+        && std.u64.saturating_sub(end_wall_ns, snapshot.last_update_mono_ns)
+            > PLAYER_AUDIO_STALL_THRESHOLD_NS
+    let stalled: bool = state.audio_stalled || live_stall
+
+    let total_underruns: u64 = std.num.max(state.audio_underruns, state.seen_audio_underruns)
+    let audio_interrupted: bool = state.audio_interrupted
+        || stalled
+        || total_underruns > 0u64
+        || (snap_current && snapshot.device_lost && !natural_audio_gap)
+
+    let active_ms: u64 = state.active_wall_ns / 1_000_000u64
+    let paused_ms: u64 = state.paused_wall_ns / 1_000_000u64
+    let elapsed_ms: u64 = (state.active_wall_ns + state.paused_wall_ns) / 1_000_000u64
+    let silent_fallback: bool = state.session.audio_silent_fallback
+    let progress_measured: bool = !stalled
+        && !audio_interrupted
+        && !silent_fallback
+        && state.has_audio
+        && total_underruns == 0u64
+        && state.frames_rendered > 0u64
+        && state.audio_device_frames_consumed > 0u64
+        && av_abs_stats.count > 0u64
+    let av_abs_us = bobine.sync.SampleStats {
+        count: av_abs_stats.count
+        min: av_abs_stats.min / 1_000i64
+        median: av_abs_stats.median / 1_000i64
+        p95: av_abs_stats.p95 / 1_000i64
+        max: (av_abs_stats.max + 999i64) / 1_000i64
+    }
+    let verdict = bobine.sync.evaluate_sync_verdict(
+        av_abs_us,
+        state.frames_rendered,
+        progress_measured,
+    )
+    let decoded_frames: u64 = state.video_frames_decoded
+    let sample_rate: u32 = if state.audio_sample_rate > 0u32 {
+        state.audio_sample_rate
+    } else {
+        snapshot.sample_rate
+    }
+    let av_offset_abs_max_ns: i64 = av_abs_stats.max
+
+    PlayerReport {
+        display_path: state.display_path.clone()
+        width: state.img_w
+        height: state.img_h
+        sar_num: state.sar_num
+        sar_den: state.sar_den
+        duration_ns: state.duration_ns
+        elapsed_ms: elapsed_ms
+        active_ms: active_ms
+        paused_ms: paused_ms
+        frames_decoded: decoded_frames
+        frames_rendered: state.frames_rendered
+        frames_dropped: state.frames_dropped
+        last_shown_pts_ns: state.last_shown_pts_ns
+        video_eof: state.video_eof
+        audio_eof: state.audio_eof
+        reached_ended: state.reached_ended
+        end_advances: state.session.end_advances
+        has_audio: state.has_audio
+        audio_sample_rate: sample_rate
+        audio_anchor_ns: state.audio_anchor_ns
+        audio_frames_played: state.audio_frames_played
+        device_frames_consumed: state.audio_device_frames_consumed
+        underruns: total_underruns
+        audio_interrupted: audio_interrupted
+        silent_fallback: silent_fallback
+        volume_percent: state.volume.percent
+        muted: state.volume.muted
+        seeks_completed: state.seeks_completed
+        second_open_succeeded: state.second_open_succeeded
+        second_open_failed: state.second_open_failed
+        sync_verdict: verdict
+        av_offset_abs_max_ns: av_offset_abs_max_ns
+        av_offset_stats: av_offset_stats
+        cpu_percent: bobine.sync.cpu_percent(state.active_cpu_ns, state.active_wall_ns)
+        format: state.format
+        rotation: state.rotation
+        display_width: state.display_width
+        display_height: state.display_height
+        display_w: state.display_width
+        display_h: state.display_height
+        active_audio_track: state.active_audio_track
+        audio_track_switches: state.audio_track_switches
+        audio_track_switch_rejected: state.audio_track_switch_rejected
+        speed_milli: state.speed_milli
+        speed_changes: state.speed_changes
+        paused_step_pts_ns: state.paused_step_pts_ns.clone()
+    }
+}

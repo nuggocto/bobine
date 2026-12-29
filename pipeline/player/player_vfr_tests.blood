@@ -1,0 +1,605 @@
+namespace bobine.pipeline
+
+priv const PLAYER_VFR_REFERENCE_MP4: str = "fixtures/reference-h264-aac.mp4"
+priv const PLAYER_VFR_ROTATED_MP4: str = "fixtures/rotated-90-vfr.mp4"
+
+priv fn player_vfr_video_timescale(bytes: [u8]) -> u32 {
+    let mdhd = player_edit_find_tag(bytes, [109u8, 100u8, 104u8, 100u8], false)
+    player_edit_read_u32_be(bytes, mdhd + 16u64)
+}
+
+priv fn player_vfr_movie_timescale(bytes: [u8]) -> u32 {
+    let mvhd = player_edit_find_tag(bytes, [109u8, 118u8, 104u8, 100u8], false)
+    player_edit_read_u32_be(bytes, mvhd + 16u64)
+}
+
+priv fn player_vfr_set_elst_duration(
+    mut bytes: Vec<u8>,
+    last: bool,
+    ticks: u32,
+) {
+    let elst = player_edit_find_tag(
+        bytes.view_of(),
+        [101u8, 108u8, 115u8, 116u8],
+        last,
+    )
+    player_edit_write_u32_be(mut bytes, elst + 12u64, ticks)
+}
+
+priv fn player_vfr_bump_for_stts_insert(mut bytes: Vec<u8>) {
+    let moov = player_edit_find_tag(bytes.view_of(), [109u8, 111u8, 111u8, 118u8], false)
+    player_edit_bump_size(mut bytes, moov, 8u32)
+    let trak = player_edit_find_tag(bytes.view_of(), [116u8, 114u8, 97u8, 107u8], false)
+    player_edit_bump_size(mut bytes, trak, 8u32)
+    let mdia = player_edit_find_tag(bytes.view_of(), [109u8, 100u8, 105u8, 97u8], false)
+    player_edit_bump_size(mut bytes, mdia, 8u32)
+    let minf = player_edit_find_tag(bytes.view_of(), [109u8, 105u8, 110u8, 102u8], false)
+    player_edit_bump_size(mut bytes, minf, 8u32)
+    let stbl = player_edit_find_tag(bytes.view_of(), [115u8, 116u8, 98u8, 108u8], false)
+    player_edit_bump_size(mut bytes, stbl, 8u32)
+    let stts = player_edit_find_tag(bytes.view_of(), [115u8, 116u8, 116u8, 115u8], false)
+    player_edit_bump_size(mut bytes, stts, 8u32)
+    player_edit_patch_chunk_offsets(mut bytes, 8u32)
+}
+
+priv fn player_vfr_set_first_frame_long(
+    move bytes: Vec<u8>,
+    long_delta: u32,
+) -> Vec<u8> {
+    let stts = player_edit_find_tag(
+        bytes.view_of(),
+        [115u8, 116u8, 116u8, 115u8],
+        false,
+    )
+    let old_count: u32 = player_edit_read_u32_be(bytes.view_of(), stts + 12u64)
+    let old_delta: u32 = player_edit_read_u32_be(bytes.view_of(), stts + 16u64)
+    player_vfr_bump_for_stts_insert(mut bytes)
+    let extra: [u8; 8] = [0u8; 8]
+    bytes = player_edit_insert_bytes(mut bytes, stts + 20u64, extra)
+    player_edit_write_u32_be(mut bytes, stts + 8u64, 2u32)
+    player_edit_write_u32_be(mut bytes, stts + 12u64, 1u32)
+    player_edit_write_u32_be(mut bytes, stts + 16u64, long_delta)
+    player_edit_write_u32_be(mut bytes, stts + 20u64, old_count - 1u32)
+    player_edit_write_u32_be(mut bytes, stts + 24u64, old_delta)
+    bytes
+}
+
+priv fn player_vfr_set_last_frame_long(
+    move bytes: Vec<u8>,
+    long_delta: u32,
+) -> Vec<u8> {
+    let stts = player_edit_find_tag(
+        bytes.view_of(),
+        [115u8, 116u8, 116u8, 115u8],
+        false,
+    )
+    let run_count: u32 = player_edit_read_u32_be(bytes.view_of(), stts + 8u64)
+    let last_entry: u64 = stts + 12u64 + (run_count.to_u64() - 1u64) * 8u64
+    let last_count: u32 = player_edit_read_u32_be(bytes.view_of(), last_entry)
+    let insert_at: u64 = stts + 12u64 + run_count.to_u64() * 8u64
+    player_vfr_bump_for_stts_insert(mut bytes)
+    let extra: [u8; 8] = [0u8; 8]
+    bytes = player_edit_insert_bytes(mut bytes, insert_at, extra)
+    player_edit_write_u32_be(mut bytes, stts + 8u64, run_count + 1u32)
+    player_edit_write_u32_be(mut bytes, last_entry, last_count - 1u32)
+    player_edit_write_u32_be(mut bytes, insert_at, 1u32)
+    player_edit_write_u32_be(mut bytes, insert_at + 4u64, long_delta)
+    bytes
+}
+
+test "audio eof reconciles to monotonic tail while playing and draining" {
+    let sample_rate: u32 = 48_000u32
+    let frames: u64 = 29_696u64
+    let eof_mono: u64 = 618_666_666u64
+    let check_now: u64 = 850_000_000u64
+
+    let playing = bobine.playback.PlaybackSession.new()
+    let open_id = bobine.playback.begin_open(mut playing)
+    assert bobine.playback.probe_succeeded(mut playing, open_id, 0i64)
+    assert bobine.playback.buffering_ready(mut playing, playing.generation)
+    let play_gen = playing.generation
+    let playing_bridge = std.sync.Shared.new_mutex<PlayerShared>(PlayerShared {})
+    defer std.sync.Shared.release_mutex<PlayerShared>(move playing_bridge)
+    let play_state = PlayerState {
+        session: playing
+        clock: player_make_media_clock(0i64, 0u64, sample_rate, .AudioMaster)
+        has_audio: true
+        video_eof: false
+        last_shown_end_ns: .Some(2_000_000_000i64)
+    }
+    let play_snap = PlayerShared {
+        generation: play_gen
+        sample_rate: sample_rate
+        audio_opened: true
+        audio_eof: true
+        audio_eof_mono_ns: eof_mono
+        frames_played: frames
+    }
+    player_reconcile_audio_eof(mut play_state, playing_bridge, play_snap, check_now)
+    assert play_state.session.state is .Playing
+    assert play_state.clock.source is .MonotonicFallback
+    let play_clock = play_state.clock
+    assert bobine.playback.media_ns(mut play_clock, check_now)? == check_now.to_i64()
+
+    let draining = bobine.playback.PlaybackSession.new()
+    let drain_open = bobine.playback.begin_open(mut draining)
+    assert bobine.playback.probe_succeeded(mut draining, drain_open, 0i64)
+    assert bobine.playback.buffering_ready(mut draining, draining.generation)
+    let drain_gen = draining.generation
+    assert bobine.playback.report_eof_input(mut draining, drain_gen)
+    let drain_bridge = std.sync.Shared.new_mutex<PlayerShared>(PlayerShared {})
+    defer std.sync.Shared.release_mutex<PlayerShared>(move drain_bridge)
+    let drain_state = PlayerState {
+        session: draining
+        clock: player_make_media_clock(0i64, 0u64, sample_rate, .AudioMaster)
+        has_audio: true
+        video_eof: true
+        audio_eof: true
+        last_shown_end_ns: .Some(3_000_000_000i64)
+    }
+    let drain_snap = PlayerShared {
+        generation: drain_gen
+        sample_rate: sample_rate
+        audio_opened: true
+        audio_eof: true
+        audio_eof_mono_ns: eof_mono
+        frames_played: frames
+    }
+    player_reconcile_audio_eof(mut drain_state, drain_bridge, drain_snap, check_now)
+    assert drain_state.session.state is .Draining
+    assert drain_state.clock.source is .MonotonicFallback
+    let drain_clock = drain_state.clock
+    assert bobine.playback.media_ns(mut drain_clock, check_now)? == check_now.to_i64()
+}
+
+test "eof input waits for every active stream" {
+    let session = bobine.playback.PlaybackSession.new()
+    let open_id = bobine.playback.begin_open(mut session)
+    assert bobine.playback.probe_succeeded(mut session, open_id, 0i64)
+    assert bobine.playback.buffering_ready(mut session, session.generation)
+    let state = PlayerState {
+        session: session
+        clock: player_make_media_clock(0i64, 0u64, 48_000u32, .AudioMaster)
+        has_audio: true
+        video_eof: true
+        audio_eof: false
+    }
+    player_maybe_report_eof_input(mut state)
+    assert state.session.state is .Playing
+    state.audio_eof = true
+    player_maybe_report_eof_input(mut state)
+    assert state.session.state is .Draining
+
+    let silent = bobine.playback.PlaybackSession.new()
+    let silent_open = bobine.playback.begin_open(mut silent)
+    assert bobine.playback.probe_succeeded(mut silent, silent_open, 0i64)
+    assert bobine.playback.buffering_ready(mut silent, silent.generation)
+    let silent_state = PlayerState {
+        session: silent
+        clock: player_make_media_clock(0i64, 0u64, 48_000u32, .AudioMaster)
+        has_audio: false
+        video_eof: true
+        audio_eof: false
+    }
+    player_maybe_report_eof_input(mut silent_state)
+    assert silent_state.session.state is .Draining
+}
+
+test "audio eof reconciliation runs before pause and speed controls" {
+    let sample_rate: u32 = 48_000u32
+    let eof_mono: u64 = 618_666_666u64
+    let switch_now: u64 = 850_000_000u64
+    let make_state: PlayerState = player_speed_clock_state(sample_rate)
+    let bridge = std.sync.Shared.new_mutex<PlayerShared>(PlayerShared {})
+    defer std.sync.Shared.release_mutex<PlayerShared>(move bridge)
+    let snap = PlayerShared {
+        generation: make_state.session.generation
+        sample_rate: sample_rate
+        audio_opened: true
+        audio_eof: true
+        audio_eof_mono_ns: eof_mono
+        frames_played: 29_696u64
+    }
+    player_reconcile_audio_eof(mut make_state, bridge, snap, switch_now)
+    assert make_state.clock.source is .MonotonicFallback
+    let paused_clock = make_state.clock
+    let _ = bobine.playback.MediaClock.pause(mut paused_clock, switch_now)?
+    assert paused_clock.last_media_ns == switch_now.to_i64()
+
+    let speed_state: PlayerState = player_speed_clock_state(sample_rate)
+    player_reconcile_audio_eof(mut speed_state, bridge, snap, switch_now)
+    let speed_clock = speed_state.clock
+    let _ = bobine.playback.set_rate_milli(mut speed_clock, 2000u32, .None, switch_now)?
+    assert bobine.playback.media_ns(mut speed_clock, 1_425_000_000u64)? == 2_000_000_000i64
+}
+
+priv fn player_speed_clock_state(sample_rate: u32) -> PlayerState {
+    let session = bobine.playback.PlaybackSession.new()
+    let open_id = bobine.playback.begin_open(mut session)
+    assert bobine.playback.probe_succeeded(mut session, open_id, 0i64)
+    assert bobine.playback.buffering_ready(mut session, session.generation)
+    PlayerState {
+        session: session
+        clock: player_make_media_clock(0i64, 0u64, sample_rate, .AudioMaster)
+        has_audio: true
+        video_eof: false
+    }
+}
+
+test "paused audio realign seeks to the paused target on resume" {
+    let session = bobine.playback.PlaybackSession.new()
+    let open_id = bobine.playback.begin_open(mut session)
+    assert bobine.playback.probe_succeeded(mut session, open_id, 0i64)
+    assert bobine.playback.buffering_ready(mut session, session.generation)
+    assert session.pause()
+    let seek_gen = bobine.playback.begin_seek(mut session, 1_500_000_000i64) ?? 0u64
+    assert bobine.playback.complete_seek(mut session, seek_gen, 1_500_000_000i64)
+    assert session.state is .Paused && session.intent is .Pause
+    let bridge = std.sync.Shared.new_mutex<PlayerShared>(PlayerShared {
+        generation: session.generation
+        audio_opened: true
+        audio_paused: true
+        audio_init_done: true
+        paused_audio_needs_realign: true
+    })
+    defer std.sync.Shared.release_mutex<PlayerShared>(move bridge)
+    let state = PlayerState {
+        session: session
+        clock: player_make_media_clock(1_500_000_000i64, 0u64, 48_000u32, .AudioMaster)
+        has_audio: true
+        seek_target_ns: 1_500_000_000i64
+    }
+    let target = player_try_paused_step_realign(mut state, bridge)
+    assert target == .Some(1_500_000_000i64)
+    assert state.session.state is .Seeking && state.session.intent is .Play
+    assert state.seek_target_ns == 1_500_000_000i64
+    let snap = player_bridge_snapshot(bridge)
+    assert !snap.paused_audio_needs_realign
+}
+
+test "paused demux sheds audio past the queue cap and flags realign" {
+    let audio_q = player_audio_packet_queue()?
+    defer BoundedQueue.release(move audio_q)
+    let audio_opt: Option<BoundedQueue<PlayerPacket>> = .Some(audio_q.share())
+    defer player_release_optional_queue(move audio_opt)
+    let i: u64 = 0u64
+    while i < MAX_PACKETS_PER_TRACK {
+        let item = PlayerPacket.Packet {
+            generation: 1u64
+            pts_ns: .Some(0i64)
+            duration_ns: .Some(1u64)
+            discard_padding_ns: 0i64
+            keyframe: true
+            invisible: false
+            data: Vec.filled(4u64, 0u8)
+        }
+        BoundedQueue.try_send(audio_q, move item, 4u64)?
+        i += 1u64
+    }
+    assert audio_q.stats().items == MAX_PACKETS_PER_TRACK
+    let shared = std.sync.Shared.new_mutex<PlayerShared>(PlayerShared { generation: 1u64 })
+    defer std.sync.Shared.release_mutex<PlayerShared>(move shared)
+    let extra = PlayerPacket.Packet {
+        generation: 1u64
+        pts_ns: .Some(1_000_000_000i64)
+        duration_ns: .Some(1u64)
+        discard_padding_ns: 0i64
+        keyframe: true
+        invisible: false
+        data: Vec.filled(4u64, 0u8)
+    }
+    let outcome = player_demux_send_audio(audio_opt, move extra, 4u64, shared, true)
+    assert outcome is .Sent
+    assert audio_q.stats().items == MAX_PACKETS_PER_TRACK
+    let snap = player_bridge_snapshot(shared)
+    assert snap.paused_audio_needs_realign
+
+    let delivered_shared = std.sync.Shared.new_mutex<PlayerShared>(PlayerShared {
+        generation: 1u64
+        paused_target_delivered: true
+    })
+    defer std.sync.Shared.release_mutex<PlayerShared>(move delivered_shared)
+    let delivered_snap = player_bridge_snapshot(delivered_shared)
+    assert delivered_snap.paused_target_delivered
+    assert !delivered_snap.paused_audio_needs_realign
+}
+
+test "first picture after seek uses the seek target for sync offset" {
+    let seeking = PlayerState {
+        session: bobine.playback.PlaybackSession.new()
+        clock: player_make_media_clock(0i64, 0u64, 48_000u32, .AudioMaster)
+        seek_target_ns: 3_000_000_000i64
+        first_picture_after_seek: true
+    }
+    assert player_sync_expected_pts(seeking, 0i64) == 3_000_000_000i64
+    assert player_sync_expected_pts(seeking, 4_000_000_000i64) == 4_000_000_000i64
+    let settled = PlayerState {
+        session: bobine.playback.PlaybackSession.new()
+        clock: player_make_media_clock(0i64, 0u64, 48_000u32, .AudioMaster)
+        seek_target_ns: 3_000_000_000i64
+        first_picture_after_seek: false
+    }
+    assert player_sync_expected_pts(settled, 0i64) == 0i64
+}
+
+@timeout(ms: 10000)
+test "live speed change during delayed video wakes and keeps sync" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        ui.WindowHost,
+        std.tasks.PoolTasks,
+        std.sys.HostTelemetry.Live,
+        bobine.codec.FfmpegRaw,
+    } {
+        let env_dir: str = player_test_env_lib_dir()
+        if env_dir.len() == 0u64 {
+            assert env_dir.len() == 0u64
+        } else {
+            let temp = std.test.TempDir.with_prefix("bobine-player-speed-lead")?
+            defer std.test.TempDir.close_quiet(move temp)
+            let dir_path: str = std.test.TempDir.path(temp)
+            let src = std.sys.Fs.read(PLAYER_VFR_REFERENCE_MP4)?
+            let patched = player_edit_build_video_lead_long(src, 48_000u32)
+            let path = std.path.OsPath.from_str(
+                std.path.join(dir_path, "lead-speed.mp4"),
+            )
+            std.sys.Fs.write_os(path, patched)?
+            let report = run_player_fake_headless(PlayerConfig {
+                path: path
+                ffmpeg_lib_dir: env_dir
+                headless: true
+                duration_ms: 700u64
+                script_speed_at_ms: .Some(100u64)
+                script_speed_milli: 4000u32
+            })?
+            assert report.speed_milli == 4000u32
+            assert report.speed_changes == 1u64
+            assert report.frames_rendered > 0u64
+            assert report.sync_verdict is .WithinTarget
+        }
+    }
+}
+
+test "video frame covering seek target releases without later packet" {
+    let shared = std.sync.Shared.new_mutex<PlayerShared>(PlayerShared {})
+    defer std.sync.Shared.release_mutex<PlayerShared>(move shared)
+    let pic_q = BoundedQueue.new<PlayerPictureItem>(3u64, 1024u64, 256u64)?
+    defer BoundedQueue.release(move pic_q)
+    let tracker = bobine.codec.H264ChromaTracker.from_avcc([])
+    let covering = PlayerVideoDecodeState {
+        width: 2u64
+        height: 2u64
+        target_ns: 1_000_000_000i64
+        y_b: Vec.filled(4u64, 128u8)
+        u_b: Vec.filled(1u64, 128u8)
+        v_b: Vec.filled(1u64, 128u8)
+        tracker: tracker
+    }
+    player_video_record_duration(
+        mut covering,
+        .Some(0i64),
+        .Some(4_000_000_000u64),
+    )
+    assert player_video_frame_lands(
+        mut covering,
+        bobine.codec.VideoFrameInfo {
+            pts_ns: .Some(0i64)
+            width: 2u32
+            height: 2u32
+        },
+        pic_q,
+        shared,
+    )
+    assert covering.released
+    assert !covering.have_hold
+    match try_recv_due_player_picture(pic_q, 10_000_000_000i64) {
+        .Ok(entry) => {
+            let (item, dropped) = entry
+            assert dropped == 0u64
+            match move item {
+                .Picture { pts_ns: pts, duration_ns: duration, .. } => {
+                    assert pts == 0i64
+                    assert duration == .Some(4_000_000_000u64)
+                }
+                .Eof { generation: _ } => assert false
+            }
+        }
+        .Err(_) => assert false
+    }
+
+    let pic_q2 = BoundedQueue.new<PlayerPictureItem>(3u64, 1024u64, 256u64)?
+    defer BoundedQueue.release(move pic_q2)
+    let tracker2 = bobine.codec.H264ChromaTracker.from_avcc([])
+    let holding = PlayerVideoDecodeState {
+        width: 2u64
+        height: 2u64
+        target_ns: 1_000_000_000i64
+        y_b: Vec.filled(4u64, 128u8)
+        u_b: Vec.filled(1u64, 128u8)
+        v_b: Vec.filled(1u64, 128u8)
+        tracker: tracker2
+    }
+    assert player_video_frame_lands(
+        mut holding,
+        bobine.codec.VideoFrameInfo {
+            pts_ns: .Some(0i64)
+            width: 2u32
+            height: 2u32
+        },
+        pic_q2,
+        shared,
+    )
+    assert holding.have_hold
+    assert !holding.released
+    match peek_player_picture_front(pic_q2) {
+        .Err(_) => ()
+        .Ok(_) => assert false
+    }
+}
+
+@timeout(ms: 14000)
+test "live short video over long audio drains all reordered frames on time" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        ui.WindowHost,
+        std.tasks.PoolTasks,
+        std.sys.HostTelemetry.Live,
+        bobine.codec.FfmpegRaw,
+    } {
+        let env_dir: str = player_test_env_lib_dir()
+        if env_dir.len() == 0u64 {
+            assert env_dir.len() == 0u64
+        } else {
+            let temp = std.test.TempDir.with_prefix("bobine-player-short-video")?
+            defer std.test.TempDir.close_quiet(move temp)
+            let dir_path: str = std.test.TempDir.path(temp)
+            let src = std.sys.Fs.read(PLAYER_VFR_REFERENCE_MP4)?
+            let movie_ts: u32 = player_vfr_movie_timescale(src.view_of())
+            let patched = src
+            player_vfr_set_elst_duration(
+                mut patched,
+                false,
+                movie_ts * 3u32,
+            )
+            let path = std.path.OsPath.from_str(
+                std.path.join(dir_path, "short-video.mp4"),
+            )
+            std.sys.Fs.write_os(path, patched)?
+            let early = run_player_fake_headless(PlayerConfig {
+                path: path.clone()
+                ffmpeg_lib_dir: env_dir.clone()
+                headless: true
+                duration_ms: 4_000u64
+            })?
+            assert early.video_eof
+            assert early.frames_decoded == 90u64
+            assert early.frames_rendered == 90u64
+            assert early.frames_dropped == 0u64
+            assert early.sync_verdict is .WithinTarget
+            let paused = run_player_fake_headless(PlayerConfig {
+                path: path
+                ffmpeg_lib_dir: env_dir
+                headless: true
+                pause_at_ms: 100u64
+                pause_ms: 5_000u64
+                seek_at_ms: 200u64
+                seek_target_ns: .Some(2_980_000_000i64)
+                duration_ms: 3_000u64
+            })?
+            assert paused.seeks_completed == 1u64
+            assert paused.last_shown_pts_ns is .Some(pts)
+                && pts >= 2_900_000_000i64
+            assert paused.frames_rendered >= 1u64
+        }
+    }
+}
+
+@timeout(ms: 12000)
+test "live audio EOF during delayed first frame keeps monotonic tail sync" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        ui.WindowHost,
+        std.tasks.PoolTasks,
+        std.sys.HostTelemetry.Live,
+        bobine.codec.FfmpegRaw,
+    } {
+        let env_dir: str = player_test_env_lib_dir()
+        if env_dir.len() == 0u64 {
+            assert env_dir.len() == 0u64
+        } else {
+            let temp = std.test.TempDir.with_prefix("bobine-player-audio-tail")?
+            defer std.test.TempDir.close_quiet(move temp)
+            let dir_path: str = std.test.TempDir.path(temp)
+            let src = std.sys.Fs.read(PLAYER_VFR_REFERENCE_MP4)?
+            let video_ts: u64 = player_vfr_video_timescale(src.view_of()).to_u64()
+            let movie_ts: u64 = player_vfr_movie_timescale(src.view_of()).to_u64()
+            let first_delta: u32 = ((video_ts * 12u64) / 10u64).to_u32()
+            let patched = player_vfr_set_first_frame_long(src, first_delta)
+            player_vfr_set_elst_duration(
+                mut patched,
+                false,
+                (movie_ts * 2u64).to_u32(),
+            )
+            let audio_ticks: u32 = ((movie_ts * 618_667u64) / 1_000_000u64).to_u32()
+            player_vfr_set_elst_duration(mut patched, true, audio_ticks)
+            let path = std.path.OsPath.from_str(
+                std.path.join(dir_path, "audio-tail.mp4"),
+            )
+            std.sys.Fs.write_os(path, patched)?
+            let mid = run_player_fake_headless(PlayerConfig {
+                path: path.clone()
+                ffmpeg_lib_dir: env_dir.clone()
+                headless: true
+                duration_ms: 1_800u64
+            })?
+            assert mid.audio_eof
+            assert mid.frames_rendered > 1u64
+            assert mid.frames_dropped == 0u64
+            assert mid.last_shown_pts_ns is .Some(pts)
+                && pts >= 1_700_000_000i64
+                && pts <= 1_850_000_000i64
+            assert !(mid.sync_verdict is .OverTarget)
+            let end = run_player_fake_headless(PlayerConfig {
+                path: path
+                ffmpeg_lib_dir: env_dir
+                headless: true
+                play_to_end: true
+                duration_ms: 4_000u64
+            })?
+            assert end.reached_ended
+            assert end.end_advances == 1u64
+            assert end.elapsed_ms >= 1_800u64 && end.elapsed_ms <= 2_800u64
+            assert end.last_shown_pts_ns is .Some(pts)
+                && pts >= 1_900_000_000i64
+        }
+    }
+}
+
+@timeout(ms: 9000)
+test "live drain holds final video sample duration before Ended" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        ui.WindowHost,
+        std.tasks.PoolTasks,
+        std.sys.HostTelemetry.Live,
+        bobine.codec.FfmpegRaw,
+    } {
+        let env_dir: str = player_test_env_lib_dir()
+        if env_dir.len() == 0u64 {
+            assert env_dir.len() == 0u64
+        } else {
+            let temp = std.test.TempDir.with_prefix("bobine-player-final-tail")?
+            defer std.test.TempDir.close_quiet(move temp)
+            let dir_path: str = std.test.TempDir.path(temp)
+            let src = std.sys.Fs.read(PLAYER_VFR_ROTATED_MP4)?
+            let video_ts: u64 = player_vfr_video_timescale(src.view_of()).to_u64()
+            let movie_ts: u32 = player_vfr_movie_timescale(src.view_of())
+            let long_delta: u32 = (video_ts * 3u64).to_u32()
+            let patched = player_vfr_set_last_frame_long(src, long_delta)
+            player_vfr_set_elst_duration(mut patched, false, movie_ts * 8u32)
+            let path = std.path.OsPath.from_str(
+                std.path.join(dir_path, "long-last-frame.mp4"),
+            )
+            std.sys.Fs.write_os(path, patched)?
+            let report = run_player_fake_headless(PlayerConfig {
+                path: path
+                ffmpeg_lib_dir: env_dir
+                headless: true
+                play_to_end: true
+                duration_ms: 7_000u64
+            })?
+            assert report.video_eof
+            assert report.reached_ended
+            assert report.end_advances == 1u64
+            assert report.frames_decoded == 68u64
+            assert report.frames_rendered == 68u64
+            assert report.last_shown_pts_ns is .Some(pts)
+                && pts >= 2_900_000_000i64
+            assert report.elapsed_ms >= 5_500u64
+        }
+    }
+}

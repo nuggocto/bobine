@@ -4,6 +4,7 @@ priv const PLAYER_CONSTRAINED_POOL_WIDTH: u64 = 3u64
 priv const PLAYER_VIDEO_PACKET_BYTES_AUDIO: u64 = 33_554_432u64
 priv const PLAYER_AUDIO_PACKET_BYTES: u64 = 33_554_432u64
 priv const PLAYER_MAX_VIDEO_MEMORY_BYTES: u64 = 268_435_456u64
+priv const PLAYER_ROTATE_SCRATCH_MAX_RGBA_BYTES: u64 = 33_554_432u64
 priv const PLAYER_AUDIO_POLL_NS: u64 = 1_000_000u64
 priv const PLAYER_AUDIO_REPLY_TIMEOUT_NS: u64 = 2_000_000_000u64
 priv const PLAYER_AUDIO_STALL_THRESHOLD_NS: u64 = 150_000_000u64
@@ -15,18 +16,20 @@ priv const PLAYER_FRAME_RETRY_NS: u64 = 2_000_000u64
 priv const PLAYER_DRAIN_RETRY_NS: u64 = 2_000_000u64
 priv const PLAYER_DEMUX_PAUSED_SLICE_NS: u64 = 10_000_000u64
 priv const PLAYER_PCM_CHUNK_FRAMES: u64 = 1_024u64
+priv const PLAYER_WSOLA_OUT_CAP_FRAMES: u64 = 32_768u64
 priv const PLAYER_OUT_MARGIN_FRAMES: u64 = 8u64
 priv const PLAYER_AUDIO_WRITE_CHUNK_FRAMES: u64 = 1_024u64
 priv const PLAYER_TAIL_WAIT_SLICE_NS: u64 = 5_000_000u64
+priv const PLAYER_STEP_RETRY_NS: u64 = 5_000_000u64
 priv const PLAYER_PROBE_POLL_NS: u64 = 2_000_000u64
 priv const PLAYER_PROBE_VIDEO_MAX_PACKETS: u64 = 2_048u64
 priv const PLAYER_PROBE_AUDIO_MAX_PACKETS: u64 = 65_536u64
 priv const PLAYER_MIN_DECODED_AUDIO_RATE: u32 = 8_000u32
 priv const PLAYER_MAX_DECODED_AUDIO_RATE: u32 = 768_000u32
-priv const PLAYER_AUDIO_GAP_THRESHOLD_NS: i64 = 100_000_000i64
 priv const PLAYER_AUDIO_FIRST_GAP_TOL_NS: i64 = 2_000_000i64
 priv const PLAYER_AUDIO_GAP_POLL_NS: u64 = 5_000_000u64
 priv const PLAYER_PTS_RESYNC_TOLERANCE_NS: u64 = 2_000_000u64
+priv const PLAYER_SPEED_POLL_NS: u64 = 10_000_000u64
 
 priv const PLAYER_FFMPEG_OK: i32 = 0i32
 priv const PLAYER_FFMPEG_AGAIN: i32 = 1i32
@@ -203,6 +206,21 @@ pub struct PlayerConfig {
     pub mute_at_ms: u64 = 0u64
     pub volume_step_at_ms: u64 = 0u64
     pub volume_step_up: bool = false
+
+    pub initial_speed_milli: u32 = 1000u32
+    pub script_speed_at_ms: Option<u64> = .None
+    pub script_speed_milli: u32 = 1000u32
+    pub script_second_speed_at_ms: Option<u64> = .None
+    pub script_second_speed_milli: u32 = 1000u32
+
+    pub script_step_at_ms: Option<u64> = .None
+    pub script_step_count: u64 = 1u64
+
+    pub initial_audio_track: Option<u64> = .None
+    pub script_audio_track_at_ms: Option<u64> = .None
+    pub script_audio_track_number: Option<u64> = .None
+    pub script_second_audio_track_at_ms: Option<u64> = .None
+    pub script_second_audio_track_number: Option<u64> = .None
 }
 
 pub struct PlayerReport {
@@ -240,6 +258,18 @@ pub struct PlayerReport {
     pub av_offset_abs_max_ns: i64
     pub av_offset_stats: bobine.sync.SampleStats
     pub cpu_percent: f64
+    pub format: bobine.demux.ContainerFormat = .Mkv
+    pub rotation: bobine.Rotation = .Deg0
+    pub display_width: u64 = 0u64
+    pub display_height: u64 = 0u64
+    pub display_w: u64 = 0u64
+    pub display_h: u64 = 0u64
+    pub active_audio_track: Option<u64> = .None
+    pub audio_track_switches: u64 = 0u64
+    pub audio_track_switch_rejected: bool = false
+    pub speed_milli: u32 = 1000u32
+    pub speed_changes: u64 = 0u64
+    pub paused_step_pts_ns: Vec<i64> = []
 }
 
 priv fn player_media_io_message(err: bobine.io.MediaIoError) -> str {
@@ -286,14 +316,57 @@ pub fn format_player_report(r: PlayerReport) -> str {
         .None => "none"
     }
     let stats = r.av_offset_stats
-    let header: str = "player report: ${r.display_path} (${r.width}x${r.height}, sar=${r.sar_num}:${r.sar_den}, duration=$duration_text)"
+    let format_label: str = match r.format {
+        .Mkv => "mkv"
+        .Mp4 => "mp4"
+    }
+    let rotation_label: str = match r.rotation {
+        .Deg0 => "0"
+        .Deg90 => "90"
+        .Deg180 => "180"
+        .Deg270 => "270"
+    }
+    let active_track: str = match r.active_audio_track {
+        .Some(number) => "${number}"
+        .None => "none"
+    }
+    let header: str = "player report: ${r.display_path} (${r.width}x${r.height}, sar=${r.sar_num}:${r.sar_den}, duration=$duration_text, format=$format_label, rotation=$rotation_label deg, display=${r.display_width}x${r.display_height})"
     let timing_line: str = "timing: elapsed_ms=${r.elapsed_ms} active_ms=${r.active_ms} paused_ms=${r.paused_ms}"
     let video_line: str = "video: frames_decoded=${r.frames_decoded} frames_rendered=${r.frames_rendered} frames_dropped=${r.frames_dropped} last_shown_pts_ns=$last_pts video_eof=${r.video_eof}"
-    let state_line: str = "playback: reached_ended=${r.reached_ended} end_advances=${r.end_advances} seeks_completed=${r.seeks_completed} second_open_succeeded=${r.second_open_succeeded} second_open_failed=${r.second_open_failed}"
-    let audio_line: str = "audio: has_audio=${r.has_audio} sample_rate=${r.audio_sample_rate} frames_played=${r.audio_frames_played} device_frames_consumed=${r.device_frames_consumed} underruns=${r.underruns} audio_eof=${r.audio_eof} audio_interrupted=${r.audio_interrupted} silent_fallback=${r.silent_fallback} volume=${r.volume_percent}% muted=${r.muted}"
+    let state_line: str = "playback: reached_ended=${r.reached_ended} end_advances=${r.end_advances} seeks_completed=${r.seeks_completed} second_open_succeeded=${r.second_open_succeeded} second_open_failed=${r.second_open_failed} speed_milli=${r.speed_milli} speed_changes=${r.speed_changes}"
+    let audio_line: str = "audio: has_audio=${r.has_audio} sample_rate=${r.audio_sample_rate} active_track=$active_track track_switches=${r.audio_track_switches} switch_rejected=${r.audio_track_switch_rejected} frames_played=${r.audio_frames_played} device_frames_consumed=${r.device_frames_consumed} underruns=${r.underruns} audio_eof=${r.audio_eof} audio_interrupted=${r.audio_interrupted} silent_fallback=${r.silent_fallback} volume=${r.volume_percent}% muted=${r.muted}"
     let av_line: str = "sync: $sync_label, abs_max_ns=${r.av_offset_abs_max_ns}, n=${stats.count} min=${stats.min} median=${stats.median} p95=${stats.p95} max=${stats.max} ns"
     let cpu_line: str = "cpu: ${r.cpu_percent}%"
     "${header}\n${timing_line}\n${video_line}\n${state_line}\n${audio_line}\n${av_line}\n${cpu_line}"
+}
+
+@derive(std.Eq)
+priv struct PlayerAudioTrackInfo {
+    track_number: u64
+    language: str = "und"
+    sample_rate: u32
+    channels: u16
+    codec_private: Vec<u8>
+    codec_delay_ns: u64 = 0u64
+    seek_preroll_ns: u64 = 0u64
+    origin_sample: Option<i64> = .None
+    frame_samples: u64 = 0u64
+    edit_start_ns: Option<i64> = .None
+    edit_end_ns: Option<i64> = .None
+    timestamp_scale_ns: Option<u64> = .None
+}
+
+pub enum PlayerPacket {
+    Packet {
+        generation: u64
+        pts_ns: Option<i64>
+        duration_ns: Option<u64>
+        discard_padding_ns: i64
+        keyframe: bool
+        invisible: bool
+        data: Vec<u8>
+    }
+    Eof { generation: u64 }
 }
 
 priv struct PlayerFilm {
@@ -307,13 +380,22 @@ priv struct PlayerFilm {
     video_track: u64
     video_extradata: Vec<u8>
     video_colour: bobine.demux.ColourInfo
+    rotation: bobine.Rotation = .Deg0
+    format: bobine.demux.ContainerFormat = .Mkv
+    video_edit_start_ns: Option<i64> = .None
+    video_edit_end_ns: Option<i64> = .None
     has_audio: bool
     audio_track: u64
     audio_sample_rate: u32
     audio_channels: u32
     audio_extradata: Vec<u8>
     audio_seek_preroll_ns: u64
+    audio_codec_delay_ns: u64 = 0u64
     audio_origin_sample: Option<i64> = .None
     audio_frame_samples: u64 = 0u64
+    audio_edit_start_ns: Option<i64> = .None
+    audio_edit_end_ns: Option<i64> = .None
     timestamp_scale_ns: u64 = 0u64
+    audio_tracks: Vec<PlayerAudioTrackInfo> = []
+    active_audio_track: Option<u64> = .None
 }

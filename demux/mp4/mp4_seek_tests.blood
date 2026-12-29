@@ -1,0 +1,678 @@
+namespace bobine.demux
+
+priv fn mp4_test_sync_list(count: u64, step: u64) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let n: u64 = 1u64
+    while n <= count {
+        out.push(n.to_u32())
+        n += step
+    }
+    out
+}
+
+priv fn mp4_test_seek_movie(include_audio: bool) -> Mp4TestMovie {
+    let movie = Mp4TestMovie {}
+    let video = Mp4TestTrack {
+        track_id: 1u64
+        sample_sizes: mp4_test_sizes_uniform(120u64, 4u32)
+        has_stss: true
+        stss: mp4_test_sync_list(120u64, 10u64)
+    }
+    movie.tracks.push(video)
+    if include_audio {
+        let audio = Mp4TestTrack {
+            track_id: 2u64
+            handler: MP4T_SOUN
+            timescale: 48_000u32
+            default_delta: 1024u32
+            sample_sizes: mp4_test_sizes_uniform(240u64, 4u32)
+        }
+        movie.tracks.push(audio)
+    }
+    movie
+}
+
+priv struct Mp4TestTrack {
+    track_id: u64 = 1u64
+    handler: u32 = 0x76696465u32
+    timescale: u32 = 1000u32
+    tkhd_version: u8 = 0u8
+    mdhd_version: u8 = 0u8
+    language: u16 = 0x55C4u16
+    tkhd_width: u32 = 0u32
+    tkhd_height: u32 = 0u32
+    rotation: bobine.Rotation = .Deg0
+    transform_mode: u8 = 0u8
+    width: u32 = 320u32
+    height: u32 = 180u32
+    channels: u32 = 2u32
+    sample_rate: u32 = 48_000u32
+    bit_depth: u32 = 16u32
+    pasp_h: u32 = 0u32
+    pasp_v: u32 = 0u32
+    has_colr: bool = false
+    colr_primaries: u16 = 1u16
+    colr_transfer: u16 = 1u16
+    colr_matrix: u16 = 1u16
+    colr_full: bool = false
+    codec_private: Vec<u8> = []
+    esds_long_len: bool = false
+    esds_object_type: u8 = 0x40u8
+    entry_type: u32 = 0u32
+    extra_stsd_mode: u8 = 0u8
+    second_pasp_h: u32 = 0u32
+    second_pasp_v: u32 = 0u32
+    encrypted: bool = false
+    sinf_child: bool = false
+    sample_sizes: Vec<u32> = []
+    default_delta: u32 = 40u32
+    stts_counts: Vec<u32> = []
+    stts_deltas: Vec<u32> = []
+    ctts_version: u8 = 0u8
+    ctts_counts: Vec<u32> = []
+    ctts_offsets: Vec<i64> = []
+    has_stss: bool = false
+    stss: Vec<u32> = []
+    stz2_field_size: u8 = 0u8
+    constant_size: u32 = 0u32
+    use_co64: bool = false
+    chunk_sizes: Vec<u32> = []
+    cancel_stbl: bool = false
+    elst_kind: u8 = 0u8
+    elst_version: u8 = 0u8
+    elst_empty_ticks: u64 = 0u64
+    elst_media_time: i64 = 0i64
+    elst_media_duration: u64 = 0u64
+    stsc_desc_index: u32 = 1u32
+    stsc_alt_desc_index: u32 = 0u32
+    bad_chunk_offset: bool = false
+    override_stsz_count: u32 = 0u32
+    override_stsz_size: u32 = 0u32
+}
+
+priv struct Mp4TestMovie {
+    tracks: Vec<Mp4TestTrack> = []
+    movie_timescale: u32 = 1000u32
+    movie_duration: u64 = 2000u64
+    mvhd_version: u8 = 0u8
+    major_brand: u32 = 0x69736F6Du32
+    compat_brand: u32 = 0u32
+    omit_moov: bool = false
+    omit_mvhd: bool = false
+    saw_moof: bool = false
+    saw_mvex: bool = false
+    include_ftyp: bool = true
+}
+
+priv fn mp4_test_vec_u32(values: [u32]) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for value in values {
+        out.push(value)
+    }
+    out
+}
+
+priv fn mp4_test_vec_i64(values: [i64]) -> Vec<i64> {
+    let out: Vec<i64> = []
+    for value in values {
+        out.push(value)
+    }
+    out
+}
+
+priv fn mp4_test_vec_u8(values: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for value in values {
+        out.push(value)
+    }
+    out
+}
+
+priv fn mp4_test_sizes_uniform(count: u64, size: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let i: u64 = 0u64
+    while i < count {
+        out.push(size)
+        i += 1u64
+    }
+    out
+}
+
+priv fn mp4_test_sample_byte(track_id: u64, sample_index: u64) -> u8 {
+    ((track_id * 13u64 + sample_index * 7u64 + 5u64) & 0xFFu64).to_u8()
+}
+
+priv fn mp4_test_zeros(mut out: std.bytes.Bytes, count: u64) {
+    let i: u64 = 0u64
+    while i < count {
+        out.push_byte(0u8)
+        i += 1u64
+    }
+}
+
+priv fn mp4_test_box(
+    mut out: std.bytes.Bytes,
+    box_type: u32,
+    payload: [u8],
+) {
+    out.push_u32_be((8u64 + payload.len()).to_u32())
+    out.push_u32_be(box_type)
+    out.push_bytes(payload)
+}
+
+priv fn mp4_test_desc(
+    mut out: std.bytes.Bytes,
+    tag: u8,
+    payload: [u8],
+    long_len: bool,
+) {
+    out.push_byte(tag)
+    let length: u64 = payload.len()
+    if long_len {
+        if length < 128u64 {
+            out.push_byte(0x80u8)
+            out.push_byte(length.to_u8())
+        } else {
+            out.push_byte((0x80u64 | (length >> 7u64)).to_u8())
+            out.push_byte((length & 0x7Fu64).to_u8())
+        }
+    } else {
+        out.push_byte(length.to_u8())
+    }
+    out.push_bytes(payload)
+}
+
+priv fn mp4_test_push_ftyp(mut out: std.bytes.Bytes, major: u32, compat: u32) {
+    let p = std.bytes.Bytes.new()
+    p.push_u32_be(major)
+    p.push_u32_be(0u32)
+    if compat != 0u32 {
+        p.push_u32_be(compat)
+    }
+    mp4_test_box(mut out, MP4_FTYP, p.view_of())
+}
+
+priv fn mp4_test_mvhd(movie: Mp4TestMovie) -> std.bytes.Bytes {
+    let p = std.bytes.Bytes.new()
+    let version: u8 = movie.mvhd_version
+    p.push_byte(version)
+    p.push_byte(0u8)
+    p.push_byte(0u8)
+    p.push_byte(0u8)
+    if version == 1u8 {
+        p.push_u64_be(0u64)
+        p.push_u64_be(0u64)
+        p.push_u32_be(movie.movie_timescale)
+        p.push_u64_be(movie.movie_duration)
+    } else {
+        p.push_u32_be(0u32)
+        p.push_u32_be(0u32)
+        p.push_u32_be(movie.movie_timescale)
+        p.push_u32_be(movie.movie_duration.to_u32())
+    }
+    mp4_test_zeros(mut p, 80u64)
+    let out = std.bytes.Bytes.new()
+    mp4_test_box(mut out, MP4_MVHD, p.view_of())
+    out
+}
+
+priv fn mp4_test_push_i32(mut out: std.bytes.Bytes, value: i32) {
+    out.push_u32_be(value.to_u32())
+}
+
+priv fn mp4_test_matrix(mut out: std.bytes.Bytes, track: Mp4TestTrack) {
+    let w: i32 = 0x40000000i32
+    let one: i32 = 65_536i32
+    if track.transform_mode == 1u8 {
+        mp4_test_push_i32(mut out, -one)
+        mp4_test_push_i32(mut out, 0i32)
+        mp4_test_push_i32(mut out, 0i32)
+        mp4_test_push_i32(mut out, 0i32)
+        mp4_test_push_i32(mut out, one)
+        mp4_test_push_i32(mut out, 0i32)
+        mp4_test_push_i32(mut out, 0i32)
+        mp4_test_push_i32(mut out, 0i32)
+        mp4_test_push_i32(mut out, w)
+    } else if track.transform_mode == 2u8 {
+        mp4_test_push_i32(mut out, one)
+        mp4_test_push_i32(mut out, 32_768i32)
+        mp4_test_push_i32(mut out, 0i32)
+        mp4_test_push_i32(mut out, 0i32)
+        mp4_test_push_i32(mut out, one)
+        mp4_test_push_i32(mut out, 0i32)
+        mp4_test_push_i32(mut out, 0i32)
+        mp4_test_push_i32(mut out, 0i32)
+        mp4_test_push_i32(mut out, w)
+    } else if track.transform_mode == 3u8 {
+        mp4_test_push_i32(mut out, 46_340i32)
+        mp4_test_push_i32(mut out, 46_340i32)
+        mp4_test_push_i32(mut out, 0i32)
+        mp4_test_push_i32(mut out, -46_340i32)
+        mp4_test_push_i32(mut out, 46_340i32)
+        mp4_test_push_i32(mut out, 0i32)
+        mp4_test_push_i32(mut out, 0i32)
+        mp4_test_push_i32(mut out, 0i32)
+        mp4_test_push_i32(mut out, w)
+    } else if track.transform_mode == 4u8 {
+        mp4_test_push_i32(mut out, 0i32)
+        mp4_test_push_i32(mut out, 0i32)
+        mp4_test_push_i32(mut out, 0i32)
+        mp4_test_push_i32(mut out, 0i32)
+        mp4_test_push_i32(mut out, 0i32)
+        mp4_test_push_i32(mut out, 0i32)
+        mp4_test_push_i32(mut out, 0i32)
+        mp4_test_push_i32(mut out, 0i32)
+        mp4_test_push_i32(mut out, w)
+    } else if track.transform_mode == 5u8 {
+        mp4_test_push_i32(mut out, one * 2i32)
+        mp4_test_push_i32(mut out, 0i32)
+        mp4_test_push_i32(mut out, 0i32)
+        mp4_test_push_i32(mut out, 0i32)
+        mp4_test_push_i32(mut out, one)
+        mp4_test_push_i32(mut out, 0i32)
+        mp4_test_push_i32(mut out, 0i32)
+        mp4_test_push_i32(mut out, 0i32)
+        mp4_test_push_i32(mut out, w)
+    } else if track.transform_mode == 6u8 {
+        mp4_test_push_i32(mut out, one)
+        mp4_test_push_i32(mut out, 0i32)
+        mp4_test_push_i32(mut out, 0i32)
+        mp4_test_push_i32(mut out, 0i32)
+        mp4_test_push_i32(mut out, one)
+        mp4_test_push_i32(mut out, 0i32)
+        mp4_test_push_i32(mut out, 0i32)
+        mp4_test_push_i32(mut out, 0i32)
+        mp4_test_push_i32(mut out, 0i32)
+    } else {
+        match track.rotation {
+            .Deg0 => {
+                mp4_test_push_i32(mut out, one)
+                mp4_test_push_i32(mut out, 0i32)
+                mp4_test_push_i32(mut out, 0i32)
+                mp4_test_push_i32(mut out, 0i32)
+                mp4_test_push_i32(mut out, one)
+                mp4_test_push_i32(mut out, 0i32)
+                mp4_test_push_i32(mut out, 0i32)
+                mp4_test_push_i32(mut out, 0i32)
+                mp4_test_push_i32(mut out, w)
+            }
+            .Deg90 => {
+                mp4_test_push_i32(mut out, 0i32)
+                mp4_test_push_i32(mut out, one)
+                mp4_test_push_i32(mut out, 0i32)
+                mp4_test_push_i32(mut out, -one)
+                mp4_test_push_i32(mut out, 0i32)
+                mp4_test_push_i32(mut out, 0i32)
+                mp4_test_push_i32(mut out, 0i32)
+                mp4_test_push_i32(mut out, 0i32)
+                mp4_test_push_i32(mut out, w)
+            }
+            .Deg180 => {
+                mp4_test_push_i32(mut out, -one)
+                mp4_test_push_i32(mut out, 0i32)
+                mp4_test_push_i32(mut out, 0i32)
+                mp4_test_push_i32(mut out, 0i32)
+                mp4_test_push_i32(mut out, -one)
+                mp4_test_push_i32(mut out, 0i32)
+                mp4_test_push_i32(mut out, 0i32)
+                mp4_test_push_i32(mut out, 0i32)
+                mp4_test_push_i32(mut out, w)
+            }
+            .Deg270 => {
+                mp4_test_push_i32(mut out, 0i32)
+                mp4_test_push_i32(mut out, -one)
+                mp4_test_push_i32(mut out, 0i32)
+                mp4_test_push_i32(mut out, one)
+                mp4_test_push_i32(mut out, 0i32)
+                mp4_test_push_i32(mut out, 0i32)
+                mp4_test_push_i32(mut out, 0i32)
+                mp4_test_push_i32(mut out, 0i32)
+                mp4_test_push_i32(mut out, w)
+            }
+        }
+    }
+}
+
+priv fn mp4_test_tkhd(track: Mp4TestTrack) -> std.bytes.Bytes {
+    let p = std.bytes.Bytes.new()
+    let version: u8 = track.tkhd_version
+    p.push_byte(version)
+    p.push_byte(0u8)
+    p.push_byte(0u8)
+    p.push_byte(0u8)
+    if version == 1u8 {
+        p.push_u64_be(0u64)
+        p.push_u64_be(0u64)
+        p.push_u32_be(track.track_id.to_u32())
+        p.push_u32_be(0u32)
+        p.push_u64_be(0u64)
+    } else {
+        p.push_u32_be(0u32)
+        p.push_u32_be(0u32)
+        p.push_u32_be(track.track_id.to_u32())
+        p.push_u32_be(0u32)
+        p.push_u32_be(0u32)
+    }
+    mp4_test_zeros(mut p, 8u64)
+    mp4_test_zeros(mut p, 8u64)
+    mp4_test_matrix(mut p, track)
+    p.push_u32_be((track.tkhd_width << 16u32))
+    p.push_u32_be((track.tkhd_height << 16u32))
+    let out = std.bytes.Bytes.new()
+    mp4_test_box(mut out, MP4_TKHD, p.view_of())
+    out
+}
+
+priv fn mp4_test_elst(track: Mp4TestTrack) -> std.bytes.Bytes {
+    let p = std.bytes.Bytes.new()
+    let version: u8 = track.elst_version
+    p.push_byte(version)
+    p.push_byte(0u8)
+    p.push_byte(0u8)
+    p.push_byte(0u8)
+    let count: u32 = if track.elst_kind == 5u8 {
+        3u32
+    } else if track.elst_kind == 1u8 || track.elst_kind == 3u8 || track.elst_kind == 4u8 {
+        1u32
+    } else {
+        2u32
+    }
+    p.push_u32_be(count)
+    let i: u64 = 0u64
+    while i < count.to_u64() {
+        let is_empty: bool = (track.elst_kind == 2u8 && i == 0u64)
+            || (track.elst_kind == 6u8 && i == 1u64)
+            || (track.elst_kind == 3u8)
+        let seg_duration: u64 = if is_empty {
+            track.elst_empty_ticks
+        } else {
+            track.elst_media_duration
+        }
+        let media_time: i64 = if is_empty { -1i64 } else { track.elst_media_time }
+        let rate_int: i16 = if track.elst_kind == 4u8 { 2i16 } else { 1i16 }
+        if version == 1u8 {
+            p.push_u64_be(seg_duration)
+            p.push_u64_be(media_time.to_u64())
+            p.push_u16_be(rate_int.to_u16())
+            p.push_u16_be(0u16)
+        } else {
+            p.push_u32_be(seg_duration.to_u32())
+            p.push_u32_be(media_time.to_i32().to_u32())
+            p.push_u16_be(rate_int.to_u16())
+            p.push_u16_be(0u16)
+        }
+        i += 1u64
+    }
+    let out = std.bytes.Bytes.new()
+    mp4_test_box(mut out, MP4_ELST, p.view_of())
+    out
+}
+
+test "MP4 seek moves forward and backward through sync samples" {
+    let movie = mp4_test_seek_movie(true)
+    let data = mp4_test_build_movie(movie)
+    provide { bobine.io.MediaReader.Memory(data) } {
+        let d = Mp4Demuxer.open(DemuxLimits {})?
+        let cue = Mp4Demuxer.seek_to(mut d, 1_000_000_000i64)?
+        assert cue.time_ns == 800_000_000i64
+        assert cue.track_number == 1u64
+        assert cue.cluster_pos == 0u64
+        assert cue.relative_pos is .None
+        let first = Mp4Demuxer.next_packet(mut d)?
+        assert first.is_some()
+        if first is .Some(pkt) {
+            assert pkt.track_number == 2u64
+            assert pkt.pts_ns == .Some(768_000_000i64)
+        }
+        let found_video: bool = false
+        let guard: u64 = 0u64
+        while !found_video && guard < 8u64 {
+            let next = Mp4Demuxer.next_packet(mut d)?
+            if next is .Some(pkt) {
+                if pkt.track_number == 1u64 {
+                    assert pkt.pts_ns == .Some(800_000_000i64)
+                    assert pkt.dts_ns == .Some(800_000_000i64)
+                    assert pkt.keyframe
+                    assert pkt.data.byte(0u64) == mp4_test_sample_byte(1u64, 20u64)
+                    found_video = true
+                }
+            } else {
+                break
+            }
+            guard += 1u64
+        }
+        assert found_video
+
+        let back = Mp4Demuxer.seek_to(mut d, 250_000_000i64)?
+        assert back.time_ns == 0i64
+        let back_packet = Mp4Demuxer.next_packet(mut d)?
+        assert back_packet.is_some()
+        if back_packet is .Some(pkt) {
+            assert pkt.track_number == 1u64
+            assert pkt.pts_ns == .Some(0i64)
+            assert pkt.data.byte(0u64) == mp4_test_sample_byte(1u64, 0u64)
+        }
+
+        let mid = Mp4Demuxer.seek_to(mut d, 500_000_000i64)?
+        assert mid.time_ns == 400_000_000i64
+        let mid_first = Mp4Demuxer.next_packet(mut d)?
+        assert mid_first.is_some()
+        if mid_first is .Some(pkt) {
+            assert pkt.track_number == 2u64
+            assert pkt.pts_ns == .Some(362_666_666i64)
+        }
+        let mid_video: bool = false
+        guard = 0u64
+        while !mid_video && guard < 8u64 {
+            let next = Mp4Demuxer.next_packet(mut d)?
+            if next is .Some(pkt) {
+                if pkt.track_number == 1u64 {
+                    assert pkt.pts_ns == .Some(400_000_000i64)
+                    assert pkt.keyframe
+                    mid_video = true
+                }
+            } else {
+                break
+            }
+            guard += 1u64
+        }
+        assert mid_video
+
+        let past = Mp4Demuxer.seek_to(mut d, 10_000_000_000i64)?
+        assert past.time_ns == 4_400_000_000i64
+        let past_video: bool = false
+        guard = 0u64
+        while !past_video && guard < 400u64 {
+            let next = Mp4Demuxer.next_packet(mut d)?
+            if next is .Some(pkt) {
+                if pkt.track_number == 1u64 {
+                    assert pkt.pts_ns == .Some(4_400_000_000i64)
+                    past_video = true
+                }
+            } else {
+                break
+            }
+            guard += 1u64
+        }
+        assert past_video
+
+        let before = Mp4Demuxer.seek_to(mut d, -1_000_000i64)?
+        assert before.time_ns == 0i64
+    }
+}
+
+test "MP4 failed seek leaves cursors untouched" {
+    let movie = Mp4TestMovie {}
+    let video = Mp4TestTrack {
+        sample_sizes: mp4_test_vec_u32([4u32, 4u32, 4u32])
+        elst_kind: 2u8
+        elst_empty_ticks: 100u64
+        elst_media_time: 40i64
+    }
+    movie.tracks.push(video)
+    let data = mp4_test_build_movie(movie)
+    provide { bobine.io.MediaReader.Memory(data) } {
+        let d = Mp4Demuxer.open(DemuxLimits {})?
+        let first = Mp4Demuxer.next_packet(mut d)?
+        assert first.is_some()
+        if first is .Some(pkt) {
+            assert pkt.pts_ns == .Some(60_000_000i64)
+        }
+        let result: Result<CueEntry, DemuxError> = try Mp4Demuxer.seek_to(mut d, std.i64.MIN)
+        assert result.is_err()
+        if result is .Err(err) {
+            assert err == .TimestampOverflow
+        }
+        let next = Mp4Demuxer.next_packet(mut d)?
+        assert next.is_some()
+        if next is .Some(pkt) {
+            assert pkt.pts_ns == .Some(100_000_000i64)
+        }
+    }
+}
+
+test "MP4 seek applies elst offset and rejects audio-free selection" {
+    let movie = Mp4TestMovie {}
+    let video = Mp4TestTrack {
+        sample_sizes: mp4_test_sizes_uniform(4u64, 4u32)
+        elst_kind: 2u8
+        elst_empty_ticks: 100u64
+        elst_media_time: 40i64
+        has_stss: true
+        stss: mp4_test_vec_u32([1u32])
+    }
+    movie.tracks.push(video)
+    let data = mp4_test_build_movie(movie)
+    provide { bobine.io.MediaReader.Memory(data) } {
+        let d = Mp4Demuxer.open(DemuxLimits {})?
+        let cue = Mp4Demuxer.seek_to(mut d, 100_000_000i64)?
+        assert cue.time_ns == 60_000_000i64
+        let p = Mp4Demuxer.next_packet(mut d)?
+        assert p.is_some()
+        if p is .Some(pkt) {
+            assert pkt.track_number == 1u64
+            assert pkt.pts_ns == .Some(60_000_000i64)
+            assert pkt.keyframe
+        }
+        let select_result: Result<(), DemuxError> = try Mp4Demuxer.select_audio_track(mut d, 1u64)
+        assert select_result.is_err()
+    }
+}
+
+test "MP4 seek falls back to earliest sync sample and supports silent video" {
+    let movie = Mp4TestMovie {}
+    let video = Mp4TestTrack {
+        sample_sizes: mp4_test_sizes_uniform(6u64, 4u32)
+        has_stss: true
+        stss: mp4_test_vec_u32([5u32])
+    }
+    movie.tracks.push(video)
+    let data = mp4_test_build_movie(movie)
+    provide { bobine.io.MediaReader.Memory(data) } {
+        let d = Mp4Demuxer.open(DemuxLimits {})?
+        let cue = Mp4Demuxer.seek_to(mut d, 0i64)?
+        assert cue.time_ns == 160_000_000i64
+        let p = Mp4Demuxer.next_packet(mut d)?
+        assert p.is_some()
+        if p is .Some(pkt) {
+            assert pkt.pts_ns == .Some(160_000_000i64)
+            assert pkt.keyframe
+            assert pkt.data.byte(0u64) == mp4_test_sample_byte(1u64, 4u64)
+        }
+    }
+}
+
+test "MP4 seek repositions selected alternate audio track" {
+    let movie = mp4_test_seek_movie(false)
+    let audio1 = Mp4TestTrack {
+        track_id: 2u64
+        handler: MP4T_SOUN
+        timescale: 48_000u32
+        default_delta: 1024u32
+        sample_sizes: mp4_test_sizes_uniform(240u64, 4u32)
+    }
+    movie.tracks.push(audio1)
+    let audio2 = Mp4TestTrack {
+        track_id: 3u64
+        handler: MP4T_SOUN
+        timescale: 24_000u32
+        default_delta: 1024u32
+        sample_sizes: mp4_test_sizes_uniform(240u64, 4u32)
+    }
+    movie.tracks.push(audio2)
+    let data = mp4_test_build_movie(movie)
+    provide { bobine.io.MediaReader.Memory(data) } {
+        let d = Mp4Demuxer.open(DemuxLimits {})?
+        Mp4Demuxer.select_audio_track(mut d, 3u64)?
+        let cue = Mp4Demuxer.seek_to(mut d, 1_000_000_000i64)?
+        assert cue.time_ns == 800_000_000i64
+        let first = Mp4Demuxer.next_packet(mut d)?
+        assert first.is_some()
+        if first is .Some(pkt) {
+            assert pkt.track_number == 3u64
+            assert pkt.pts_ns == .Some(768_000_000i64)
+        }
+        let guard: u64 = 0u64
+        while guard < 10u64 {
+            let next = Mp4Demuxer.next_packet(mut d)?
+            if next is .Some(pkt) {
+                if pkt.track_number == 2u64 {
+                    assert false
+                }
+            } else {
+                break
+            }
+            guard += 1u64
+        }
+    }
+}
+
+test "MP4 seek selects sync sample by adjusted PTS on B-frame tracks" {
+    let movie = Mp4TestMovie {}
+    let video = Mp4TestTrack {
+        timescale: 15_360u32
+        default_delta: 512u32
+        sample_sizes: mp4_test_sizes_uniform(35u64, 4u32)
+        ctts_version: 0u8
+        ctts_counts: mp4_test_vec_u32([35u32])
+        ctts_offsets: mp4_test_vec_i64([1024i64])
+        has_stss: true
+        stss: mp4_test_vec_u32([1u32, 31u32])
+        elst_kind: 1u8
+        elst_media_time: 1024i64
+    }
+    movie.tracks.push(video)
+    let data = mp4_test_build_movie(movie)
+    provide { bobine.io.MediaReader.Memory(data) } {
+        let d = Mp4Demuxer.open(DemuxLimits {})?
+        let cue = Mp4Demuxer.seek_to(mut d, 950_000_000i64)?
+        assert cue.time_ns <= 950_000_000i64
+        assert cue.time_ns == 0i64
+        let pkt_opt = Mp4Demuxer.next_packet(mut d)?
+        assert pkt_opt.is_some()
+        if pkt_opt is .Some(pkt) {
+            assert pkt.track_number == 1u64
+            assert pkt.pts_ns == .Some(0i64)
+            assert pkt.keyframe
+        }
+        let later = Mp4Demuxer.seek_to(mut d, 1_500_000_000i64)?
+        assert later.time_ns == 1_000_000_000i64
+    }
+}
+
+test "MediaDemuxer forwards MP4 seek and packet reads" {
+    let movie = mp4_test_seek_movie(false)
+    let data = mp4_test_build_movie(movie)
+    provide { bobine.io.MediaReader.Memory(data) } {
+        let d = MediaDemuxer.open(DemuxLimits {})?
+        assert media_format(d) is .Mp4
+        let cue = media_seek_to(mut d, 500_000_000i64)?
+        assert cue.time_ns == 400_000_000i64
+        let p = media_next_packet(mut d)?
+        assert p.is_some()
+        if p is .Some(pkt) {
+            assert pkt.track_number == 1u64
+            assert pkt.pts_ns == .Some(400_000_000i64)
+        }
+    }
+}

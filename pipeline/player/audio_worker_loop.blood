@@ -1,7 +1,7 @@
 namespace bobine.pipeline
 
 priv fn player_audio_worker(
-    move audio_pkt_q: Option<BoundedQueue<PlayerPacketItem>>,
+    move audio_pkt_q: Option<BoundedQueue<PlayerPacket>>,
     device: str,
     generation: u64,
     target_ns: i64,
@@ -9,6 +9,7 @@ priv fn player_audio_worker(
     channels: u32,
     audio_origin_sample: Option<i64>,
     audio_frame_samples: u64,
+    edit_start_ns: Option<i64>,
     timestamp_scale_ns: u64,
     move extradata: Vec<u8>,
     move lib_dir: str,
@@ -66,6 +67,8 @@ priv fn player_audio_worker(
     let max_queued: u64 = player_max_queued_frames(out_rate)
     let initial_volume = player_bridge_volume(shared)
     let initial_gain: f32 = initial_volume.target_gain()
+    let (initial_speed, initial_speed_seq, initial_applied_seq) =
+        player_bridge_speed_request(shared)
     let ramper = bobine.audio.GainRamper.new(initial_gain)
     let st = PlayerAudioState {
         generation: generation
@@ -82,9 +85,23 @@ priv fn player_audio_worker(
         target_ns: target_ns
         audio_origin_sample: audio_origin_sample
         audio_frame_samples: audio_frame_samples
+        edit_start_ns: edit_start_ns
         timestamp_scale_ns: timestamp_scale_ns
         last_volume: initial_volume
+        speed_milli: initial_speed
+        applied_speed_seq: initial_speed_seq
         ring: player_replay_ring_new(1u64)
+    }
+    if initial_speed_seq > initial_applied_seq {
+        player_bridge_push_speed_transition(
+            shared,
+            PlayerSpeedTransition {
+                generation: generation
+                seq: initial_speed_seq
+                switch_frame: initial_start_frames
+                rate_milli: initial_speed
+            },
+        )
     }
     let decoder_open: Result<(), bobine.codec.DecoderError> =
         player_audio_decoder_open(mut st, 0u32, channels, extradata, lib_dir)
@@ -106,6 +123,11 @@ priv fn player_audio_worker(
         if player_bridge_want_stop(shared) || player_bridge_audio_stop(shared) {
             st.stop = true
             break
+        }
+        let (want_speed, want_seq, _applied_seq) = player_bridge_speed_request(shared)
+        if want_seq > st.applied_speed_seq
+            && player_audio_pending_frames(st) == 0u64 {
+            player_audio_apply_speed(mut st, want_speed, want_seq, shared)
         }
 
         let draining_cmds: bool = true
@@ -134,6 +156,19 @@ priv fn player_audio_worker(
                 player_bridge_clear_audio_waiting(shared)
             }
             if prerolling {
+                let can_decode: bool = player_audio_decoded_pending_frames(st) == 0u64
+                    && player_audio_pending_frames(st) < st.max_queued_frames
+                if !can_decode {
+                    player_audio_wait_cmd(
+                        mut st,
+                        shared,
+                        reply_ch,
+                        cmd_ch,
+                        PLAYER_AUDIO_POLL_NS,
+                    )
+                    player_yield_pool_token()
+                    continue
+                }
                 match player_try_recv_optional_queue(audio_pkt_q) {
                     .Ok(.Eof { generation: _ }) => {
                         if !player_audio_handle_eof(
@@ -146,7 +181,7 @@ priv fn player_audio_worker(
                             st.stop = true
                         }
                     }
-                    .Ok(.Packet { generation: _, pts_ns: pts_ns, discard_padding_ns: discard_padding_ns, keyframe: keyframe, data: data }) => {
+                    .Ok(.Packet { generation: _, pts_ns: pts_ns, duration_ns: _, discard_padding_ns: discard_padding_ns, keyframe: keyframe, invisible: _, data: data }) => {
                         let meta = bobine.codec.PacketMeta {
                             pts_ns: pts_ns
                             dts_ns: .None
@@ -228,12 +263,17 @@ priv fn player_audio_worker(
                 ()
             } else if st.paused {
                 ()
-            } else if st.gap_hold_active {
-                st.waiting_for_packets = true
+            } else if st.gap_hold_active
+                && st.gap_hold_tail_flushed
+                && player_replay_ring_pending(st.ring) == 0u64
+                && player_audio_pending_frames(st) == 0u64 {
                 player_audio_flush_pending_replies(mut st, shared, reply_ch)
                 match pos_opt {
                     .None => {
-                        player_bridge_set_audio_waiting(shared, true)
+                        if !st.gap_hold_mid_stream {
+                            st.waiting_for_packets = true
+                            player_bridge_set_audio_waiting(shared, true)
+                        }
                         player_audio_wait_cmd(
                             mut st,
                             shared,
@@ -245,12 +285,114 @@ priv fn player_audio_worker(
                     .Some(pos) => {
                         player_replay_ring_discard_played(mut st.ring, pos.frames_played)
                         player_audio_apply_pending_replay(mut st)
-                        player_bridge_set_audio_waiting(shared, true)
-                        let ui_ns: i64 = player_bridge_ui_media_ns(shared)
-                        if ui_ns >= st.gap_hold_pts_ns {
-                            let held: Vec<f32> = st.gap_hold_out.clone()
-                            player_audio_pending_append(mut st, held.view_of())
-                            st.gap_hold_out.clear()
+                        let ready_to_release: bool = false
+                        let gap_wait_ns: u64 = PLAYER_AUDIO_GAP_POLL_NS
+                        if st.gap_hold_mid_stream {
+                            let now_mono: u64 = std.perf.now_ns()
+                            if pos.delay_frames > 0u64 && st.out_rate > 0u32 {
+                                st.waiting_for_packets = false
+                                player_bridge_clear_audio_waiting(shared)
+                                let delay_ns: u64 = (pos.delay_frames * 1_000_000_000u64)
+                                    / st.out_rate.to_u64()
+                                st.gap_hold_drain_eta_mono_ns =
+                                    std.u64.saturating_add(now_mono, delay_ns)
+                                gap_wait_ns = std.num.min(
+                                    PLAYER_AUDIO_GAP_POLL_NS,
+                                    std.num.max(250_000u64, delay_ns),
+                                )
+                            } else {
+                                st.waiting_for_packets = true
+                                player_bridge_set_audio_waiting(shared, true)
+                                if st.gap_hold_last_mono_ns == 0u64 {
+                                    if st.gap_hold_drain_eta_mono_ns != 0u64
+                                        && st.gap_hold_drain_eta_mono_ns <= now_mono {
+                                        st.gap_hold_last_mono_ns = st.gap_hold_drain_eta_mono_ns
+                                    } else {
+                                        st.gap_hold_last_mono_ns = now_mono
+                                    }
+                                }
+                                let wall_dt: u64 =
+                                    std.u64.saturating_sub(now_mono, st.gap_hold_last_mono_ns)
+                                st.gap_hold_last_mono_ns = now_mono
+                                let media_dt_u: u64 = player_scale_u64_div(
+                                    wall_dt,
+                                    st.speed_milli.to_u64(),
+                                    1_000u64,
+                                    std.i64.MAX.to_u64(),
+                                )
+                                let media_dt: i64 = if media_dt_u > std.i64.MAX.to_u64() {
+                                    std.i64.MAX
+                                } else {
+                                    media_dt_u.to_i64()
+                                }
+                                st.gap_hold_elapsed_ns =
+                                    std.i64.saturating_add(st.gap_hold_elapsed_ns, media_dt)
+                                if st.gap_hold_elapsed_ns >= st.gap_hold_target_ns {
+                                    let overrun_ns: i64 = std.i64.saturating_sub(
+                                        st.gap_hold_elapsed_ns,
+                                        st.gap_hold_target_ns,
+                                    )
+                                    let rem_debt: i64 = std.i64.saturating_sub(
+                                        st.gap_debt_ns,
+                                        st.gap_hold_credit_ns,
+                                    )
+                                    st.gap_debt_ns = std.num.min(
+                                        250_000_000i64,
+                                        std.i64.saturating_add(rem_debt, overrun_ns),
+                                    )
+                                    ready_to_release = true
+                                } else {
+                                    let rem_media: u64 = std.i64.saturating_sub(
+                                        st.gap_hold_target_ns,
+                                        st.gap_hold_elapsed_ns,
+                                    ).to_u64()
+                                    let rate: u64 = std.num.max(1u64, st.speed_milli.to_u64())
+                                    let rem_wall: u64 = player_scale_u64_div(
+                                        rem_media,
+                                        1_000u64,
+                                        rate,
+                                        PLAYER_AUDIO_GAP_POLL_NS,
+                                    )
+                                    gap_wait_ns = std.num.min(
+                                        PLAYER_AUDIO_GAP_POLL_NS,
+                                        std.num.max(250_000u64, rem_wall),
+                                    )
+                                }
+                            }
+                        } else {
+                            st.waiting_for_packets = true
+                            player_bridge_set_audio_waiting(shared, true)
+                            let ui_ns: i64 = player_bridge_ui_media_ns(shared)
+                            if ui_ns >= st.gap_hold_pts_ns {
+                                ready_to_release = true
+                            } else {
+                                let rem_media: u64 = std.i64.saturating_sub(
+                                    st.gap_hold_pts_ns,
+                                    ui_ns,
+                                ).to_u64()
+                                let rate: u64 = std.num.max(1u64, st.speed_milli.to_u64())
+                                let rem_wall: u64 = player_scale_u64_div(
+                                    rem_media,
+                                    1_000u64,
+                                    rate,
+                                    PLAYER_AUDIO_GAP_POLL_NS,
+                                )
+                                gap_wait_ns = std.num.min(
+                                    PLAYER_AUDIO_GAP_POLL_NS,
+                                    std.num.max(250_000u64, rem_wall),
+                                )
+                            }
+                        }
+                        if ready_to_release {
+                            let held_result: Result<(), PlayerError> =
+                                player_audio_release_gap_hold(mut st, mut out_buf, shared)
+                            match held_result {
+                                .Ok(_) => ()
+                                .Err(err) => {
+                                    player_bridge_fatal(shared, err)
+                                    st.stop = true
+                                }
+                            }
                             let anchor_ts_ns: i64 = st.gap_hold_pts_ns
                             let newly_anchored: bool = false
                             let anchor_frames: u64 = st.last_media_frames
@@ -273,8 +415,16 @@ priv fn player_audio_worker(
                                 anchor_ts_ns,
                                 anchor_frames,
                             )
+                            let was_mid_stream: bool = st.gap_hold_mid_stream
                             st.gap_hold_active = false
+                            st.gap_hold_mid_stream = false
+                            st.gap_hold_last_mono_ns = 0u64
+                            st.gap_hold_drain_eta_mono_ns = 0u64
+                            if was_mid_stream {
+                                st.gap_release_mono_ns = std.perf.now_ns()
+                            }
                             st.waiting_for_packets = false
+                            skip_yield = true
                             if newly_anchored {
                                 player_audio_flush_pending_replies(
                                     mut st,
@@ -305,8 +455,9 @@ priv fn player_audio_worker(
                                 shared,
                                 reply_ch,
                                 cmd_ch,
-                                PLAYER_AUDIO_GAP_POLL_NS,
+                                gap_wait_ns,
                             )
+                            skip_yield = true
                         }
                     }
                 }
@@ -320,6 +471,46 @@ priv fn player_audio_worker(
                     .Some(pos) => {
                         player_replay_ring_discard_played(mut st.ring, pos.frames_played)
                         player_audio_apply_pending_replay(mut st)
+                        if !st.stop && st.gap_hold_active && !st.gap_hold_tail_flushed
+                            && player_audio_pending_frames(st) == 0u64 {
+                            let tail_result: Result<bool, PlayerError> =
+                                player_audio_flush_gap_tail_step(mut st, mut out_buf, shared)
+                            match tail_result {
+                                .Ok(_) => ()
+                                .Err(err) => {
+                                    player_bridge_fatal(shared, err)
+                                    st.stop = true
+                                }
+                            }
+                        }
+                        if !st.stop && !st.gap_hold_active && player_audio_pending_frames(st) == 0u64 {
+                            let pump_result: Result<(), PlayerError> =
+                                player_audio_pump_decoded_budget(mut st, mut out_buf, shared)
+                            match pump_result {
+                                .Ok(_) => ()
+                                .Err(err) => {
+                                    player_bridge_fatal(shared, err)
+                                    st.stop = true
+                                }
+                            }
+                        }
+                        if !st.stop && !st.gap_hold_active && st.source_eof_drained && !st.input_finished
+                            && player_audio_decoded_pending_frames(st) == 0u64 {
+                            let finish_result: Result<(), PlayerError> =
+                                player_audio_try_finish_eof(
+                                    mut st,
+                                    mut out_buf,
+                                    shared,
+                                    reply_ch,
+                                )
+                            match finish_result {
+                                .Ok(_) => ()
+                                .Err(err) => {
+                                    player_bridge_fatal(shared, err)
+                                    st.stop = true
+                                }
+                            }
+                        }
                         let budget: u64 =
                             std.u64.saturating_sub(st.max_queued_frames, pos.delay_frames)
                         let replay_pending: u64 = player_replay_ring_pending(st.ring)
@@ -344,6 +535,32 @@ priv fn player_audio_worker(
                                 .Ok(written) => {
                                     st.write_timeout_slices = 0u32
                                     if written > 0u64 {
+                                        let was_gap_release: bool = st.gap_release_mono_ns != 0u64
+                                        if was_gap_release {
+                                            let write_wall: u64 = std.u64.saturating_sub(
+                                                std.perf.now_ns(),
+                                                st.gap_release_mono_ns,
+                                            )
+                                            let write_media_u: u64 = player_scale_u64_div(
+                                                write_wall,
+                                                st.speed_milli.to_u64(),
+                                                1_000u64,
+                                                250_000_000u64,
+                                            )
+                                            let write_media: i64 = if write_media_u > 250_000_000u64 {
+                                                250_000_000i64
+                                            } else {
+                                                write_media_u.to_i64()
+                                            }
+                                            st.gap_debt_ns = std.num.min(
+                                                250_000_000i64,
+                                                std.i64.saturating_add(st.gap_debt_ns, write_media),
+                                            )
+                                            st.gap_release_mono_ns = 0u64
+                                        }
+                                        if st.gap_hold_active || was_gap_release {
+                                            skip_yield = true
+                                        }
                                         player_bridge_clear_audio_waiting(shared)
                                         st.ring.replay_cursor += written
                                         player_audio_refresh_played(mut st, shared, reply_ch, cmd_ch)
@@ -381,11 +598,41 @@ priv fn player_audio_worker(
                                 .Ok(written) => {
                                     st.write_timeout_slices = 0u32
                                     if written > 0u64 {
+                                        let was_gap_release: bool = st.gap_release_mono_ns != 0u64
+                                        if was_gap_release {
+                                            let write_wall: u64 = std.u64.saturating_sub(
+                                                std.perf.now_ns(),
+                                                st.gap_release_mono_ns,
+                                            )
+                                            let write_media_u: u64 = player_scale_u64_div(
+                                                write_wall,
+                                                st.speed_milli.to_u64(),
+                                                1_000u64,
+                                                250_000_000u64,
+                                            )
+                                            let write_media: i64 = if write_media_u > 250_000_000u64 {
+                                                250_000_000i64
+                                            } else {
+                                                write_media_u.to_i64()
+                                            }
+                                            st.gap_debt_ns = std.num.min(
+                                                250_000_000i64,
+                                                std.i64.saturating_add(st.gap_debt_ns, write_media),
+                                            )
+                                            st.gap_release_mono_ns = 0u64
+                                        }
+                                        if st.gap_hold_active || was_gap_release {
+                                            skip_yield = true
+                                        }
                                         player_bridge_clear_audio_waiting(shared)
                                         let written_samples: u64 = written * 2u64
                                         player_replay_ring_append_written(
                                             mut st.ring,
                                             src[0u64..written_samples],
+                                            written,
+                                        )
+                                        st.device_frames_written = std.u64.saturating_add(
+                                            st.device_frames_written,
                                             written,
                                         )
                                         st.pending_head_frames += written
@@ -415,6 +662,8 @@ priv fn player_audio_worker(
                                     )
                                 }
                             }
+                        } else if st.gap_hold_active {
+                            skip_yield = true
                         } else if st.input_finished {
                             player_bridge_clear_audio_waiting(shared)
                             if pos.delay_frames == 0u64 {
@@ -422,10 +671,22 @@ priv fn player_audio_worker(
                                     try bobine.audio.AudioOutput.drain()
                                 match drain_result {
                                     .Ok(_) => {
+                                        let _ = player_audio_query_position(
+                                            mut st,
+                                            shared,
+                                            reply_ch,
+                                            cmd_ch,
+                                        )
                                         st.natural_end = true
                                         st.stop = true
                                     }
                                     .Err(.Underrun) => {
+                                        let _ = player_audio_query_position(
+                                            mut st,
+                                            shared,
+                                            reply_ch,
+                                            cmd_ch,
+                                        )
                                         st.natural_end = true
                                         st.stop = true
                                     }
@@ -449,6 +710,18 @@ priv fn player_audio_worker(
                             } else {
                                 player_sleep_ns(PLAYER_TAIL_WAIT_SLICE_NS)
                             }
+                        } else if player_audio_decoded_pending_frames(st) > 0u64
+                            || player_audio_wsola_pending_work(st)
+                            || (st.source_eof_drained && !st.input_finished)
+                            || player_audio_pending_frames(st) >= st.max_queued_frames {
+                            let wait_ns: u64 = player_audio_wait_ns(st)
+                            player_audio_wait_cmd(
+                                mut st,
+                                shared,
+                                reply_ch,
+                                cmd_ch,
+                                wait_ns,
+                            )
                         } else {
                             match player_try_recv_optional_queue(audio_pkt_q) {
                                 .Ok(.Eof { generation: _ }) => {
@@ -462,7 +735,7 @@ priv fn player_audio_worker(
                                         st.stop = true
                                     }
                                 }
-                                .Ok(.Packet { generation: _, pts_ns: pts_ns, discard_padding_ns: discard_padding_ns, keyframe: keyframe, data: data }) => {
+                                .Ok(.Packet { generation: _, pts_ns: pts_ns, duration_ns: _, discard_padding_ns: discard_padding_ns, keyframe: keyframe, invisible: _, data: data }) => {
                                     let meta = bobine.codec.PacketMeta {
                                         pts_ns: pts_ns
                                         dts_ns: .None
@@ -481,6 +754,9 @@ priv fn player_audio_worker(
                                     match feed_out {
                                         .Ok(ok) => {
                                             if ok {
+                                                if st.gap_hold_active {
+                                                    skip_yield = true
+                                                }
                                                 player_audio_flush_pending_replies(
                                                     mut st,
                                                     shared,

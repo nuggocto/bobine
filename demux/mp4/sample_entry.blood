@@ -1,0 +1,73 @@
+namespace bobine.demux
+
+priv fn mp4_gcd_u64(a: u64, b: u64) -> u64 {
+    let x: u64 = a
+    let y: u64 = b
+    while y != 0u64 {
+        let t: u64 = x % y
+        x = y
+        y = t
+    }
+    x
+}
+
+priv fn mp4_parse_pasp(
+    raw: [u8],
+    hdr: Mp4BoxHeader,
+    mut out: Mp4ParsedSampleEntry,
+) -> () fails { DemuxError } {
+    mp4_box_need(hdr, 8u64)?
+    let p: u64 = hdr.payload_offset
+    let h_spacing: u32 = std.bytes.load_u32_be(raw, p)
+    let v_spacing: u32 = std.bytes.load_u32_be(raw, p + 4u64)
+    if h_spacing == 0u32 || v_spacing == 0u32 {
+        fail .InvalidBox
+    }
+    let raw_w = std.u64.checked_mul(out.video_width.to_u64(), h_spacing.to_u64()) catch {
+        std.Overflow { .. } => fail .DimensionsTooLarge,
+    }
+    let raw_h = std.u64.checked_mul(out.video_height.to_u64(), v_spacing.to_u64()) catch {
+        std.Overflow { .. } => fail .DimensionsTooLarge,
+    }
+    let g: u64 = mp4_gcd_u64(raw_w, raw_h)
+    let display_w: u64 = raw_w / g
+    let display_h: u64 = raw_h / g
+    if display_w > std.u32.MAX.to_u64() || display_h > std.u32.MAX.to_u64() {
+        fail .DimensionsTooLarge
+    }
+    out.video_display_width = .Some(display_w.to_u32())
+    out.video_display_height = .Some(display_h.to_u32())
+}
+
+priv fn mp4_parse_colr(
+    raw: [u8],
+    hdr: Mp4BoxHeader,
+    mut out: Mp4ParsedSampleEntry,
+) -> () fails { DemuxError } {
+    mp4_box_need(hdr, 4u64)?
+    let p: u64 = hdr.payload_offset
+    let colour_type: u32 = std.bytes.load_u32_be(raw, p)
+    if colour_type == MP4_NCLX {
+        mp4_box_need(hdr, 11u64)?
+        let primaries: u64 = std.bytes.load_u16_be(raw, p + 4u64).to_u64()
+        let transfer: u64 = std.bytes.load_u16_be(raw, p + 6u64).to_u64()
+        let matrix: u64 = std.bytes.load_u16_be(raw, p + 8u64).to_u64()
+        let full_flag: bool = (raw[p + 10u64] & 0x80u8) != 0u8
+        out.colour = ColourInfo {
+            matrix_coefficients: .Some(matrix)
+            transfer_characteristics: .Some(transfer)
+            primaries: .Some(primaries)
+            range: .Some(if full_flag { 2u64 } else { 1u64 })
+        }
+    } else if colour_type == MP4_NCLC {
+        mp4_box_need(hdr, 10u64)?
+        let primaries: u64 = std.bytes.load_u16_be(raw, p + 4u64).to_u64()
+        let transfer: u64 = std.bytes.load_u16_be(raw, p + 6u64).to_u64()
+        let matrix: u64 = std.bytes.load_u16_be(raw, p + 8u64).to_u64()
+        out.colour = ColourInfo {
+            matrix_coefficients: .Some(matrix)
+            transfer_characteristics: .Some(transfer)
+            primaries: .Some(primaries)
+        }
+    }
+}

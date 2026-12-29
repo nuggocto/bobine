@@ -1,0 +1,133 @@
+namespace bobine.pipeline
+
+priv fn player_probe_validate_audio_track(
+    mut demuxer: bobine.demux.MediaDemuxer,
+    track_number: u64,
+    sample_rate: u32,
+    channels: u32,
+    extradata: Vec<u8>,
+    ffmpeg_lib_dir: str,
+) -> Result<PlayerProbeDecoded, PlayerError> needs {
+    bobine.codec.AudioDecoder,
+    bobine.io.MediaReader,
+} {
+    let (result, _inspected) = player_probe_validate_audio_track_counted(
+        mut demuxer,
+        track_number,
+        sample_rate,
+        channels,
+        extradata,
+        ffmpeg_lib_dir,
+        PLAYER_PROBE_AUDIO_MAX_PACKETS,
+    )
+    result
+}
+
+priv fn player_probe_validate_audio_track_counted(
+    mut demuxer: bobine.demux.MediaDemuxer,
+    track_number: u64,
+    sample_rate: u32,
+    channels: u32,
+    extradata: Vec<u8>,
+    ffmpeg_lib_dir: str,
+    max_packets: u64,
+) -> (Result<PlayerProbeDecoded, PlayerError>, u64) needs {
+    bobine.codec.AudioDecoder,
+    bobine.io.MediaReader,
+} {
+    let inspected: u64 = 0u64
+    let format = bobine.demux.media_format(demuxer)
+    if format is .Mp4 {
+        let select_result: Result<(), bobine.demux.DemuxError> =
+            try bobine.demux.media_select_audio_track(mut demuxer, track_number)
+        match select_result {
+            .Err(err) => return (.Err(.Demux { err: err }), inspected)
+            .Ok(_) => ()
+        }
+    }
+    let seek_result: Result<bobine.demux.CueEntry, bobine.demux.DemuxError> =
+        try bobine.demux.media_seek_to(mut demuxer, 0i64)
+    match seek_result {
+        .Err(err) => return (.Err(.Demux { err: err }), inspected)
+        .Ok(_) => ()
+    }
+
+    let audio_cfg = bobine.codec.AudioDecoderConfig {
+        sample_rate: sample_rate
+        channels: channels
+        timebase_num: 1i32
+        timebase_den: 1_000_000_000i32
+        extradata: extradata.clone()
+        lib_dir: ffmpeg_lib_dir.clone()
+    }
+    let audio_open: Result<(), bobine.codec.DecoderError> =
+        try bobine.codec.AudioDecoder.open(audio_cfg)
+    match audio_open {
+        .Err(err) => return (.Err(.Decoder { err: err }), inspected)
+        .Ok(_) => ()
+    }
+
+    let check = PlayerProbeCheck {}
+    check.audio_ok = false
+    check.failure = .None
+    let pcm: Vec<f32> = []
+    while !check.audio_ok
+        && check.failure is .None
+        && inspected < max_packets {
+        let next_result: Result<Option<bobine.demux.DemuxPacket>, bobine.demux.DemuxError> =
+            try bobine.demux.media_next_packet_with_preference(mut demuxer, .PreferAudio)
+        match next_result {
+            .Err(err) => {
+                check.failure = .Some(.Demux { err: err })
+            }
+            .Ok(.None) => break,
+            .Ok(.Some(packet)) => {
+                inspected += 1u64
+                if packet.track_number == track_number {
+                    let meta = bobine.codec.PacketMeta {
+                        pts_ns: packet.pts_ns
+                        dts_ns: .None
+                        keyframe: packet.keyframe
+                    }
+                    player_probe_check_send_audio(
+                        packet.data.view_of(),
+                        meta,
+                        mut pcm,
+                        mut check,
+                    )
+                }
+            }
+        }
+    }
+    if check.failure is .None && !check.audio_ok {
+        let drain_audio: Result<(), bobine.codec.DecoderError> =
+            try bobine.codec.AudioDecoder.drain()
+        match drain_audio {
+            .Err(err) => {
+                check.failure = .Some(.Decoder { err: err })
+            }
+            .Ok(_) => {
+                let rounds: u32 = 0u32
+                while check.failure is .None && !check.audio_ok && rounds < 32u32 {
+                    player_probe_check_receive_audio(mut pcm, mut check)
+                    rounds += 1u32
+                }
+            }
+        }
+    }
+    if check.failure is .None && !check.audio_ok {
+        check.failure = .Some(.Decoder { err: .UnsupportedFormat })
+    }
+    bobine.codec.AudioDecoder.close()
+
+    let decoded = PlayerProbeDecoded {
+        audio_first_pts_ns: check.audio_first_pts_ns
+        audio_first_frames: check.audio_first_frames
+        audio_decoded_rate: check.audio_decoded_rate
+    }
+    let outcome: Result<PlayerProbeDecoded, PlayerError> = match check.failure {
+        .Some(err) => .Err(err)
+        .None => .Ok(decoded)
+    }
+    (outcome, inspected)
+}

@@ -1,0 +1,133 @@
+namespace bobine.pipeline
+
+@derive(Copy, Eq)
+priv struct PlayerVideoPacketDuration {
+    pts_ns: i64
+    duration_ns: Option<u64>
+}
+
+priv fn player_video_record_duration(
+    mut vs: PlayerVideoDecodeState,
+    pts_ns: Option<i64>,
+    duration_ns: Option<u64>,
+) {
+    match pts_ns {
+        .Some(value) => {
+            if vs.packet_durations.len() >= 64u64 {
+                let _ = vs.packet_durations.remove(0u64) catch {
+                    std.NotFound { .. } => PlayerVideoPacketDuration {
+                        pts_ns: 0i64
+                        duration_ns: .None
+                    }
+                }
+            }
+            vs.packet_durations.push(PlayerVideoPacketDuration {
+                pts_ns: value
+                duration_ns: duration_ns
+            })
+        }
+        .None => ()
+    }
+}
+
+priv fn player_video_take_duration(
+    mut vs: PlayerVideoDecodeState,
+    pts_ns: Option<i64>,
+) -> Option<u64> {
+    match pts_ns {
+        .Some(value) => {
+            let i: u64 = 0u64
+            while i < vs.packet_durations.len() {
+                if vs.packet_durations[i].pts_ns == value {
+                    let entry = vs.packet_durations[i]
+                    let _ = vs.packet_durations.remove(i) catch {
+                        std.NotFound { .. } => entry
+                    }
+                    return entry.duration_ns
+                }
+                i += 1u64
+            }
+            .None
+        }
+        .None => .None
+    }
+}
+
+priv fn player_video_record_invisible(
+    mut vs: PlayerVideoDecodeState,
+    pts_ns: Option<i64>,
+) {
+    if pts_ns is .Some(value) && vs.invisible_pts.len() < 64u64 {
+        vs.invisible_pts.push(value)
+    }
+}
+
+@derive(Copy, Eq)
+priv struct PlayerVideoFrameTiming {
+    pts_ns: i64
+    duration_ns: Option<u64>
+}
+
+priv fn player_video_clamp_frame(
+    mut vs: PlayerVideoDecodeState,
+    pts_ns: i64,
+    duration_ns: Option<u64>,
+) -> Option<PlayerVideoFrameTiming> {
+    let invisible: bool = false
+    let i: u64 = 0u64
+    while i < vs.invisible_pts.len() {
+        if vs.invisible_pts[i] == pts_ns {
+            let _ = vs.invisible_pts.remove(i) catch {
+                std.NotFound { .. } => 0i64
+            }
+            invisible = true
+            break
+        }
+        i += 1u64
+    }
+    if invisible {
+        return .None
+    }
+    match vs.edit_end_ns {
+        .Some(end_ns) => if pts_ns >= end_ns {
+            return .None
+        }
+        .None => ()
+    }
+    match vs.edit_start_ns {
+        .Some(start_ns) => {
+            if pts_ns < start_ns {
+                let dur: u64 = match duration_ns {
+                    .Some(value) => value
+                    .None => return .None
+                }
+                let dur_i64: i64 = if dur > std.i64.MAX.to_u64() {
+                    std.i64.MAX
+                } else {
+                    dur.to_i64()
+                }
+                let raw_end: i64 = std.i64.saturating_add(pts_ns, dur_i64)
+                if raw_end <= start_ns {
+                    return .None
+                }
+                let clamped_end: i64 = match vs.edit_end_ns {
+                    .Some(end_ns) => if raw_end > end_ns { end_ns } else { raw_end }
+                    .None => raw_end
+                }
+                if clamped_end <= start_ns {
+                    return .None
+                }
+                let remaining: i64 = std.i64.saturating_sub(clamped_end, start_ns)
+                return .Some(PlayerVideoFrameTiming {
+                    pts_ns: start_ns
+                    duration_ns: .Some(remaining.to_u64())
+                })
+            }
+        }
+        .None => ()
+    }
+    .Some(PlayerVideoFrameTiming {
+        pts_ns: pts_ns
+        duration_ns: duration_ns
+    })
+}

@@ -1,0 +1,458 @@
+namespace bobine.resample
+
+priv fn wsola_make_sine(
+    sample_rate: u32,
+    frames: u64,
+    freq_hz: f64,
+    amp: f32,
+) -> Vec<f32> {
+    let out: Vec<f32> = Vec.filled(frames * 2u64, 0.0f32)
+    let rate: f64 = sample_rate.to_f64()
+    let gain: f64 = amp.to_f64()
+    for k in 0..frames {
+        let t: f64 = k.to_f64() / rate
+        let sample: f32 = (std.f64.sin(std.f64.TAU * freq_hz * t) * gain).to_f32()
+        out[k * 2u64] = sample
+        out[k * 2u64 + 1u64] = sample
+    }
+    out
+}
+
+priv fn wsola_run(
+    sample_rate: u32,
+    frames: u64,
+    freq_hz: f64,
+    rate_milli: u32,
+) -> Vec<f32> fails { WsolaError } {
+    let w = WsolaScaler.new(sample_rate, rate_milli)?
+    let input = wsola_make_sine(sample_rate, frames, freq_hz, 0.5f32)
+    let out: Vec<f32> = Vec.with_capacity<f32>(frames * 8u64 + 4_096u64)
+    let produced = w.process(input.view_of(), mut out)?
+    assert out.len() == produced * 2u64
+    let tail: Vec<f32> = Vec.with_capacity<f32>(frames * 4u64 + 16_384u64)
+    let flushed = w.flush(mut tail)
+    assert tail.len() == flushed * 2u64
+    for i in 0..tail.len() {
+        out.push(tail[i])
+    }
+    out
+}
+
+priv fn wsola_dominant_hz(samples: [f32], sample_rate: u32) -> f64 {
+    let frames: u64 = samples.len() / 2u64
+    if frames < 2u64 {
+        return 0.0f64
+    }
+    let crossings: u64 = 0u64
+    let prev: f32 = samples[0u64]
+    for k in 1u64..frames {
+        let cur: f32 = samples[k * 2u64]
+        if prev <= 0.0f32 && cur > 0.0f32 {
+            crossings += 1u64
+        }
+        prev = cur
+    }
+    crossings.to_f64() * sample_rate.to_f64() / frames.to_f64()
+}
+
+priv fn wsola_new_err(sample_rate: u32, rate_milli: u32) -> Option<WsolaError> {
+    let res: Result<WsolaScaler, WsolaError> = try WsolaScaler.new(sample_rate, rate_milli)
+    match res {
+        .Ok(_) => .None,
+        .Err(err) => .Some(err),
+    }
+}
+
+priv fn wsola_set_rate_err(mut w: WsolaScaler, rate_milli: u32) -> Option<WsolaError> {
+    let res: Result<(), WsolaError> = try w.set_rate_milli(rate_milli)
+    match res {
+        .Ok(_) => .None,
+        .Err(err) => .Some(err),
+    }
+}
+
+test "wsola 1.0x bypass copies input bit-exactly with zero delay" {
+    let sr: u32 = 48_000u32
+    let input = wsola_make_sine(sr, 1_024u64, 440.0, 0.5f32)
+    let w = WsolaScaler.new(sr, NORMAL_SPEED_MILLI)?
+    assert w.rate_milli() == NORMAL_SPEED_MILLI
+    assert w.delay_frames() == 0u64
+
+    let out: Vec<f32> = Vec.with_capacity<f32>(input.len() + 64u64)
+    let produced = w.process(input.view_of(), mut out)?
+    assert produced == 1_024u64
+    assert out.len() == input.len()
+    for i in 0..input.len() {
+        assert out[i] == input[i]
+    }
+    assert w.delay_frames() == 0u64
+
+    let tail: Vec<f32> = Vec.with_capacity<f32>(64u64)
+    let flushed = w.flush(mut tail)
+    assert flushed == 0u64
+    assert tail.len() == 0u64
+}
+
+test "wsola matches target duration across playback rates" {
+    let sr: u32 = 48_000u32
+    let frames: u64 = 48_000u64
+    let rates: [u32; 5] = [500u32, 750u32, 1_250u32, 1_500u32, 2_000u32]
+    for rate in rates {
+        let out = wsola_run(sr, frames, 440.0, rate)?
+        let got_frames: u64 = out.len() / 2u64
+        let expected: u64 = (frames * 1000u64) / rate.to_u64()
+        let diff: u64 = if got_frames > expected {
+            got_frames - expected
+        } else {
+            expected - got_frames
+        }
+        assert got_frames > 0u64
+        assert diff * 100u64 <= expected * 3u64
+    }
+}
+
+test "wsola preserves pitch at slow and fast rates" {
+    let sr: u32 = 48_000u32
+    let frames: u64 = 48_000u64
+    let rates: [u32; 3] = [500u32, 1_500u32, 2_000u32]
+    for rate in rates {
+        let out = wsola_run(sr, frames, 440.0, rate)?
+        let hz: f64 = wsola_dominant_hz(out.view_of(), sr)
+        assert hz >= 400.0 && hz <= 480.0
+    }
+}
+
+test "wsola keeps identical left and right channels sample identical" {
+    let sr: u32 = 48_000u32
+    let rates: [u32; 2] = [500u32, 1_500u32]
+    for rate in rates {
+        let out = wsola_run(sr, 8_000u64, 440.0, rate)?
+        assert out.len() > 0u64
+        for k in 0..(out.len() / 2u64) {
+            assert out[k * 2u64] == out[k * 2u64 + 1u64]
+        }
+    }
+}
+
+test "wsola rejects invalid configuration and odd input slices" {
+    assert wsola_new_err(0u32, 1_000u32) == .Some(.InvalidSampleRate)
+    assert wsola_new_err(768_001u32, 1_000u32) == .Some(.InvalidSampleRate)
+    assert wsola_new_err(48_000u32, 0u32) == .Some(.InvalidRate)
+    assert wsola_new_err(48_000u32, 249u32) == .Some(.InvalidRate)
+    assert wsola_new_err(48_000u32, 4_001u32) == .Some(.InvalidRate)
+
+    let w = WsolaScaler.new(48_000u32, 1_000u32)?
+    assert wsola_set_rate_err(mut w, 0u32) == .Some(.InvalidRate)
+    assert wsola_set_rate_err(mut w, 249u32) == .Some(.InvalidRate)
+    assert wsola_set_rate_err(mut w, 4_001u32) == .Some(.InvalidRate)
+    assert w.rate_milli() == 1_000u32
+    assert wsola_set_rate_err(mut w, 1_500u32) == .None
+    assert w.rate_milli() == 1_500u32
+    assert wsola_set_rate_err(mut w, 1_000u32) == .None
+    assert w.rate_milli() == 1_000u32
+
+    let odd: Vec<f32> = Vec.filled(5u64, 0.25f32)
+    let out: Vec<f32> = Vec.with_capacity<f32>(16u64)
+    let bad: Result<u64, WsolaError> = try w.process(odd.view_of(), mut out)
+    assert match bad {
+        .Err(.OddInputLength) => true,
+        _ => false,
+    }
+}
+
+priv fn wsola_centered_burst(
+    sample_rate: u32,
+    frames: u64,
+    center: u64,
+    half: u64,
+) -> Vec<f32> {
+    let out: Vec<f32> = Vec.filled(frames * 2u64, 0.0f32)
+    let len: u64 = half * 2u64
+    for k in (center - half)..(center + half) {
+        let u: f64 = (k - (center - half)).to_f64() / len.to_f64()
+        let env: f64 = 0.5f64 - 0.5f64 * std.f64.cos(std.f64.TAU * u)
+        let t: f64 = (k.to_f64() - center.to_f64()) / sample_rate.to_f64()
+        let v: f32 = (std.f64.sin(std.f64.TAU * 1000.0 * t) * 0.5f64 * env).to_f32()
+        out[k * 2u64] = v
+        out[k * 2u64 + 1u64] = v
+    }
+    out
+}
+
+test "wsola marker timing stays aligned across speeds" {
+    let sr: u32 = 48_000u32
+    let frames: u64 = 72_000u64
+    let center: u64 = 57_600u64
+    let input = wsola_centered_burst(sr, frames, center, 4_800u64)
+    let rates: [u32; 4] = [1_000u32, 1_500u32, 2_000u32, 4_000u32]
+    for rate in rates {
+        let w = WsolaScaler.new(sr, rate)?
+        let out: Vec<f32> = Vec.with_capacity<f32>(160_000u64)
+        let _ = w.process(input.view_of(), mut out)?
+        let delay_out: u64 = w.delay_frames()
+        let tail: Vec<f32> = Vec.with_capacity<f32>(4_096u64)
+        let _ = w.flush(mut tail)
+        for i in 0..tail.len() {
+            out.push(tail[i])
+        }
+        let peak: f32 = 0.0f32
+        let peak_frame: u64 = 0u64
+        for i in 0..(out.len() / 2u64) {
+            let raw: f32 = out[i * 2u64]
+            let mag: f32 = if raw < 0.0f32 { -raw } else { raw }
+            if mag > peak {
+                peak = mag
+                peak_frame = i
+            }
+        }
+        assert peak > 0.1f32
+        let delta: i64 = peak_frame.to_i64() - delay_out.to_i64()
+        let clock_ns: i64 = delta * rate.to_i64() * 1_000_000_000i64 / 48_000_000i64
+        let diff: i64 = if clock_ns >= 1_200_000_000i64 {
+            clock_ns - 1_200_000_000i64
+        } else {
+            1_200_000_000i64 - clock_ns
+        }
+        assert diff < 15_000_000i64
+    }
+}
+
+test "wsola short 4x stream emits exact target duration" {
+    let sr: u32 = 48_000u32
+    let input = wsola_make_sine(sr, 1_024u64, 440.0, 0.5f32)
+    let w = WsolaScaler.new(sr, 4_000u32)?
+    let out: Vec<f32> = Vec.with_capacity<f32>(4_096u64)
+    let p = w.process(input.view_of(), mut out)?
+    let tail: Vec<f32> = Vec.with_capacity<f32>(4_096u64)
+    let f = w.flush(mut tail)
+    assert out.len() == p * 2u64
+    assert tail.len() == f * 2u64
+    let total: u64 = p + f
+    let diff: u64 = if total >= 256u64 { total - 256u64 } else { 256u64 - total }
+    assert diff <= 1u64
+}
+
+test "wsola mid-stream speed change keeps buffered input" {
+    let sr: u32 = 48_000u32
+    let input = wsola_make_sine(sr, 4_800u64, 440.0, 0.5f32)
+    let w = WsolaScaler.new(sr, 1_000u32)?
+    let out: Vec<f32> = Vec.with_capacity<f32>(40_000u64)
+    let p0 = w.process(input.view_of()[0u64..3_200u64], mut out)?
+    w.set_rate_milli(1_001u32)?
+    let p1 = w.process(input.view_of()[3_200u64..6_400u64], mut out)?
+    w.set_rate_milli(1_000u32)?
+    let p2 = w.process(input.view_of()[6_400u64..9_600u64], mut out)?
+    let tail: Vec<f32> = Vec.with_capacity<f32>(8_192u64)
+    let f = w.flush(mut tail)
+    assert w.rate_milli() == 1_000u32
+    assert p0 + p1 + p2 + f == 4_800u64
+    assert w.delay_frames() == 0u64
+}
+
+priv fn wsola_assert_level(samples: [f32], expected: f32) {
+    for i in 0..samples.len() {
+        let delta: f32 = samples[i] - expected
+        let mag: f32 = if delta < 0.0f32 { -delta } else { delta }
+        assert mag < 0.05f32
+    }
+}
+
+test "wsola level stays continuous across 1x bypass transitions" {
+    let sr: u32 = 48_000u32
+    let frames: u64 = 1_600u64
+    let input: Vec<f32> = Vec.filled(frames * 2u64, 0.5f32)
+    let w = WsolaScaler.new(sr, 1_000u32)?
+
+    let out0: Vec<f32> = Vec.with_capacity<f32>(frames * 2u64 + 64u64)
+    let p0 = w.process(input.view_of(), mut out0)?
+    assert p0 == frames
+    wsola_assert_level(out0.view_of(), 0.5f32)
+
+    w.set_rate_milli(1_001u32)?
+    let out1: Vec<f32> = Vec.with_capacity<f32>(frames * 2u64 + 64u64)
+    let _p1 = w.process(input.view_of(), mut out1)?
+    wsola_assert_level(out1.view_of(), 0.5f32)
+
+    w.set_rate_milli(1_000u32)?
+    let out2: Vec<f32> = Vec.with_capacity<f32>(frames * 4u64 + 64u64)
+    let _p2 = w.process(input.view_of(), mut out2)?
+    wsola_assert_level(out2.view_of(), 0.5f32)
+
+    let tail: Vec<f32> = Vec.with_capacity<f32>(4_096u64)
+    let _f = w.flush(mut tail)
+    wsola_assert_level(tail.view_of(), 0.5f32)
+}
+
+test "wsola reset clears state and matches a fresh scaler" {
+    let sr: u32 = 48_000u32
+    let input = wsola_make_sine(sr, 8_000u64, 440.0, 0.5f32)
+    let w = WsolaScaler.new(sr, 1_500u32)?
+    let first: Vec<f32> = Vec.with_capacity<f32>(32_768u64)
+    let _ = w.process(input.view_of(), mut first)?
+    assert w.delay_frames() > 0u64
+
+    w.reset()
+    assert w.delay_frames() == 0u64
+    assert w.rate_milli() == 1_500u32
+
+    let reused: Vec<f32> = Vec.with_capacity<f32>(32_768u64)
+    let reused_frames = w.process(input.view_of(), mut reused)?
+    let fresh = WsolaScaler.new(sr, 1_500u32)?
+    let expected: Vec<f32> = Vec.with_capacity<f32>(32_768u64)
+    let expected_frames = fresh.process(input.view_of(), mut expected)?
+    assert reused_frames == expected_frames
+    assert reused.len() == expected.len()
+    for i in 0..expected.len() {
+        assert reused[i] == expected[i]
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn wsola_hot_step(
+    mut w: WsolaScaler,
+    input: [f32],
+    mut out: Vec<f32>,
+) -> u64 fails { WsolaError } {
+    let produced = w.process(input, mut out)?
+    w.reset()
+    produced
+}
+
+@budget(max_heap_allocs: 0)
+priv fn wsola_hot_speed_step(
+    mut w: WsolaScaler,
+    input: [f32],
+    mut out: Vec<f32>,
+) -> u64 fails { WsolaError } {
+    let a = w.process(input, mut out)?
+    let _ = w.set_rate_milli(1_500u32)?
+    let b = w.process(input, mut out)?
+    let _ = w.set_rate_milli(1_000u32)?
+    let c = w.process(input, mut out)?
+    w.reset()
+    a + b + c
+}
+
+test "wsola speed changes stay zero-allocation after warm-up" {
+    let input = wsola_make_sine(48_000u32, 1_024u64, 440.0, 0.5f32)
+    let out: Vec<f32> = Vec.with_capacity<f32>(16_384u64)
+    let w = WsolaScaler.new(48_000u32, 1_000u32)?
+    let total = wsola_hot_speed_step(mut w, input.view_of(), mut out)?
+    assert total > 0u64
+    assert w.rate_milli() == 1_000u32
+}
+
+test "wsola warmed process and reset stay zero-allocation at 1.0x and 1.5x" {
+    let input = wsola_make_sine(48_000u32, 2_048u64, 440.0, 0.5f32)
+    let out: Vec<f32> = Vec.with_capacity<f32>(8_192u64)
+
+    let normal = WsolaScaler.new(48_000u32, 1_000u32)?
+    let normal_frames = wsola_hot_step(mut normal, input.view_of(), mut out)?
+    assert normal_frames == 2_048u64
+    assert out.len() == 4_096u64
+
+    let fast = WsolaScaler.new(48_000u32, 1_500u32)?
+    let fast_frames = wsola_hot_step(mut fast, input.view_of(), mut out)?
+    assert fast_frames > 0u64
+    assert out.len() == fast_frames * 2u64
+}
+
+test "wsola bounded process and flush respect output caps" {
+    let sr: u32 = 8_000u32
+    let input = wsola_make_sine(sr, 1_000u64, 440.0, 0.5f32)
+    let w = WsolaScaler.new(sr, 4_000u32)?
+    let out: Vec<f32> = Vec.with_capacity<f32>(16_384u64)
+    let _ = w.process(input.view_of(), mut out)?
+    w.set_rate_milli(250u32)?
+    assert w.has_pending_work()
+
+    let capped: Vec<f32> = Vec.with_capacity<f32>(16_384u64)
+    let total_proc: u64 = 0u64
+    let rounds: u64 = 0u64
+    while rounds < 64u64 && w.has_pending_work() {
+        let produced = w.process_bounded([], 512u64, mut capped)?
+        assert produced <= 512u64
+        assert capped.len() == produced * 2u64
+        total_proc += produced
+        rounds += 1u64
+    }
+    assert total_proc > 0u64
+
+    let flushed: Vec<f32> = Vec.with_capacity<f32>(16_384u64)
+    let done: bool = false
+    let flush_rounds: u64 = 0u64
+    while !done && flush_rounds < 512u64 {
+        let result: (u64, bool) = w.flush_bounded(256u64, mut flushed)
+        let produced_result: u64 = result.0
+        assert produced_result <= 256u64
+        assert flushed.len() == produced_result * 2u64
+        assert produced_result > 0u64
+        done = result.1
+        flush_rounds += 1u64
+    }
+    assert done
+    assert !w.has_pending_work()
+
+    let tail_w = WsolaScaler.new(sr, 4_000u32)?
+    let tail_in = wsola_make_sine(sr, 1_000u64, 440.0, 0.5f32)
+    let tail_out: Vec<f32> = Vec.with_capacity<f32>(4_096u64)
+    let _ = tail_w.process(tail_in.view_of(), mut tail_out)?
+    let tail_flush: Vec<f32> = Vec.with_capacity<f32>(4_096u64)
+    let first: (u64, bool) = tail_w.flush_bounded(64u64, mut tail_flush)
+    assert first.0 == 64u64
+    assert !first.1
+    assert tail_flush.len() == 128u64
+    assert tail_w.has_pending_work()
+    let second: (u64, bool) = tail_w.flush_bounded(64u64, mut tail_flush)
+    assert second.0 == 58u64
+    assert second.1
+    assert tail_flush.len() == 116u64
+    assert !tail_w.has_pending_work()
+}
+
+test "wsola bounded one x bypass and transition respect output caps" {
+    let sr: u32 = 8_000u32
+    let frames: u64 = 512u64
+    let input = wsola_make_sine(sr, frames, 440.0, 0.5f32)
+    let w = WsolaScaler.new(sr, 1_000u32)?
+    let chunk: Vec<f32> = Vec.with_capacity<f32>(frames * 2u64)
+    let collected: Vec<f32> = Vec.with_capacity<f32>(frames * 2u64)
+    let first = w.process_bounded(input.view_of(), 100u64, mut chunk)?
+    assert first == 100u64
+    assert chunk.len() == 200u64
+    for i in 0..chunk.len() {
+        collected.push(chunk[i])
+    }
+    assert w.has_pending_work()
+    let rounds: u64 = 0u64
+    while rounds < 64u64 && w.has_pending_work() {
+        let produced = w.process_bounded([], 100u64, mut chunk)?
+        assert produced <= 100u64
+        for i in 0..chunk.len() {
+            collected.push(chunk[i])
+        }
+        rounds += 1u64
+    }
+    assert collected.len() == input.len()
+    for i in 0..input.len() {
+        assert collected[i] == input[i]
+    }
+
+    let t = WsolaScaler.new(sr, 1_500u32)?
+    let tin = wsola_make_sine(sr, 2_048u64, 440.0, 0.5f32)
+    let tout: Vec<f32> = Vec.with_capacity<f32>(8_192u64)
+    let _ = t.process(tin.view_of(), mut tout)?
+    t.set_rate_milli(1_000u32)?
+    assert t.has_pending_work()
+    let trans: Vec<f32> = Vec.with_capacity<f32>(8_192u64)
+    let trans_total: u64 = 0u64
+    let trans_rounds: u64 = 0u64
+    while trans_rounds < 64u64 && t.has_pending_work() {
+        let produced = t.process_bounded([], 77u64, mut trans)?
+        assert produced <= 77u64
+        trans_total += produced
+        trans_rounds += 1u64
+    }
+    assert trans_total > 0u64
+    assert !t.has_pending_work()
+}
