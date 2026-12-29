@@ -1,0 +1,361 @@
+namespace bobine.pipeline
+
+priv fn player_speed_preset_step(current: u32, up: bool) -> u32 {
+    let presets: [u32; 6] = [500u32, 750u32, 1000u32, 1250u32, 1500u32, 2000u32]
+    if up {
+        for preset in presets {
+            if preset > current {
+                return preset
+            }
+        }
+        return current
+    }
+    let chosen: u32 = current
+    for preset in presets {
+        if preset < current {
+            chosen = preset
+        }
+    }
+    chosen
+}
+
+priv fn player_audio_action_track(action: PlayerAudioTrackAction) -> Option<u64> {
+    match action {
+        .Off => .None
+        .Track { track_number } => .Some(track_number)
+    }
+}
+
+priv fn player_switch_audio_track(mut state: PlayerState, track_number: Option<u64>) -> bool {
+    match track_number {
+        .None => {
+            state.pending_audio_track = .Some(.Off)
+            true
+        }
+        .Some(number) => {
+            let i: u64 = 0u64
+            while i < state.available_audio_tracks.len() {
+                if state.available_audio_tracks[i].track_number == number {
+                    state.pending_audio_track = .Some(.Track { track_number: number })
+                    return true
+                }
+                i += 1u64
+            }
+            state.audio_track_switch_rejected = true
+            false
+        }
+    }
+}
+
+priv fn player_film_copy(film: PlayerFilm) -> PlayerFilm {
+    PlayerFilm {
+        display_path: film.display_path.clone()
+        path: film.path.clone()
+        width: film.width
+        height: film.height
+        sar_num: film.sar_num
+        sar_den: film.sar_den
+        duration_ns: film.duration_ns
+        video_track: film.video_track
+        video_extradata: film.video_extradata.clone()
+        video_colour: film.video_colour.clone()
+        rotation: film.rotation
+        format: film.format
+        video_edit_start_ns: film.video_edit_start_ns
+        video_edit_end_ns: film.video_edit_end_ns
+        has_audio: film.has_audio
+        audio_track: film.audio_track
+        audio_sample_rate: film.audio_sample_rate
+        audio_channels: film.audio_channels
+        audio_extradata: film.audio_extradata.clone()
+        audio_seek_preroll_ns: film.audio_seek_preroll_ns
+        audio_codec_delay_ns: film.audio_codec_delay_ns
+        audio_origin_sample: film.audio_origin_sample
+        audio_frame_samples: film.audio_frame_samples
+        audio_edit_start_ns: film.audio_edit_start_ns
+        audio_edit_end_ns: film.audio_edit_end_ns
+        timestamp_scale_ns: film.timestamp_scale_ns
+        audio_tracks: film.audio_tracks.clone()
+        active_audio_track: film.active_audio_track
+    }
+}
+
+priv fn player_film_apply_audio_action(
+    film: PlayerFilm,
+    action: PlayerAudioTrackAction,
+) -> PlayerFilm {
+    let next: PlayerFilm = player_film_copy(film)
+    match action {
+        .Off => {
+            next.has_audio = false
+            next.active_audio_track = .None
+            next.audio_track = 0u64
+            next.audio_sample_rate = 0u32
+            next.audio_channels = 0u32
+            next.audio_extradata = []
+            next.audio_seek_preroll_ns = 0u64
+            next.audio_codec_delay_ns = 0u64
+            next.audio_origin_sample = .None
+            next.audio_frame_samples = 0u64
+            next.audio_edit_start_ns = .None
+            next.audio_edit_end_ns = .None
+        }
+        .Track { track_number } => {
+            let i: u64 = 0u64
+            while i < next.audio_tracks.len() {
+                if next.audio_tracks[i].track_number == track_number {
+                    next.has_audio = true
+                    next.active_audio_track = .Some(track_number)
+                    next.audio_track = track_number
+                    next.audio_sample_rate = next.audio_tracks[i].sample_rate
+                    next.audio_channels = next.audio_tracks[i].channels.to_u32()
+                    next.audio_extradata = next.audio_tracks[i].codec_private.clone()
+                    next.audio_seek_preroll_ns = next.audio_tracks[i].seek_preroll_ns
+                    next.audio_codec_delay_ns = next.audio_tracks[i].codec_delay_ns
+                    next.audio_origin_sample = next.audio_tracks[i].origin_sample
+                    next.audio_frame_samples = next.audio_tracks[i].frame_samples
+                    next.audio_edit_start_ns = next.audio_tracks[i].edit_start_ns
+                    next.audio_edit_end_ns = next.audio_tracks[i].edit_end_ns
+                    match next.audio_tracks[i].timestamp_scale_ns {
+                        .Some(scale) => {
+                            next.timestamp_scale_ns = scale
+                        }
+                        .None => ()
+                    }
+                    break
+                }
+                i += 1u64
+            }
+        }
+    }
+    next
+}
+
+priv fn player_film_apply_initial_track(
+    film: PlayerFilm,
+    track_number: Option<u64>,
+) -> Result<PlayerFilm, PlayerError> {
+    match track_number {
+        .Some(number) => {
+            let i: u64 = 0u64
+            while i < film.audio_tracks.len() {
+                if film.audio_tracks[i].track_number == number {
+                    return .Ok(player_film_apply_audio_action(
+                        film,
+                        .Track { track_number: number },
+                    ))
+                }
+                i += 1u64
+            }
+            .Err(.InvalidConfig)
+        }
+        .None => .Ok(player_film_copy(film))
+    }
+}
+
+priv fn player_speed_audio_live(state: PlayerState, snap: PlayerShared) -> bool {
+    state.has_audio
+        && !state.audio_worker_stopped
+        && !state.session.audio_silent_fallback
+        && snap.audio_opened
+        && !snap.device_lost
+        && !snap.audio_done
+        && !snap.audio_eof
+        && snap.generation == state.session.generation
+}
+
+priv fn player_speed_in_leading_gap(state: PlayerState, snap: PlayerShared) -> bool {
+    !snap.start_anchor_known
+        || (state.clock.source is .MonotonicFallback && snap.audio_waiting_for_packets)
+}
+
+priv fn player_set_speed_milli(
+    mut state: PlayerState,
+    bridge: std.sync.Shared<std.sync.Mutex<PlayerShared>>,
+    requested_rate: u32,
+    now_ns: u64,
+) {
+    if requested_rate < bobine.resample.MIN_SPEED_MILLI
+        || requested_rate > bobine.resample.MAX_SPEED_MILLI {
+        return
+    }
+    if requested_rate == state.speed_milli {
+        return
+    }
+    let speed_snap = player_bridge_snapshot(bridge)
+    let audio_live: bool = player_speed_audio_live(state, speed_snap)
+    let leading_gap: bool = audio_live && player_speed_in_leading_gap(state, speed_snap)
+    let seq: u64 = player_bridge_request_speed(bridge, requested_rate)
+    if audio_live {
+        if leading_gap {
+            let gap_clk = state.clock
+            let gap_rate: Result<(), bobine.playback.ClockError> =
+                try bobine.playback.set_rate_milli(
+                    mut gap_clk,
+                    requested_rate,
+                    .None,
+                    now_ns,
+                )
+            match gap_rate {
+                .Ok(_) => ()
+                .Err(_) => ()
+            }
+            state.clock = gap_clk
+        }
+        state.pending_speed_change = .Some(PlayerPendingSpeedChange {
+            seq: seq
+            rate_milli: requested_rate
+        })
+    } else {
+        player_bridge_note_speed_applied(bridge, state.session.generation, seq)
+        player_bridge_clear_speed_transitions(bridge)
+        let speed_clk = state.clock
+        let rate_result: Result<(), bobine.playback.ClockError> =
+            try bobine.playback.set_rate_milli(
+                mut speed_clk,
+                requested_rate,
+                .None,
+                now_ns,
+            )
+        match rate_result {
+            .Ok(_) => ()
+            .Err(_) => ()
+        }
+        state.clock = speed_clk
+        state.pending_speed_change = .None
+    }
+    state.speed_milli = requested_rate
+    state.speed_changes += 1u64
+}
+
+priv fn player_apply_pending_speed(
+    mut state: PlayerState,
+    bridge: std.sync.Shared<std.sync.Mutex<PlayerShared>>,
+) {
+    if state.pending_speed_milli is .Some(requested_rate) {
+        state.pending_speed_milli = .None
+        player_set_speed_milli(mut state, bridge, requested_rate, std.perf.now_ns())
+    }
+}
+
+priv fn player_apply_pending_audio_track(
+    mut state: PlayerState,
+    bridge: std.sync.Shared<std.sync.Mutex<PlayerShared>>,
+) -> Option<i64> {
+    if state.pending_audio_track is .Some(action) {
+        state.pending_audio_track = .None
+        let requested_track: Option<u64> = player_audio_action_track(action)
+        let action_valid: bool = match action {
+            .Off => true
+            .Track { track_number } => {
+                let found: bool = false
+                let track_i: u64 = 0u64
+                while track_i < state.available_audio_tracks.len() {
+                    if state.available_audio_tracks[track_i].track_number == track_number {
+                        found = true
+                        break
+                    }
+                    track_i += 1u64
+                }
+                found
+            }
+        }
+        if !action_valid {
+            state.audio_track_switch_rejected = true
+        } else if requested_track != state.active_audio_track {
+            let track_now_ns: u64 = std.perf.now_ns()
+            player_audio_refresh_clock_now(mut state, bridge, track_now_ns)
+            let track_target: i64 = if state.session.position_ns < 0i64 {
+                0i64
+            } else {
+                state.session.position_ns
+            }
+            state.session.position_ns = track_target
+            let switch_gen = bobine.playback.switch_track(mut state.session)
+            match switch_gen {
+                .Some(_gen) => {
+                    state.seek_target_ns = track_target
+                    state.paused_step_realign_ns = .None
+                    state.active_audio_track = requested_track
+                    state.has_audio = requested_track is .Some(_)
+                    state.audio_track_switches += 1u64
+                    state.pending_switch_track = .Some(action)
+                    return .Some(track_target)
+                }
+                .None => {
+                    state.audio_track_switch_rejected = true
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn player_step_paused_frame(
+    mut runner: ui.app.Runner<PlayerWinId, PlayerMsg>,
+    mut state: PlayerState,
+    pic_q: BoundedQueue<PlayerPictureItem>,
+) -> PlayerPausedStepOutcome needs { ui.WindowHost } {
+    let outcome: PlayerPausedStepOutcome = .Empty
+    let step_front = peek_player_picture_front(pic_q)
+    match step_front {
+        .Ok(.Picture { generation: step_gen, pts_ns: step_pts }) => {
+            if step_gen == state.session.generation {
+                let step_pop = try_recv_due_player_picture(pic_q, step_pts)
+                match step_pop {
+                    .Ok(entry) => {
+                        let (step_item, step_dropped) = entry
+                        state.frames_dropped = std.u64.saturating_add(
+                            state.frames_dropped,
+                            step_dropped,
+                        )
+                        match move step_item {
+                            .Picture { generation: _, frame_index: _, pts_ns: shown_pts, duration_ns: shown_duration, width: shown_w, height: shown_h, rgba: shown_rgba } => {
+                                if !player_upload_picture(
+                                    mut runner,
+                                    mut state,
+                                    shown_w,
+                                    shown_h,
+                                    shown_rgba,
+                                ) {
+                                    return .ImageFailed
+                                }
+                                state.frames_rendered += 1u64
+                                state.gen_frames_rendered += 1u64
+                                player_note_shown_picture(
+                                    mut state,
+                                    shown_pts,
+                                    shown_duration,
+                                )
+                                state.seek_target_ns = shown_pts
+                                state.session.position_ns = shown_pts
+                                state.first_picture_after_seek = false
+                                let step_now_ns: u64 = std.perf.now_ns()
+                                let step_clk = state.clock
+                                bobine.playback.seek(
+                                    mut step_clk,
+                                    shown_pts,
+                                    .None,
+                                    step_now_ns,
+                                )
+                                step_clk.paused = true
+                                state.clock = step_clk
+                                state.phase_paused = true
+                                state.paused_step_realign_ns = .Some(shown_pts)
+                                if state.paused_step_pts_ns.len() < 64u64 {
+                                    state.paused_step_pts_ns.push(shown_pts)
+                                }
+                                outcome = .Stepped
+                            }
+                            .Eof { generation: _ } => outcome = .Eof
+                        }
+                    }
+                    .Err(_) => ()
+                }
+            }
+        }
+        .Ok(.Eof { generation: _ }) => outcome = .Eof
+        .Err(_) => ()
+    }
+    outcome
+}

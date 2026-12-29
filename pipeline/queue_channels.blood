@@ -1,0 +1,211 @@
+namespace bobine.pipeline
+
+pub fn packet_queue() -> BoundedQueue<CompressedPacket> fails { QueueConfigError } {
+    BoundedQueue.new<CompressedPacket>(
+        MAX_PACKETS_PER_TRACK,
+        MAX_COMPRESSED_BYTES,
+        MAX_SINGLE_PACKET_BYTES,
+    )?
+}
+
+pub fn picture_queue(max_bytes: u64) -> BoundedQueue<ReadyPicture> fails { QueueConfigError } {
+    picture_queue_capped(MAX_READY_PICTURES, max_bytes, max_bytes)?
+}
+
+pub fn picture_queue_capped(
+    max_items: u64,
+    max_bytes: u64,
+    max_item_bytes: u64,
+) -> BoundedQueue<ReadyPicture> fails { QueueConfigError } {
+    BoundedQueue.new<ReadyPicture>(max_items, max_bytes, max_item_bytes)?
+}
+
+priv fn pcm_queue(sample_rate: u32, channels: u16) -> BoundedQueue<PcmChunk> fails { QueueConfigError } {
+    let frames: u64 = (sample_rate.to_u64() * MAX_QUEUED_PCM_MS) / 1_000u64
+    let budget_bytes: u64 = frames * channels.to_u64() * PCM_CHANNEL_BYTES
+    BoundedQueue.new<PcmChunk>(MAX_PACKETS_PER_TRACK, budget_bytes, budget_bytes)?
+}
+
+/// Sends an audio packet unless paused stepping or audio stop supersedes it.
+priv fn send_player_audio_packet(
+    q_opt: Option<BoundedQueue<PlayerPacket>>,
+    move item: PlayerPacket,
+    item_bytes: u64,
+    shared: std.sync.Shared<std.sync.Mutex<PlayerShared>>,
+) -> Result<(), QueueSendError> {
+    match q_opt {
+        .Some(q) => send_player_audio_packet_inner(q, move item, item_bytes, shared)
+        .None => .Ok(())
+    }
+}
+
+priv enum PlayerAudioOffer {
+    Sent
+    Full { item: PlayerPacket }
+    Closed
+    Oversized
+}
+
+/// Non-blocking offer that returns the packet when the queue is still full.
+priv fn offer_player_audio_packet(
+    q_opt: Option<BoundedQueue<PlayerPacket>>,
+    move item: PlayerPacket,
+    item_bytes: u64,
+    shared: std.sync.Shared<std.sync.Mutex<PlayerShared>>,
+) -> PlayerAudioOffer {
+    if player_bridge_audio_stop(shared) || player_bridge_is_paused_stepping(shared) {
+        return .Sent
+    }
+    match q_opt {
+        .Some(q) => offer_player_audio_packet_inner(q, move item, item_bytes),
+        .None => .Sent
+    }
+}
+
+priv fn offer_player_audio_packet_inner(
+    q: BoundedQueue<PlayerPacket>,
+    move item: PlayerPacket,
+    item_bytes: u64,
+) -> PlayerAudioOffer {
+    let pending: Option<PlayerPacket> = .Some(item)
+    let outcome: PlayerAudioOffer = .Sent
+    std.sync.Shared.with_mutex<QueueInner<PlayerPacket>, ()>(
+        q.state,
+        |mut st: QueueInner<PlayerPacket>| {
+            if st.closed {
+                outcome = .Closed
+                return
+            }
+            if item_bytes > st.max_item_bytes || item_bytes > st.max_bytes {
+                outcome = .Oversized
+                return
+            }
+            let room: u64 = std.u64.saturating_sub(st.max_bytes, st.cur_bytes)
+            if st.len < st.max_items && item_bytes <= room {
+                match std.mem.take(mut pending) {
+                    .Some(payload) => {
+                        queue_push_locked(mut st, move payload, item_bytes)
+                        queue_notify_not_empty(mut st)
+                        outcome = .Sent
+                    }
+                    .None => outcome = .Closed
+                }
+            } else {
+                match std.mem.take(mut pending) {
+                    .Some(payload) => outcome = .Full { item: payload }
+                    .None => outcome = .Closed
+                }
+            }
+        },
+    )
+    outcome
+}
+
+priv fn send_player_audio_packet_inner(
+    q: BoundedQueue<PlayerPacket>,
+    move item: PlayerPacket,
+    item_bytes: u64,
+    shared: std.sync.Shared<std.sync.Mutex<PlayerShared>>,
+) -> Result<(), QueueSendError> {
+    let pending: Option<PlayerPacket> = .Some(item)
+    let outcome: Result<(), QueueSendError> = .Ok(())
+    let done: bool = false
+    let returning_from_wait: bool = false
+
+    while !done {
+        let drop_now: bool = player_bridge_audio_stop(shared)
+            || player_bridge_is_paused_stepping(shared)
+        let wait_flag: Option<std.sync.Shared<std.sync.WaitFlag>> =
+            std.sync.Shared.with_mutex<
+                QueueInner<PlayerPacket>,
+                Option<std.sync.Shared<std.sync.WaitFlag>>,
+            >(
+                q.state,
+                |mut st: QueueInner<PlayerPacket>| -> Option<std.sync.Shared<std.sync.WaitFlag>> {
+                    if returning_from_wait {
+                        if st.send_waiters > 0u64 {
+                            st.send_waiters -= 1u64
+                        }
+                        returning_from_wait = false
+                    }
+                    if drop_now {
+                        done = true
+                        return .None
+                    }
+                    if st.closed {
+                        outcome = .Err(.Closed)
+                        done = true
+                        return .None
+                    }
+                    if item_bytes > st.max_item_bytes || item_bytes > st.max_bytes {
+                        outcome = .Err(.Oversized)
+                        done = true
+                        return .None
+                    }
+                    let room: u64 = std.u64.saturating_sub(st.max_bytes, st.cur_bytes)
+                    if st.len < st.max_items && item_bytes <= room {
+                        match std.mem.take(mut pending) {
+                            .Some(payload) => {
+                                queue_push_locked(mut st, move payload, item_bytes)
+                                queue_notify_not_empty(mut st)
+                                outcome = .Ok(())
+                            }
+                            .None => {
+                                outcome = .Err(.Closed)
+                            }
+                        }
+                        done = true
+                        return .None
+                    }
+                    st.send_waiters += 1u64
+                    queue_notify_waiter_changed(mut st)
+                    .Some(st.not_full.share())
+                },
+            )
+
+        match move wait_flag {
+            .Some(flag) => {
+                let _ = flag.with { f => f.wait_timeout(QUEUE_WAIT_SLICE_NS) }
+                std.sync.Shared.release<std.sync.WaitFlag>(move flag)
+                returning_from_wait = true
+            }
+            .None => ()
+        }
+    }
+    outcome
+}
+
+priv fn player_queue_can_fit(q: BoundedQueue<PlayerPacket>, item_bytes: u64) -> bool {
+    std.sync.Shared.with_mutex<QueueInner<PlayerPacket>, bool>(
+        q.state,
+        |mut st: QueueInner<PlayerPacket>| -> bool {
+            if st.closed {
+                return false
+            }
+            if item_bytes > st.max_item_bytes || item_bytes > st.max_bytes {
+                return true
+            }
+            let room: u64 = std.u64.saturating_sub(st.max_bytes, st.cur_bytes)
+            st.len < st.max_items && item_bytes <= room
+        },
+    )
+}
+
+priv fn player_queue_is_empty(q: BoundedQueue<PlayerPacket>) -> bool {
+    std.sync.Shared.with_mutex<QueueInner<PlayerPacket>, bool>(
+        q.state,
+        |mut st: QueueInner<PlayerPacket>| -> bool {
+            st.len == 0u64
+        },
+    )
+}
+
+priv fn player_optional_queue_can_fit(
+    q_opt: Option<BoundedQueue<PlayerPacket>>,
+    item_bytes: u64,
+) -> bool {
+    match q_opt {
+        .Some(q) => player_queue_can_fit(q, item_bytes),
+        .None => false,
+    }
+}

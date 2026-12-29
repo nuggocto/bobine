@@ -1,0 +1,67 @@
+namespace bobine.pipeline
+
+priv fn player_copy_exact_bytes(src: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(src.len())
+    for b in src {
+        out.push(b)
+    }
+    out
+}
+
+priv fn player_sleep_ns(ns: u64) needs { std.tasks.Tasks } {
+    let slept: Result<(), std.tasks.Cancelled> = try std.tasks.sleep(std.time.nanos(ns))
+    match slept {
+        .Ok(_) => ()
+        .Err(_) => ()
+    }
+}
+
+// Host poll sleeps in FFI without lending the pool token, so constrained pools need an explicit yield.
+priv fn player_yield_pool_token() needs { std.tasks.Tasks } {
+    if std.tasks.Tasks.width() <= PLAYER_CONSTRAINED_POOL_WIDTH {
+        player_sleep_ns(1_000_000u64)
+    }
+}
+
+priv fn player_share_optional_queue(
+    q: Option<BoundedQueue<PlayerPacket>>,
+) -> Option<BoundedQueue<PlayerPacket>> {
+    match q {
+        .Some(queue) => .Some(queue.share())
+        .None => .None
+    }
+}
+
+priv fn player_close_optional_queue(q: Option<BoundedQueue<PlayerPacket>>) {
+    match q {
+        .Some(queue) => BoundedQueue.close(queue)
+        .None => ()
+    }
+}
+
+priv fn player_release_optional_queue(move q: Option<BoundedQueue<PlayerPacket>>) {
+    match move q {
+        .Some(queue) => BoundedQueue.release(move queue)
+        .None => ()
+    }
+}
+
+priv fn player_send_optional_queue(
+    q: Option<BoundedQueue<PlayerPacket>>,
+    move item: PlayerPacket,
+    bytes: u64,
+) -> Result<(), QueueSendError> {
+    match q {
+        .Some(queue) => queue.send(move item, bytes)
+        .None => .Err(.Closed)
+    }
+}
+
+priv fn player_try_recv_optional_queue(
+    q: Option<BoundedQueue<PlayerPacket>>,
+) -> Result<PlayerPacket, QueueRecvError> {
+    match q {
+        .Some(queue) => queue.try_recv()
+        .None => .Err(.Closed)
+    }
+}

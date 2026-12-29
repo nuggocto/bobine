@@ -1,0 +1,134 @@
+namespace bobine.pipeline
+
+priv fn player_signed_ns_to_samples_round(ns: i64, sample_rate: u32) -> i64 {
+    if sample_rate == 0u32 {
+        return 0i64
+    }
+    let negative: bool = ns < 0i64
+    let samples_u: u64 = bobine.codec.ns_to_samples_round(std.i64.unsigned_abs(ns), sample_rate)
+    if samples_u > std.i64.MAX.to_u64() {
+        if negative {
+            return std.i64.MIN
+        }
+        return std.i64.MAX
+    }
+    let samples: i64 = samples_u.to_i64()
+    if negative {
+        -samples
+    } else {
+        samples
+    }
+}
+
+priv fn player_signed_div_round_nearest(value: i64, divisor: u64) -> i64 {
+    if divisor == 0u64 {
+        return 0i64
+    }
+    let negative: bool = value < 0i64
+    let abs_value: u64 = std.i64.unsigned_abs(value)
+    let quotient: u64 = abs_value / divisor
+    let remainder: u64 = abs_value % divisor
+    let rounded_mag: u64 = if remainder > 0u64 && remainder >= divisor - remainder {
+        std.u64.saturating_add(quotient, 1u64)
+    } else {
+        quotient
+    }
+    if rounded_mag > std.i64.MAX.to_u64() {
+        if negative {
+            return std.i64.MIN
+        }
+        return std.i64.MAX
+    }
+    let rounded: i64 = rounded_mag.to_i64()
+    if negative {
+        -rounded
+    } else {
+        rounded
+    }
+}
+
+priv fn player_audio_snap_pts_sample(
+    st: PlayerAudioState,
+    raw_sample: i64,
+    frame_frames: u64,
+    frame_rate: u32,
+) -> i64 {
+    if st.audio_frame_samples == 0u64
+        || st.audio_frame_samples > std.i64.MAX.to_u64()
+        || frame_frames != st.audio_frame_samples
+        || frame_rate == 0u32 {
+        return raw_sample
+    }
+    let origin: i64 = match st.audio_origin_sample {
+        .Some(value) => value
+        .None => return raw_sample
+    }
+    let delta: i64 = std.i64.saturating_sub(raw_sample, origin)
+    let steps: i64 = player_signed_div_round_nearest(delta, st.audio_frame_samples)
+    let step_samples: i64 = st.audio_frame_samples.to_i64()
+    let snapped_delta: i64 = std.i64.saturating_mul(steps, step_samples)
+    let snapped: i64 = std.i64.saturating_add(origin, snapped_delta)
+    let error: u64 = std.i64.unsigned_abs(std.i64.saturating_sub(snapped, raw_sample))
+    let clamped_scale_ns: u64 = std.num.min(st.timestamp_scale_ns, 10_000_000u64)
+    let max_quant_samples: u64 =
+        std.u64.saturating_add(
+            bobine.codec.ns_to_samples_round(clamped_scale_ns, frame_rate),
+            1u64,
+        )
+    if error <= max_quant_samples {
+        snapped
+    } else {
+        raw_sample
+    }
+}
+
+priv fn player_scale_u64_div(value: u64, mul: u64, div: u64, fallback: u64) -> u64 {
+    let wide = std.u64.mul_wide(value, mul)
+    let qr = std.u64.div_rem_wide(wide, div) catch {
+        std.DivByZero { .. } | std.Overflow { .. } => return fallback,
+    }
+    qr.0
+}
+
+priv fn player_samples_to_ns(sample_index: i64, sample_rate: u32) -> i64 {
+    if sample_rate == 0u32 {
+        return 0i64
+    }
+    let negative: bool = sample_index < 0i64
+    let wide = std.u64.mul_wide(std.i64.unsigned_abs(sample_index), 1_000_000_000u64)
+    let qr = std.u64.div_rem_wide(wide, sample_rate.to_u64()) catch {
+        std.DivByZero { .. } | std.Overflow { .. } => {
+            if negative {
+                return std.i64.MIN
+            }
+            return std.i64.MAX
+        }
+    }
+    if negative {
+        if qr.0 >= 9_223_372_036_854_775_808u64 {
+            std.i64.MIN
+        } else {
+            -qr.0.to_i64()
+        }
+    } else if qr.0 > std.i64.MAX.to_u64() {
+        std.i64.MAX
+    } else {
+        qr.0.to_i64()
+    }
+}
+
+priv fn player_max_queued_frames(sample_rate: u32) -> u64 {
+    let raw: u64 = (sample_rate.to_u64() * MAX_QUEUED_PCM_MS) / 1_000u64
+    std.num.max(1u64, raw)
+}
+
+priv fn player_resampler_opt(
+    in_rate: u32,
+    out_rate: u32,
+) -> Option<bobine.resample.StereoResampler> {
+    try { .Some(bobine.resample.StereoResampler.new(in_rate, out_rate)?) } catch {
+        bobine.resample.ResampleError.InvalidSampleRate
+        | bobine.resample.ResampleError.InvalidStereoSlice
+        | bobine.resample.ResampleError.ChannelDesync => .None
+    }
+}

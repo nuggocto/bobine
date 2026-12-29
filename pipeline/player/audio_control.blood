@@ -43,7 +43,7 @@ priv fn player_note_audio_underruns(mut state: PlayerState, underruns: u64) {
 priv fn player_fail_audio_startup(
     mut state: PlayerState,
     bridge: std.sync.Shared<std.sync.Mutex<PlayerShared>>,
-    audio_pkt_q: Option<BoundedQueue<PlayerPacketItem>>,
+    audio_pkt_q: Option<BoundedQueue<PlayerPacket>>,
     err: PlayerError,
     now_ns: u64,
 ) -> PlayerStepOutcome needs { bobine.audio.AudioWake } {
@@ -125,7 +125,7 @@ priv fn player_begin_pause_cmd(
     mut state: PlayerState,
     bridge: std.sync.Shared<std.sync.Mutex<PlayerShared>>,
     cmd_ch: std.sync.Channel<PlayerAudioCmd>,
-    audio_pkt_q: Option<BoundedQueue<PlayerPacketItem>>,
+    audio_pkt_q: Option<BoundedQueue<PlayerPacket>>,
     sample_rate: u32,
 ) -> PlayerStepOutcome needs { bobine.audio.AudioWake, std.sys.HostTelemetry } {
     let snap = player_bridge_snapshot(bridge)
@@ -178,7 +178,7 @@ priv fn player_begin_resume_cmd(
     mut state: PlayerState,
     bridge: std.sync.Shared<std.sync.Mutex<PlayerShared>>,
     cmd_ch: std.sync.Channel<PlayerAudioCmd>,
-    audio_pkt_q: Option<BoundedQueue<PlayerPacketItem>>,
+    audio_pkt_q: Option<BoundedQueue<PlayerPacket>>,
     sample_rate: u32,
 ) -> PlayerStepOutcome needs { bobine.audio.AudioWake, std.sys.HostTelemetry } {
     let snap = player_bridge_snapshot(bridge)
@@ -274,21 +274,14 @@ priv fn player_start_audio_gap_mode(
     }
     if state.session.state is .Seeking {
         player_apply_silent_seek(mut state, target, now_ns)
-        if state.session.intent is .Play {
-            let gen: u64 = state.session.generation
-            if bobine.playback.complete_seek(mut state.session, gen, target) {
-                state.seeks_completed += 1u64
-            }
-            state.phase_paused = false
-            let clk = state.clock
-            clk.paused = false
-            state.clock = clk
-        } else {
-            state.paused_target_pending = true
-            state.paused_target_deadline_ns =
-                std.u64.saturating_add(now_ns, PLAYER_TARGET_PICTURE_TIMEOUT_NS)
-            state.paused_target_retry_ns = .Some(player_current_runner_ns(runner))
-        }
+        // Wait for the target picture before unfreezing the gap clock so audio cannot race video preroll.
+        let clk = state.clock
+        clk.paused = true
+        state.clock = clk
+        state.paused_target_pending = true
+        state.paused_target_deadline_ns =
+            std.u64.saturating_add(now_ns, PLAYER_TARGET_PICTURE_TIMEOUT_NS)
+        state.paused_target_retry_ns = .Some(player_current_runner_ns(runner))
     } else {
         let clk = state.clock
         bobine.playback.switch_to_monotonic_fallback(mut clk, now_ns)
@@ -355,7 +348,7 @@ priv fn player_reconcile_audio_intent(
     mut state: PlayerState,
     bridge: std.sync.Shared<std.sync.Mutex<PlayerShared>>,
     cmd_ch: std.sync.Channel<PlayerAudioCmd>,
-    audio_pkt_q: Option<BoundedQueue<PlayerPacketItem>>,
+    audio_pkt_q: Option<BoundedQueue<PlayerPacket>>,
     now_ns: u64,
 ) -> PlayerStepOutcome needs { bobine.audio.AudioWake, std.sys.HostTelemetry } {
     if !state.has_audio || state.audio_worker_stopped || state.session.audio_silent_fallback {
@@ -383,7 +376,8 @@ priv fn player_reconcile_audio_intent(
                 sample_rate,
             )
         }
-    } else if snap.audio_paused {
+    } else if snap.audio_paused
+        && (!state.paused_target_pending || snap.seek_audio_unblock) {
         return player_begin_resume_cmd(
             runner,
             mut state,
@@ -401,7 +395,7 @@ priv fn player_handle_pause_failure(
     runner: ui.app.Runner<PlayerWinId, PlayerMsg>,
     mut state: PlayerState,
     bridge: std.sync.Shared<std.sync.Mutex<PlayerShared>>,
-    audio_pkt_q: Option<BoundedQueue<PlayerPacketItem>>,
+    audio_pkt_q: Option<BoundedQueue<PlayerPacket>>,
 ) -> PlayerStepOutcome needs { bobine.audio.AudioWake, std.sys.HostTelemetry } {
     let _ = runner
     let now_ns: u64 = std.perf.now_ns()
@@ -438,7 +432,7 @@ priv fn player_handle_resume_failure(
     runner: ui.app.Runner<PlayerWinId, PlayerMsg>,
     mut state: PlayerState,
     bridge: std.sync.Shared<std.sync.Mutex<PlayerShared>>,
-    audio_pkt_q: Option<BoundedQueue<PlayerPacketItem>>,
+    audio_pkt_q: Option<BoundedQueue<PlayerPacket>>,
 ) -> PlayerStepOutcome needs { bobine.audio.AudioWake, std.sys.HostTelemetry } {
     let _ = runner
     let now_ns: u64 = std.perf.now_ns()

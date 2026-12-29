@@ -1,0 +1,85 @@
+namespace bobine.pipeline
+
+priv const PLAYER_EOF_DUAL_FIXTURE: str = "fixtures/tail15dual.mp4"
+priv const PLAYER_EOF_SILENT_FIXTURE: str = "fixtures/silent-h264.mp4"
+
+@timeout(ms: 25000)
+test "live track switch after early EOF starts from the frozen terminal position" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        ui.WindowHost,
+        std.tasks.PoolTasks,
+        std.sys.HostTelemetry.Live,
+        bobine.codec.FfmpegRaw,
+    } {
+        let env_dir: str = player_test_env_lib_dir()
+        if env_dir.len() == 0u64 {
+            assert env_dir.len() == 0u64
+        } else {
+            for switch_ms in [1_650u64, 2_800u64] {
+                let duration_ms: u64 = switch_ms + 5_200u64
+                let report = run_player_fake_headless(PlayerConfig {
+                    path: std.path.OsPath.from_str(PLAYER_EOF_DUAL_FIXTURE)
+                    ffmpeg_lib_dir: env_dir.clone()
+                    headless: true
+                    script_audio_track_at_ms: .Some(switch_ms)
+                    script_audio_track_number: .Some(3u64)
+                    duration_ms: duration_ms
+                })?
+                assert report.reached_ended
+                assert report.seeks_completed == 1u64
+                assert report.audio_track_switches == 1u64
+                assert report.active_audio_track is .Some(3u64)
+                assert report.audio_frames_played >= 215_000u64
+                assert report.audio_frames_played <= 217_000u64
+                assert !report.audio_interrupted
+                assert !report.silent_fallback
+            }
+        }
+    }
+}
+
+@timeout(ms: 16000)
+test "live relative seek after silent EOF matches an absolute seek" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        ui.WindowHost,
+        std.tasks.PoolTasks,
+        std.sys.HostTelemetry.Live,
+        bobine.codec.FfmpegRaw,
+    } {
+        let env_dir: str = player_test_env_lib_dir()
+        if env_dir.len() == 0u64 {
+            assert env_dir.len() == 0u64
+        } else {
+            let relative = run_player_fake_headless(PlayerConfig {
+                path: std.path.OsPath.from_str(PLAYER_EOF_SILENT_FIXTURE)
+                ffmpeg_lib_dir: env_dir.clone()
+                headless: true
+                seek_at_ms: 3_800u64
+                seek_delta_ns: -1_000_000_000i64
+                duration_ms: 4_200u64
+            })?
+            let absolute = run_player_fake_headless(PlayerConfig {
+                path: std.path.OsPath.from_str(PLAYER_EOF_SILENT_FIXTURE)
+                ffmpeg_lib_dir: env_dir
+                headless: true
+                seek_at_ms: 3_800u64
+                seek_target_ns: .Some(2_000_000_000i64)
+                duration_ms: 4_200u64
+            })?
+            assert relative.seeks_completed == 1u64
+            assert absolute.seeks_completed == 1u64
+            assert !relative.reached_ended
+            assert !absolute.reached_ended
+            assert relative.last_shown_pts_ns is .Some(rel_pts)
+                && rel_pts >= 2_000_000_000i64
+                && rel_pts < 2_600_000_000i64
+            assert absolute.last_shown_pts_ns is .Some(abs_pts)
+                && abs_pts >= 2_000_000_000i64
+                && abs_pts < 2_600_000_000i64
+        }
+    }
+}

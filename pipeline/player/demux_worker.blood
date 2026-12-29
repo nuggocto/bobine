@@ -1,5 +1,145 @@
 namespace bobine.pipeline
 
+@derive(Copy, Eq)
+priv enum PlayerDemuxAudioOutcome {
+    Sent
+    Closed
+    Fatal
+}
+
+@derive(Copy, Eq)
+priv enum PlayerDemuxVideoEofOutcome {
+    Sent
+    Full
+    Closed
+}
+
+priv fn player_demux_try_send_video_eof(
+    video_pkt_q: BoundedQueue<PlayerPacket>,
+    generation: u64,
+) -> PlayerDemuxVideoEofOutcome {
+    let eof_item = PlayerPacket.Eof { generation: generation }
+    match video_pkt_q.try_send(move eof_item, 0u64) {
+        .Ok(_) => .Sent
+        .Err(.Full) => .Full
+        .Err(.Closed) => .Closed
+        .Err(.Oversized) => .Closed
+    }
+}
+
+priv fn player_demux_try_send_audio_eof(
+    audio_pkt_q: Option<BoundedQueue<PlayerPacket>>,
+    generation: u64,
+    shared: std.sync.Shared<std.sync.Mutex<PlayerShared>>,
+    paused_shed: bool,
+) -> PlayerDemuxVideoEofOutcome {
+    let eof_item = PlayerPacket.Eof { generation: generation }
+    match offer_player_audio_packet(audio_pkt_q, move eof_item, 0u64, shared) {
+        .Sent => .Sent
+        .Full { item: returned } => {
+            let _ = returned
+            if paused_shed {
+                player_bridge_note_paused_audio_realign(shared)
+                .Sent
+            } else {
+                .Full
+            }
+        }
+        .Closed => .Closed
+        .Oversized => .Closed
+    }
+}
+
+priv fn player_demux_send_video_eof(
+    video_pkt_q: BoundedQueue<PlayerPacket>,
+    generation: u64,
+) -> bool {
+    let eof_item = PlayerPacket.Eof { generation: generation }
+    match video_pkt_q.send(move eof_item, 0u64) {
+        .Ok(_) => true
+        .Err(.Closed) => false
+        .Err(_) => true
+    }
+}
+
+priv fn player_demux_paused_shed(
+    shared: std.sync.Shared<std.sync.Mutex<PlayerShared>>,
+    start_paused: bool,
+) -> bool {
+    player_bridge_is_paused_seek_active(shared)
+        || (start_paused
+            && !player_bridge_paused_seek_managed(shared)
+            && !player_bridge_paused_target_delivered(shared))
+}
+
+/// Paused seeks shed audio past the 64-packet queue instead of stalling video lookahead.
+priv fn player_demux_send_audio(
+    audio_pkt_q: Option<BoundedQueue<PlayerPacket>>,
+    move item: PlayerPacket,
+    data_len: u64,
+    shared: std.sync.Shared<std.sync.Mutex<PlayerShared>>,
+    paused_shed: bool,
+) -> PlayerDemuxAudioOutcome {
+    if paused_shed {
+        match offer_player_audio_packet(audio_pkt_q, move item, data_len, shared) {
+            .Sent => .Sent
+            .Full { item: returned } => {
+                let _ = returned
+                player_bridge_note_paused_audio_realign(shared)
+                .Sent
+            }
+            .Closed => .Closed
+            .Oversized => .Fatal
+        }
+    } else {
+        match send_player_audio_packet(audio_pkt_q, move item, data_len, shared) {
+            .Ok(_) => .Sent
+            .Err(.Closed) => .Closed
+            .Err(.Oversized) => .Fatal
+            .Err(.Full) => .Sent
+        }
+    }
+}
+
+/// On sequential MKV seeks, offers audio non-blockingly so EOF is discovered first and mid-seek pauses can shed.
+priv fn player_demux_send_audio_mkv_seek(
+    audio_pkt_q: Option<BoundedQueue<PlayerPacket>>,
+    video_pkt_q: BoundedQueue<PlayerPacket>,
+    move item: PlayerPacket,
+    data_len: u64,
+    shared: std.sync.Shared<std.sync.Mutex<PlayerShared>>,
+    start_paused: bool,
+) -> PlayerDemuxAudioOutcome needs { std.tasks.Tasks } {
+    let pending: Option<PlayerPacket> = .Some(item)
+    while !player_bridge_want_stop(shared) {
+        let paused_shed: bool = player_demux_paused_shed(shared, start_paused)
+        let next_item: PlayerPacket = match std.mem.take(mut pending) {
+            .Some(value) => value
+            .None => return .Sent
+        }
+        match offer_player_audio_packet(audio_pkt_q, move next_item, data_len, shared) {
+            .Sent => return .Sent
+            .Closed => return .Closed
+            .Oversized => return .Fatal
+            .Full { item: returned } => {
+                if paused_shed {
+                    let _ = returned
+                    player_bridge_note_paused_audio_realign(shared)
+                    return .Sent
+                }
+                pending = .Some(returned)
+                if (player_bridge_is_audio_paused(shared)
+                    || player_bridge_audio_waiting(shared))
+                    && player_queue_is_empty(video_pkt_q) {
+                    player_bridge_note_seek_audio_unblock(shared)
+                }
+                player_sleep_ns(PLAYER_DEMUX_PAUSED_SLICE_NS)
+            }
+        }
+    }
+    .Sent
+}
+
 priv fn player_demux_worker(
     path: std.path.OsPath,
     generation: u64,
@@ -8,8 +148,9 @@ priv fn player_demux_worker(
     video_track: u64,
     audio_track: u64,
     has_audio: bool,
-    move video_pkt_q: BoundedQueue<PlayerPacketItem>,
-    move audio_pkt_q: Option<BoundedQueue<PlayerPacketItem>>,
+    start_paused: bool,
+    move video_pkt_q: BoundedQueue<PlayerPacket>,
+    move audio_pkt_q: Option<BoundedQueue<PlayerPacket>>,
     move shared: std.sync.Shared<std.sync.Mutex<PlayerShared>>,
 ) needs { std.sys.Fs, std.tasks.Tasks } {
     if has_audio {
@@ -21,6 +162,12 @@ priv fn player_demux_worker(
     let running: bool = !player_bridge_want_stop(shared)
     let audio_active: bool = has_audio
     let skip_before_ns: i64 = 0i64
+    let video_eof_sent: bool = false
+    let video_eof_pending: bool = false
+    let audio_eof_sent: bool = false
+    let audio_eof_pending: bool = false
+    let video_packets_sent: u64 = 0u64
+    let preroll_burst: u64 = 0u64
 
     if running {
         let open_result: Result<bobine.io.MediaFile, bobine.io.MediaIoError> =
@@ -32,14 +179,28 @@ priv fn player_demux_worker(
             }
             .Ok(file) => {
                 provide { bobine.io.MediaReader.File(move file) } {
-                    let demux_open: Result<bobine.demux.MkvDemuxer, bobine.demux.DemuxError> =
-                        try bobine.demux.MkvDemuxer.open(bobine.demux.DemuxLimits {})
+                    let demux_open: Result<bobine.demux.MediaDemuxer, bobine.demux.DemuxError> =
+                        try bobine.demux.MediaDemuxer.open(bobine.demux.DemuxLimits {})
                     match demux_open {
                         .Err(err) => {
                             player_bridge_fatal(shared, .Demux { err: err })
                             running = false
                         }
                         .Ok(demuxer) => {
+                            if has_audio && audio_track != 0u64 {
+                                let select_result: Result<(), bobine.demux.DemuxError> =
+                                    try bobine.demux.media_select_audio_track(
+                                        mut demuxer,
+                                        audio_track,
+                                    )
+                                match select_result {
+                                    .Err(err) => {
+                                        player_bridge_fatal(shared, .Demux { err: err })
+                                        running = false
+                                    }
+                                    .Ok(_) => ()
+                                }
+                            }
                             let preroll_i64: i64 = if audio_seek_preroll_ns > std.i64.MAX.to_u64() {
                                 std.i64.MAX
                             } else {
@@ -50,16 +211,48 @@ priv fn player_demux_worker(
                             } else {
                                 0i64
                             }
-                            let seek_result: Result<bobine.demux.CueEntry, bobine.demux.DemuxError> =
-                                try bobine.demux.seek_to(mut demuxer, seek_target)
-                            match seek_result {
-                                .Err(err) => {
-                                    player_bridge_fatal(shared, .Demux { err: err })
-                                    running = false
-                                }
-                                .Ok(cue) => {
-                                    if target_ns > 0i64 {
-                                        skip_before_ns = cue.time_ns
+                            if running {
+                                let seek_result: Result<bobine.demux.CueEntry, bobine.demux.DemuxError> =
+                                    try bobine.demux.media_seek_to(mut demuxer, seek_target)
+                                match seek_result {
+                                    .Err(err) => {
+                                        player_bridge_fatal(shared, .Demux { err: err })
+                                        running = false
+                                    }
+                                    .Ok(cue) => {
+                                        if target_ns > 0i64 {
+                                            skip_before_ns = cue.time_ns
+                                        }
+                                        if bobine.demux.media_video_eof(demuxer) {
+                                            if player_demux_send_video_eof(
+                                                video_pkt_q,
+                                                generation,
+                                            ) {
+                                                video_eof_sent = true
+                                            } else {
+                                                running = false
+                                            }
+                                        }
+                                        if running && has_audio && audio_active
+                                            && !audio_eof_sent
+                                            && !player_bridge_is_paused_stepping(shared)
+                                            && bobine.demux.media_audio_eof(demuxer) {
+                                            let audio_eof = PlayerPacket.Eof {
+                                                generation: generation
+                                            }
+                                            let paused_shed = player_demux_paused_shed(
+                                                shared,
+                                                start_paused,
+                                            )
+                                            let _ = player_demux_send_audio(
+                                                audio_pkt_q,
+                                                move audio_eof,
+                                                0u64,
+                                                shared,
+                                                paused_shed,
+                                            )
+                                            audio_eof_sent = true
+                                        }
                                     }
                                 }
                             }
@@ -69,103 +262,302 @@ priv fn player_demux_worker(
                                 if player_bridge_demux_paused(shared) {
                                     player_sleep_ns(PLAYER_DEMUX_PAUSED_SLICE_NS)
                                 } else {
-                                    let next_result: Result<Option<bobine.demux.DemuxPacket>, bobine.demux.DemuxError> =
-                                        try bobine.demux.next_packet(mut demuxer)
-                                    match next_result {
-                                        .Err(err) => {
-                                            player_bridge_fatal(shared, .Demux { err: err })
-                                            running = false
-                                        }
-                                        .Ok(.None) => {
-                                            let video_eof = PlayerPacketItem.Eof {
-                                                generation: generation
+                                    if video_eof_pending {
+                                        match player_demux_try_send_video_eof(
+                                            video_pkt_q,
+                                            generation,
+                                        ) {
+                                            .Sent => {
+                                                video_eof_sent = true
+                                                video_eof_pending = false
                                             }
-                                            let _ = video_pkt_q.send(move video_eof, 0u64)
-                                            if has_audio {
-                                                let audio_eof = PlayerPacketItem.Eof {
-                                                    generation: generation
-                                                }
-                                                let _ = player_send_optional_queue(
-                                                    audio_pkt_q,
-                                                    move audio_eof,
-                                                    0u64,
-                                                )
-                                            }
-                                            running = false
-                                        }
-                                        .Ok(.Some(packet)) => {
-                                            // Audio keeps preroll packets before the cue; video skips to the cued keyframe.
-                                            let skip_video_packet: bool = if target_ns > 0i64 {
-                                                match packet.pts_ns {
-                                                    .Some(pts) => pts < skip_before_ns
-                                                    .None => false
-                                                }
-                                            } else {
-                                                false
-                                            }
-                                            if packet.track_number == video_track && skip_video_packet {
-                                                skip_yield = true
-                                            } else if packet.track_number == video_track {
-                                                let data_len: u64 = packet.data.len()
-                                                let data: Vec<u8> =
-                                                    player_copy_exact_bytes(packet.data.view_of())
-                                                let item = PlayerPacketItem.Packet {
-                                                    generation: generation
-                                                    pts_ns: packet.pts_ns
-                                                    discard_padding_ns: packet.discard_padding_ns
-                                                    keyframe: packet.keyframe
-                                                    data: data
-                                                }
-                                                match video_pkt_q.send(move item, data_len) {
-                                                    .Ok(_) => ()
-                                                    .Err(.Closed) => {
-                                                        running = false
-                                                    }
-                                                    .Err(.Full) => ()
-                                                    .Err(.Oversized) => {
-                                                        player_bridge_fatal(
-                                                            shared,
-                                                            .InvalidConfig,
-                                                        )
-                                                        running = false
-                                                    }
-                                                }
-                                            } else if has_audio && audio_active
-                                                && packet.track_number == audio_track
-                                                && !player_bridge_audio_stop(shared) {
-                                                let data_len: u64 = packet.data.len()
-                                                let data: Vec<u8> =
-                                                    player_copy_exact_bytes(packet.data.view_of())
-                                                let item = PlayerPacketItem.Packet {
-                                                    generation: generation
-                                                    pts_ns: packet.pts_ns
-                                                    discard_padding_ns: packet.discard_padding_ns
-                                                    keyframe: packet.keyframe
-                                                    data: data
-                                                }
-                                                match player_send_optional_queue(
-                                                    audio_pkt_q,
-                                                    move item,
-                                                    data_len,
-                                                ) {
-                                                    .Ok(_) => ()
-                                                    .Err(.Closed) => {
-                                                        audio_active = false
-                                                    }
-                                                    .Err(.Full) => ()
-                                                    .Err(.Oversized) => {
-                                                        player_bridge_fatal(
-                                                            shared,
-                                                            .InvalidConfig,
-                                                        )
-                                                        running = false
-                                                    }
-                                                }
+                                            .Full => ()
+                                            .Closed => {
+                                                running = false
                                             }
                                         }
                                     }
-                                    if !skip_yield {
-                                        player_yield_pool_token()
+                                    if running && audio_eof_pending {
+                                        let paused_shed = player_demux_paused_shed(
+                                            shared,
+                                            start_paused,
+                                        )
+                                        match player_demux_try_send_audio_eof(
+                                            audio_pkt_q,
+                                            generation,
+                                            shared,
+                                            paused_shed,
+                                        ) {
+                                            .Sent => {
+                                                audio_eof_sent = true
+                                                audio_eof_pending = false
+                                            }
+                                            .Full => ()
+                                            .Closed => {
+                                                audio_active = false
+                                                audio_eof_pending = false
+                                            }
+                                        }
+                                    }
+                                    if running {
+                                        // Account for exact pending packet sizes so byte-limited lookahead cannot starve audio.
+                                        let next_video_bytes: u64 =
+                                            bobine.demux.media_next_video_packet_bytes(demuxer) ?? 1u64
+                                        let next_audio_bytes: u64 =
+                                            bobine.demux.media_next_audio_packet_bytes(demuxer) ?? 1u64
+                                        let video_can_fit: bool =
+                                            player_queue_can_fit(video_pkt_q, next_video_bytes)
+                                        let audio_can_fit: bool =
+                                            player_optional_queue_can_fit(audio_pkt_q, next_audio_bytes)
+                                        let paused_shed_now: bool = player_demux_paused_shed(
+                                            shared,
+                                            start_paused,
+                                        )
+                                        // Do not block on a full audio queue before pending video EOF is delivered.
+                                        if video_eof_pending && has_audio && audio_active
+                                            && !audio_eof_sent && !audio_can_fit && !paused_shed_now {
+                                            player_sleep_ns(PLAYER_DEMUX_PAUSED_SLICE_NS)
+                                            continue
+                                        }
+                                        let prefer_video: bool = has_audio && audio_active
+                                            && !video_eof_sent
+                                            && !video_eof_pending
+                                            && video_can_fit
+                                            && (video_packets_sent < 8u64 || !audio_can_fit)
+                                        let prefer_audio: bool = has_audio && audio_active
+                                            && !audio_eof_sent
+                                            && !player_bridge_audio_stop(shared)
+                                            && !player_bridge_is_paused_stepping(shared)
+                                            && !paused_shed_now
+                                            && !video_can_fit
+                                            && audio_can_fit
+                                        let preference: bobine.demux.MediaPacketPreference =
+                                            if prefer_video {
+                                                .PreferVideo
+                                            } else if prefer_audio {
+                                                .PreferAudio
+                                            } else {
+                                                .Interleaved
+                                            }
+                                        let next_result: Result<Option<bobine.demux.DemuxPacket>, bobine.demux.DemuxError> =
+                                            try bobine.demux.media_next_packet_with_preference(
+                                                mut demuxer,
+                                                preference,
+                                            )
+                                        match next_result {
+                                            .Err(err) => {
+                                                player_bridge_fatal(shared, .Demux { err: err })
+                                                running = false
+                                            }
+                                            .Ok(.None) => {
+                                                let need_audio_eof: bool = has_audio && audio_active
+                                                    && !audio_eof_sent
+                                                    && !player_bridge_is_paused_stepping(shared)
+                                                while running && !player_bridge_want_stop(shared)
+                                                    && (!video_eof_sent || need_audio_eof) {
+                                                    let made_progress: bool = false
+                                                    if !video_eof_sent {
+                                                        match player_demux_try_send_video_eof(
+                                                            video_pkt_q,
+                                                            generation,
+                                                        ) {
+                                                            .Sent => {
+                                                                video_eof_sent = true
+                                                                video_eof_pending = false
+                                                                made_progress = true
+                                                            }
+                                                            .Full => ()
+                                                            .Closed => {
+                                                                running = false
+                                                            }
+                                                        }
+                                                    }
+                                                    if running && need_audio_eof {
+                                                        let paused_shed = player_demux_paused_shed(
+                                                            shared,
+                                                            start_paused,
+                                                        )
+                                                        match player_demux_try_send_audio_eof(
+                                                            audio_pkt_q,
+                                                            generation,
+                                                            shared,
+                                                            paused_shed,
+                                                        ) {
+                                                            .Sent => {
+                                                                audio_eof_sent = true
+                                                                audio_eof_pending = false
+                                                                need_audio_eof = false
+                                                                made_progress = true
+                                                            }
+                                                            .Full => ()
+                                                            .Closed => {
+                                                                audio_active = false
+                                                                audio_eof_pending = false
+                                                                need_audio_eof = false
+                                                                made_progress = true
+                                                            }
+                                                        }
+                                                    }
+                                                    if running && (!video_eof_sent || need_audio_eof)
+                                                        && !made_progress {
+                                                        player_sleep_ns(PLAYER_DEMUX_PAUSED_SLICE_NS)
+                                                    }
+                                                }
+                                                running = false
+                                            }
+                                            .Ok(.Some(packet)) => {
+                                                // Audio keeps preroll packets before the cue; video skips to the cued keyframe.
+                                                let skip_video_packet: bool = if target_ns > 0i64 {
+                                                    match packet.pts_ns {
+                                                        .Some(pts) => pts < skip_before_ns
+                                                        .None => false
+                                                    }
+                                                } else {
+                                                    false
+                                                }
+                                                if packet.track_number == video_track && skip_video_packet {
+                                                    skip_yield = true
+                                                } else if packet.track_number == video_track {
+                                                    let data_len: u64 = packet.data.len()
+                                                    let data: Vec<u8> =
+                                                        player_copy_exact_bytes(packet.data.view_of())
+                                                    let item = PlayerPacket.Packet {
+                                                        generation: generation
+                                                        pts_ns: packet.pts_ns
+                                                        duration_ns: packet.duration_ns
+                                                        discard_padding_ns: packet.discard_padding_ns
+                                                        keyframe: packet.keyframe
+                                                        invisible: packet.invisible
+                                                        data: data
+                                                    }
+                                                    match video_pkt_q.send(move item, data_len) {
+                                                        .Ok(_) => {
+                                                            video_packets_sent += 1u64
+                                                            if target_ns > 0i64 {
+                                                                match packet.pts_ns {
+                                                                    .Some(pts) if pts < target_ns => {
+                                                                        preroll_burst += 1u64
+                                                                        if preroll_burst % 8u64 != 0u64 {
+                                                                            skip_yield = true
+                                                                        }
+                                                                    }
+                                                                    _ => ()
+                                                                }
+                                                            }
+                                                        }
+                                                        .Err(.Closed) => {
+                                                            running = false
+                                                        }
+                                                        .Err(.Full) => ()
+                                                        .Err(.Oversized) => {
+                                                            player_bridge_fatal(
+                                                                shared,
+                                                                .InvalidConfig,
+                                                            )
+                                                            running = false
+                                                        }
+                                                    }
+                                                } else if has_audio && audio_active
+                                                    && packet.track_number == audio_track
+                                                    && !player_bridge_audio_stop(shared)
+                                                    && !player_bridge_is_paused_stepping(shared) {
+                                                    let data_len: u64 = packet.data.len()
+                                                    let data: Vec<u8> =
+                                                        player_copy_exact_bytes(packet.data.view_of())
+                                                    let item = PlayerPacket.Packet {
+                                                        generation: generation
+                                                        pts_ns: packet.pts_ns
+                                                        duration_ns: packet.duration_ns
+                                                        discard_padding_ns: packet.discard_padding_ns
+                                                        keyframe: packet.keyframe
+                                                        invisible: packet.invisible
+                                                        data: data
+                                                    }
+                                                    let sent = if (bobine.demux.media_format(demuxer) is .Mkv)
+                                                        && !video_eof_sent
+                                                        && !player_bridge_paused_target_delivered(shared) {
+                                                        player_demux_send_audio_mkv_seek(
+                                                            audio_pkt_q,
+                                                            video_pkt_q,
+                                                            move item,
+                                                            data_len,
+                                                            shared,
+                                                            start_paused,
+                                                        )
+                                                    } else {
+                                                        let paused_shed: bool = player_demux_paused_shed(
+                                                            shared,
+                                                            start_paused,
+                                                        )
+                                                        player_demux_send_audio(
+                                                            audio_pkt_q,
+                                                            move item,
+                                                            data_len,
+                                                            shared,
+                                                            paused_shed,
+                                                        )
+                                                    }
+                                                    match sent {
+                                                        .Sent => ()
+                                                        .Closed => {
+                                                            audio_active = false
+                                                        }
+                                                        .Fatal => {
+                                                            player_bridge_fatal(
+                                                                shared,
+                                                                .InvalidConfig,
+                                                            )
+                                                            running = false
+                                                        }
+                                                    }
+                                                }
+                                                if running && !video_eof_sent && !video_eof_pending
+                                                    && bobine.demux.media_video_eof(demuxer) {
+                                                    match player_demux_try_send_video_eof(
+                                                        video_pkt_q,
+                                                        generation,
+                                                    ) {
+                                                        .Sent => {
+                                                            video_eof_sent = true
+                                                        }
+                                                        .Full => {
+                                                            video_eof_pending = true
+                                                        }
+                                                        .Closed => {
+                                                            running = false
+                                                        }
+                                                    }
+                                                }
+                                                if running && has_audio && audio_active
+                                                    && !audio_eof_sent && !audio_eof_pending
+                                                    && !player_bridge_is_paused_stepping(shared)
+                                                    && bobine.demux.media_audio_eof(demuxer) {
+                                                    let paused_shed = player_demux_paused_shed(
+                                                        shared,
+                                                        start_paused,
+                                                    )
+                                                    match player_demux_try_send_audio_eof(
+                                                        audio_pkt_q,
+                                                        generation,
+                                                        shared,
+                                                        paused_shed,
+                                                    ) {
+                                                        .Sent => {
+                                                            audio_eof_sent = true
+                                                        }
+                                                        .Full => {
+                                                            audio_eof_pending = true
+                                                        }
+                                                        .Closed => {
+                                                            audio_active = false
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        if running && !skip_yield {
+                                            player_yield_pool_token()
+                                        }
                                     }
                                 }
                             }

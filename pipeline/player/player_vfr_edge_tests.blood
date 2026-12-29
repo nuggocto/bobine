@@ -1,0 +1,199 @@
+namespace bobine.pipeline
+
+priv const PLAYER_EDGE_REFERENCE_MP4: str = "fixtures/reference-h264-aac.mp4"
+
+test "paused seek audio shedding tracks live paused seek state" {
+    let bridge = std.sync.Shared.new_mutex<PlayerShared>(PlayerShared {})
+    defer std.sync.Shared.release_mutex<PlayerShared>(move bridge)
+    player_bridge_reset_epoch(bridge, true)
+    assert player_bridge_is_paused_seek_active(bridge)
+    player_bridge_mark_paused_target_delivered(bridge)
+    assert !player_bridge_is_paused_seek_active(bridge)
+    assert player_bridge_paused_target_delivered(bridge)
+
+    player_bridge_reset_epoch(bridge, true)
+    assert player_bridge_is_paused_seek_active(bridge)
+    player_bridge_note_resumed(bridge, 0u64, 0u64, 0u64, 0u64)
+    assert !player_bridge_is_paused_seek_active(bridge)
+
+    player_bridge_reset_epoch(bridge, true)
+    assert player_bridge_is_paused_seek_active(bridge)
+    player_bridge_set_audio_paused(bridge, false)
+    assert !player_bridge_is_paused_seek_active(bridge)
+}
+
+test "monotonic fallback reconciles audio frames before switching" {
+    let session = bobine.playback.PlaybackSession.new()
+    let bridge = std.sync.Shared.new_mutex<PlayerShared>(PlayerShared {
+        generation: session.generation
+        sample_rate: 48_000u32
+        audio_opened: true
+    })
+    defer std.sync.Shared.release_mutex<PlayerShared>(move bridge)
+    let snapshot = PlayerShared {
+        generation: session.generation
+        sample_rate: 48_000u32
+        audio_opened: true
+        audio_eof: true
+        frames_played: 29_696u64
+    }
+    let state = PlayerState {
+        session: session
+        clock: player_make_media_clock(0i64, 0u64, 48_000u32, .AudioMaster)
+        has_audio: true
+    }
+    let eof_mono: u64 = 618_666_666u64
+    player_reconcile_audio_then_monotonic(mut state, bridge, snapshot, eof_mono)
+    assert state.clock.source is .MonotonicFallback
+    let clock = state.clock
+    assert bobine.playback.media_ns(mut clock, 1_000_000_000u64)? == 1_000_000_000i64
+}
+
+test "audio clock refresh uses latest snapshot before controls" {
+    let session = bobine.playback.PlaybackSession.new()
+    let bridge = std.sync.Shared.new_mutex<PlayerShared>(PlayerShared {
+        generation: session.generation
+        sample_rate: 48_000u32
+        audio_opened: true
+        start_anchor_known: true
+        start_media_ns: 0i64
+        start_media_frames: 0u64
+        frames_played: 168_000u64
+        last_update_mono_ns: 3_500_000_000u64
+    })
+    defer std.sync.Shared.release_mutex<PlayerShared>(move bridge)
+    let state = PlayerState {
+        session: session
+        clock: player_make_media_clock(0i64, 0u64, 48_000u32, .AudioMaster)
+        has_audio: true
+        clock_anchored: true
+    }
+    player_audio_refresh_clock_now(mut state, bridge, 3_500_000_000u64)
+    assert state.clock.source is .AudioMaster
+    assert state.clock.last_media_ns == 3_500_000_000i64
+    assert state.session.position_ns == 3_500_000_000i64
+}
+
+test "video frame overlapping edit start clamps into the edit window" {
+    let shared = std.sync.Shared.new_mutex<PlayerShared>(PlayerShared {})
+    defer std.sync.Shared.release_mutex<PlayerShared>(move shared)
+    let pic_q = BoundedQueue.new<PlayerPictureItem>(3u64, 1024u64, 256u64)?
+    defer BoundedQueue.release(move pic_q)
+    let tracker = bobine.codec.H264ChromaTracker.from_avcc([])
+    let overlapping = PlayerVideoDecodeState {
+        width: 2u64
+        height: 2u64
+        target_ns: 0i64
+        y_b: Vec.filled(4u64, 128u8)
+        u_b: Vec.filled(1u64, 128u8)
+        v_b: Vec.filled(1u64, 128u8)
+        tracker: tracker
+        edit_start_ns: .Some(0i64)
+        edit_end_ns: .Some(3_000_000_000i64)
+    }
+    player_video_record_duration(
+        mut overlapping,
+        .Some(-1_000_000_000i64),
+        .Some(4_000_000_000u64),
+    )
+    assert player_video_frame_lands(
+        mut overlapping,
+        bobine.codec.VideoFrameInfo {
+            pts_ns: .Some(-1_000_000_000i64)
+            width: 2u32
+            height: 2u32
+        },
+        pic_q,
+        shared,
+    )
+    match try_recv_due_player_picture(pic_q, 10_000_000_000i64) {
+        .Ok(entry) => {
+            let (item, dropped) = entry
+            assert dropped == 0u64
+            match move item {
+                .Picture { pts_ns: pts, duration_ns: duration, .. } => {
+                    assert pts == 0i64
+                    assert duration == .Some(3_000_000_000u64)
+                }
+                .Eof { generation: _ } => assert false
+            }
+        }
+        .Err(_) => assert false,
+    }
+
+    let pic_q2 = BoundedQueue.new<PlayerPictureItem>(3u64, 1024u64, 256u64)?
+    defer BoundedQueue.release(move pic_q2)
+    let tracker2 = bobine.codec.H264ChromaTracker.from_avcc([])
+    let trimmed = PlayerVideoDecodeState {
+        width: 2u64
+        height: 2u64
+        target_ns: 0i64
+        y_b: Vec.filled(4u64, 128u8)
+        u_b: Vec.filled(1u64, 128u8)
+        v_b: Vec.filled(1u64, 128u8)
+        tracker: tracker2
+        edit_start_ns: .Some(1_000_000_000i64)
+    }
+    player_video_record_duration(
+        mut trimmed,
+        .Some(0i64),
+        .Some(1_000_000_000u64),
+    )
+    assert player_video_frame_lands(
+        mut trimmed,
+        bobine.codec.VideoFrameInfo {
+            pts_ns: .Some(0i64)
+            width: 2u32
+            height: 2u32
+        },
+        pic_q2,
+        shared,
+    )
+    match peek_player_picture_front(pic_q2) {
+        .Err(_) => ()
+        .Ok(_) => assert false,
+    }
+}
+
+@timeout(ms: 6000)
+test "live short audio edit reaches audio EOF before video backpressure" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        ui.WindowHost,
+        std.tasks.PoolTasks,
+        std.sys.HostTelemetry.Live,
+        bobine.codec.FfmpegRaw,
+    } {
+        let env_dir: str = player_test_env_lib_dir()
+        if env_dir.len() == 0u64 {
+            assert env_dir.len() == 0u64
+        } else {
+            let temp = std.test.TempDir.with_prefix("bobine-player-short-audio")?
+            defer std.test.TempDir.close_quiet(move temp)
+            let dir_path: str = std.test.TempDir.path(temp)
+            let src = std.sys.Fs.read(PLAYER_EDGE_REFERENCE_MP4)?
+            let movie_ts: u32 = player_vfr_movie_timescale(src.view_of())
+            let audio_ticks: u32 =
+                ((movie_ts.to_u64() * 618_667u64) / 1_000_000u64).to_u32()
+            let patched = src
+            player_vfr_set_elst_duration(mut patched, true, audio_ticks)
+            let path = std.path.OsPath.from_str(
+                std.path.join(dir_path, "short-audio.mp4"),
+            )
+            std.sys.Fs.write_os(path, patched)?
+            let report = run_player_fake_headless(PlayerConfig {
+                path: path
+                ffmpeg_lib_dir: env_dir
+                headless: true
+                duration_ms: 1_200u64
+            })?
+            assert report.audio_eof
+            assert !report.video_eof
+            assert report.audio_frames_played > 25_000u64
+                && report.audio_frames_played <= 30_000u64
+            assert report.underruns == 0u64
+            assert !report.silent_fallback
+        }
+    }
+}

@@ -70,22 +70,153 @@ test "player report and error formatting cover outcomes and errors" {
         || player_error_message(.Io { err: .Io { kind: .NotFound } }).contains("No such")
 }
 
+priv fn player_test_picture_memory(
+    width: u64,
+    height: u64,
+    rotated: bool,
+    bytes: u64,
+) -> u64 {
+    let cw: u64 = (width + 1u64) / 2u64
+    let ch: u64 = (height + 1u64) / 2u64
+    let yuv: u64 = width * height + 2u64 * cw * ch
+    let rgba: u64 = width * height * 4u64
+    let base: u64 = 2u64 * yuv + 2u64 * rgba
+    let fixed: u64 = if !rotated {
+        base
+    } else if rgba <= PLAYER_ROTATE_SCRATCH_MAX_RGBA_BYTES {
+        base + rgba
+    } else {
+        base + width * 6u64 + 8u64
+    }
+    fixed + bytes
+}
+
 test "player picture queue capacity scales under the video memory ceiling" {
-    let small = player_picture_queue_capacity(320u64, 180u64)
+    let small = player_picture_queue_capacity(320u64, 180u64, false)
     assert match small {
         .Some(pair) => pair.0 == 3u64
             && pair.1 == 3u64 * 320u64 * 180u64 * 4u64
         .None => false
     }
-    let large = player_picture_queue_capacity(4096u64, 4096u64)
+    let large = player_picture_queue_capacity(4096u64, 4096u64, false)
     assert match large {
         .Some(pair) => pair.0 == 1u64
             && pair.1 == 4096u64 * 4096u64 * 4u64
         .None => false
     }
-    assert player_picture_queue_capacity(0u64, 180u64) is .None
-    assert player_picture_queue_capacity(8193u64, 180u64) is .None
-    assert player_picture_queue_capacity(8192u64, 8192u64) is .None
+    let widths: [u64; 3] = [1920u64, 3840u64, 4096u64]
+    let heights: [u64; 3] = [1080u64, 2160u64, 4096u64]
+    let rotated_options: [bool; 2] = [false, true]
+    let i: u64 = 0u64
+    while i < 3u64 {
+        for rotated in rotated_options {
+            let capacity = player_picture_queue_capacity(widths[i], heights[i], rotated)
+            assert match capacity {
+                .Some(pair) => pair.0 >= 1u64
+                    && player_test_picture_memory(
+                        widths[i],
+                        heights[i],
+                        rotated,
+                        pair.1,
+                    ) <= PLAYER_MAX_VIDEO_MEMORY_BYTES
+                .None => false
+            }
+        }
+        i += 1u64
+    }
+    let large_rotated = player_picture_queue_capacity(4096u64, 4096u64, true)
+    assert match large_rotated {
+        .Some(pair) => pair.0 == 1u64
+            && pair.1 == 4096u64 * 4096u64 * 4u64
+        .None => false
+    }
+    assert player_picture_queue_capacity(0u64, 180u64, false) is .None
+    assert player_picture_queue_capacity(8193u64, 180u64, false) is .None
+    assert player_picture_queue_capacity(8192u64, 8192u64, false) is .None
+}
+
+test "speed preset steps keep current rate outside presets" {
+    assert player_speed_preset_step(250u32, true) == 500u32
+    assert player_speed_preset_step(250u32, false) == 250u32
+    assert player_speed_preset_step(500u32, true) == 750u32
+    assert player_speed_preset_step(500u32, false) == 500u32
+    assert player_speed_preset_step(1000u32, true) == 1250u32
+    assert player_speed_preset_step(1000u32, false) == 750u32
+    assert player_speed_preset_step(2000u32, true) == 2000u32
+    assert player_speed_preset_step(2000u32, false) == 1500u32
+    assert player_speed_preset_step(4000u32, true) == 4000u32
+    assert player_speed_preset_step(4000u32, false) == 2000u32
+}
+
+test "rotated strip conversion matches full-frame rotate byte for byte" {
+    let w: u64 = 13u64
+    let h: u64 = 9u64
+    let cw: u64 = (w + 1u64) / 2u64
+    let ch: u64 = (h + 1u64) / 2u64
+    let y: Vec<u8> = Vec.filled(w * h, 0u8)
+    let yi: u64 = 0u64
+    while yi < y.len() {
+        y[yi] = ((yi * 17u64 + 3u64) % 256u64).to_u8()
+        yi += 1u64
+    }
+    let u: Vec<u8> = Vec.filled(cw * ch, 0u8)
+    let v: Vec<u8> = Vec.filled(cw * ch, 0u8)
+    let ci: u64 = 0u64
+    while ci < u.len() {
+        u[ci] = ((ci * 29u64 + 7u64) % 256u64).to_u8()
+        v[ci] = ((ci * 13u64 + 51u64) % 256u64).to_u8()
+        ci += 1u64
+    }
+    let layout = bobine.video.tight_yuv420_layout(
+        w,
+        h,
+        .Bt709,
+        .Limited,
+        .Center,
+    )?
+    let rgba_len: u64 = w * h * 4u64
+    let reference: Vec<u8> = Vec.filled(rgba_len, 0u8)
+    bobine.video.yuv420p_to_rgba8_simd(
+        layout,
+        y.view_of(),
+        u.view_of(),
+        v.view_of(),
+        mut reference.slice_mut(0u64, rgba_len),
+    )?
+    let rotations: [bobine.Rotation; 3] = [.Deg90, .Deg180, .Deg270]
+    for rot in rotations {
+        let expected: Vec<u8> = Vec.with_capacity(rgba_len)
+        let (exp_w, exp_h) = bobine.video.rotate_rgba8(
+            reference.view_of(),
+            w,
+            h,
+            rot,
+            mut expected,
+        )?
+        let out: Vec<u8> = Vec.filled(rgba_len, 0u8)
+        let scratch_u: Vec<u8> = []
+        let scratch_v: Vec<u8> = []
+        let row: Vec<u8> = []
+        player_video_convert_rotated_strip(
+            layout,
+            y.view_of(),
+            u.view_of(),
+            v.view_of(),
+            rot,
+            mut scratch_u,
+            mut scratch_v,
+            mut row,
+            mut out.slice_mut(0u64, rgba_len),
+        )?
+        let (out_w, out_h) = bobine.video.rotated_dims(w, h, rot)
+        assert out_w == exp_w && out_h == exp_h
+        assert out.len() == expected.len()
+        let bi: u64 = 0u64
+        while bi < rgba_len {
+            assert out[bi] == expected[bi]
+            bi += 1u64
+        }
+    }
 }
 
 test "player rejects a missing file and a non-regular device path" {
@@ -173,6 +304,9 @@ priv struct PlayerMkvSpec {
     height: u32 = 180u32
     audio_sample_rate: f64 = 48_000.0f64
     corrupt_audio_extradata: bool = false
+    extra_audio_track: bool = false
+    extra_audio_channels: u64 = 6u64
+    extra_audio_corrupt_extradata: bool = true
     zero_video_extradata: bool = false
     video_shift_ns: i64 = 0i64
     audio_shift_ns: i64 = 0i64
@@ -231,14 +365,6 @@ priv fn player_test_append_float(mut out: std.bytes.Bytes, id: u32, value: f64) 
 priv fn player_test_append_str(mut out: std.bytes.Bytes, id: u32, text: str) {
     let payload: [u8] = text
     player_test_append_elem(mut out, id, payload)
-}
-
-priv fn player_test_copy_bytes(src: [u8]) -> Vec<u8> {
-    let out: Vec<u8> = Vec.with_capacity(src.len())
-    for b in src {
-        out.push(b)
-    }
-    out
 }
 
 priv fn player_test_build_synthesized_mkv(
@@ -403,6 +529,9 @@ priv fn player_test_build_synthesized_mkv(
                     packets = reordered
                 }
             }
+            if spec.extra_audio_track && spec.include_audio {
+                player_test_add_secondary_audio_packets(mut packets, true)
+            }
 
             let ebml_payload = std.bytes.Bytes.new()
             player_test_append_uint(mut ebml_payload, PTID_EBML_VERSION, 1u64)
@@ -496,6 +625,43 @@ priv fn player_test_build_synthesized_mkv(
                     PTID_TRACK_ENTRY,
                     audio_entry.view_of(),
                 )
+                if spec.extra_audio_track {
+                    let extra_entry = std.bytes.Bytes.new()
+                    player_test_append_uint(mut extra_entry, PTID_TRACK_NUMBER, 3u64)
+                    player_test_append_uint(mut extra_entry, PTID_TRACK_TYPE, 2u64)
+                    player_test_append_str(mut extra_entry, PTID_CODEC_ID, "A_AAC")
+                    let extra_extra = audio_extradata.clone()
+                    if spec.extra_audio_corrupt_extradata && extra_extra.len() > 0u64 {
+                        let first: u8 = extra_extra[0u64]
+                        extra_extra[0u64] = (first ^ 0xFFu8)
+                    }
+                    player_test_append_elem(
+                        mut extra_entry,
+                        PTID_CODEC_PRIVATE,
+                        extra_extra.view_of(),
+                    )
+                    let extra_info = std.bytes.Bytes.new()
+                    player_test_append_float(
+                        mut extra_info,
+                        PTID_SAMPLING_FREQUENCY,
+                        spec.audio_sample_rate,
+                    )
+                    player_test_append_uint(
+                        mut extra_info,
+                        PTID_CHANNELS,
+                        spec.extra_audio_channels,
+                    )
+                    player_test_append_elem(
+                        mut extra_entry,
+                        PTID_AUDIO,
+                        extra_info.view_of(),
+                    )
+                    player_test_append_elem(
+                        mut tracks_payload,
+                        PTID_TRACK_ENTRY,
+                        extra_entry.view_of(),
+                    )
+                }
             }
             let tracks = std.bytes.Bytes.new()
             player_test_append_elem(mut tracks, PTID_TRACKS, tracks_payload.view_of())
@@ -508,6 +674,8 @@ priv fn player_test_build_synthesized_mkv(
                     block.push_byte(0x81u8)
                 } else if packet.track_number == 2u64 {
                     block.push_byte(0x82u8)
+                } else if packet.track_number == 3u64 {
+                    block.push_byte(0x83u8)
                 } else {
                     fail PlayerError.Demux { err: .InvalidElement }
                 }

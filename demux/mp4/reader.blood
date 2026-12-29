@@ -1,0 +1,812 @@
+namespace bobine.demux
+
+pub struct Mp4Demuxer {
+    priv limits: DemuxLimits
+    priv file_len: u64
+    priv metadata_charged: u64
+    priv info: ContainerInfo
+    priv tracks: Vec<TrackInfo>
+    priv tables: Vec<Mp4TrackData>
+    priv primary_video: Option<u64>
+    priv primary_audio: Option<u64>
+    priv selected_audio: Option<u64>
+    priv video_cursor: Option<Mp4Cursor>
+    priv audio_cursor: Option<Mp4Cursor>
+}
+
+priv fn mp4_check_depth(d: Mp4Demuxer, depth: u64) -> () fails { DemuxError } {
+    if depth > d.limits.max_nesting {
+        fail .NestingLimitExceeded
+    }
+}
+
+priv fn mp4_charge(mut d: Mp4Demuxer, bytes: u64) -> () fails { DemuxError } {
+    let next = std.u64.checked_add(d.metadata_charged, bytes) catch {
+        std.Overflow { .. } => fail .MetadataLimitExceeded,
+    }
+    if next > d.limits.max_metadata_bytes {
+        fail .MetadataLimitExceeded
+    }
+    d.metadata_charged = next
+}
+
+priv fn mp4_charge_count(
+    mut d: Mp4Demuxer,
+    count: u64,
+    item_bytes: u64,
+) -> () fails { DemuxError } {
+    let bytes = std.u64.checked_mul(count, item_bytes) catch {
+        std.Overflow { .. } => fail .MetadataLimitExceeded,
+    }
+    mp4_charge(mut d, bytes)?
+}
+
+priv fn mp4_box_need(hdr: Mp4BoxHeader, min_len: u64) -> () fails { DemuxError } {
+    if hdr.payload_len < min_len {
+        fail .InvalidBox
+    }
+}
+
+priv fn mp4_asc_read_bits(asc: [u8], bit_pos: u64, count: u64) -> Option<u32> {
+    if count == 0u64 || count > 32u64 || bit_pos + count > asc.len() * 8u64 {
+        return .None
+    }
+    let val: u32 = 0u32
+    let i: u64 = 0u64
+    while i < count {
+        let pos: u64 = bit_pos + i
+        let byte_val: u8 = asc[pos / 8u64]
+        let shift: u64 = 7u64 - (pos % 8u64)
+        let bit: u32 = ((byte_val.to_u64() >> shift) & 1u64).to_u32()
+        val = (val << 1u32) | bit
+        i += 1u64
+    }
+    .Some(val)
+}
+
+priv fn mp4_aac_frame_samples(asc: [u8]) -> u64 {
+    let pos: u64 = 0u64
+    let aot: u32 = match mp4_asc_read_bits(asc, pos, 5u64) {
+        .Some(v) => v
+        .None => return 1_024u64,
+    }
+    pos += 5u64
+    if aot == 31u32 {
+        let ext: u32 = match mp4_asc_read_bits(asc, pos, 6u64) {
+            .Some(v) => v
+            .None => return 1_024u64,
+        }
+        aot = 32u32 + ext
+        pos += 6u64
+    }
+    let sr_index: u32 = match mp4_asc_read_bits(asc, pos, 4u64) {
+        .Some(v) => v
+        .None => return 1_024u64,
+    }
+    pos += 4u64
+    if sr_index == 15u32 {
+        pos += 24u64
+    }
+    let _chan: u32 = match mp4_asc_read_bits(asc, pos, 4u64) {
+        .Some(v) => v
+        .None => return 1_024u64,
+    }
+    pos += 4u64
+    let is_ga: bool = aot == 1u32 || aot == 2u32 || aot == 3u32 || aot == 4u32
+        || aot == 6u32 || aot == 7u32 || aot == 17u32 || aot == 19u32
+        || aot == 20u32 || aot == 21u32 || aot == 22u32 || aot == 23u32
+    if is_ga {
+        match mp4_asc_read_bits(asc, pos, 1u64) {
+            .Some(1u32) => return 960u64,
+            _ => (),
+        }
+    }
+    1_024u64
+}
+
+priv fn mp4_aac_frame_dur_ns(d: Mp4Demuxer, index: u64) -> u64 {
+    match d.tracks[index].audio {
+        .Some(audio) => {
+            if !(audio.sample_rate > 0.0f64) || audio.sample_rate > 1_000_000_000.0f64 {
+                return 0u64
+            }
+            let rate: u64 = audio.sample_rate.to_u64()
+            if rate == 0u64 {
+                return 0u64
+            }
+            let samples: u64 = mp4_aac_frame_samples(d.tracks[index].codec_private.view_of())
+            let numerator: u64 = samples * 1_000_000_000u64
+            numerator / rate
+        }
+        .None => 0u64,
+    }
+}
+
+priv fn mp4_track_index(d: Mp4Demuxer, track_number: u64) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < d.tracks.len() {
+        if d.tracks[i].track_number == track_number {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+pub fn Mp4Demuxer.open(
+    limits: DemuxLimits,
+) -> Mp4Demuxer needs { bobine.io.MediaReader } fails { DemuxError } {
+    let d = Mp4Demuxer {
+        limits: limits
+        file_len: bobine.io.MediaReader.file_len()
+        metadata_charged: 0u64
+        info: ContainerInfo {
+            timestamp_scale_ns: 1_000_000u64
+            duration_ns: .None
+            title: ""
+            muxing_app: ""
+            writing_app: ""
+            doc_type: ""
+        }
+        tracks: []
+        tables: []
+        primary_video: .None
+        primary_audio: .None
+        selected_audio: .None
+        video_cursor: .None
+        audio_cursor: .None
+    }
+    if d.file_len < 8u64 {
+        fail .Truncated
+    }
+    let state = Mp4OpenState {}
+    let tmp = std.bytes.Bytes.new()
+    let pos: u64 = 0u64
+    while pos < d.file_len {
+        let hdr = mp4_read_top_header(mut tmp, pos, d.file_len)?
+        if pos == 0u64 {
+            if hdr.box_type != MP4_FTYP {
+                fail .UnsupportedDocType
+            }
+            if hdr.payload_len < 8u64 || hdr.payload_len > MP4_MAX_FTYP_BYTES {
+                fail .InvalidBox
+            }
+            mp4_charge(mut d, hdr.header_len)?
+            mp4_charge(mut d, hdr.payload_len)?
+            let ftyp_buf = std.bytes.Bytes.with_capacity(hdr.payload_len)
+            let got: u64 = bobine.io.MediaReader.read_at(
+                hdr.payload_offset,
+                hdr.payload_len,
+                mut ftyp_buf,
+            ) catch {
+                err => fail .Io { err: err },
+            }
+            if got < hdr.payload_len {
+                fail .Truncated
+            }
+            let ftyp_raw: [u8] = ftyp_buf.view_of()
+            d.info.doc_type = mp4_validate_ftyp(ftyp_raw)?
+        } else {
+            mp4_charge(mut d, hdr.header_len)?
+            if hdr.box_type == MP4_MOOV {
+                if !state.has_moov {
+                    state.has_moov = true
+                    state.moov_payload_offset = hdr.payload_offset
+                    state.moov_payload_len = hdr.payload_len
+                }
+            } else if hdr.box_type == MP4_MOOF {
+                state.saw_moof = true
+            } else if hdr.box_type == MP4_MDAT {
+                mp4_charge_count(mut d, 1u64, std.mem.size_of<Mp4MdatRange>())?
+                state.mdat_ranges.push(Mp4MdatRange {
+                    start: hdr.payload_offset
+                    end: hdr.end
+                })
+            }
+        }
+        pos = hdr.end
+    }
+    if !state.has_moov {
+        fail .MissingMoov
+    }
+
+    mp4_charge(mut d, state.moov_payload_len)?
+    let moov_payload = std.bytes.Bytes.with_capacity(state.moov_payload_len)
+    let moov_got: u64 = bobine.io.MediaReader.read_at(
+        state.moov_payload_offset,
+        state.moov_payload_len,
+        mut moov_payload,
+    ) catch {
+        err => fail .Io { err: err },
+    }
+    if moov_got < state.moov_payload_len {
+        fail .Truncated
+    }
+    let moov_raw: [u8] = moov_payload.view_of()
+    mp4_parse_moov(mut d, moov_raw, mut state)?
+
+    if d.tracks.len() == 0u64 {
+        fail .MissingTracks
+    }
+    let primary_video_idx: Option<u64> = .None
+    let primary_audio_idx: Option<u64> = .None
+    let audio_count: u64 = 0u64
+    let i: u64 = 0u64
+    while i < d.tracks.len() {
+        let kind: TrackKind = d.tracks[i].kind
+        let codec: CodecId = d.tracks[i].codec_id
+        if kind is .Video && codec is .H264 && primary_video_idx is .None {
+            primary_video_idx = .Some(i)
+        }
+        if kind is .Audio {
+            audio_count += 1u64
+            if codec is .Aac && primary_audio_idx is .None {
+                primary_audio_idx = .Some(i)
+            }
+        }
+        i += 1u64
+    }
+    let vid_idx = match primary_video_idx {
+        .Some(value) => value
+        .None => fail .UnsupportedCodec,
+    }
+    if audio_count > 0u64 && primary_audio_idx is .None {
+        fail .UnsupportedCodec
+    }
+    if state.saw_moof || state.saw_mvex {
+        fail .FragmentedNotSupported
+    }
+    if d.tables[vid_idx].sample_count == 0u64 {
+        fail .MissingTracks
+    }
+    match primary_audio_idx {
+        .Some(audio_idx) => {
+            if d.tables[audio_idx].sample_count == 0u64 {
+                fail .MissingTracks
+            }
+        }
+        .None => ()
+    }
+
+    let movie_timescale: u64 = state.movie_timescale.to_u64()
+    let scale_ns: u64 = 1_000_000_000u64 / movie_timescale
+    if scale_ns == 0u64 {
+        scale_ns = 1u64
+    }
+    let duration_ns: u64 = mp4_unsigned_ticks_to_ns(
+        state.movie_duration_ticks,
+        state.movie_timescale,
+    )?
+    d.info.timestamp_scale_ns = scale_ns
+    d.info.duration_ns = .Some(duration_ns)
+
+    d.primary_video = .Some(d.tracks[vid_idx].track_number)
+    d.video_cursor = .Some(Mp4Cursor { track_index: vid_idx, sample_index: 0u64 })
+    match primary_audio_idx {
+        .Some(audio_idx) => {
+            d.primary_audio = .Some(d.tracks[audio_idx].track_number)
+            d.audio_cursor = .Some(Mp4Cursor { track_index: audio_idx, sample_index: 0u64 })
+        }
+        .None => {
+            d.primary_audio = .None
+            d.audio_cursor = .None
+        }
+    }
+    d
+}
+
+pub fn Mp4Demuxer.info(d: Mp4Demuxer) -> ContainerInfo {
+    ContainerInfo {
+        timestamp_scale_ns: d.info.timestamp_scale_ns
+        duration_ns: d.info.duration_ns
+        title: d.info.title.clone()
+        muxing_app: d.info.muxing_app.clone()
+        writing_app: d.info.writing_app.clone()
+        doc_type: d.info.doc_type.clone()
+    }
+}
+
+pub fn Mp4Demuxer.tracks(d: Mp4Demuxer) -> [TrackInfo] {
+    d.tracks.view_of()
+}
+
+pub fn Mp4Demuxer.track_count(d: Mp4Demuxer) -> u64 {
+    d.tracks.len()
+}
+
+pub fn Mp4Demuxer.primary_video_track(d: Mp4Demuxer) -> Option<u64> {
+    d.primary_video
+}
+
+pub fn Mp4Demuxer.primary_audio_track(d: Mp4Demuxer) -> Option<u64> {
+    match d.selected_audio {
+        .Some(track_number) => .Some(track_number)
+        .None => d.primary_audio
+    }
+}
+
+pub fn Mp4Demuxer.select_audio_track(
+    mut d: Mp4Demuxer,
+    track_number: u64,
+) -> () fails { DemuxError } {
+    let new_index_opt: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < d.tracks.len() {
+        if d.tracks[i].track_number == track_number {
+            if d.tracks[i].kind is .Audio && d.tracks[i].codec_id is .Aac {
+                new_index_opt = .Some(i)
+            } else {
+                fail .InvalidTrackSelection
+            }
+            break
+        }
+        i += 1u64
+    }
+    let new_index = match new_index_opt {
+        .Some(value) => value
+        .None => fail .InvalidTrackSelection,
+    }
+
+    let current_target: Option<i64> = .None
+    match d.video_cursor {
+        .Some(cursor) => {
+            if cursor.sample_index < d.tables[cursor.track_index].sample_count {
+                current_target = .Some(mp4_sample_pts_ns(
+                    d.tables[cursor.track_index],
+                    cursor.sample_index,
+                )?)
+            }
+        }
+        .None => ()
+    }
+    let new_audio_cursor: Option<Mp4Cursor> = .None
+    if d.tables[new_index].sample_count > 0u64 {
+        let base_target: i64 = match current_target {
+            .Some(value) => value
+            .None => 0i64
+        }
+        let preroll_target = std.i64.saturating_sub(base_target, MP4_AUDIO_PREROLL_NS)
+        let sample_index = mp4_find_sample_at_or_before(
+            d.tables[new_index],
+            preroll_target,
+        )?
+        new_audio_cursor = .Some(Mp4Cursor {
+            track_index: new_index
+            sample_index: sample_index
+        })
+    }
+    d.selected_audio = .Some(track_number)
+    d.audio_cursor = new_audio_cursor
+}
+
+priv fn mp4_plan_seek(
+    d: Mp4Demuxer,
+    target_ns: i64,
+) -> Mp4SeekPlan fails { DemuxError } {
+    let video_track = match d.primary_video {
+        .Some(value) => value
+        .None => fail .MissingTracks,
+    }
+    let video_index = match mp4_track_index(d, video_track) {
+        .Some(value) => value
+        .None => fail .MissingTracks,
+    }
+    let sync_sample_opt: Option<u64> = mp4_find_sync_sample_at_or_before_pts(
+        d.tables[video_index],
+        target_ns,
+        d.tables[video_index].edit_end_ns,
+    )?
+    let sync_sample: u64 = match sync_sample_opt {
+        .Some(sample) => sample
+        .None => d.tables[video_index].sample_count
+    }
+    let landed_ns: i64 = match sync_sample_opt {
+        .Some(sample) => mp4_sample_pts_ns(d.tables[video_index], sample)?
+        .None => 0i64
+    }
+
+    let active_audio: Option<u64> = match d.selected_audio {
+        .Some(track_number) => .Some(track_number)
+        .None => d.primary_audio,
+    }
+    let new_audio_cursor: Option<Mp4Cursor> = .None
+    match active_audio {
+        .Some(audio_track) => {
+            let audio_index = match mp4_track_index(d, audio_track) {
+                .Some(value) => value
+                .None => fail .InvalidTrackSelection,
+            }
+            if d.tables[audio_index].sample_count > 0u64 {
+                let audio_target: i64 = if landed_ns < target_ns { landed_ns } else { target_ns }
+                let preroll_target = std.i64.saturating_sub(audio_target, MP4_AUDIO_PREROLL_NS)
+                let audio_sample: u64 = mp4_find_sample_at_or_before(
+                    d.tables[audio_index],
+                    preroll_target,
+                )?
+                new_audio_cursor = .Some(Mp4Cursor {
+                    track_index: audio_index
+                    sample_index: audio_sample
+                })
+            }
+        }
+        .None => ()
+    }
+    Mp4SeekPlan {
+        video_cursor: Mp4Cursor { track_index: video_index, sample_index: sync_sample }
+        audio_cursor: new_audio_cursor
+        landed_ns: landed_ns
+        track_number: video_track
+    }
+}
+
+pub fn Mp4Demuxer.seek_to(
+    mut d: Mp4Demuxer,
+    target_ns: i64,
+) -> CueEntry fails { DemuxError } {
+    let plan = mp4_plan_seek(d, target_ns)?
+    d.video_cursor = .Some(plan.video_cursor)
+    d.audio_cursor = plan.audio_cursor
+    CueEntry {
+        time_ticks: 0u64
+        time_ns: plan.landed_ns
+        track_number: plan.track_number
+        cluster_pos: 0u64
+        relative_pos: .None
+    }
+}
+
+/// True once the video track has no more in-edit samples left to emit.
+pub fn mp4_video_cursor_at_eof(d: Mp4Demuxer) -> bool {
+    if d.primary_video is .None {
+        return true
+    }
+    match d.video_cursor {
+        .None => true,
+        .Some(cursor) => {
+            let table = d.tables[cursor.track_index]
+            if cursor.sample_index >= table.sample_count {
+                return true
+            }
+            match table.edit_end_ns {
+                .None => false,
+                .Some(end_ns) => {
+                    let pts_result: Result<i64, DemuxError> = try mp4_sample_pts_ns(
+                        table,
+                        cursor.sample_index,
+                    )
+                    match pts_result {
+                        .Err(_) => false,
+                        .Ok(pts) => {
+                            if pts < end_ns {
+                                return false
+                            }
+                            let later_result: Result<bool, DemuxError> =
+                                try mp4_has_later_sample_before(
+                                    table,
+                                    cursor.sample_index,
+                                    end_ns,
+                                )
+                            match later_result {
+                                .Ok(later) => !later,
+                                .Err(_) => false,
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// True once the selected audio track has no more in-edit samples left to emit.
+pub fn mp4_audio_cursor_at_eof(d: Mp4Demuxer) -> bool {
+    let active_audio: Option<u64> = match d.selected_audio {
+        .Some(track_number) => .Some(track_number),
+        .None => d.primary_audio,
+    }
+    if active_audio is .None {
+        return true
+    }
+    match d.audio_cursor {
+        .None => true,
+        .Some(cursor) => {
+            let table = d.tables[cursor.track_index]
+            if cursor.sample_index >= table.sample_count {
+                return true
+            }
+            match table.edit_end_ns {
+                .None => false,
+                .Some(end_ns) => {
+                    let pts_result: Result<i64, DemuxError> =
+                        try mp4_sample_pts_ns(table, cursor.sample_index)
+                    match pts_result {
+                        .Err(_) => false,
+                        .Ok(pts) => pts >= end_ns,
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Returns the next pending video sample byte size if one remains.
+pub fn mp4_next_video_packet_bytes(d: Mp4Demuxer) -> Option<u64> {
+    match d.video_cursor {
+        .None => .None
+        .Some(cursor) => {
+            if cursor.sample_index >= d.tables[cursor.track_index].sample_count {
+                .None
+            } else {
+                .Some(mp4_sample_size(d.tables[cursor.track_index], cursor.sample_index).to_u64())
+            }
+        }
+    }
+}
+
+/// Returns the next pending audio sample byte size if one remains.
+pub fn mp4_next_audio_packet_bytes(d: Mp4Demuxer) -> Option<u64> {
+    match d.audio_cursor {
+        .None => .None
+        .Some(cursor) => {
+            if cursor.sample_index >= d.tables[cursor.track_index].sample_count {
+                .None
+            } else {
+                .Some(mp4_sample_size(d.tables[cursor.track_index], cursor.sample_index).to_u64())
+            }
+        }
+    }
+}
+
+priv fn mp4_peek_video_candidate(
+    mut d: Mp4Demuxer,
+) -> Option<Mp4Candidate> fails { DemuxError } {
+    match d.video_cursor {
+        .None => .None
+        .Some(cursor) => {
+            if cursor.sample_index >= d.tables[cursor.track_index].sample_count {
+                d.video_cursor = .None
+                return .None
+            }
+            let dts_ns: i64 = mp4_sample_dts_ns(d.tables[cursor.track_index], cursor.sample_index)?
+            let pts_ns: i64 = mp4_sample_pts_ns(d.tables[cursor.track_index], cursor.sample_index)?
+            let invisible: bool = false
+            match d.tables[cursor.track_index].edit_end_ns {
+                .Some(end_ns) => {
+                    if pts_ns >= end_ns {
+                        if mp4_has_later_sample_before(
+                            d.tables[cursor.track_index],
+                            cursor.sample_index,
+                            end_ns,
+                        )? {
+                            invisible = true
+                        } else {
+                            d.video_cursor = .None
+                            return .None
+                        }
+                    }
+                }
+                .None => ()
+            }
+            .Some(Mp4Candidate {
+                track_index: cursor.track_index
+                sample_index: cursor.sample_index
+                pts_ns: pts_ns
+                dts_ns: dts_ns
+                offset: d.tables[cursor.track_index].offsets[cursor.sample_index]
+                invisible: invisible
+            })
+        }
+    }
+}
+
+priv fn mp4_peek_audio_candidate(
+    mut d: Mp4Demuxer,
+) -> Option<Mp4Candidate> fails { DemuxError } {
+    match d.audio_cursor {
+        .None => .None
+        .Some(cursor) => {
+            if cursor.sample_index >= d.tables[cursor.track_index].sample_count {
+                d.audio_cursor = .None
+                return .None
+            }
+            let dts_ns: i64 = mp4_sample_dts_ns(d.tables[cursor.track_index], cursor.sample_index)?
+            let pts_ns: i64 = mp4_sample_pts_ns(d.tables[cursor.track_index], cursor.sample_index)?
+            match d.tables[cursor.track_index].edit_end_ns {
+                .Some(end_ns) => {
+                    if pts_ns >= end_ns {
+                        d.audio_cursor = .None
+                        return .None
+                    }
+                }
+                .None => ()
+            }
+            .Some(Mp4Candidate {
+                track_index: cursor.track_index
+                sample_index: cursor.sample_index
+                pts_ns: pts_ns
+                dts_ns: dts_ns
+                offset: d.tables[cursor.track_index].offsets[cursor.sample_index]
+            })
+        }
+    }
+}
+
+pub fn Mp4Demuxer.next_packet(
+    mut d: Mp4Demuxer,
+) -> Option<DemuxPacket> needs { bobine.io.MediaReader } fails { DemuxError } {
+    mp4_next_packet_mode(mut d, .Interleaved)?
+}
+
+priv fn mp4_next_packet_mode(
+    mut d: Mp4Demuxer,
+    preference: MediaPacketPreference,
+) -> Option<DemuxPacket> needs { bobine.io.MediaReader } fails { DemuxError } {
+    let chosen: Option<Mp4Candidate> = match preference {
+        .PreferAudio => match mp4_peek_audio_candidate(mut d)? {
+            .Some(acand) => .Some(acand)
+            .None => mp4_peek_video_candidate(mut d)?
+        }
+        .PreferVideo => match mp4_peek_video_candidate(mut d)? {
+            .Some(vcand) => .Some(vcand)
+            .None => mp4_peek_audio_candidate(mut d)?
+        }
+        .Interleaved => {
+            let v_opt = mp4_peek_video_candidate(mut d)?
+            let a_opt = mp4_peek_audio_candidate(mut d)?
+            match (v_opt, a_opt) {
+                (.Some(vcand), .Some(acand)) => {
+                    let v_sched: i64 = if vcand.pts_ns < vcand.dts_ns {
+                        vcand.pts_ns
+                    } else {
+                        vcand.dts_ns
+                    }
+                    if acand.dts_ns < v_sched
+                        || (acand.dts_ns == v_sched && acand.offset < vcand.offset) {
+                        .Some(acand)
+                    } else {
+                        .Some(vcand)
+                    }
+                }
+                (.Some(vcand), .None) => .Some(vcand)
+                (.None, .Some(acand)) => .Some(acand)
+                (.None, .None) => .None
+            }
+        }
+    }
+    let cand = match chosen {
+        .Some(value) => value
+        .None => return .None,
+    }
+
+    let sample_size_u32: u32 = mp4_sample_size(d.tables[cand.track_index], cand.sample_index)
+    let sample_size: u64 = sample_size_u32.to_u64()
+    if sample_size > d.limits.max_packet_bytes {
+        fail .PacketTooLarge
+    }
+    let sample_offset: u64 = d.tables[cand.track_index].offsets[cand.sample_index]
+    if sample_offset > d.file_len {
+        fail .OutOfBounds
+    }
+    let sample_end = std.u64.checked_add(sample_offset, sample_size) catch {
+        std.Overflow { .. } => fail .OutOfBounds,
+    }
+    if sample_end > d.file_len {
+        fail .OutOfBounds
+    }
+    let data = std.bytes.Bytes.with_capacity(sample_size)
+    let got: u64 = bobine.io.MediaReader.read_at(
+        sample_offset,
+        sample_size,
+        mut data,
+    ) catch {
+        err => fail .Io { err: err },
+    }
+    if got < sample_size {
+        fail .Truncated
+    }
+
+    let pts_ns: i64 = cand.pts_ns
+    let duration_ns: u64 = mp4_sample_duration_ns(
+        d.tables[cand.track_index],
+        cand.sample_index,
+    )?
+    let is_audio: bool = d.tracks[cand.track_index].kind is .Audio
+    let keyframe: bool = mp4_sample_keyframe(
+        d.tables[cand.track_index],
+        is_audio,
+        cand.sample_index,
+    )
+    let discard_padding_ns: i64 = 0i64
+    let audio_edit_done: bool = false
+    if is_audio {
+        match d.tables[cand.track_index].edit_end_ns {
+            .Some(end_ns) => {
+                let remaining_ns = std.i64.checked_sub(end_ns, pts_ns) catch {
+                    std.Overflow { .. } => fail .TimestampOverflow,
+                }
+                if remaining_ns <= 0i64 {
+                    audio_edit_done = true
+                } else {
+                    let remaining_u: u64 = remaining_ns.to_u64()
+                    let decoded_dur_ns: u64 =
+                        if d.tracks[cand.track_index].codec_id is .Aac {
+                            let aac_ns: u64 = mp4_aac_frame_dur_ns(d, cand.track_index)
+                            if aac_ns > 0u64 { aac_ns } else { duration_ns }
+                        } else {
+                            duration_ns
+                        }
+                    if decoded_dur_ns >= remaining_u || duration_ns >= remaining_u {
+                        if decoded_dur_ns > remaining_u {
+                            let padding_u: u64 = decoded_dur_ns - remaining_u
+                            discard_padding_ns = if padding_u > std.i64.MAX.to_u64() {
+                                std.i64.MAX
+                            } else {
+                                padding_u.to_i64()
+                            }
+                        }
+                        audio_edit_done = true
+                    }
+                }
+            }
+            .None => {
+                let sample_count: u64 = d.tables[cand.track_index].sample_count
+                if d.tracks[cand.track_index].codec_id is .Aac
+                    && cand.sample_index + 1u64 == sample_count {
+                    let aac_ns: u64 = mp4_aac_frame_dur_ns(d, cand.track_index)
+                    if aac_ns > duration_ns {
+                        let padding_u: u64 = aac_ns - duration_ns
+                        discard_padding_ns = if padding_u > std.i64.MAX.to_u64() {
+                            std.i64.MAX
+                        } else {
+                            padding_u.to_i64()
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let track_number: u64 = d.tracks[cand.track_index].track_number
+    let sample_count: u64 = d.tables[cand.track_index].sample_count
+    let next_index: u64 = cand.sample_index + 1u64
+    match d.video_cursor {
+        .Some(cursor) => {
+            if cursor.track_index == cand.track_index {
+                if next_index >= sample_count {
+                    d.video_cursor = .None
+                } else {
+                    d.video_cursor = .Some(Mp4Cursor {
+                        track_index: cand.track_index
+                        sample_index: next_index
+                    })
+                }
+            }
+        }
+        .None => ()
+    }
+    match d.audio_cursor {
+        .Some(cursor) => {
+            if cursor.track_index == cand.track_index {
+                if audio_edit_done || next_index >= sample_count {
+                    d.audio_cursor = .None
+                } else {
+                    d.audio_cursor = .Some(Mp4Cursor {
+                        track_index: cand.track_index
+                        sample_index: next_index
+                    })
+                }
+            }
+        }
+        .None => ()
+    }
+    .Some(DemuxPacket {
+        track_number: track_number
+        pts_ns: .Some(pts_ns)
+        dts_ns: .Some(cand.dts_ns)
+        duration_ns: .Some(duration_ns)
+        discard_padding_ns: discard_padding_ns
+        keyframe: keyframe
+        discardable: false
+        invisible: cand.invisible
+        data: data
+    })
+}

@@ -1,0 +1,120 @@
+namespace bobine.video
+
+priv fn rotate_test_fill_source(w: u64, h: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(w * h * 4u64, 0u8)
+    for y in 0..h {
+        for x in 0..w {
+            let off: u64 = (y * w + x) * 4u64
+            out[off] = (x * 37u64 + y * 11u64 + 1u64).to_u8()
+            out[off + 1u64] = (x * 7u64 + y * 53u64 + 2u64).to_u8()
+            out[off + 2u64] = (x * 19u64 + y * 23u64 + 5u64).to_u8()
+            out[off + 3u64] = (200u64 + x * 10u64 + y).to_u8()
+        }
+    }
+    out
+}
+
+priv fn rotate_test_err(
+    src: [u8],
+    w: u64,
+    h: u64,
+    rot: bobine.Rotation,
+) -> Option<RotateError> {
+    let dst: Vec<u8> = Vec.with_capacity<u8>(src.len())
+    let res: Result<(u64, u64), RotateError> = try rotate_rgba8(src, w, h, rot, mut dst)
+    match res {
+        .Ok(_) => .None,
+        .Err(err) => .Some(err),
+    }
+}
+
+test "rotated_dims swaps dimensions only for quarter turns" {
+    assert rotated_dims(3u64, 2u64, .Deg0) == (3u64, 2u64)
+    assert rotated_dims(3u64, 2u64, .Deg90) == (2u64, 3u64)
+    assert rotated_dims(3u64, 2u64, .Deg180) == (3u64, 2u64)
+    assert rotated_dims(3u64, 2u64, .Deg270) == (2u64, 3u64)
+}
+
+test "rotate_rgba8 maps every pixel clockwise for all rotations" {
+    let src_w: u64 = 3u64
+    let src_h: u64 = 2u64
+    let src = rotate_test_fill_source(src_w, src_h)
+    let dst: Vec<u8> = Vec.with_capacity<u8>(src.len())
+    let rotations: [bobine.Rotation; 4] = [.Deg0, .Deg90, .Deg180, .Deg270]
+
+    for rot in rotations {
+        let (out_w, out_h) = rotate_rgba8(src.view_of(), src_w, src_h, rot, mut dst)?
+        let (expected_w, expected_h) = rotated_dims(src_w, src_h, rot)
+        assert out_w == expected_w && out_h == expected_h
+        assert dst.len() == src.len()
+        for y in 0..src_h {
+            for x in 0..src_w {
+                let (dx, dy): (u64, u64) = match rot {
+                    .Deg0 => (x, y),
+                    .Deg90 => (src_h - 1u64 - y, x),
+                    .Deg180 => (src_w - 1u64 - x, src_h - 1u64 - y),
+                    .Deg270 => (y, src_w - 1u64 - x),
+                }
+                let src_off: u64 = (y * src_w + x) * 4u64
+                let dst_off: u64 = (dy * out_w + dx) * 4u64
+                assert dst[dst_off] == src[src_off]
+                assert dst[dst_off + 1u64] == src[src_off + 1u64]
+                assert dst[dst_off + 2u64] == src[src_off + 2u64]
+                assert dst[dst_off + 3u64] == src[src_off + 3u64]
+            }
+        }
+    }
+
+    let r1: Vec<u8> = Vec.with_capacity<u8>(src.len())
+    let (w1, h1) = rotate_rgba8(src.view_of(), src_w, src_h, .Deg90, mut r1)?
+    let r2: Vec<u8> = Vec.with_capacity<u8>(src.len())
+    let (w2, h2) = rotate_rgba8(r1.view_of(), w1, h1, .Deg90, mut r2)?
+    let r3: Vec<u8> = Vec.with_capacity<u8>(src.len())
+    let (w3, h3) = rotate_rgba8(r2.view_of(), w2, h2, .Deg90, mut r3)?
+    let r4: Vec<u8> = Vec.with_capacity<u8>(src.len())
+    let (w4, h4) = rotate_rgba8(r3.view_of(), w3, h3, .Deg90, mut r4)?
+    assert w4 == src_w && h4 == src_h
+    assert r4.len() == src.len()
+    for i in 0..src.len() {
+        assert r4[i] == src[i]
+    }
+}
+
+test "rotate_rgba8 rejects zero dimensions mismatched lengths and overflow" {
+    let src = rotate_test_fill_source(3u64, 2u64)
+    assert rotate_test_err(src.view_of(), 0u64, 2u64, .Deg0) == .Some(.InvalidDimensions)
+    assert rotate_test_err(src.view_of(), 3u64, 0u64, .Deg0) == .Some(.InvalidDimensions)
+    assert rotate_test_err(src.view_of(), 2u64, 2u64, .Deg0) == .Some(.BufferTooSmall)
+
+    let short: Vec<u8> = Vec.filled(src.len() - 1u64, 0u8)
+    assert rotate_test_err(short.view_of(), 3u64, 2u64, .Deg0) == .Some(.BufferTooSmall)
+    let long: Vec<u8> = Vec.filled(src.len() + 1u64, 0u8)
+    assert rotate_test_err(long.view_of(), 3u64, 2u64, .Deg0) == .Some(.BufferTooSmall)
+    assert rotate_test_err(src.view_of(), std.u64.MAX, 2u64, .Deg0) == .Some(.SizeOverflow)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rotate_test_hot(
+    mut dst: Vec<u8>,
+    src: [u8],
+    w: u64,
+    h: u64,
+    rot: bobine.Rotation,
+) -> u64 {
+    let (out_w, out_h) = rotate_rgba8(src, w, h, rot, mut dst) catch {
+        RotateError.InvalidDimensions
+        | RotateError.BufferTooSmall
+        | RotateError.SizeOverflow => (0u64, 0u64),
+    }
+    out_w * 1000u64 + out_h
+}
+
+test "rotate_rgba8 reuses a prepared destination without allocating" {
+    let src = rotate_test_fill_source(3u64, 2u64)
+    let dst: Vec<u8> = Vec.filled(src.len(), 0u8)
+    let quarter = rotate_test_hot(mut dst, src.view_of(), 3u64, 2u64, .Deg90)
+    assert quarter == 2_003u64
+    let half = rotate_test_hot(mut dst, src.view_of(), 3u64, 2u64, .Deg180)
+    assert half == 3_002u64
+    assert dst.len() == src.len()
+}

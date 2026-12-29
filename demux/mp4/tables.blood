@@ -1,0 +1,694 @@
+namespace bobine.demux
+
+priv fn mp4_parse_stts(
+    mut d: Mp4Demuxer,
+    raw: [u8],
+    hdr: Mp4BoxHeader,
+    index: u64,
+    mut b: Mp4TrackBuild,
+) -> () fails { DemuxError } {
+    if b.has_stts {
+        fail .InvalidBox
+    }
+    mp4_box_need(hdr, 8u64)?
+    let p: u64 = hdr.payload_offset
+    if raw[p] != 0u8 {
+        fail .InvalidBox
+    }
+    let entry_count: u64 = std.bytes.load_u32_be(raw, p + 4u64).to_u64()
+    mp4_charge_count(mut d, entry_count, std.mem.size_of<Mp4SttsRun>())?
+    let need = std.u64.checked_mul(entry_count, 8u64) catch {
+        std.Overflow { .. } => fail .InvalidBox,
+    }
+    let need_total = std.u64.checked_add(8u64, need) catch {
+        std.Overflow { .. } => fail .InvalidBox,
+    }
+    if hdr.payload_len < need_total {
+        fail .InvalidBox
+    }
+
+    let runs = Vec.with_capacity<Mp4SttsRun>(entry_count)
+    let pos: u64 = p + 8u64
+    let total_samples: u64 = 0u64
+    let running_ticks: u64 = 0u64
+    let i: u64 = 0u64
+    while i < entry_count {
+        let count: u64 = std.bytes.load_u32_be(raw, pos).to_u64()
+        let delta: u64 = std.bytes.load_u32_be(raw, pos + 4u64).to_u64()
+        if count == 0u64 {
+            fail .InvalidBox
+        }
+        let run_ticks = std.u64.checked_mul(count, delta) catch {
+            std.Overflow { .. } => fail .TimestampOverflow,
+        }
+        let next_ticks = std.u64.checked_add(running_ticks, run_ticks) catch {
+            std.Overflow { .. } => fail .TimestampOverflow,
+        }
+        let next_total = std.u64.checked_add(total_samples, count) catch {
+            std.Overflow { .. } => fail .TimestampOverflow,
+        }
+        runs.push(Mp4SttsRun {
+            start_sample: total_samples
+            start_ticks: running_ticks
+            count: count
+            delta: delta
+        })
+        total_samples = next_total
+        running_ticks = next_ticks
+        pos += 8u64
+        i += 1u64
+    }
+    d.tables[index].stts = runs
+    b.stts_total_samples = total_samples
+    b.has_stts = true
+}
+
+priv fn mp4_parse_ctts(
+    mut d: Mp4Demuxer,
+    raw: [u8],
+    hdr: Mp4BoxHeader,
+    index: u64,
+    mut b: Mp4TrackBuild,
+) -> () fails { DemuxError } {
+    if b.has_ctts {
+        fail .InvalidBox
+    }
+    mp4_box_need(hdr, 8u64)?
+    let p: u64 = hdr.payload_offset
+    let version: u8 = raw[p]
+    if version != 0u8 && version != 1u8 {
+        fail .InvalidBox
+    }
+    let entry_count: u64 = std.bytes.load_u32_be(raw, p + 4u64).to_u64()
+    mp4_charge_count(mut d, entry_count, std.mem.size_of<Mp4CttsRun>())?
+    let entries_bytes = std.u64.checked_mul(entry_count, 8u64) catch {
+        std.Overflow { .. } => fail .InvalidBox,
+    }
+    let need_total = std.u64.checked_add(8u64, entries_bytes) catch {
+        std.Overflow { .. } => fail .InvalidBox,
+    }
+    if hdr.payload_len < need_total {
+        fail .InvalidBox
+    }
+
+    let runs = Vec.with_capacity<Mp4CttsRun>(entry_count)
+    let pos: u64 = p + 8u64
+    let total_samples: u64 = 0u64
+    let i: u64 = 0u64
+    while i < entry_count {
+        let count: u64 = std.bytes.load_u32_be(raw, pos).to_u64()
+        if count == 0u64 {
+            fail .InvalidBox
+        }
+        let offset: i64 = if version == 0u8 {
+            std.bytes.load_u32_be(raw, pos + 4u64).to_i64()
+        } else {
+            std.bytes.load_i32_be(raw, pos + 4u64).to_i64()
+        }
+        let next_total = std.u64.checked_add(total_samples, count) catch {
+            std.Overflow { .. } => fail .TimestampOverflow,
+        }
+        runs.push(Mp4CttsRun {
+            start_sample: total_samples
+            count: count
+            offset: offset
+        })
+        total_samples = next_total
+        pos += 8u64
+        i += 1u64
+    }
+    d.tables[index].ctts = runs
+    b.ctts_total_samples = total_samples
+    b.has_ctts = true
+}
+
+priv fn mp4_parse_stss(
+    mut d: Mp4Demuxer,
+    raw: [u8],
+    hdr: Mp4BoxHeader,
+    index: u64,
+    mut b: Mp4TrackBuild,
+) -> () fails { DemuxError } {
+    if b.has_stss {
+        fail .InvalidBox
+    }
+    mp4_box_need(hdr, 8u64)?
+    let p: u64 = hdr.payload_offset
+    if raw[p] != 0u8 {
+        fail .InvalidBox
+    }
+    let entry_count: u64 = std.bytes.load_u32_be(raw, p + 4u64).to_u64()
+    mp4_charge_count(mut d, entry_count, std.mem.size_of<u64>())?
+    let entries_bytes = std.u64.checked_mul(entry_count, 4u64) catch {
+        std.Overflow { .. } => fail .InvalidBox,
+    }
+    let need_total = std.u64.checked_add(8u64, entries_bytes) catch {
+        std.Overflow { .. } => fail .InvalidBox,
+    }
+    if hdr.payload_len < need_total {
+        fail .InvalidBox
+    }
+
+    let indices = Vec.with_capacity<u64>(entry_count)
+    let pos: u64 = p + 8u64
+    let previous: u64 = 0u64
+    let i: u64 = 0u64
+    while i < entry_count {
+        let sample_number: u64 = std.bytes.load_u32_be(raw, pos).to_u64()
+        if sample_number == 0u64 || sample_number <= previous {
+            fail .InvalidBox
+        }
+        indices.push(sample_number)
+        previous = sample_number
+        pos += 4u64
+        i += 1u64
+    }
+    d.tables[index].stss = indices
+    b.has_stss = true
+}
+
+priv fn mp4_parse_stsc(
+    mut d: Mp4Demuxer,
+    raw: [u8],
+    hdr: Mp4BoxHeader,
+    index: u64,
+    mut b: Mp4TrackBuild,
+) -> () fails { DemuxError } {
+    if b.has_stsc {
+        fail .InvalidBox
+    }
+    mp4_box_need(hdr, 8u64)?
+    let p: u64 = hdr.payload_offset
+    if raw[p] != 0u8 {
+        fail .InvalidBox
+    }
+    let entry_count: u64 = std.bytes.load_u32_be(raw, p + 4u64).to_u64()
+    mp4_charge_count(mut d, entry_count, std.mem.size_of<Mp4StscRun>())?
+    let entries_bytes = std.u64.checked_mul(entry_count, 12u64) catch {
+        std.Overflow { .. } => fail .InvalidBox,
+    }
+    let need_total = std.u64.checked_add(8u64, entries_bytes) catch {
+        std.Overflow { .. } => fail .InvalidBox,
+    }
+    if hdr.payload_len < need_total {
+        fail .InvalidBox
+    }
+
+    let runs = Vec.with_capacity<Mp4StscRun>(entry_count)
+    let pos: u64 = p + 8u64
+    let previous_chunk: u64 = 0u64
+    let i: u64 = 0u64
+    while i < entry_count {
+        let first_chunk: u64 = std.bytes.load_u32_be(raw, pos).to_u64()
+        let samples_per_chunk: u64 = std.bytes.load_u32_be(raw, pos + 4u64).to_u64()
+        let sample_desc_index: u64 = std.bytes.load_u32_be(raw, pos + 8u64).to_u64()
+        if first_chunk == 0u64 || first_chunk <= previous_chunk {
+            fail .InvalidBox
+        }
+        if samples_per_chunk == 0u64 || sample_desc_index == 0u64 {
+            fail .InvalidBox
+        }
+        runs.push(Mp4StscRun {
+            first_chunk: first_chunk
+            samples_per_chunk: samples_per_chunk
+            sample_desc_index: sample_desc_index
+            first_sample: 0u64
+        })
+        previous_chunk = first_chunk
+        pos += 12u64
+        i += 1u64
+    }
+    d.tables[index].stsc = runs
+    b.has_stsc = true
+}
+
+priv fn mp4_parse_stsz(
+    mut d: Mp4Demuxer,
+    raw: [u8],
+    hdr: Mp4BoxHeader,
+    index: u64,
+    mut b: Mp4TrackBuild,
+) -> () fails { DemuxError } {
+    if b.has_sample_table {
+        fail .InvalidBox
+    }
+    mp4_box_need(hdr, 12u64)?
+    let p: u64 = hdr.payload_offset
+    if raw[p] != 0u8 {
+        fail .InvalidBox
+    }
+    let constant_size: u32 = std.bytes.load_u32_be(raw, p + 4u64)
+    let sample_count: u64 = std.bytes.load_u32_be(raw, p + 8u64).to_u64()
+    mp4_charge_count(mut d, sample_count, std.mem.size_of<u64>())?
+    if constant_size == 0u32 {
+        mp4_charge_count(mut d, sample_count, std.mem.size_of<u32>())?
+        let entries_bytes = std.u64.checked_mul(sample_count, 4u64) catch {
+            std.Overflow { .. } => fail .InvalidBox,
+        }
+        let need_total = std.u64.checked_add(12u64, entries_bytes) catch {
+            std.Overflow { .. } => fail .InvalidBox,
+        }
+        if hdr.payload_len < need_total {
+            fail .InvalidBox
+        }
+        let sizes = Vec.with_capacity<u32>(sample_count)
+        let pos: u64 = p + 12u64
+        let i: u64 = 0u64
+        while i < sample_count {
+            let size: u32 = std.bytes.load_u32_be(raw, pos)
+            if size.to_u64() > d.limits.max_packet_bytes {
+                fail .PacketTooLarge
+            }
+            sizes.push(size)
+            pos += 4u64
+            i += 1u64
+        }
+        d.tables[index].sizes = sizes
+        d.tables[index].variable_sizes = true
+        d.tables[index].constant_size = 0u32
+    } else {
+        if sample_count > 0u64
+            && constant_size.to_u64() > d.limits.max_packet_bytes {
+            fail .PacketTooLarge
+        }
+        d.tables[index].sizes = []
+        d.tables[index].variable_sizes = false
+        d.tables[index].constant_size = constant_size
+    }
+    d.tables[index].sample_count = sample_count
+    b.has_sample_table = true
+}
+
+priv fn mp4_parse_stz2(
+    mut d: Mp4Demuxer,
+    raw: [u8],
+    hdr: Mp4BoxHeader,
+    index: u64,
+    mut b: Mp4TrackBuild,
+) -> () fails { DemuxError } {
+    if b.has_sample_table {
+        fail .InvalidBox
+    }
+    mp4_box_need(hdr, 12u64)?
+    let p: u64 = hdr.payload_offset
+    if raw[p] != 0u8 {
+        fail .InvalidBox
+    }
+    let field_size: u8 = raw[p + 7u64]
+    if field_size != 4u8 && field_size != 8u8 && field_size != 16u8 {
+        fail .InvalidBox
+    }
+    let sample_count: u64 = std.bytes.load_u32_be(raw, p + 8u64).to_u64()
+    mp4_charge_count(mut d, sample_count, std.mem.size_of<u64>())?
+    mp4_charge_count(mut d, sample_count, std.mem.size_of<u32>())?
+    let total_bits = std.u64.checked_mul(sample_count, field_size.to_u64()) catch {
+        std.Overflow { .. } => fail .InvalidBox,
+    }
+    let padded_bits = std.u64.checked_add(total_bits, 7u64) catch {
+        std.Overflow { .. } => fail .InvalidBox,
+    }
+    let entry_bytes = padded_bits / 8u64
+    let need_total = std.u64.checked_add(12u64, entry_bytes) catch {
+        std.Overflow { .. } => fail .InvalidBox,
+    }
+    if hdr.payload_len < need_total {
+        fail .InvalidBox
+    }
+
+    let sizes = Vec.with_capacity<u32>(sample_count)
+    let base: u64 = p + 12u64
+    let i: u64 = 0u64
+    while i < sample_count {
+        let size: u32 = if field_size == 4u8 {
+            let byte_index: u64 = base + (i / 2u64)
+            let packed: u8 = raw[byte_index]
+            if i % 2u64 == 0u64 {
+                (packed >> 4u8).to_u32()
+            } else {
+                (packed & 0x0Fu8).to_u32()
+            }
+        } else if field_size == 8u8 {
+            raw[base + i].to_u32()
+        } else {
+            std.bytes.load_u16_be(raw, base + i * 2u64).to_u32()
+        }
+        if size.to_u64() > d.limits.max_packet_bytes {
+            fail .PacketTooLarge
+        }
+        sizes.push(size)
+        i += 1u64
+    }
+    d.tables[index].sizes = sizes
+    d.tables[index].variable_sizes = true
+    d.tables[index].constant_size = 0u32
+    d.tables[index].sample_count = sample_count
+    b.has_sample_table = true
+}
+
+priv fn mp4_parse_stco(
+    mut d: Mp4Demuxer,
+    raw: [u8],
+    hdr: Mp4BoxHeader,
+    index: u64,
+    mut b: Mp4TrackBuild,
+    co64: bool,
+) -> () fails { DemuxError } {
+    if b.has_chunk_offsets {
+        fail .InvalidBox
+    }
+    mp4_box_need(hdr, 8u64)?
+    let p: u64 = hdr.payload_offset
+    if raw[p] != 0u8 {
+        fail .InvalidBox
+    }
+    let entry_count: u64 = std.bytes.load_u32_be(raw, p + 4u64).to_u64()
+    mp4_charge_count(mut d, entry_count, std.mem.size_of<u64>())?
+    let entry_size: u64 = if co64 { 8u64 } else { 4u64 }
+    let entries_bytes = std.u64.checked_mul(entry_count, entry_size) catch {
+        std.Overflow { .. } => fail .InvalidBox,
+    }
+    let need_total = std.u64.checked_add(8u64, entries_bytes) catch {
+        std.Overflow { .. } => fail .InvalidBox,
+    }
+    if hdr.payload_len < need_total {
+        fail .InvalidBox
+    }
+
+    let offsets = Vec.with_capacity<u64>(entry_count)
+    let pos: u64 = p + 8u64
+    let i: u64 = 0u64
+    while i < entry_count {
+        let offset: u64 = if co64 {
+            std.bytes.load_u64_be(raw, pos)
+        } else {
+            std.bytes.load_u32_be(raw, pos).to_u64()
+        }
+        if offset > d.file_len {
+            fail .OutOfBounds
+        }
+        offsets.push(offset)
+        pos += entry_size
+        i += 1u64
+    }
+    d.tables[index].chunk_offsets = offsets
+    b.has_chunk_offsets = true
+}
+
+priv fn mp4_finalize_track(
+    mut d: Mp4Demuxer,
+    index: u64,
+    mut b: Mp4TrackBuild,
+    movie_timescale: u32,
+    saw_moof: bool,
+    mdat_ranges: [Mp4MdatRange],
+) -> () fails { DemuxError } {
+    if !b.has_tkhd || !b.has_mdhd || !b.has_hdlr {
+        fail .InvalidBox
+    }
+    if b.stsd_entry_count == 0u32 || b.stsd_entries.len() == 0u64 {
+        fail .InvalidBox
+    }
+    if d.tables[index].timescale == 0u32 {
+        fail .InvalidBox
+    }
+    let entry_count: u64 = b.stsd_entries.len()
+    let desc_runs: u64 = d.tables[index].stsc.len()
+    let desc_r: u64 = 0u64
+    while desc_r < desc_runs {
+        let sample_desc: u64 = d.tables[index].stsc[desc_r].sample_desc_index
+        if sample_desc == 0u64 || sample_desc > entry_count {
+            fail .InvalidBox
+        }
+        desc_r += 1u64
+    }
+    let active_desc: u64 = 1u64
+    if d.tables[index].sample_count > 0u64 {
+        if desc_runs == 0u64 {
+            fail .InvalidBox
+        }
+        let chosen_desc: u64 = d.tables[index].stsc[0u64].sample_desc_index
+        let probe: u64 = 1u64
+        while probe < desc_runs {
+            if d.tables[index].stsc[probe].sample_desc_index != chosen_desc {
+                fail .InvalidBox
+            }
+            probe += 1u64
+        }
+        active_desc = chosen_desc
+    }
+
+    if b.has_sample_table {
+        let sample_count: u64 = d.tables[index].sample_count
+        if !b.has_stts && sample_count > 0u64 {
+            fail .InvalidBox
+        }
+        if b.has_stts && b.stts_total_samples != sample_count {
+            fail .InvalidBox
+        }
+        if b.has_ctts && b.ctts_total_samples != sample_count {
+            fail .InvalidBox
+        }
+        if b.has_stss {
+            let stss_len: u64 = d.tables[index].stss.len()
+            let j: u64 = 0u64
+            while j < stss_len {
+                if d.tables[index].stss[j] > sample_count {
+                    fail .InvalidBox
+                }
+                j += 1u64
+            }
+            d.tables[index].has_stss = true
+        }
+
+        if sample_count > 0u64 && !b.has_stsc {
+            fail .InvalidBox
+        }
+        if sample_count > 0u64 && !b.has_chunk_offsets {
+            fail .InvalidBox
+        }
+        let chunk_count: u64 = d.tables[index].chunk_offsets.len()
+        let runs_len: u64 = d.tables[index].stsc.len()
+        if runs_len > 0u64 {
+            if chunk_count == 0u64 {
+                fail .InvalidBox
+            }
+            let total_from_runs: u64 = 0u64
+            let r: u64 = 0u64
+            while r < runs_len {
+                let first_chunk: u64 = d.tables[index].stsc[r].first_chunk
+                if r == 0u64 && first_chunk != 1u64 {
+                    fail .InvalidBox
+                }
+                if first_chunk > chunk_count {
+                    fail .InvalidBox
+                }
+                let next_first: u64 = if r + 1u64 < runs_len {
+                    d.tables[index].stsc[r + 1u64].first_chunk
+                } else {
+                    chunk_count + 1u64
+                }
+                if next_first <= first_chunk {
+                    fail .InvalidBox
+                }
+                let run_chunks: u64 = next_first - first_chunk
+                let run_samples = std.u64.checked_mul(
+                    run_chunks,
+                    d.tables[index].stsc[r].samples_per_chunk,
+                ) catch {
+                    std.Overflow { .. } => fail .InvalidBox,
+                }
+                d.tables[index].stsc[r].first_sample = total_from_runs
+                total_from_runs = std.u64.checked_add(total_from_runs, run_samples) catch {
+                    std.Overflow { .. } => fail .InvalidBox,
+                }
+                r += 1u64
+            }
+            if total_from_runs != sample_count {
+                fail .InvalidBox
+            }
+        } else if sample_count > 0u64 {
+            fail .InvalidBox
+        }
+
+        let offsets = Vec.with_capacity<u64>(sample_count)
+        if sample_count > 0u64 {
+            let sample_index: u64 = 0u64
+            let chunk_index: u64 = 0u64
+            let run_index: u64 = 0u64
+            while chunk_index < chunk_count {
+                while run_index + 1u64 < runs_len
+                    && d.tables[index].stsc[run_index + 1u64].first_chunk
+                        <= chunk_index + 1u64 {
+                    run_index += 1u64
+                }
+                let samples_per_chunk: u64 = d.tables[index].stsc[run_index].samples_per_chunk
+                let chunk_offset: u64 = d.tables[index].chunk_offsets[chunk_index]
+                let in_chunk: u64 = 0u64
+                let j: u64 = 0u64
+                while j < samples_per_chunk {
+                    if sample_index >= sample_count {
+                        fail .InvalidBox
+                    }
+                    let size: u32 = if d.tables[index].variable_sizes {
+                        d.tables[index].sizes[sample_index]
+                    } else {
+                        d.tables[index].constant_size
+                    }
+                    let absolute = std.u64.checked_add(chunk_offset, in_chunk) catch {
+                        std.Overflow { .. } => fail .OutOfBounds,
+                    }
+                    let end = std.u64.checked_add(absolute, size.to_u64()) catch {
+                        std.Overflow { .. } => fail .OutOfBounds,
+                    }
+                    if end > d.file_len {
+                        fail .OutOfBounds
+                    }
+                    offsets.push(absolute)
+                    in_chunk = std.u64.checked_add(in_chunk, size.to_u64()) catch {
+                        std.Overflow { .. } => fail .OutOfBounds,
+                    }
+                    sample_index += 1u64
+                    j += 1u64
+                }
+                let chunk_end = std.u64.checked_add(chunk_offset, in_chunk) catch {
+                    std.Overflow { .. } => fail .OutOfBounds,
+                }
+                let contained: bool = false
+                let m: u64 = 0u64
+                while m < mdat_ranges.len() {
+                    if chunk_offset >= mdat_ranges[m].start
+                        && chunk_end <= mdat_ranges[m].end {
+                        contained = true
+                        break
+                    }
+                    m += 1u64
+                }
+                if !contained {
+                    fail .InvalidBox
+                }
+                chunk_index += 1u64
+            }
+            if sample_index != sample_count {
+                fail .InvalidBox
+            }
+        }
+        d.tables[index].offsets = offsets
+        d.tables[index].stsc.clear()
+        d.tables[index].chunk_offsets.clear()
+        let is_audio: bool = d.tracks[index].kind is .Audio
+        d.tables[index].all_sync = is_audio || !b.has_stss
+    } else {
+        if !saw_moof {
+            fail .InvalidBox
+        }
+        d.tables[index].sample_count = 0u64
+        d.tables[index].offsets = []
+        d.tables[index].all_sync = true
+    }
+
+    let chosen_idx: u64 = active_desc - 1u64
+    d.tracks[index].codec_id = b.stsd_entries[chosen_idx].codec_id
+    d.tracks[index].codec_id_str = b.stsd_entries[chosen_idx].codec_id_str.clone()
+    d.tracks[index].codec_private = b.stsd_entries[chosen_idx].codec_private.clone()
+    b.video_width = b.stsd_entries[chosen_idx].video_width
+    b.video_height = b.stsd_entries[chosen_idx].video_height
+    b.video_display_width = b.stsd_entries[chosen_idx].video_display_width
+    b.video_display_height = b.stsd_entries[chosen_idx].video_display_height
+    b.colour = b.stsd_entries[chosen_idx].colour.clone()
+    b.audio_channels = b.stsd_entries[chosen_idx].audio_channels
+    b.audio_sample_rate = b.stsd_entries[chosen_idx].audio_sample_rate
+    b.audio_bit_depth = b.stsd_entries[chosen_idx].audio_bit_depth
+
+    let media_time_ns: i64 = if b.has_elst && b.elst_has_media_edit {
+        mp4_signed_ticks_to_ns(b.elst_media_time_ticks, d.tables[index].timescale)?
+    } else {
+        0i64
+    }
+    let empty_offset_ns: i64 = if b.has_elst && b.elst_empty_ticks > 0u64 {
+        mp4_unsigned_ticks_to_i64_ns(b.elst_empty_ticks, movie_timescale)?
+    } else {
+        0i64
+    }
+    d.tables[index].media_time_ns = media_time_ns
+    d.tables[index].empty_offset_ns = empty_offset_ns
+    let edit_end_ns: Option<i64> =
+        if b.has_elst && b.elst_has_media_edit
+            && b.elst_media_duration_ticks > 0u64 {
+            let duration_ns: u64 = mp4_unsigned_ticks_to_ns(
+                b.elst_media_duration_ticks,
+                movie_timescale,
+            )?
+            if duration_ns > std.i64.MAX.to_u64() {
+                fail .TimestampOverflow
+            }
+            let end_ns = std.i64.checked_add(empty_offset_ns, duration_ns.to_i64()) catch {
+                std.Overflow { .. } => fail .TimestampOverflow,
+            }
+            .Some(end_ns)
+        } else {
+            .None
+        }
+    let edit_start_ns: Option<i64> = if b.has_elst && b.elst_has_media_edit {
+        .Some(empty_offset_ns)
+    } else {
+        .None
+    }
+    d.tables[index].edit_end_ns = edit_end_ns
+
+    let kind: TrackKind = d.tracks[index].kind
+    if kind is .Video {
+        if b.video_width == 0u32 || b.video_height == 0u32 {
+            fail .InvalidDimensions
+        }
+        d.tracks[index].video = .Some(VideoTrackInfo {
+            pixel_width: b.video_width
+            pixel_height: b.video_height
+            display_width: b.video_display_width
+            display_height: b.video_display_height
+            colour: b.colour.clone()
+            rotation: b.rotation
+            edit_start_ns: edit_start_ns
+            edit_end_ns: d.tables[index].edit_end_ns
+        })
+        if (d.tracks[index].codec_id is .H264)
+            && d.tracks[index].codec_private.len() == 0u64 {
+            fail .InvalidBox
+        }
+    } else if kind is .Audio {
+        if b.audio_channels == 0u32 || !(b.audio_sample_rate > 0.0f64) {
+            fail .InvalidBox
+        }
+        let audio_scale_ns: u64 = 1_000_000_000u64 / d.tables[index].timescale.to_u64()
+        if audio_scale_ns == 0u64 {
+            audio_scale_ns = 1u64
+        }
+        d.tracks[index].audio = .Some(AudioTrackInfo {
+            sample_rate: b.audio_sample_rate
+            channels: b.audio_channels
+            bit_depth: b.audio_bit_depth
+            edit_start_ns: edit_start_ns
+            edit_end_ns: d.tables[index].edit_end_ns
+            timestamp_scale_ns: .Some(audio_scale_ns)
+        })
+        if (d.tracks[index].codec_id is .Aac)
+            && d.tracks[index].codec_private.len() == 0u64 {
+            fail .InvalidBox
+        }
+        if b.has_elst && b.elst_has_media_edit && b.elst_media_time_ticks > 0i64 {
+            if media_time_ns < 0i64 {
+                fail .TimestampOverflow
+            }
+            d.tracks[index].codec_delay_ns = media_time_ns.to_u64()
+        }
+    } else {
+        fail .InvalidBox
+    }
+
+    if d.tables[index].stts.len() == 1u64 {
+        let delta: u64 = d.tables[index].stts[0u64].delta
+        if delta > 0u64 {
+            d.tracks[index].default_duration_ns =
+                .Some(mp4_unsigned_ticks_to_ns(delta, d.tables[index].timescale)?)
+        }
+    }
+}

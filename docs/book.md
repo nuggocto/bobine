@@ -58,18 +58,25 @@ point.
   ALSA C shim).
 - `main.blood` + `cli/{parse,decode_check,pattern_check}.blood`: `main.blood`
   owns CLI dispatch and the tone, sync-demo, ffv1-demo, and direct film playback
-  (`bobine [--] <file.mkv>`) entry points with headless, report, seek, pause,
-  volume/mute, and second-open options. `cli/parse.blood` parses raw-byte
-  arguments, positional and `--open-second` paths, `--` leading-dash handling,
-  mode selection, option validation, `--ffmpeg-lib-dir`, and usage errors.
-  Playback paths use raw `OsPath` bytes from `OsPath.from_owned_bytes`.
+  (`bobine [--] <file.mkv|file.mp4>`) entry points with headless, report, seek,
+  pause, volume/mute, second-open, playback-speed, and audio-track options.
+  `cli/parse.blood` parses raw-byte arguments, positional and `--open-second`
+  paths, `--` leading-dash handling, mode selection, option validation,
+  `--ffmpeg-lib-dir`, speed bounds (`--speed-milli`, `--speed-at-ms`,
+  `--speed-to-milli`), audio track selection (`--audio-track`,
+  `--switch-audio-at-ms`, `--switch-audio-track`), and usage errors. Playback
+  paths use raw `OsPath` bytes from `OsPath.from_owned_bytes`.
   `cli/pattern_check.blood` owns the desktop pattern window event loop,
   window-demo, and headless pattern verification. `cli/decode_check.blood` owns
-  the `--probe-mkv` and `--decode-check` diagnostics.
+  the `--probe-mkv` and `--decode-check` diagnostics, with `--decode-check`
+  accepting MKV or MP4 through `MediaDemuxer` and counting frames overlapping
+  the edit start via `cli/decode_check_video.blood` packet-duration tracking.
 - `main_tests.blood`: runs the `ui.app.Runner` lifecycle headlessly through
   `Runner.open_headless`, including image upload, replacement, pixel readback,
   release, quit teardown, sync-demo, ffv1-demo, and playback CLI parsing,
   raw-byte positional and `--open-second` paths, `--` leading-dash handling,
+  playback speed and audio track flag parsing, boundary rejection
+  (`--speed-milli 249`, `--speed-milli 4001`, incomplete speed/audio pairs),
   invalid playback option and mode-conflict rejection, `--ffmpeg-lib-dir`
   parsing, and missing-file probe, decode-check, and playback errors.
 - `codec/decoder.blood`: typed decoder errors and outcomes, configuration and
@@ -99,10 +106,16 @@ point.
   recovery, and truncated-tail EOF handling. Live tests fail when
   `BOBINE_FFMPEG_LIB_DIR` is set and probing fails.
 - `fixtures/reference-h264-aac.mkv` and `scripts/gen-reference-mkv.sh`: the
-  deterministic CC0 reference film used by the decoder and compatibility
-  checks.
+  deterministic CC0 reference Matroska film used by the decoder and
+  compatibility checks.
+- `fixtures/{reference-h264-aac,multi-audio-mixed-sr,silent-h264,rotated-90-vfr,tail15dual}.mp4`
+  and `scripts/gen-media-fixtures.sh`: deterministic CC0 MP4 fixtures for
+  H.264/AAC playback and seeking, two AAC tracks at 48 kHz and 44.1 kHz,
+  silent video, 90-degree rotated variable-frame-rate video, and a 1.5 s
+  picture with a short primary track plus a 6 s alternate track.
 - `COMPATIBILITY.md`: the compatibility status ladder, fixture matrix, and
-  measured demux, decode, and headless film playback verification records.
+  measured demux, decode, and headless film playback verification records for
+  MKV and MP4.
 - `io/media_file.blood` / `io/media_file_tests.blood`: lossless `OsPath` local
   path validation with generic `scheme://` and known schemeless URI rejection,
   `open_os` plus `stat_fd` regular-file gate, resumable file identity,
@@ -126,6 +139,50 @@ point.
   `demux/mkv/mkv_packets_tests.blood`, and `demux/mkv/mkv_seek_tests.blood`:
   synthetic container encoder fixtures, open and header validation cases,
   packet parsing cases, error cases, and a deterministic mutation sweep.
+- `demux/container.blood`: magic-byte container detection (EBML for MKV,
+  `ftyp` for MP4), `ContainerFormat`, `ContainerInfo`, and the unified
+  `MediaDemuxer` enum that dispatches open, track lists, audio track selection,
+  seeking, and packet reads to either demuxer. It also holds the MP4 track
+  container parsers: `trak` nesting, `tkhd` (versions 0/1, dimensions, and
+  matrix rotation decoding), and `edts`/`elst` edit-list parsing, including
+  leading empty and media edit entries and rejection of empty-only edit lists.
+- `demux/mp4/`: a bounded streaming ISO BMFF / MP4 demuxer.
+  - `types.blood`: box type and brand constants, `Mp4BoxHeader`, sample-table
+    run and track data structs (`stts`, `ctts`, `stsc`, `stss`, `stsz`/`stz2`,
+    `stco`/`co64`), cursor/candidate/mdat/seek structs, track-build and
+    open-scan state, edit-list state, checked timestamp/elst arithmetic, sample
+    timestamp/duration/keyframe queries, and `esds`/AudioSpecificConfig
+    parsing.
+  - `ftyp.blood`: `ftyp` validation, supported major/compatible brand checks,
+    and fourcc display-string decoding.
+  - `boxes.blood`: top-level and nested box header slicing, `moov`/`mvhd`,
+    track kind detection from `hdlr`, `mdia`/`mdhd`/`hdlr`/`minf`/`stbl`
+    dispatch, `stsd` entry enumeration, and `avc1`/`avc3`/`mp4a` (plus unknown)
+    sample-entry parsing with `avcC` and `esds` extraction. `mvex` inside
+    `moov` is detected and rejected as fragmented.
+  - `sample_entry.blood`: video sample-entry child boxes `pasp` (display
+    aspect ratio normalization) and `colr` (`nclx`/`nclc` colour metadata).
+  - `tables.blood`: `stts`, `ctts`, `stss`, `stsc`, `stsz`/`stz2`, and
+    `stco`/`co64` sample-table parsers plus track finalization: sample-offset
+    resolution, sample-table validation, edit-list media time and leading
+    empty offset (`edit_start_ns`), edit end and audio codec-delay/padding
+    metadata. Encrypted sample entries (`encv`/`enca`/`sinf`) and any fragmented
+    file (`moof` at top level or `mvex` inside `moov`) are rejected, even when
+    `moov` carries initial samples.
+  - `search.blood`: `stss` membership, binary search for the sample and sync
+    sample at or before a target (honouring edit offsets and edit end), and
+    checks for later samples before an edit end.
+  - `reader.blood`: `Mp4Demuxer` state, top-level `ftyp`/`moov`/`mdat`/`moof`
+    scanning, bounded `moov` reads, metadata charging, depth and box-size
+    validation helpers, AAC frame duration, public accessors, audio track
+    selection, seek planning, `seek_to`, and `next_packet` interleaving and
+    payload reads with edit-list bounds and audio discard padding. `mdat` is
+    never buffered: packets are read by offset from the `MediaReader`.
+  - `mp4_open_tests.blood`, `mp4_packets_tests.blood`, `mp4_seek_tests.blood`,
+    and `mp4_helpers_tests.blood`: synthetic MP4 builders, valid and malformed
+    open cases, edit lists, VFR timestamps, multi-audio selection,
+    unchanged-cursor failed seeks, metadata bombs, and `MediaDemuxer` dispatch
+    tests.
 - `fit.blood` / `fit_tests.blood`: zero-allocation aspect-ratio fit for
   letterbox, pillarbox, non-square SAR, and rotation.
 - `pattern.blood` / `pattern_tests.blood`: zero-allocation RGBA8 quadrant
@@ -156,10 +213,24 @@ point.
   test frame generator.
 - `video/yuv.blood` / `video/yuv_tests.blood`: BT.601/BT.709 YUV420p to RGBA8
   conversion with Q16 scalar reference and `f32x8` SIMD paths.
+- `video/rotate.blood` / `video/rotate_tests.blood`: upright RGBA8 pixel
+  rotation for 0, 90, 180, and 270 degrees, swapped display dimensions from
+  `rotated_dims`, and checked buffer reuse. The player rotates decoded RGBA
+  frames before upload and passes the rotated dimensions and rotation into
+  `fit_rect`.
 - `resample/stereo.blood` / `resample/stereo_tests.blood`: streaming interleaved
   stereo sample-rate resampler with filter-tail flush.
-- `pipeline/queue.blood` / `pipeline/queue_tests.blood`: bounded packet,
-  picture, and PCM queues with byte caps, blocked-interrupt close, and stats.
+- `resample/wsola.blood` / `resample/wsola_tests.blood`: pure-Blood
+  stereo-linked WSOLA time-scaler for 250 to 4000 thousandths of speed, with
+  preallocated Hann windows and search buffers, a bit-exact zero-delay bypass
+  at 1.0x, pitch preservation at slow and fast rates, in-place rate switching that
+  preserves unread input and overlap continuity, exact per-side delay
+  transitions at each switch frame, and output-capped bounded processing and
+  incremental flushing with pending-work inspection.
+- `pipeline/queue.blood`, `pipeline/queue_channels.blood`, and
+  `pipeline/queue_tests.blood`: bounded packet, picture, and PCM queues with
+  byte caps, blocked-interrupt close, stats, and typed queue-channel helpers
+  including non-blocking audio offers that return the packet when full.
 - `pipeline/ffv1_demo.blood` / `pipeline/ffv1_demo_tests.blood`: compressed
   FFV1 v3 video plus 44.1 kHz to device-rate resampled stereo audio playback
   with per-generation scoped encode, decode, and audio workers, bounded queues
@@ -172,39 +243,109 @@ point.
   generation-tagged packet, picture, and EOF queues, YUV hold-frame seek preroll
   without RGBA conversion, exact audio seek trimming, replay-ring software
   pause, `GainRamper` volume/mute ramps, off-path second-file probing, silent
-  fallback on audio loss, scripted pause, seek, volume, and second-open options,
-  headless UI tests, and player report and error formatting; see decision
-  `0007`. The implementation is split into:
+  fallback on audio loss, scripted pause, seek, volume, second-open, playback
+  speed, and audio-track switching options, upright rotated output, MP4 and MKV
+  inputs, headless UI tests, and player report and error formatting; see
+  decisions `0007`, `0008`, `0009`, `0010`, and `0011`. The implementation is split into:
   - `types.blood`: player constants, FFmpeg status and runtime probe helpers,
     `PlayerError`, `PlayerConfig`, `PlayerReport`, `PlayerFilm`, error messages,
     and report formatting.
   - `probe.blood`: decoded-frame film probe validation.
-  - `bridge.blood`: queue sizing and optional-queue helpers, `PlayerShared`
-    mutex bridge, and clock and sample conversion math.
-  - `video_worker.blood`: video decode state, decoder operations, hold-frame
-    preroll and drain handling, and the video decode worker.
+  - `bridge.blood`: queue sizing, `PlayerShared` mutex bridge, audio EOF
+    monotonic timestamping, and paused-seek audio shedding state.
+  - `audio_math.blood`: clock and sample conversion math shared by the bridge
+    and audio worker.
+  - `bridge_queues.blood`: optional-queue sharing, close, release, copy,
+    blocking send, and scheduling yield helpers.
+  - `video_worker.blood`: video decode state, hold-frame preroll and drain
+    handling, and the video decode worker.
+  - `video_decode.blood`: FFmpeg video decoder open, send, receive, drain, and
+    close operations.
+  - `video_edit.blood`: invisible-packet tracking, packet-duration mapping in
+    decode order, and edit-range frame timing used by the video worker; a
+    frame ending at or before `edit_start_ns` is suppressed, a frame
+    overlapping the edit start is clamped into `[edit_start_ns, edit_end_ns)`,
+    and a frame whose duration covers a paused seek target releases without
+    waiting for the next packet.
   - `audio_worker.blood`: replay ring, audio state, decoder operations, command
     and reply handling, and audio pause/resume.
-  - `audio_loop.blood`: audio consume, feed, drain, write, and EOF handling.
-  - `audio_worker_loop.blood`: the `player_audio_worker` loop.
-  - `demux_worker.blood`: the `player_demux_worker` loop.
+  - `audio_loop.blood`: audio consume, feed, staged drain, write, and EOF
+    handling, including leading edit-start trimming and gap hold. Gap hold
+    keeps raw source-rate decoded PCM and releases it through the bounded
+    staging budget at the current speed. WSOLA drains retained input and
+    leaves tail flushing incremental: the worker calls bounded WSOLA and
+    resampler flushes while room remains under the device ceiling, marking
+    audio EOF only once both tails and pending PCM are empty.
+  - `audio_worker_loop.blood`: the `player_audio_worker` loop, which pumps
+    decoded staging and retained WSOLA work before decoding another packet,
+    keeps waking for pending WSOLA or incremental EOF flush work, pauses
+    packet decoding while staging or the queued PCM ceiling is occupied, and
+    applies pending speed changes between drained sub-chunks.
+  - `demux_worker.blood`: the `player_demux_worker` loop, early video and
+    audio EOF signaling when their container cursors are exhausted, and
+    non-blocking audio shedding beyond the 64-packet queue only while a live
+    paused seek still needs its target picture. Shed packets set a realign
+    flag instead of buffering audio outside the bounded queue, and shedding
+    stops as soon as the target is delivered or playback resumes.
+  - `eof_step.blood`: audio-EOF and audio-wait reconciliation that records the
+    final audio media position and anchors the clock on the latest audio sample
+    before switching to monotonic fallback, while video frames or the last
+    shown picture still have time left, and transitions to draining only after
+    all active streams reach EOF.
   - `ui_state.blood`: `PlayerWinId`, `PlayerMsg`, `PlayerState`, shell
     declaration, drawing, and input handling.
   - `ui_clock.blood`: audio health observation, clock anchoring and updates,
-    silent fallback, and picture upload/presentation.
+    live audio-clock refresh before controls (skipped while `.Ended` so the
+    terminal position stays frozen), silent fallback, and picture
+    upload/presentation.
   - `audio_control.blood`: audio command queueing, startup failure, pause and
     resume commands, gap mode, intent reconciliation, and failure handling.
   - `audio_poll.blood`: `player_poll_audio_pending`.
-  - `playback_step.blood`: pending actions, frame deadline scheduling,
-    `player_playback_step`, drain-end checks, and `player_step`.
+  - `playback_step.blood`: pending actions, frame deadline scheduling with
+    bounded speed-poll wakes, raw-frame gap clock rebasing, `player_playback_step`,
+    final-sample drain-end checks that freeze the media clock and session
+    position at the terminal picture/audio position, pause and resume across
+    draining picture tails, and `player_step`.
+  - `paused_step.blood`: paused target completion, including immediate blank
+    completion inside a leading video edit, releasing stale displayed frames,
+    and resuming a shed-audio paused seek through a clean realign seek.
   - `runner.blood`: task cancellation, playback epochs, event loop, metadata and
     report building, the UI runner, and `run_player_alsa` /
     `run_player_fake_headless`.
+  - `audio_wsola.blood`: WSOLA scaler lifecycle, source-rate decoded staging,
+    output-capped WSOLA/resampler pumping under the 250 ms device PCM ceiling,
+    retained-input draining, bounded incremental WSOLA and resampler flush
+    steps, stereo-slice processing, and flush helpers for the audio worker.
+  - `speed_transitions.blood`: generation-scoped speed transition records,
+    pending old-delay lookup for snapshots before a switch frame, and bridge
+    transition bookkeeping.
+  - `probe_audio.blood`: audio track probing and validation helpers for initial
+    and replacement films.
+  - `player_controls.blood`: speed preset stepping, audio-track switching,
+    pending speed and track application, `MediaClock.set_rate_milli` and
+    `MediaClock.rebase_audio` wiring, and frame stepping.
+  - `player_report.blood`: film metadata application and `PlayerReport`
+    construction and report formatting.
   - `player_unit_tests.blood`, `player_live_tests.blood`,
-    `player_audio_tests.blood`, and `player_edge_tests.blood`: shared test
+    `player_audio_tests.blood`, `player_edge_tests.blood`,
+    `player_probe_tests.blood`, `player_mp4_tests.blood`,
+    `player_edit_tests.blood`, `player_speed_tests.blood`,
+    `player_eof_tests.blood`, `player_vfr_tests.blood`, and
+    `player_vfr_edge_tests.blood`: shared test
     helpers, formatting and capacity checks, live playback and seeking, audio
     pause/resume/gap/sample-rate behavior, constrained-pool and timeout cases,
-    corrupt extradata probing, and video-tail cases.
+    corrupt extradata and audio-budget probing, video-tail cases, live MP4
+    playback, multi-audio switching, silent video, rotated VFR video, leading
+    empty edit-list video/audio suppression, paused blank targets and frame
+    release, raw gap-hold speed scaling and clock rebasing, steady/transition
+    WSOLA speed marker accuracy, paused-stepping regression coverage,
+    audio-EOF reconciliation before pause or speed controls, paused seek
+    realignment and audio shedding, first-picture seek sync anchoring, edit
+    overlap clamping, early audio EOF under video backpressure, live clock
+    refresh before controls, quarter-speed queued PCM ceilings, track switches
+    and relative seeks after a frozen EOF position, and VFR long-frame,
+    delayed-speed, audio-tail, final-sample duration, and bounded
+    speed-transition EOF regressions.
 - `audio/output.blood` / `audio/output_tests.blood`: audio output service
   contract, tone generation, fake output layer (deterministic by default with
   opt-in real-time pacing, a bounded queue, and interruptible waits), and
@@ -226,11 +367,15 @@ point.
   headers, and Mesa lavapipe Vulkan ICD wiring.
 - `.github/workflows/ci.yml`: Linux tests, lint, build, FFmpeg prefix cache and
   audit with vendored-header verification, Vulkan pattern-render check,
-  `--probe-mkv` and `--decode-check` checks, non-UTF-8 `--decode-check` path
-  check, negative `/usr/lib` rejection, LGPL library-swap check, headless
-  playback checks for natural EOF, a paused seek, and a non-UTF-8 path,
-  shellcheck, and full Nix `nix build` verification of `NEEDED` entries,
-  FFmpeg store closure, and environment-free `--decode-check`.
+  `--probe-mkv` and `--decode-check` checks for MKV and MP4, non-UTF-8
+  `--decode-check` path check, negative `/usr/lib` rejection, LGPL library-swap
+  check, headless MKV playback checks for natural EOF, a paused seek, and a
+  non-UTF-8 path, quick headless MP4 checks for 1.5x speed, multi-audio track
+  switching, silent natural EOF, and rotated VFR natural EOF, shellcheck of
+  `scripts/build-ffmpeg-lgpl.sh`, `scripts/gen-reference-mkv.sh`, and
+  `scripts/gen-media-fixtures.sh`, and full Nix `nix build` verification of
+  `NEEDED` entries, FFmpeg store closure, and environment-free `--decode-check`
+  for both MKV and MP4.
 
 ## Diagnostic commands
 
@@ -285,11 +430,11 @@ Run from the repository root after `blood build`:
   the first packet's track, timestamp, and byte count, and exercises
   `seek_to(0)` when cues exist. Missing paths, non-regular files, and malformed
   containers print a typed diagnostic to stderr and exit 1.
-- `./bobine --decode-check <path> [--ffmpeg-lib-dir DIR]` probes the FFmpeg
+- `./bobine --decode-check <file.mkv|file.mp4> [--ffmpeg-lib-dir DIR]` probes the FFmpeg
   runtime (using the optional explicit library directory, otherwise
   `BOBINE_FFMPEG_LIB_DIR` and the normal executable-relative search), opens the
-  file through `MediaFile`, `MediaReader.File`, and `MkvDemuxer`, and decodes
-  every H.264 video frame and AAC audio frame through the FFmpeg layers,
+  file through `MediaFile`, `MediaReader.File`, and `MediaDemuxer` (MKV or
+  MP4), and decodes every H.264 video frame and AAC audio frame through the FFmpeg layers,
   retrying `NeedOutput` sends before draining both decoders to `.Eof`. It
   checks that video PTS values are strictly increasing and that video frames,
   audio frames, and a consistent audio sample rate are present when the file
@@ -298,21 +443,27 @@ Run from the repository root after `blood build`:
   audio frame count, and sample rate. Invalid or rejected libraries (including
   `/usr/lib`), missing paths, demux errors, and decoder errors print a typed
   diagnostic to stderr and exit 1.
-- `./bobine [--] <file.mkv> [--device NAME] [--ffmpeg-lib-dir DIR] [--volume N] [--mute] [--headless] [--play-to-end] [--duration-ms N] [--exit-at-ms N] [--pause-at-ms N] [--pause-ms N] [--seek-at-ms N] [--seek-to-ms N | --seek-delta-ms S] [--open-second PATH] [--open-second-at-ms N] [--report]`
-  opens a single local H.264/AAC Matroska film and plays it through the UI
-  event loop with the demux, video, and audio workers. Options map directly
+- `./bobine [--] <file.mkv|file.mp4> [--device NAME] [--ffmpeg-lib-dir DIR] [--volume N] [--mute] [--headless] [--play-to-end] [--duration-ms N] [--exit-at-ms N] [--pause-at-ms N] [--pause-ms N] [--seek-at-ms N] [--seek-to-ms N | --seek-delta-ms S] [--open-second PATH] [--open-second-at-ms N] [--speed-milli N] [--speed-at-ms N --speed-to-milli N] [--audio-track ID] [--switch-audio-at-ms N --switch-audio-track ID] [--report]`
+  opens a single local H.264/AAC Matroska or MP4 film and plays it through the
+  UI event loop with the demux, video, and audio workers. Options map directly
   onto `PlayerConfig`; the `--` marker lets filenames start with `-`, and
   positional and `--open-second` paths keep raw OS bytes so non-UTF-8 names
   work. `--volume` accepts 0 to 100, `--seek-to-ms` and `--seek-delta-ms`
   require a positive `--seek-at-ms` and are mutually exclusive, and
-  `--ffmpeg-lib-dir` must be non-empty. `--headless` uses an offscreen window
-  and the real-time-paced fake audio layer; the visible path uses ALSA.
-  `--report` prints the player report in the headless path, which runs
-  automatically for `--headless`. `Space`/`K` pauses and resumes,
-  `Left`/`Right`/`J`/`L` seek back and forward 5 seconds, `Up`/`Down` change
-  volume, `M` toggles mute, `F` toggles fullscreen, and `Q`/`Esc` closes
+  `--ffmpeg-lib-dir` must be non-empty. `--speed-milli` sets the initial speed
+  from 250 to 4000 thousandths (default 1000); `--speed-at-ms` and
+  `--speed-to-milli` script a speed change and must be used together.
+  `--audio-track` selects an initial audio track number;
+  `--switch-audio-at-ms` and `--switch-audio-track` script an audio track
+  switch and must be used together. `--headless` uses an offscreen window and
+  the real-time-paced fake audio layer; the visible path uses ALSA. `--report`
+  prints the player report in the headless path, which runs automatically for
+  `--headless`. `Space`/`K` pauses and resumes, `Left`/`Right`/`J`/`L` seek
+  back and forward 5 seconds, `Up`/`Down` change volume, `M` toggles mute,
+  `A` cycles the audio track, `[`/`]` lower and raise playback speed, `.`
+  steps one frame while paused, `F` toggles fullscreen, and `Q`/`Esc` closes
   (leaving fullscreen first). Queue, report, and playback details live in
-  `pipeline/player/` and decision `0007`. Invalid options, duplicate
+  `pipeline/player/` and decisions `0007` and `0008`. Invalid options, duplicate
   paths, and mode conflicts print an actionable diagnostic to stderr and exit 2.
   Missing files and decode errors print an actionable diagnostic to stderr and
   exit 1.

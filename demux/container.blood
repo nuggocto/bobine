@@ -1,0 +1,512 @@
+namespace bobine.demux
+
+@derive(Copy, Eq, Show)
+pub enum ContainerFormat {
+    Mkv
+    Mp4
+}
+
+pub enum MediaDemuxer {
+    Mkv { inner: MkvDemuxer }
+    Mp4 { inner: Mp4Demuxer }
+}
+
+@derive(Eq, Show)
+pub struct ContainerInfo {
+    pub timestamp_scale_ns: u64
+    pub duration_ns: Option<u64> = .None
+    pub title: str = ""
+    pub muxing_app: str = ""
+    pub writing_app: str = ""
+    pub doc_type: str = ""
+}
+
+pub fn detect_container_format() -> ContainerFormat needs { bobine.io.MediaReader } fails { DemuxError } {
+    let file_len: u64 = bobine.io.MediaReader.file_len()
+    let want: u64 = if file_len < 12u64 { file_len } else { 12u64 }
+    let head = std.bytes.Bytes.with_capacity(want)
+    let got: u64 = bobine.io.MediaReader.read_at(0u64, want, mut head) catch {
+        err => fail .Io { err: err },
+    }
+    if got < 4u64 {
+        fail .Truncated
+    }
+    let raw: [u8] = head.view_of()
+    let first_four: u32 = std.bytes.load_u32_be(raw, 0u64)
+    if first_four == 0x1A45DFA3u32 {
+        return .Mkv
+    }
+    if got < 8u64 {
+        fail .Truncated
+    }
+    let box_type: u32 = std.bytes.load_u32_be(raw, 4u64)
+    if box_type == MP4_FTYP {
+        return .Mp4
+    }
+    fail .UnsupportedDocType
+}
+
+pub fn MediaDemuxer.open(
+    limits: DemuxLimits,
+) -> MediaDemuxer needs { bobine.io.MediaReader } fails { DemuxError } {
+    let format = detect_container_format()?
+    match format {
+        .Mkv => {
+            let inner = MkvDemuxer.open(limits)?
+            .Mkv { inner: inner }
+        }
+        .Mp4 => {
+            let inner = Mp4Demuxer.open(limits)?
+            .Mp4 { inner: inner }
+        }
+    }
+}
+
+pub fn media_format(d: MediaDemuxer) -> ContainerFormat {
+    match d {
+        .Mkv { .. } => .Mkv
+        .Mp4 { .. } => .Mp4
+    }
+}
+
+pub fn media_info(d: MediaDemuxer) -> ContainerInfo {
+    match d {
+        .Mkv { inner } => {
+            let info_value = info(inner)
+            ContainerInfo {
+                timestamp_scale_ns: info_value.timestamp_scale_ns
+                duration_ns: info_value.duration_ns
+                doc_type: "matroska"
+            }
+        }
+        .Mp4 { inner } => Mp4Demuxer.info(inner)
+    }
+}
+
+pub fn media_tracks(d: MediaDemuxer) -> Vec<TrackInfo> {
+    let out: Vec<TrackInfo> = []
+    match d {
+        .Mkv { inner } => {
+            let source = tracks(inner)
+            let i: u64 = 0u64
+            while i < source.len() {
+                out.push(source[i].clone())
+                i += 1u64
+            }
+        }
+        .Mp4 { inner } => {
+            let source = Mp4Demuxer.tracks(inner)
+            let count: u64 = Mp4Demuxer.track_count(inner)
+            let i: u64 = 0u64
+            while i < count && i < source.len() {
+                out.push(source[i].clone())
+                i += 1u64
+            }
+        }
+    }
+    out
+}
+
+pub fn media_primary_video_track(d: MediaDemuxer) -> Option<u64> {
+    match d {
+        .Mkv { inner } => primary_video_track(inner)
+        .Mp4 { inner } => Mp4Demuxer.primary_video_track(inner)
+    }
+}
+
+pub fn media_primary_audio_track(d: MediaDemuxer) -> Option<u64> {
+    match d {
+        .Mkv { inner } => primary_audio_track(inner)
+        .Mp4 { inner } => Mp4Demuxer.primary_audio_track(inner)
+    }
+}
+
+pub fn media_select_audio_track(
+    mut d: MediaDemuxer,
+    track_number: u64,
+) -> () fails { DemuxError } {
+    match move d {
+        .Mkv { inner } => {
+            let result: Result<(), DemuxError> = try MkvDemuxer.select_audio_track(
+                mut inner,
+                track_number,
+            )
+            d = .Mkv { inner: inner }
+            match result {
+                .Ok(_) => ()
+                .Err(err) => fail err
+            }
+        }
+        .Mp4 { inner } => {
+            let result: Result<(), DemuxError> = try Mp4Demuxer.select_audio_track(
+                mut inner,
+                track_number,
+            )
+            d = .Mp4 { inner: inner }
+            match result {
+                .Ok(_) => ()
+                .Err(err) => fail err
+            }
+        }
+    }
+}
+
+pub fn media_seek_to(
+    mut d: MediaDemuxer,
+    target_ns: i64,
+) -> CueEntry needs { bobine.io.MediaReader } fails { DemuxError } {
+    match move d {
+        .Mkv { inner } => {
+            let result: Result<CueEntry, DemuxError> = try seek_to(mut inner, target_ns)
+            d = .Mkv { inner: inner }
+            match result {
+                .Ok(entry) => entry
+                .Err(err) => fail err
+            }
+        }
+        .Mp4 { inner } => {
+            let result: Result<CueEntry, DemuxError> = try Mp4Demuxer.seek_to(
+                mut inner,
+                target_ns,
+            )
+            d = .Mp4 { inner: inner }
+            match result {
+                .Ok(entry) => entry
+                .Err(err) => fail err
+            }
+        }
+    }
+}
+
+/// Reports whether the video track has emitted all of its in-edit packets.
+pub fn media_video_eof(d: MediaDemuxer) -> bool {
+    match d {
+        .Mkv { .. } => false,
+        .Mp4 { inner } => mp4_video_cursor_at_eof(inner),
+    }
+}
+
+/// Reports whether the selected audio track has emitted all of its in-edit packets.
+pub fn media_audio_eof(d: MediaDemuxer) -> bool {
+    match d {
+        .Mkv { .. } => false,
+        .Mp4 { inner } => match Mp4Demuxer.primary_audio_track(inner) {
+            .Some(_) => mp4_audio_cursor_at_eof(inner),
+            .None => false,
+        },
+    }
+}
+
+/// Reports the next pending video packet byte size when known ahead of reading.
+pub fn media_next_video_packet_bytes(d: MediaDemuxer) -> Option<u64> {
+    match d {
+        .Mkv { .. } => .None,
+        .Mp4 { inner } => mp4_next_video_packet_bytes(inner),
+    }
+}
+
+/// Reports the next pending audio packet byte size when known ahead of reading.
+pub fn media_next_audio_packet_bytes(d: MediaDemuxer) -> Option<u64> {
+    match d {
+        .Mkv { .. } => .None,
+        .Mp4 { inner } => mp4_next_audio_packet_bytes(inner),
+    }
+}
+
+@derive(Copy, std.Eq)
+pub enum MediaPacketPreference {
+    Interleaved
+    PreferVideo
+    PreferAudio
+}
+
+pub fn media_next_packet(
+    mut d: MediaDemuxer,
+) -> Option<DemuxPacket> needs { bobine.io.MediaReader } fails { DemuxError } {
+    media_next_packet_with_preference(mut d, .Interleaved)?
+}
+
+/// Reads the next packet with optional video or audio queue-backpressure preference.
+pub fn media_next_packet_with_preference(
+    mut d: MediaDemuxer,
+    preference: MediaPacketPreference,
+) -> Option<DemuxPacket> needs { bobine.io.MediaReader } fails { DemuxError } {
+    match move d {
+        .Mkv { inner } => {
+            let result: Result<Option<DemuxPacket>, DemuxError> = try next_packet(mut inner)
+            d = .Mkv { inner: inner }
+            match result {
+                .Ok(packet) => packet
+                .Err(err) => fail err
+            }
+        }
+        .Mp4 { inner } => {
+            let result: Result<Option<DemuxPacket>, DemuxError> = match preference {
+                .Interleaved => try Mp4Demuxer.next_packet(mut inner)
+                .PreferVideo => try mp4_next_packet_mode(mut inner, .PreferVideo)
+                .PreferAudio => try mp4_next_packet_mode(mut inner, .PreferAudio)
+            }
+            d = .Mp4 { inner: inner }
+            match result {
+                .Ok(packet) => packet
+                .Err(err) => fail err
+            }
+        }
+    }
+}
+priv fn mp4_parse_trak(
+    mut d: Mp4Demuxer,
+    raw: [u8],
+    hdr: Mp4BoxHeader,
+    depth: u64,
+    mut state: Mp4OpenState,
+) -> () fails { DemuxError } {
+    mp4_check_depth(d, depth)?
+    let computed_kind: TrackKind = mp4_trak_kind(raw, hdr)?
+    if computed_kind is .Other || computed_kind is .Subtitle {
+        return
+    }
+    let struct_bytes = std.u64.checked_add(
+        std.mem.size_of<TrackInfo>(),
+        std.mem.size_of<Mp4TrackData>(),
+    ) catch {
+        std.Overflow { .. } => fail .MetadataLimitExceeded,
+    }
+    mp4_charge(mut d, struct_bytes)?
+    let index: u64 = d.tracks.len()
+    d.tracks.push(TrackInfo {
+        track_number: 0u64
+        kind: computed_kind
+        codec_id: .Unsupported
+        codec_id_str: ""
+        codec_private: []
+    })
+    d.tables.push(Mp4TrackData {})
+    let b = Mp4TrackBuild {}
+    let pos: u64 = hdr.payload_offset
+    while pos < hdr.end {
+        let child = mp4_slice_header(raw, pos, hdr.end)?
+        let child_depth: u64 = depth + 1u64
+        mp4_check_depth(d, child_depth)?
+        if child.box_type == MP4_TKHD {
+            mp4_parse_tkhd(mut d, raw, child, index, mut b)?
+        } else if child.box_type == MP4_EDTS {
+            mp4_parse_edts(mut d, raw, child, child_depth, index, mut b)?
+        } else if child.box_type == MP4_MDIA {
+            mp4_parse_mdia(mut d, raw, child, child_depth, index, mut b)?
+        } else {
+            mp4_skip_box_or_container(mut d, raw, child, child_depth)?
+        }
+        pos = child.end
+    }
+    if !b.has_tkhd {
+        fail .InvalidBox
+    }
+    let track_number: u64 = d.tracks[index].track_number
+    if track_number == 0u64 {
+        fail .InvalidBox
+    }
+    for seen in state.seen_ids {
+        if seen == track_number {
+            fail .DuplicateTrackNumber
+        }
+    }
+    mp4_charge_count(mut d, 1u64, std.mem.size_of<u64>())?
+    state.seen_ids.push(track_number)
+    if computed_kind is .Video
+        && (b.tkhd_width > d.limits.max_video_dim
+            || b.tkhd_height > d.limits.max_video_dim) {
+        fail .DimensionsTooLarge
+    }
+    mp4_finalize_track(
+        mut d,
+        index,
+        mut b,
+        state.movie_timescale,
+        state.saw_moof,
+        state.mdat_ranges.view_of(),
+    )?
+}
+
+priv fn mp4_parse_tkhd(
+    mut d: Mp4Demuxer,
+    raw: [u8],
+    hdr: Mp4BoxHeader,
+    index: u64,
+    mut b: Mp4TrackBuild,
+) -> () fails { DemuxError } {
+    if b.has_tkhd {
+        fail .InvalidBox
+    }
+    mp4_box_need(hdr, 4u64)?
+    let p: u64 = hdr.payload_offset
+    let version: u8 = raw[p]
+    let track_id: u64 = 0u64
+    let track_width: u32 = 0u32
+    let track_height: u32 = 0u32
+    let matrix_offset: u64 = 0u64
+    if version == 0u8 {
+        mp4_box_need(hdr, 84u64)?
+        track_id = std.bytes.load_u32_be(raw, p + 12u64).to_u64()
+        matrix_offset = p + 40u64
+        track_width = std.bytes.load_u32_be(raw, p + 76u64) >> 16u32
+        track_height = std.bytes.load_u32_be(raw, p + 80u64) >> 16u32
+    } else if version == 1u8 {
+        mp4_box_need(hdr, 96u64)?
+        track_id = std.bytes.load_u32_be(raw, p + 20u64).to_u64()
+        matrix_offset = p + 52u64
+        track_width = std.bytes.load_u32_be(raw, p + 88u64) >> 16u32
+        track_height = std.bytes.load_u32_be(raw, p + 92u64) >> 16u32
+    } else {
+        fail .InvalidBox
+    }
+    if track_id == 0u64 {
+        fail .InvalidBox
+    }
+    if track_width > d.limits.max_video_dim || track_height > d.limits.max_video_dim {
+        fail .DimensionsTooLarge
+    }
+    b.rotation = mp4_decode_rotation(raw, matrix_offset)?
+    b.tkhd_width = track_width
+    b.tkhd_height = track_height
+    b.has_tkhd = true
+    d.tracks[index].track_number = track_id
+}
+
+priv fn mp4_decode_rotation(raw: [u8], matrix_offset: u64) -> bobine.Rotation fails { DemuxError } {
+    let a: i32 = std.bytes.load_i32_be(raw, matrix_offset)
+    let b: i32 = std.bytes.load_i32_be(raw, matrix_offset + 4u64)
+    let u: i32 = std.bytes.load_i32_be(raw, matrix_offset + 8u64)
+    let c: i32 = std.bytes.load_i32_be(raw, matrix_offset + 12u64)
+    let d: i32 = std.bytes.load_i32_be(raw, matrix_offset + 16u64)
+    let v: i32 = std.bytes.load_i32_be(raw, matrix_offset + 20u64)
+    let w: i32 = std.bytes.load_i32_be(raw, matrix_offset + 32u64)
+    if u != 0i32 || v != 0i32 || w != 0x40000000i32 {
+        fail .UnsupportedTransform
+    }
+    let unit: i32 = 0x00010000i32
+    if a == unit && b == 0i32 && c == 0i32 && d == unit {
+        .Deg0
+    } else if a == 0i32 && b == unit && c == -unit && d == 0i32 {
+        .Deg90
+    } else if a == -unit && b == 0i32 && c == 0i32 && d == -unit {
+        .Deg180
+    } else if a == 0i32 && b == -unit && c == unit && d == 0i32 {
+        .Deg270
+    } else {
+        fail .UnsupportedTransform
+    }
+}
+
+priv fn mp4_parse_edts(
+    mut d: Mp4Demuxer,
+    raw: [u8],
+    hdr: Mp4BoxHeader,
+    depth: u64,
+    index: u64,
+    mut b: Mp4TrackBuild,
+) -> () fails { DemuxError } {
+    mp4_check_depth(d, depth)?
+    let pos: u64 = hdr.payload_offset
+    while pos < hdr.end {
+        let child = mp4_slice_header(raw, pos, hdr.end)?
+        let child_depth: u64 = depth + 1u64
+        mp4_check_depth(d, child_depth)?
+        if child.box_type == MP4_ELST {
+            mp4_parse_elst(raw, child, mut b)?
+        } else {
+            mp4_skip_box_or_container(mut d, raw, child, child_depth)?
+        }
+        pos = child.end
+    }
+}
+
+priv fn mp4_parse_elst(
+    raw: [u8],
+    hdr: Mp4BoxHeader,
+    mut b: Mp4TrackBuild,
+) -> () fails { DemuxError } {
+    if b.has_elst {
+        fail .InvalidBox
+    }
+    mp4_box_need(hdr, 8u64)?
+    let p: u64 = hdr.payload_offset
+    let version: u8 = raw[p]
+    let entry_size: u64 = 0u64
+    if version == 0u8 {
+        entry_size = 12u64
+    } else if version == 1u8 {
+        entry_size = 20u64
+    } else {
+        fail .InvalidBox
+    }
+    let entry_count: u64 = std.bytes.load_u32_be(raw, p + 4u64).to_u64()
+    if entry_count > 2u64 {
+        fail .UnsupportedTransform
+    }
+    let entries_bytes = entry_count * entry_size
+    let need_total: u64 = 8u64 + entries_bytes
+    if hdr.payload_len < need_total {
+        fail .InvalidBox
+    }
+    let pos: u64 = p + 8u64
+    let empty_count: u64 = 0u64
+    let media_count: u64 = 0u64
+    let seen_media: bool = false
+    let seen_empty: bool = false
+    let i: u64 = 0u64
+    while i < entry_count {
+        let segment_duration: u64 = 0u64
+        let media_time: i64 = 0i64
+        let rate_integer: i16 = 0i16
+        let rate_fraction: i16 = 0i16
+        if version == 0u8 {
+            segment_duration = std.bytes.load_u32_be(raw, pos).to_u64()
+            media_time = std.bytes.load_i32_be(raw, pos + 4u64).to_i64()
+            rate_integer = std.bytes.load_i16_be(raw, pos + 8u64)
+            rate_fraction = std.bytes.load_i16_be(raw, pos + 10u64)
+        } else {
+            segment_duration = std.bytes.load_u64_be(raw, pos)
+            media_time = std.bytes.load_i64_be(raw, pos + 8u64)
+            rate_integer = std.bytes.load_i16_be(raw, pos + 16u64)
+            rate_fraction = std.bytes.load_i16_be(raw, pos + 18u64)
+        }
+        if rate_integer != 1i16 || rate_fraction != 0i16 {
+            fail .UnsupportedTransform
+        }
+        if media_time < -1i64 {
+            fail .InvalidBox
+        }
+        if media_time == -1i64 {
+            if seen_media {
+                fail .UnsupportedTransform
+            }
+            seen_empty = true
+            empty_count += 1u64
+            if empty_count > 1u64 {
+                fail .UnsupportedTransform
+            }
+            b.elst_empty_ticks = std.u64.checked_add(
+                b.elst_empty_ticks,
+                segment_duration,
+            ) catch {
+                std.Overflow { .. } => fail .TimestampOverflow,
+            }
+        } else {
+            media_count += 1u64
+            if media_count > 1u64 {
+                fail .UnsupportedTransform
+            }
+            seen_media = true
+            b.elst_media_time_ticks = media_time
+            b.elst_media_duration_ticks = segment_duration
+            b.elst_has_media_edit = true
+        }
+        pos += entry_size
+        i += 1u64
+    }
+    if seen_empty && !seen_media {
+        fail .UnsupportedTransform
+    }
+    b.has_elst = true
+}

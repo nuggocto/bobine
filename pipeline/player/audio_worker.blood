@@ -164,6 +164,7 @@ priv struct PlayerAudioState {
     target_ns: i64 = 0i64
     audio_origin_sample: Option<i64> = .None
     audio_frame_samples: u64 = 0u64
+    edit_start_ns: Option<i64> = .None
     timestamp_scale_ns: u64 = 0u64
     waiting_for_packets: bool = false
     pending_paddings: Vec<PlayerPendingPadding> = []
@@ -176,12 +177,32 @@ priv struct PlayerAudioState {
     target_sample: i64 = 0i64
     gap_hold_active: bool = false
     gap_hold_pts_ns: i64 = 0i64
-    gap_hold_out: Vec<f32> = []
+    gap_hold_mid_stream: bool = false
+    gap_hold_tail_flushed: bool = true
+    gap_hold_target_ns: i64 = 0i64
+    gap_hold_credit_ns: i64 = 0i64
+    gap_hold_elapsed_ns: i64 = 0i64
+    gap_hold_last_mono_ns: u64 = 0u64
+    gap_hold_drain_eta_mono_ns: u64 = 0u64
+    gap_release_mono_ns: u64 = 0u64
+    gap_debt_ns: i64 = 0i64
+    gap_hold_raw: Vec<f32> = []
     gap_hold_resume_receive: bool = false
     pending: Vec<f32> = []
     pending_head_frames: u64 = 0u64
+    decoded_pending: Vec<f32> = []
+    decoded_head_frames: u64 = 0u64
+    source_eof_drained: bool = false
+    wsola_eof_flushed: bool = false
+    resampler_eof_flushed: bool = false
     last_volume: bobine.audio.VolumeControl = bobine.audio.VolumeControl {}
     resampler: Option<bobine.resample.StereoResampler> = .None
+    wsola: Option<bobine.resample.WsolaScaler> = .None
+    wsola_out: Vec<f32> = []
+    speed_milli: u32 = 1000u32
+    applied_speed_seq: u64 = 0u64
+    device_frames_written: u64 = 0u64
+    device_frames_played: u64 = 0u64
     ring: PlayerAudioReplayRing
     decoder_handle: Option<bobine.codec.FfmpegHandle> = .None
     decoder_drain_pending: bool = false
@@ -369,13 +390,21 @@ priv fn player_audio_record_position(
     bridge: std.sync.Shared<std.sync.Mutex<PlayerShared>>,
     pos: bobine.audio.OutputPosition,
 ) {
+    st.device_frames_played = pos.frames_played
     let played: u64 = player_audio_media_frames(st, pos.frames_played)
     st.last_media_frames = played
+    let live_delay: u64 = player_audio_resampler_delay_frames(st)
+    let delay: u64 = player_clock_delay_frames_for_snapshot(
+        bridge,
+        st.generation,
+        played,
+        live_delay,
+    )
     if pos.underruns > st.last_seen_underruns {
         st.last_seen_underruns = pos.underruns
-        player_bridge_note_underrun(bridge, pos, played, pos.frames_played)
+        player_bridge_note_underrun(bridge, pos, played, pos.frames_played, delay)
     } else {
-        player_bridge_note_position(bridge, pos, played, pos.frames_played)
+        player_bridge_note_position(bridge, pos, played, pos.frames_played, delay)
     }
 }
 
@@ -555,7 +584,24 @@ priv fn player_audio_pause(
                         st.pending_replay_from = .Some(pos.frames_played)
                     }
                     st.paused = true
-                    player_bridge_note_paused(bridge, played, pos.underruns, pos.frames_played)
+                    st.gap_hold_last_mono_ns = 0u64
+                    st.gap_hold_drain_eta_mono_ns = 0u64
+                    st.gap_release_mono_ns = 0u64
+                    st.gap_debt_ns = 0i64
+                    let live_delay: u64 = player_audio_resampler_delay_frames(st)
+                    let delay: u64 = player_clock_delay_frames_for_snapshot(
+                        bridge,
+                        st.generation,
+                        played,
+                        live_delay,
+                    )
+                    player_bridge_note_paused(
+                        bridge,
+                        played,
+                        pos.underruns,
+                        pos.frames_played,
+                        delay,
+                    )
                     let _ = reply_ch.try_send(.Paused {
                         seq: seq
                         frames_played: played
@@ -614,6 +660,10 @@ priv fn player_audio_resume(
     match resume_result {
         .Ok(_) => {
             st.paused = false
+            st.gap_hold_last_mono_ns = 0u64
+            st.gap_hold_drain_eta_mono_ns = 0u64
+            st.gap_release_mono_ns = 0u64
+            st.gap_debt_ns = 0i64
             st.query_timeout_slices = 0u32
             st.write_timeout_slices = 0u32
             let pos_opt = player_audio_query_position(mut st, bridge, reply_ch, cmd_ch)
@@ -621,7 +671,20 @@ priv fn player_audio_resume(
                 .Some(pos) => {
                     let played: u64 = player_audio_media_frames(st, pos.frames_played)
                     st.last_media_frames = played
-                    player_bridge_note_resumed(bridge, played, pos.underruns, pos.frames_played)
+                    let live_delay: u64 = player_audio_resampler_delay_frames(st)
+                    let delay: u64 = player_clock_delay_frames_for_snapshot(
+                        bridge,
+                        st.generation,
+                        played,
+                        live_delay,
+                    )
+                    player_bridge_note_resumed(
+                        bridge,
+                        played,
+                        pos.underruns,
+                        pos.frames_played,
+                        delay,
+                    )
                     if st.start_anchor_known {
                         let _ = reply_ch.try_send(.Resumed {
                             seq: seq

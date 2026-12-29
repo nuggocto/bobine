@@ -450,7 +450,7 @@ stdenv.mkDerivation {
       ) ../..)
       ../../package.lock
       ../../LICENSE
-      ../../fixtures/reference-h264-aac.mkv
+      ../../fixtures
       ../../third_party/ffmpeg/COPYING.LGPLv2.1
     ];
   };
@@ -539,6 +539,7 @@ stdenv.mkDerivation {
 
     ./bobine --pattern-check
     env -u BOBINE_FFMPEG_LIB_DIR ./bobine --decode-check fixtures/reference-h264-aac.mkv
+    env -u BOBINE_FFMPEG_LIB_DIR ./bobine --decode-check fixtures/reference-h264-aac.mp4
 
     readelf -d ./bobine > "$TMPDIR/bobine.dynamic"
     grep -q 'libwgpu_native\.so' "$TMPDIR/bobine.dynamic"

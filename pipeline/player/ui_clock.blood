@@ -51,6 +51,124 @@ priv fn player_accumulate_audio_progress(mut state: PlayerState, snap: PlayerSha
     }
 }
 
+priv fn player_clock_delay_frames_for_snapshot(
+    bridge: std.sync.Shared<std.sync.Mutex<PlayerShared>>,
+    generation: u64,
+    frames_played: u64,
+    snapshot_delay: u64,
+) -> u64 {
+    match player_bridge_pending_old_delay(bridge, generation, frames_played) {
+        .Some(old_delay) => old_delay
+        .None => snapshot_delay
+    }
+}
+
+priv fn player_apply_speed_transition_to_clock(
+    mut clk: bobine.playback.MediaClock,
+    transition: PlayerSpeedTransition,
+    sample_rate: u32,
+    now_ns: u64,
+) -> bobine.playback.MediaClock {
+    // Anchor segments on raw output frame positions; steady-state delay belongs
+    // to the worker snapshot, not to the segment boundary itself.
+    let switch_sample = player_clock_sample(
+        transition.switch_frame,
+        sample_rate,
+        0u64,
+    )
+    let audio_active: bool = !clk.paused && clk.source is .AudioMaster
+    let media_at_switch: i64 = clk.last_media_ns
+    if audio_active {
+        let adv: Result<i64, bobine.playback.ClockError> =
+            try bobine.playback.update_audio(mut clk, switch_sample, now_ns)
+        match adv {
+            .Ok(value) => media_at_switch = value
+            .Err(_) => ()
+        }
+    }
+    let rate_result: Result<(), bobine.playback.ClockError> =
+        try bobine.playback.set_rate_milli(
+            mut clk,
+            transition.rate_milli,
+            .Some(switch_sample),
+            now_ns,
+        )
+    let rate_ok: bool = match rate_result {
+        .Ok(_) => true
+        .Err(_) => false
+    }
+    if audio_active && rate_ok {
+        let anchor_frames: u64 = transition.switch_frame
+        clk.anchor_media_ns = media_at_switch
+        clk.last_media_ns = media_at_switch
+        clk.anchor_audio_frames = anchor_frames
+        clk.last_audio_frames = anchor_frames
+        clk.anchor_mono_ns = now_ns
+    }
+    clk
+}
+
+priv fn player_apply_speed_transitions_at(
+    mut state: PlayerState,
+    bridge: std.sync.Shared<std.sync.Mutex<PlayerShared>>,
+    generation: u64,
+    frames_played: u64,
+    sample_rate: u32,
+    now_ns: u64,
+) {
+    if state.clock.sample_rate != sample_rate {
+        return
+    }
+    let due: Vec<PlayerSpeedTransition> =
+        player_bridge_take_due_speed_transitions(bridge, generation, frames_played)
+    if due.len() > 0u64 {
+        state.next_frame_deadline_ns = .None
+    }
+    let i: u64 = 0u64
+    while i < due.len() {
+        let transition = due[i]
+        let clk = state.clock
+        state.clock = player_apply_speed_transition_to_clock(
+            mut clk,
+            transition,
+            sample_rate,
+            now_ns,
+        )
+        state.clock_anchored = true
+        match state.pending_speed_change {
+            .Some(pending) => {
+                if transition.seq >= pending.seq {
+                    state.pending_speed_change = .None
+                }
+            }
+            .None => ()
+        }
+        i += 1u64
+    }
+}
+
+priv fn player_apply_due_speed_transitions(
+    mut state: PlayerState,
+    bridge: std.sync.Shared<std.sync.Mutex<PlayerShared>>,
+    snap: PlayerShared,
+    now_ns: u64,
+) {
+    if snap.generation != state.session.generation
+        || !snap.audio_opened
+        || snap.device_lost {
+        return
+    }
+    let sample_rate: u32 = player_clock_sample_rate(snap, state.clock.sample_rate)
+    player_apply_speed_transitions_at(
+        mut state,
+        bridge,
+        snap.generation,
+        snap.frames_played,
+        sample_rate,
+        now_ns,
+    )
+}
+
 priv fn player_observe_audio_health(
     mut state: PlayerState,
     bridge: std.sync.Shared<std.sync.Mutex<PlayerShared>>,
@@ -58,6 +176,16 @@ priv fn player_observe_audio_health(
 ) -> PlayerShared {
     let snap = player_bridge_snapshot(bridge)
     player_accumulate_audio_progress(mut state, snap)
+    player_apply_due_speed_transitions(mut state, bridge, snap, now_ns)
+    match state.pending_speed_change {
+        .Some(pending) => {
+            if snap.speed_applied_seq >= pending.seq
+                && state.clock.rate_milli == pending.rate_milli {
+                state.pending_speed_change = .None
+            }
+        }
+        .None => ()
+    }
     if snap.video_frames_decoded > state.video_frames_decoded {
         state.video_frames_decoded = snap.video_frames_decoded
     }
@@ -95,6 +223,7 @@ priv fn player_observe_audio_health(
         state.audio_interrupted = true
     }
     let audio_live: bool = !state.phase_paused
+        && !snap.audio_paused
         && state.audio_started
         && !state.audio_worker_stopped
         && !state.session.audio_silent_fallback
@@ -123,6 +252,7 @@ priv fn player_update_clock_from_bridge(
     restore_audio_master: bool,
     now_ns: u64,
     expected_generation: u64,
+    delay_frames: u64,
 ) -> (bool, i64) {
     let next_anchored: bool = anchored
     if active_audio && snapshot.audio_opened && !snapshot.device_lost
@@ -130,7 +260,7 @@ priv fn player_update_clock_from_bridge(
         && snapshot.start_anchor_known
         && !snapshot.audio_waiting_for_packets {
         let sr: u32 = player_clock_sample_rate(snapshot, c.sample_rate)
-        let sample = player_clock_sample(snapshot.frames_played, sr)
+        let sample = player_clock_sample(snapshot.frames_played, sr, delay_frames)
         let sample_mono: u64 = if snapshot.last_update_mono_ns != 0u64 {
             snapshot.last_update_mono_ns
         } else {
@@ -139,19 +269,42 @@ priv fn player_update_clock_from_bridge(
         if !anchored || (c.source is .MonotonicFallback && restore_audio_master) {
             if c.source is .MonotonicFallback
                 && restore_audio_master
-                && snapshot.frames_played == snapshot.start_media_frames {
+                && c.anchor_audio_frames == 0u64
+                && c.last_audio_frames == 0u64
+                && snapshot.frames_played >= snapshot.start_media_frames {
+                let start_sample = player_clock_sample(
+                    snapshot.start_media_frames,
+                    sr,
+                    0u64,
+                )
                 bobine.playback.seek(
                     mut c,
                     snapshot.start_media_ns,
-                    .Some(sample),
+                    .Some(start_sample),
                     sample_mono,
                 )
-            }
-            let reb: Result<(), bobine.playback.ClockError> =
-                try bobine.playback.rebase_audio(mut c, sample, sample_mono)
-            match reb {
-                .Ok(_) => ()
-                .Err(_) => ()
+                let reb: Result<(), bobine.playback.ClockError> =
+                    try bobine.playback.rebase_audio(mut c, start_sample, sample_mono)
+                match reb {
+                    .Ok(_) => ()
+                    .Err(_) => ()
+                }
+                let was_paused: bool = c.paused
+                c.paused = false
+                let upd: Result<i64, bobine.playback.ClockError> =
+                    try bobine.playback.update_audio(mut c, sample, sample_mono)
+                match upd {
+                    .Ok(_) => ()
+                    .Err(_) => ()
+                }
+                c.paused = was_paused
+            } else {
+                let reb: Result<(), bobine.playback.ClockError> =
+                    try bobine.playback.rebase_audio(mut c, sample, sample_mono)
+                match reb {
+                    .Ok(_) => ()
+                    .Err(_) => ()
+                }
             }
         } else {
             let upd: Result<i64, bobine.playback.ClockError> =
@@ -164,6 +317,79 @@ priv fn player_update_clock_from_bridge(
         next_anchored = true
     }
     (next_anchored, player_live_media_ns(mut c, now_ns))
+}
+
+priv fn player_reconcile_audio_then_monotonic(
+    mut state: PlayerState,
+    bridge: std.sync.Shared<std.sync.Mutex<PlayerShared>>,
+    snap: PlayerShared,
+    sample_mono_ns: u64,
+) {
+    let rate: u32 = player_clock_sample_rate(snap, state.clock.sample_rate)
+    let delay: u64 = player_clock_delay_frames_for_snapshot(
+        bridge,
+        snap.generation,
+        snap.frames_played,
+        snap.resampler_delay_frames,
+    )
+    let sample = player_clock_sample(snap.frames_played, rate, delay)
+    let clk = state.clock
+    let upd: Result<i64, bobine.playback.ClockError> =
+        try bobine.playback.update_audio(mut clk, sample, sample_mono_ns)
+    match upd {
+        .Ok(_) => ()
+        .Err(_) => ()
+    }
+    bobine.playback.switch_to_monotonic_fallback(mut clk, sample_mono_ns)
+    state.clock = clk
+    state.clock_anchored = true
+}
+
+priv fn player_audio_refresh_clock_now(
+    mut state: PlayerState,
+    bridge: std.sync.Shared<std.sync.Mutex<PlayerShared>>,
+    now_ns: u64,
+) {
+    if state.session.state is .Ended {
+        return
+    }
+    let snap = player_bridge_snapshot(bridge)
+    player_accumulate_audio_progress(mut state, snap)
+    player_apply_due_speed_transitions(mut state, bridge, snap, now_ns)
+    let gen: u64 = state.session.generation
+    let active_audio: bool = !state.audio_worker_stopped
+        && !state.session.audio_silent_fallback
+        && snap.generation == gen
+        && snap.audio_opened
+        && !snap.device_lost
+        && !snap.audio_eof
+    let restore_audio_master: bool = !state.session.audio_silent_fallback
+        && !state.audio_worker_stopped
+        && !snap.audio_waiting_for_packets
+        && snap.start_anchor_known
+    let clk = state.clock
+    let delay: u64 = player_clock_delay_frames_for_snapshot(
+        bridge,
+        snap.generation,
+        snap.frames_played,
+        snap.resampler_delay_frames,
+    )
+    let (anchored, _media_ns) = player_update_clock_from_bridge(
+        mut clk,
+        snap,
+        active_audio,
+        state.clock_anchored,
+        restore_audio_master,
+        now_ns,
+        gen,
+        delay,
+    )
+    state.clock = clk
+    state.clock_anchored = anchored
+    let live_clk = state.clock
+    let live_ns: i64 = player_live_media_ns(mut live_clk, now_ns)
+    state.clock = live_clk
+    state.session.position_ns = live_ns
 }
 
 priv fn player_anchor_clock_from_bridge(
@@ -184,7 +410,7 @@ priv fn player_anchor_clock_from_bridge(
     } else {
         player_media_ns_to_out_frames(start_ns, rate)
     }
-    let sample = player_clock_sample(start_frames, rate)
+    let sample = player_clock_sample(start_frames, rate, 0u64)
     bobine.playback.seek(mut clk, start_ns, .Some(sample), now_ns)
     let reb: Result<(), bobine.playback.ClockError> =
         try bobine.playback.rebase_audio(mut clk, sample, now_ns)
@@ -230,7 +456,7 @@ priv fn player_apply_silent_seek(mut state: PlayerState, target_ns: i64, now_ns:
 priv fn player_enter_silent_fallback(
     mut state: PlayerState,
     bridge: std.sync.Shared<std.sync.Mutex<PlayerShared>>,
-    audio_pkt_q: Option<BoundedQueue<PlayerPacketItem>>,
+    audio_pkt_q: Option<BoundedQueue<PlayerPacket>>,
     now_ns: u64,
 ) needs { bobine.audio.AudioWake } {
     state.audio_worker_stopped = true
@@ -251,7 +477,67 @@ priv fn player_enter_silent_fallback(
     }
     let clk = state.clock
     bobine.playback.switch_to_monotonic_fallback(mut clk, now_ns)
+    match state.pending_speed_change {
+        .Some(pending) => {
+            state.pending_speed_change = .None
+            player_bridge_clear_speed_transitions(bridge)
+            let rate_result: Result<(), bobine.playback.ClockError> =
+                try bobine.playback.set_rate_milli(
+                    mut clk,
+                    pending.rate_milli,
+                    .None,
+                    now_ns,
+                )
+            match rate_result {
+                .Ok(_) => ()
+                .Err(_) => ()
+            }
+        }
+        .None => ()
+    }
     state.clock = clk
+}
+
+priv fn player_clear_presented_frame(
+    mut runner: ui.app.Runner<PlayerWinId, PlayerMsg>,
+    mut state: PlayerState,
+) needs { ui.WindowHost } {
+    if !state.frame_id.is_none() {
+        let old_id: ui.ImageId = state.frame_id
+        if runner.is_open(.Main) {
+            let _ = runner.with_window(.Main, { mut w => w.release_image(old_id) })
+        }
+        state.frame_id = ui.ImageId.none()
+    }
+    if runner.is_open(.Main) {
+        runner.invalidate(.Main)
+    }
+}
+
+priv fn player_note_shown_picture(
+    mut state: PlayerState,
+    pts_ns: i64,
+    duration_ns: Option<u64>,
+) {
+    state.last_shown_pts_ns = .Some(pts_ns)
+    match duration_ns {
+        .Some(dur) => {
+            if dur > 0u64 {
+                let dur_i64: i64 = if dur > std.i64.MAX.to_u64() {
+                    std.i64.MAX
+                } else {
+                    dur.to_i64()
+                }
+                let raw_end: i64 = std.i64.saturating_add(pts_ns, dur_i64)
+                let clamped: i64 = match state.video_edit_end_ns {
+                    .Some(edit_end) => if raw_end > edit_end { edit_end } else { raw_end }
+                    .None => raw_end
+                }
+                state.last_shown_end_ns = .Some(clamped)
+            }
+        }
+        .None => ()
+    }
 }
 
 priv fn player_upload_picture(
@@ -276,6 +562,14 @@ priv fn player_upload_picture(
     state.frame_id = new_id
     runner.invalidate(.Main)
     true
+}
+
+priv fn player_sync_expected_pts(state: PlayerState, pts_ns: i64) -> i64 {
+    if state.first_picture_after_seek && pts_ns < state.seek_target_ns {
+        state.seek_target_ns
+    } else {
+        pts_ns
+    }
 }
 
 priv fn player_present_due_picture(
@@ -305,6 +599,7 @@ priv fn player_present_due_picture(
             generation: generation,
             frame_index: frame_index,
             pts_ns: pts_ns,
+            duration_ns: duration_ns,
             width: width,
             height: height,
             rgba: rgba,
@@ -315,6 +610,7 @@ priv fn player_present_due_picture(
             }
             PlayerPictureUpload {
                 pts_ns: pts_ns
+                duration_ns: duration_ns
                 width: width
                 height: height
                 rgba: rgba
@@ -323,6 +619,7 @@ priv fn player_present_due_picture(
         .Eof { generation: _ } => return .Idle
     }
     let shown_pts_ns: i64 = picture.pts_ns
+    let shown_duration_ns: Option<u64> = picture.duration_ns
     if !player_upload_picture(
         mut runner,
         mut state,
@@ -348,6 +645,7 @@ priv fn player_present_due_picture(
     }
     let fresh_snap = player_bridge_snapshot(bridge)
     player_accumulate_audio_progress(mut state, fresh_snap)
+    player_apply_due_speed_transitions(mut state, bridge, fresh_snap, upload_end)
     let clk_post = state.clock
     let present_media_ns: i64 = state.clock.last_media_ns
     if !state.audio_worker_stopped
@@ -357,7 +655,13 @@ priv fn player_present_due_picture(
         && fresh_snap.generation == state.session.generation
         && clk_post.source is .AudioMaster {
         let sr: u32 = player_clock_sample_rate(fresh_snap, clk_post.sample_rate)
-        let sample = player_clock_sample(fresh_snap.frames_played, sr)
+        let delay_frames: u64 = player_clock_delay_frames_for_snapshot(
+            bridge,
+            fresh_snap.generation,
+            fresh_snap.frames_played,
+            fresh_snap.resampler_delay_frames,
+        )
+        let sample = player_clock_sample(fresh_snap.frames_played, sr, delay_frames)
         let sample_mono: u64 = if fresh_snap.last_update_mono_ns != 0u64 {
             fresh_snap.last_update_mono_ns
         } else {
@@ -395,16 +699,19 @@ priv fn player_present_due_picture(
         && fresh_snap.device_frames_consumed > 0u64
         && state.clock.source is .AudioMaster
     if offset_valid {
-        state.av_offsets_ns.push(present_media_ns - shown_pts_ns)
+        let expected_pts_ns: i64 = player_sync_expected_pts(state, shown_pts_ns)
+        state.av_offsets_ns.push(present_media_ns - expected_pts_ns)
     }
+    state.first_picture_after_seek = false
     state.frames_rendered += 1u64
     state.gen_frames_rendered += 1u64
-    state.last_shown_pts_ns = .Some(shown_pts_ns)
+    player_note_shown_picture(mut state, shown_pts_ns, shown_duration_ns)
     .Presented { media_ns: present_media_ns }
 }
 
 priv struct PlayerPictureUpload {
     pts_ns: i64
+    duration_ns: Option<u64>
     width: u64
     height: u64
     rgba: Vec<u8>

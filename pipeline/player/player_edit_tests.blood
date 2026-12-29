@@ -1,0 +1,655 @@
+namespace bobine.pipeline
+
+priv const PLAYER_EDIT_REFERENCE_MP4: str = "fixtures/reference-h264-aac.mp4"
+
+priv const PLAYER_EDIT_SILENT_MP4: str = "fixtures/silent-h264.mp4"
+
+priv fn player_edit_find(bytes: [u8], tag: [u8], from: u64) -> Option<u64> {
+    if tag.len() == 0u64 || bytes.len() < tag.len() || from >= bytes.len() {
+        return .None
+    }
+    let last: u64 = bytes.len() - tag.len()
+    let i: u64 = from
+    while i <= last {
+        let matched: bool = true
+        let j: u64 = 0u64
+        while j < tag.len() {
+            if bytes[i + j] != tag[j] {
+                matched = false
+                break
+            }
+            j += 1u64
+        }
+        if matched {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn player_edit_find_tag(bytes: [u8], tag: [u8], last: bool) -> u64 {
+    let found: u64 = 0u64
+    let have: bool = false
+    let pos: u64 = 0u64
+    while pos < bytes.len() {
+        match player_edit_find(bytes, tag, pos) {
+            .Some(at) => {
+                found = at
+                have = true
+                if !last {
+                    return found
+                }
+                pos = at + 1u64
+            }
+            .None => break,
+        }
+    }
+    if have {
+        found
+    } else {
+        std.u64.MAX
+    }
+}
+
+priv fn player_edit_write_u32_be(mut bytes: Vec<u8>, off: u64, value: u32) {
+    bytes[off] = ((value >> 24u32) & 0xFFu32).to_u8()
+    bytes[off + 1u64] = ((value >> 16u32) & 0xFFu32).to_u8()
+    bytes[off + 2u64] = ((value >> 8u32) & 0xFFu32).to_u8()
+    bytes[off + 3u64] = (value & 0xFFu32).to_u8()
+}
+
+priv fn player_edit_read_u32_be(bytes: [u8], off: u64) -> u32 {
+    std.bytes.load_u32_be(bytes, off)
+}
+
+priv fn player_edit_bump_size(
+    mut bytes: Vec<u8>,
+    at: u64,
+    delta: u32,
+) {
+    let size_off: u64 = at - 4u64
+    let current: u32 = player_edit_read_u32_be(bytes.view_of(), size_off)
+    player_edit_write_u32_be(mut bytes, size_off, current + delta)
+}
+
+priv fn player_edit_patch_chunk_offsets(mut bytes: Vec<u8>, delta: u32) {
+    let pos: u64 = 0u64
+    let scanning: bool = true
+    while scanning {
+        match player_edit_find(bytes.view_of(), [115u8, 116u8, 99u8, 111u8], pos) {
+            .Some(at) => {
+                let count: u64 = player_edit_read_u32_be(bytes.view_of(), at + 8u64).to_u64()
+                let j: u64 = 0u64
+                while j < count {
+                    let entry_off: u64 = at + 12u64 + 4u64 * j
+                    let value: u32 = player_edit_read_u32_be(bytes.view_of(), entry_off)
+                    player_edit_write_u32_be(mut bytes, entry_off, value + delta)
+                    j += 1u64
+                }
+                pos = at + 4u64
+            }
+            .None => scanning = false,
+        }
+    }
+}
+
+priv fn player_edit_insert_bytes(mut bytes: Vec<u8>, off: u64, extra: [u8]) -> Vec<u8> {
+    let n: u64 = bytes.len()
+    let out: Vec<u8> = Vec.with_capacity(n + extra.len())
+    let i: u64 = 0u64
+    while i < off {
+        out.push(bytes[i])
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    while j < extra.len() {
+        out.push(extra[j])
+        j += 1u64
+    }
+    while i < n {
+        out.push(bytes[i])
+        i += 1u64
+    }
+    out
+}
+
+priv fn player_edit_insert_empty_edit(
+    mut bytes: Vec<u8>,
+    last: bool,
+    delta: u32,
+) -> Vec<u8> {
+    let elst: u64 = player_edit_find_tag(bytes.view_of(), [101u8, 108u8, 115u8, 116u8], last)
+    let off: u64 = elst + 12u64
+    let moov: u64 = player_edit_find_tag(bytes.view_of(), [109u8, 111u8, 111u8, 118u8], last)
+    let trak: u64 = player_edit_find_tag(bytes.view_of(), [116u8, 114u8, 97u8, 107u8], last)
+    let edts: u64 = player_edit_find_tag(bytes.view_of(), [101u8, 100u8, 116u8, 115u8], last)
+    player_edit_bump_size(mut bytes, moov, delta)
+    player_edit_bump_size(mut bytes, trak, delta)
+    player_edit_bump_size(mut bytes, edts, delta)
+    player_edit_bump_size(mut bytes, elst, delta)
+    player_edit_patch_chunk_offsets(mut bytes, delta)
+    let extra: [u8] = [
+        0u8, 0u8, 0x5Du8, 0xC0u8,
+        0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+        0u8, 1u8, 0u8, 0u8,
+    ]
+    player_edit_insert_bytes(mut bytes, off, extra)
+}
+
+priv fn player_edit_build_lead(
+    src: Vec<u8>,
+    edit_video: bool,
+    edit_audio: bool,
+) -> Vec<u8> {
+    let bytes: Vec<u8> = Vec.with_capacity(src.len() + 32u64)
+    let si: u64 = 0u64
+    while si < src.len() {
+        bytes.push(src[si])
+        si += 1u64
+    }
+    let mvhd: u64 = player_edit_find_tag(bytes.view_of(), [109u8, 118u8, 104u8, 100u8], false)
+    player_edit_write_u32_be(mut bytes, mvhd + 20u64, 72000u32)
+    let i: u64 = 0u64
+    while i < 2u64 {
+        let last: bool = i == 1u64
+        let selected: bool = if i == 0u64 { edit_video } else { edit_audio }
+        let elst: u64 = player_edit_find_tag(bytes.view_of(), [101u8, 108u8, 115u8, 116u8], last)
+        let mdhd: u64 = player_edit_find_tag(bytes.view_of(), [109u8, 100u8, 104u8, 100u8], last)
+        let tkhd: u64 = player_edit_find_tag(bytes.view_of(), [116u8, 107u8, 104u8, 100u8], last)
+        let rate: u32 = player_edit_read_u32_be(bytes.view_of(), mdhd + 16u64)
+        player_edit_write_u32_be(mut bytes, tkhd + 24u64, 72000u32)
+        if !selected {
+            player_edit_write_u32_be(mut bytes, elst + 12u64, 72000u32)
+        } else {
+            player_edit_write_u32_be(mut bytes, elst + 8u64, 2u32)
+            player_edit_write_u32_be(mut bytes, elst + 12u64, 48000u32)
+            let media_time: u32 = player_edit_read_u32_be(bytes.view_of(), elst + 16u64)
+            player_edit_write_u32_be(
+                mut bytes,
+                elst + 16u64,
+                media_time + (rate * 3u32) / 2u32,
+            )
+            bytes = player_edit_insert_empty_edit(mut bytes, last, 12u32)
+        }
+        i += 1u64
+    }
+    bytes
+}
+
+priv fn player_edit_build_video_lead_long(src: Vec<u8>, empty_ticks: u32) -> Vec<u8> {
+    let bytes: Vec<u8> = player_edit_build_lead(src, true, false)
+    let video_elst: u64 = player_edit_find_tag(
+        bytes.view_of(),
+        [101u8, 108u8, 115u8, 116u8],
+        false,
+    )
+    player_edit_write_u32_be(mut bytes, video_elst + 12u64, empty_ticks)
+    player_edit_write_u32_be(mut bytes, video_elst + 28u64, 1024u32)
+    let audio_elst: u64 = player_edit_find_tag(
+        bytes.view_of(),
+        [101u8, 108u8, 115u8, 116u8],
+        true,
+    )
+    player_edit_write_u32_be(mut bytes, audio_elst + 12u64, 288_000u32)
+    let mvhd: u64 = player_edit_find_tag(
+        bytes.view_of(),
+        [109u8, 118u8, 104u8, 100u8],
+        false,
+    )
+    player_edit_write_u32_be(mut bytes, mvhd + 20u64, 288_000u32)
+    let video_tkhd: u64 = player_edit_find_tag(
+        bytes.view_of(),
+        [116u8, 107u8, 104u8, 100u8],
+        false,
+    )
+    player_edit_write_u32_be(
+        mut bytes,
+        video_tkhd + 24u64,
+        empty_ticks + 48_000u32,
+    )
+    let audio_tkhd: u64 = player_edit_find_tag(
+        bytes.view_of(),
+        [116u8, 107u8, 104u8, 100u8],
+        true,
+    )
+    player_edit_write_u32_be(mut bytes, audio_tkhd + 24u64, 288_000u32)
+    bytes
+}
+
+priv fn player_edit_build_silent_lead(src: Vec<u8>) -> Vec<u8> {
+    let bytes: Vec<u8> = Vec.with_capacity(src.len() + 32u64)
+    let si: u64 = 0u64
+    while si < src.len() {
+        bytes.push(src[si])
+        si += 1u64
+    }
+    let mvhd: u64 = player_edit_find_tag(bytes.view_of(), [109u8, 118u8, 104u8, 100u8], false)
+    player_edit_write_u32_be(mut bytes, mvhd + 20u64, 3_500u32)
+    let tkhd: u64 = player_edit_find_tag(bytes.view_of(), [116u8, 107u8, 104u8, 100u8], false)
+    player_edit_write_u32_be(mut bytes, tkhd + 24u64, 3_500u32)
+    let elst: u64 = player_edit_find_tag(bytes.view_of(), [101u8, 108u8, 115u8, 116u8], false)
+    player_edit_write_u32_be(mut bytes, elst + 8u64, 2u32)
+    let moov: u64 = player_edit_find_tag(bytes.view_of(), [109u8, 111u8, 111u8, 118u8], false)
+    let trak: u64 = player_edit_find_tag(bytes.view_of(), [116u8, 114u8, 97u8, 107u8], false)
+    let edts: u64 = player_edit_find_tag(bytes.view_of(), [101u8, 100u8, 116u8, 115u8], false)
+    player_edit_bump_size(mut bytes, moov, 12u32)
+    player_edit_bump_size(mut bytes, trak, 12u32)
+    player_edit_bump_size(mut bytes, edts, 12u32)
+    player_edit_bump_size(mut bytes, elst, 12u32)
+    player_edit_patch_chunk_offsets(mut bytes, 12u32)
+    let extra: [u8] = [
+        0u8, 0u8, 0x01u8, 0xF4u8,
+        0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+        0u8, 1u8, 0u8, 0u8,
+    ]
+    player_edit_insert_bytes(mut bytes, elst + 12u64, extra)
+}
+
+priv fn player_edit_write_fixture(
+    dir_path: str,
+    name: str,
+    edit_video: bool,
+    edit_audio: bool,
+) -> std.path.OsPath needs { std.sys.Fs } {
+    let src = std.sys.Fs.read(PLAYER_EDIT_REFERENCE_MP4) ?? []
+    let patched = player_edit_build_lead(src, edit_video, edit_audio)
+    let path = std.path.OsPath.from_str(std.path.join(dir_path, name))
+    std.sys.Fs.write_os(path, patched) ?? ()
+    path
+}
+
+@timeout(ms: 15000)
+test "live MP4 leading empty edit on both tracks plays 30 frames and 48000 audio frames" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        ui.WindowHost,
+        std.tasks.PoolTasks,
+        std.sys.HostTelemetry.Live,
+        bobine.codec.FfmpegRaw,
+    } {
+        let env_dir: str = player_test_env_lib_dir()
+        if env_dir.len() == 0u64 {
+            assert env_dir.len() == 0u64
+        } else {
+            let temp = std.test.TempDir.with_prefix("bobine-player-lead-both")?
+            defer std.test.TempDir.close_quiet(move temp)
+            let dir_path: str = std.test.TempDir.path(temp)
+            let path = player_edit_write_fixture(dir_path, "lead-both.mp4", true, true)
+            let probed = player_probe_film(path, env_dir)?
+            assert probed.video_edit_start_ns == .Some(500_000_000i64)
+            assert probed.video_edit_end_ns == .Some(1_500_000_000i64)
+            assert probed.audio_edit_start_ns == .Some(500_000_000i64)
+            assert probed.audio_edit_end_ns == .Some(1_500_000_000i64)
+            assert probed.audio_tracks[0u64].edit_start_ns == .Some(500_000_000i64)
+            assert probed.audio_tracks[0u64].edit_end_ns == .Some(1_500_000_000i64)
+            let report = run_player_fake_headless(PlayerConfig {
+                path: path
+                ffmpeg_lib_dir: env_dir
+                headless: true
+                play_to_end: true
+                duration_ms: 3_200u64
+            })?
+            assert report.reached_ended
+            assert report.video_eof
+            assert report.audio_eof
+            assert report.frames_rendered == 30u64
+            assert report.audio_frames_played == 48_000u64
+            assert report.underruns == 0u64
+            assert !report.silent_fallback
+            assert report.last_shown_pts_ns is .Some(pts)
+                && pts >= 500_000_000i64
+                && pts < 1_500_000_000i64
+        }
+    }
+}
+
+@timeout(ms: 10000)
+test "live MP4 leading empty edit presents no picture at 300 ms" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        ui.WindowHost,
+        std.tasks.PoolTasks,
+        std.sys.HostTelemetry.Live,
+        bobine.codec.FfmpegRaw,
+    } {
+        let env_dir: str = player_test_env_lib_dir()
+        if env_dir.len() == 0u64 {
+            assert env_dir.len() == 0u64
+        } else {
+            let temp = std.test.TempDir.with_prefix("bobine-player-lead-both-300")?
+            defer std.test.TempDir.close_quiet(move temp)
+            let dir_path: str = std.test.TempDir.path(temp)
+            let path = player_edit_write_fixture(dir_path, "lead-both.mp4", true, true)
+            let report = run_player_fake_headless(PlayerConfig {
+                path: path
+                ffmpeg_lib_dir: env_dir
+                headless: true
+                duration_ms: 300u64
+            })?
+            assert report.frames_rendered == 0u64
+            assert report.audio_frames_played == 0u64
+            assert report.underruns == 0u64
+            assert !report.silent_fallback
+        }
+    }
+}
+
+@timeout(ms: 15000)
+test "live MP4 leading video edit leaves audio unshifted" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        ui.WindowHost,
+        std.tasks.PoolTasks,
+        std.sys.HostTelemetry.Live,
+        bobine.codec.FfmpegRaw,
+    } {
+        let env_dir: str = player_test_env_lib_dir()
+        if env_dir.len() == 0u64 {
+            assert env_dir.len() == 0u64
+        } else {
+            let temp = std.test.TempDir.with_prefix("bobine-player-lead-video")?
+            defer std.test.TempDir.close_quiet(move temp)
+            let dir_path: str = std.test.TempDir.path(temp)
+            let path = player_edit_write_fixture(dir_path, "lead-video.mp4", true, false)
+            let report = run_player_fake_headless(PlayerConfig {
+                path: path
+                ffmpeg_lib_dir: env_dir
+                headless: true
+                play_to_end: true
+                duration_ms: 3_200u64
+            })?
+            assert report.reached_ended
+            assert report.video_eof
+            assert report.audio_eof
+            assert report.frames_rendered == 30u64
+            assert report.audio_frames_played == 72_000u64
+            assert report.underruns == 0u64
+            assert !report.silent_fallback
+        }
+    }
+}
+
+@timeout(ms: 15000)
+test "live silent MP4 leading edit renders all frames to EOF" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        ui.WindowHost,
+        std.tasks.PoolTasks,
+        std.sys.HostTelemetry.Live,
+        bobine.codec.FfmpegRaw,
+    } {
+        let env_dir: str = player_test_env_lib_dir()
+        if env_dir.len() == 0u64 {
+            assert env_dir.len() == 0u64
+        } else {
+            let temp = std.test.TempDir.with_prefix("bobine-player-lead-silent")?
+            defer std.test.TempDir.close_quiet(move temp)
+            let dir_path: str = std.test.TempDir.path(temp)
+            let src = std.sys.Fs.read(PLAYER_EDIT_SILENT_MP4)?
+            let patched = player_edit_build_silent_lead(src)
+            let path = std.path.OsPath.from_str(std.path.join(dir_path, "lead-silent.mp4"))
+            std.sys.Fs.write_os(path, patched)?
+            let probed = player_probe_film(path, env_dir)?
+            assert probed.video_edit_start_ns == .Some(500_000_000i64)
+            assert !probed.has_audio
+            let early = run_player_fake_headless(PlayerConfig {
+                path: path.clone()
+                ffmpeg_lib_dir: env_dir.clone()
+                headless: true
+                duration_ms: 300u64
+            })?
+            assert early.frames_rendered == 0u64
+            assert early.last_shown_pts_ns is .None
+            let full = run_player_fake_headless(PlayerConfig {
+                path: path
+                ffmpeg_lib_dir: env_dir
+                headless: true
+                play_to_end: true
+                duration_ms: 4_400u64
+            })?
+            assert full.reached_ended
+            assert full.video_eof
+            assert full.frames_rendered == 90u64
+            assert full.last_shown_pts_ns is .Some(pts)
+                && pts >= 3_400_000_000i64
+                && pts < 3_500_000_000i64
+        }
+    }
+}
+
+@timeout(ms: 15000)
+test "live MP4 pause inside leading edit keeps picture blank" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        ui.WindowHost,
+        std.tasks.PoolTasks,
+        std.sys.HostTelemetry.Live,
+        bobine.codec.FfmpegRaw,
+    } {
+        let env_dir: str = player_test_env_lib_dir()
+        if env_dir.len() == 0u64 {
+            assert env_dir.len() == 0u64
+        } else {
+            let temp = std.test.TempDir.with_prefix("bobine-player-paused-edit")?
+            defer std.test.TempDir.close_quiet(move temp)
+            let dir_path: str = std.test.TempDir.path(temp)
+            let both = player_edit_write_fixture(dir_path, "lead-both.mp4", true, true)
+            let video_only = player_edit_write_fixture(dir_path, "lead-video.mp4", true, false)
+            let paused_both = run_player_fake_headless(PlayerConfig {
+                path: both.clone()
+                ffmpeg_lib_dir: env_dir.clone()
+                headless: true
+                pause_at_ms: 100u64
+                pause_ms: 900u64
+                duration_ms: 300u64
+            })?
+            assert paused_both.frames_rendered == 0u64
+            assert paused_both.last_shown_pts_ns is .None
+            let paused_video = run_player_fake_headless(PlayerConfig {
+                path: video_only
+                ffmpeg_lib_dir: env_dir.clone()
+                headless: true
+                pause_at_ms: 100u64
+                pause_ms: 900u64
+                duration_ms: 300u64
+            })?
+            assert paused_video.frames_rendered == 0u64
+            assert paused_video.last_shown_pts_ns is .None
+            let sought = run_player_fake_headless(PlayerConfig {
+                path: both
+                ffmpeg_lib_dir: env_dir
+                headless: true
+                pause_at_ms: 100u64
+                pause_ms: 900u64
+                seek_at_ms: 200u64
+                seek_target_ns: .Some(250_000_000i64)
+                duration_ms: 400u64
+            })?
+            assert sought.seeks_completed == 1u64
+            assert sought.frames_rendered == 0u64
+            assert sought.last_shown_pts_ns is .None
+        }
+    }
+}
+
+@timeout(ms: 15000)
+test "live MP4 leading audio edit trims audio but keeps 45 video frames" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        ui.WindowHost,
+        std.tasks.PoolTasks,
+        std.sys.HostTelemetry.Live,
+        bobine.codec.FfmpegRaw,
+    } {
+        let env_dir: str = player_test_env_lib_dir()
+        if env_dir.len() == 0u64 {
+            assert env_dir.len() == 0u64
+        } else {
+            let temp = std.test.TempDir.with_prefix("bobine-player-lead-audio")?
+            defer std.test.TempDir.close_quiet(move temp)
+            let dir_path: str = std.test.TempDir.path(temp)
+            let path = player_edit_write_fixture(dir_path, "lead-audio.mp4", false, true)
+            let report = run_player_fake_headless(PlayerConfig {
+                path: path
+                ffmpeg_lib_dir: env_dir
+                headless: true
+                play_to_end: true
+                duration_ms: 3_200u64
+            })?
+            assert report.reached_ended
+            assert report.video_eof
+            assert report.audio_eof
+            assert report.frames_rendered == 45u64
+            assert report.audio_frames_played == 48_000u64
+            assert report.underruns == 0u64
+            assert !report.silent_fallback
+        }
+    }
+}
+
+@timeout(ms: 12000)
+test "live MP4 pause and paused seek inside long leading video edit do not time out" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        ui.WindowHost,
+        std.tasks.PoolTasks,
+        std.sys.HostTelemetry.Live,
+        bobine.codec.FfmpegRaw,
+    } {
+        let env_dir: str = player_test_env_lib_dir()
+        if env_dir.len() == 0u64 {
+            assert env_dir.len() == 0u64
+        } else {
+            let temp = std.test.TempDir.with_prefix("bobine-player-long-video-lead")?
+            defer std.test.TempDir.close_quiet(move temp)
+            let dir_path: str = std.test.TempDir.path(temp)
+            let src = std.sys.Fs.read(PLAYER_EDIT_REFERENCE_MP4)?
+            let patched = player_edit_build_video_lead_long(src, 120_000u32)
+            let path = std.path.OsPath.from_str(
+                std.path.join(dir_path, "video-plus25.mp4"),
+            )
+            std.sys.Fs.write_os(path, patched)?
+            let probed = player_probe_film(path, env_dir)?
+            assert probed.video_edit_start_ns == .Some(2_500_000_000i64)
+            let paused = run_player_fake_headless(PlayerConfig {
+                path: path.clone()
+                ffmpeg_lib_dir: env_dir.clone()
+                headless: true
+                pause_at_ms: 100u64
+                pause_ms: 5_000u64
+                duration_ms: 3_200u64
+            })?
+            assert paused.frames_rendered == 0u64
+            assert paused.last_shown_pts_ns is .None
+            assert paused.seeks_completed == 0u64
+            let sought = run_player_fake_headless(PlayerConfig {
+                path: path
+                ffmpeg_lib_dir: env_dir
+                headless: true
+                pause_at_ms: 100u64
+                pause_ms: 5_000u64
+                seek_at_ms: 200u64
+                seek_target_ns: .Some(250_000_000i64)
+                duration_ms: 3_200u64
+            })?
+            assert sought.frames_rendered == 0u64
+            assert sought.last_shown_pts_ns is .None
+            assert sought.seeks_completed == 1u64
+        }
+    }
+}
+
+@timeout(ms: 10000)
+test "paused seek into leading edit releases the displayed frame" {
+    let wake = bobine.audio.FakeWakeState.new()
+    let wake_output = wake.share()
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        ui.WindowHost,
+        std.tasks.PoolTasks,
+        std.sys.HostTelemetry.Live,
+        bobine.codec.FfmpegRaw,
+        bobine.audio.AudioOutput.Fake(move wake_output),
+        bobine.audio.AudioWake.Fake(move wake),
+    } {
+        bobine.audio.FakeAudio.set_realtime_pacing(true)
+        let env_dir: str = player_test_env_lib_dir()
+        if env_dir.len() == 0u64 {
+            assert env_dir.len() == 0u64
+        } else {
+            let temp = std.test.TempDir.with_prefix("bobine-player-blank-frame")?
+            defer std.test.TempDir.close_quiet(move temp)
+            let dir_path: str = std.test.TempDir.path(temp)
+            let src = std.sys.Fs.read(PLAYER_EDIT_SILENT_MP4)?
+            let patched = player_edit_build_silent_lead(src)
+            let path = std.path.OsPath.from_str(
+                std.path.join(dir_path, "lead-silent.mp4"),
+            )
+            std.sys.Fs.write_os(path, patched)?
+            let cfg = PlayerConfig {
+                path: path
+                ffmpeg_lib_dir: env_dir
+                headless: true
+                pause_at_ms: 750u64
+                pause_ms: 2_000u64
+                seek_at_ms: 900u64
+                seek_target_ns: .Some(250_000_000i64)
+                duration_ms: 1_250u64
+            }
+            let film = player_probe_film(cfg.path, cfg.ffmpeg_lib_dir)?
+            let session = bobine.playback.PlaybackSession.new()
+            let id = bobine.playback.begin_open(mut session)
+            assert bobine.playback.probe_succeeded(mut session, id, 0i64)
+            let state = PlayerState {
+                session: session
+                open_id: id
+                clock: player_make_media_clock(0i64, std.perf.now_ns(), 48000u32, .AudioMaster)
+            }
+            player_apply_film_metadata(mut state, film)
+            let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+            let bridge = std.sync.Shared.new_mutex<PlayerShared>(PlayerShared {})
+            defer std.sync.Shared.release_mutex<PlayerShared>(move bridge)
+            let probe_slot = std.sync.Shared.new_mutex<PlayerProbeSlot>(PlayerProbeSlot {})
+            defer std.sync.Shared.release_mutex<PlayerProbeSlot>(move probe_slot)
+            let first = player_epoch(
+                mut runner,
+                mut state,
+                bridge,
+                probe_slot,
+                film,
+                cfg,
+                0i64,
+                false,
+                false,
+            )
+            assert first is .Seek { target_ns: target } && target == 250_000_000i64
+            assert state.session.intent is .Pause
+            let old_id: ui.ImageId = state.frame_id
+            assert !old_id.is_none()
+            let next = player_epoch(
+                mut runner,
+                mut state,
+                bridge,
+                probe_slot,
+                film,
+                cfg,
+                250_000_000i64,
+                true,
+                false,
+            )
+            assert next is .Quit
+            assert state.seeks_completed == 1u64
+            assert state.frame_id.is_none()
+            runner.close()
+        }
+    }
+}

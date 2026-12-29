@@ -1,0 +1,131 @@
+namespace bobine.pipeline
+
+@derive(Copy, Eq)
+priv struct PlayerSpeedTransition {
+    generation: u64
+    seq: u64
+    switch_frame: u64
+    rate_milli: u32
+    old_delay_frames: u64 = 0u64
+}
+
+priv fn player_bridge_speed_request(
+    bridge: std.sync.Shared<std.sync.Mutex<PlayerShared>>,
+) -> (u32, u64, u64) {
+    std.sync.Shared.with_mutex<PlayerShared, (u32, u64, u64)>(
+        bridge,
+        |mut b: PlayerShared| -> (u32, u64, u64) {
+            (b.speed_milli, b.speed_request_seq, b.speed_applied_seq)
+        },
+    )
+}
+
+priv fn player_bridge_request_speed(
+    bridge: std.sync.Shared<std.sync.Mutex<PlayerShared>>,
+    speed_milli: u32,
+) -> u64 {
+    let seq: u64 = 0u64
+    std.sync.Shared.with_mutex<PlayerShared, ()>(bridge, |mut b: PlayerShared| {
+        b.speed_milli = speed_milli
+        b.speed_request_seq += 1u64
+        seq = b.speed_request_seq
+    })
+    seq
+}
+
+priv fn player_bridge_note_speed_applied(
+    bridge: std.sync.Shared<std.sync.Mutex<PlayerShared>>,
+    generation: u64,
+    seq: u64,
+) {
+    std.sync.Shared.with_mutex<PlayerShared, ()>(bridge, |mut b: PlayerShared| {
+        if b.generation == generation && seq > b.speed_applied_seq {
+            b.speed_applied_seq = seq
+        }
+    })
+}
+
+priv fn player_bridge_push_speed_transition(
+    bridge: std.sync.Shared<std.sync.Mutex<PlayerShared>>,
+    transition: PlayerSpeedTransition,
+) {
+    std.sync.Shared.with_mutex<PlayerShared, ()>(bridge, |mut b: PlayerShared| {
+        if b.generation == transition.generation {
+            b.speed_transitions.push(transition)
+            if transition.seq > b.speed_applied_seq {
+                b.speed_applied_seq = transition.seq
+            }
+        }
+    })
+}
+
+priv fn player_bridge_take_due_speed_transitions(
+    bridge: std.sync.Shared<std.sync.Mutex<PlayerShared>>,
+    generation: u64,
+    frames_played: u64,
+) -> Vec<PlayerSpeedTransition> {
+    let due: Vec<PlayerSpeedTransition> = []
+    std.sync.Shared.with_mutex<PlayerShared, ()>(bridge, |mut b: PlayerShared| {
+        let kept: Vec<PlayerSpeedTransition> = []
+        let i: u64 = 0u64
+        while i < b.speed_transitions.len() {
+            let item = b.speed_transitions[i]
+            if item.generation == generation && item.switch_frame <= frames_played {
+                due.push(item)
+            } else if item.generation == generation {
+                kept.push(item)
+            }
+            i += 1u64
+        }
+        b.speed_transitions = kept
+    })
+    due
+}
+
+
+priv fn player_bridge_pending_old_delay(
+    bridge: std.sync.Shared<std.sync.Mutex<PlayerShared>>,
+    generation: u64,
+    frames_played: u64,
+) -> Option<u64> {
+    let found: Option<u64> = .None
+    std.sync.Shared.with_mutex<PlayerShared, ()>(bridge, |mut b: PlayerShared| {
+        let best_switch: u64 = std.u64.MAX
+        let i: u64 = 0u64
+        while i < b.speed_transitions.len() {
+            let item = b.speed_transitions[i]
+            if item.generation == generation
+                && item.switch_frame > frames_played
+                && item.switch_frame < best_switch {
+                best_switch = item.switch_frame
+                found = .Some(item.old_delay_frames)
+            }
+            i += 1u64
+        }
+    })
+    found
+}
+
+priv fn player_bridge_clear_speed_transitions(
+    bridge: std.sync.Shared<std.sync.Mutex<PlayerShared>>,
+) {
+    std.sync.Shared.with_mutex<PlayerShared, ()>(bridge, |mut b: PlayerShared| {
+        b.speed_transitions = []
+    })
+}
+
+priv fn player_bridge_has_pending_speed_transitions(
+    bridge: std.sync.Shared<std.sync.Mutex<PlayerShared>>,
+    generation: u64,
+) -> bool {
+    std.sync.Shared.with_mutex<PlayerShared, bool>(bridge, |mut b: PlayerShared| -> bool {
+        let i: u64 = 0u64
+        while i < b.speed_transitions.len() {
+            if b.speed_transitions[i].generation == generation {
+                return true
+            }
+            i += 1u64
+        }
+        false
+    })
+}

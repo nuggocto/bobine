@@ -11,8 +11,12 @@ priv fn player_yuv420p_bytes(width: u64, height: u64) -> Option<u64> {
     .Some(luma + 2u64 * cw * ch)
 }
 
-/// Keeps two worker YUV buffers, two RGBA buffers, and queued pictures under the memory ceiling.
-priv fn player_picture_queue_capacity(width: u64, height: u64) -> Option<(u64, u64)> {
+/// Keeps two worker YUV buffers, RGBA buffers, rotation scratch, and queued pictures under the memory ceiling.
+priv fn player_picture_queue_capacity(
+    width: u64,
+    height: u64,
+    rotated: bool,
+) -> Option<(u64, u64)> {
     let yuv_opt = player_yuv420p_bytes(width, height)
     let yuv_bytes: u64 = match yuv_opt {
         .Some(value) => value
@@ -22,7 +26,16 @@ priv fn player_picture_queue_capacity(width: u64, height: u64) -> Option<(u64, u
     if rgba_bytes == 0u64 {
         return .None
     }
-    let fixed_bytes: u64 = 2u64 * yuv_bytes + 2u64 * rgba_bytes
+    let base_bytes: u64 = 2u64 * yuv_bytes + 2u64 * rgba_bytes
+    let fixed_bytes: u64 = if !rotated {
+        base_bytes
+    } else if rgba_bytes <= PLAYER_ROTATE_SCRATCH_MAX_RGBA_BYTES {
+        // Normal rotated frames keep the reusable full-frame rotation scratch.
+        std.u64.saturating_add(base_bytes, rgba_bytes)
+    } else {
+        // Large rotated frames convert one luma row at a time with tiny strip buffers.
+        std.u64.saturating_add(base_bytes, width * 6u64 + 8u64)
+    }
     if fixed_bytes > PLAYER_MAX_VIDEO_MEMORY_BYTES {
         return .None
     }
@@ -34,21 +47,21 @@ priv fn player_picture_queue_capacity(width: u64, height: u64) -> Option<(u64, u
     .Some((max_items, max_items * rgba_bytes))
 }
 
-priv fn player_video_packet_queue(has_audio: bool) -> Result<BoundedQueue<PlayerPacketItem>, QueueConfigError> {
+priv fn player_video_packet_queue(has_audio: bool) -> Result<BoundedQueue<PlayerPacket>, QueueConfigError> {
     let bytes: u64 = if has_audio {
         PLAYER_VIDEO_PACKET_BYTES_AUDIO
     } else {
         MAX_COMPRESSED_BYTES
     }
-    try BoundedQueue.new<PlayerPacketItem>(
+    try BoundedQueue.new<PlayerPacket>(
         MAX_PACKETS_PER_TRACK,
         bytes,
         MAX_SINGLE_PACKET_BYTES,
     )
 }
 
-priv fn player_audio_packet_queue() -> Result<BoundedQueue<PlayerPacketItem>, QueueConfigError> {
-    try BoundedQueue.new<PlayerPacketItem>(
+priv fn player_audio_packet_queue() -> Result<BoundedQueue<PlayerPacket>, QueueConfigError> {
+    try BoundedQueue.new<PlayerPacket>(
         MAX_PACKETS_PER_TRACK,
         PLAYER_AUDIO_PACKET_BYTES,
         MAX_SINGLE_PACKET_BYTES,
@@ -63,84 +76,25 @@ priv fn player_picture_queue(
     try BoundedQueue.new<PlayerPictureItem>(max_items, max_bytes, item_bytes)
 }
 
-priv fn player_copy_exact_bytes(src: [u8]) -> Vec<u8> {
-    let out: Vec<u8> = Vec.with_capacity(src.len())
-    for b in src {
-        out.push(b)
-    }
-    out
-}
-
-priv fn player_sleep_ns(ns: u64) needs { std.tasks.Tasks } {
-    let slept: Result<(), std.tasks.Cancelled> = try std.tasks.sleep(std.time.nanos(ns))
-    match slept {
-        .Ok(_) => ()
-        .Err(_) => ()
-    }
-}
-
-// Host poll sleeps in FFI without lending the pool token, so constrained pools need an explicit yield.
-priv fn player_yield_pool_token() needs { std.tasks.Tasks } {
-    if std.tasks.Tasks.width() <= PLAYER_CONSTRAINED_POOL_WIDTH {
-        player_sleep_ns(1_000_000u64)
-    }
-}
-
-priv fn player_share_optional_queue(
-    q: Option<BoundedQueue<PlayerPacketItem>>,
-) -> Option<BoundedQueue<PlayerPacketItem>> {
-    match q {
-        .Some(queue) => .Some(queue.share())
-        .None => .None
-    }
-}
-
-priv fn player_close_optional_queue(q: Option<BoundedQueue<PlayerPacketItem>>) {
-    match q {
-        .Some(queue) => BoundedQueue.close(queue)
-        .None => ()
-    }
-}
-
-priv fn player_release_optional_queue(move q: Option<BoundedQueue<PlayerPacketItem>>) {
-    match move q {
-        .Some(queue) => BoundedQueue.release(move queue)
-        .None => ()
-    }
-}
-
-priv fn player_send_optional_queue(
-    q: Option<BoundedQueue<PlayerPacketItem>>,
-    move item: PlayerPacketItem,
-    bytes: u64,
-) -> Result<(), QueueSendError> {
-    match q {
-        .Some(queue) => queue.send(move item, bytes)
-        .None => .Err(.Closed)
-    }
-}
-
-priv fn player_try_recv_optional_queue(
-    q: Option<BoundedQueue<PlayerPacketItem>>,
-) -> Result<PlayerPacketItem, QueueRecvError> {
-    match q {
-        .Some(queue) => queue.try_recv()
-        .None => .Err(.Closed)
-    }
-}
-
 priv struct PlayerShared {
     want_stop: bool = false
     audio_stop: bool = false
     demux_paused: bool = false
+    paused_stepping: bool = false
+    paused_target_delivered: bool = false
+    paused_seek_active: bool = false
+    paused_seek_managed: bool = false
+    paused_audio_needs_realign: bool = false
     fatal_error: Option<PlayerError> = .None
     audio_init_done: bool = false
     audio_opened: bool = false
     audio_open_error: Option<bobine.audio.AudioError> = .None
     audio_done: bool = false
     audio_eof: bool = false
+    audio_eof_mono_ns: u64 = 0u64
     audio_waiting_for_packets: bool = false
     audio_paused: bool = false
+    seek_audio_unblock: bool = false
     device_lost: bool = false
     generation: u64 = 0u64
     ui_media_ns: i64 = 0i64
@@ -156,6 +110,11 @@ priv struct PlayerShared {
     underruns: u64 = 0u64
     underrun_epoch: u64 = 0u64
     last_update_mono_ns: u64 = 0u64
+    resampler_delay_frames: u64 = 0u64
+    speed_milli: u32 = 1000u32
+    speed_request_seq: u64 = 0u64
+    speed_applied_seq: u64 = 0u64
+    speed_transitions: Vec<PlayerSpeedTransition> = []
     volume: bobine.audio.VolumeControl = bobine.audio.VolumeControl {}
     video_frames_decoded: u64 = 0u64
     video_done: bool = false
@@ -167,14 +126,21 @@ priv fn player_shared_copy(snap: PlayerShared) -> PlayerShared {
         want_stop: snap.want_stop
         audio_stop: snap.audio_stop
         demux_paused: snap.demux_paused
+        paused_stepping: snap.paused_stepping
+        paused_target_delivered: snap.paused_target_delivered
+        paused_seek_active: snap.paused_seek_active
+        paused_seek_managed: snap.paused_seek_managed
+        paused_audio_needs_realign: snap.paused_audio_needs_realign
         fatal_error: snap.fatal_error
         audio_init_done: snap.audio_init_done
         audio_opened: snap.audio_opened
         audio_open_error: snap.audio_open_error
         audio_done: snap.audio_done
         audio_eof: snap.audio_eof
+        audio_eof_mono_ns: snap.audio_eof_mono_ns
         audio_waiting_for_packets: snap.audio_waiting_for_packets
         audio_paused: snap.audio_paused
+        seek_audio_unblock: snap.seek_audio_unblock
         device_lost: snap.device_lost
         generation: snap.generation
         ui_media_ns: snap.ui_media_ns
@@ -190,6 +156,11 @@ priv fn player_shared_copy(snap: PlayerShared) -> PlayerShared {
         underruns: snap.underruns
         underrun_epoch: snap.underrun_epoch
         last_update_mono_ns: snap.last_update_mono_ns
+        resampler_delay_frames: snap.resampler_delay_frames
+        speed_milli: snap.speed_milli
+        speed_request_seq: snap.speed_request_seq
+        speed_applied_seq: snap.speed_applied_seq
+        speed_transitions: snap.speed_transitions.clone()
         volume: snap.volume
         video_frames_decoded: snap.video_frames_decoded
         video_done: snap.video_done
@@ -205,13 +176,23 @@ priv fn player_bridge_snapshot(
     })
 }
 
-priv fn player_bridge_reset_epoch(bridge: std.sync.Shared<std.sync.Mutex<PlayerShared>>) {
+priv fn player_bridge_reset_epoch(
+    bridge: std.sync.Shared<std.sync.Mutex<PlayerShared>>,
+    start_paused: bool,
+) {
     std.sync.Shared.with_mutex<PlayerShared, ()>(bridge, |mut b: PlayerShared| {
         let decoded: u64 = b.video_frames_decoded
         let volume = b.volume
+        let speed: u32 = b.speed_milli
+        let request_seq: u64 = b.speed_request_seq
         b = PlayerShared {}
         b.video_frames_decoded = decoded
         b.volume = volume
+        b.speed_milli = speed
+        b.speed_request_seq = request_seq
+        b.speed_applied_seq = request_seq
+        b.paused_seek_active = start_paused
+        b.paused_seek_managed = true
     })
 }
 
@@ -251,6 +232,74 @@ priv fn player_bridge_set_demux_paused(
 priv fn player_bridge_demux_paused(bridge: std.sync.Shared<std.sync.Mutex<PlayerShared>>) -> bool {
     std.sync.Shared.with_mutex<PlayerShared, bool>(bridge, |mut b: PlayerShared| -> bool {
         b.demux_paused
+    })
+}
+
+priv fn player_bridge_paused_target_delivered(
+    bridge: std.sync.Shared<std.sync.Mutex<PlayerShared>>,
+) -> bool {
+    std.sync.Shared.with_mutex<PlayerShared, bool>(bridge, |mut b: PlayerShared| -> bool {
+        b.paused_target_delivered
+    })
+}
+
+priv fn player_bridge_is_paused_seek_active(
+    bridge: std.sync.Shared<std.sync.Mutex<PlayerShared>>,
+) -> bool {
+    std.sync.Shared.with_mutex<PlayerShared, bool>(bridge, |mut b: PlayerShared| -> bool {
+        b.paused_seek_active
+    })
+}
+
+priv fn player_bridge_set_paused_seek_active(
+    bridge: std.sync.Shared<std.sync.Mutex<PlayerShared>>,
+    active: bool,
+) {
+    std.sync.Shared.with_mutex<PlayerShared, ()>(bridge, |mut b: PlayerShared| {
+        b.paused_seek_active = active
+    })
+}
+
+priv fn player_bridge_paused_seek_managed(
+    bridge: std.sync.Shared<std.sync.Mutex<PlayerShared>>,
+) -> bool {
+    std.sync.Shared.with_mutex<PlayerShared, bool>(bridge, |mut b: PlayerShared| -> bool {
+        b.paused_seek_managed
+    })
+}
+
+priv fn player_bridge_mark_paused_target_delivered(
+    bridge: std.sync.Shared<std.sync.Mutex<PlayerShared>>,
+) {
+    std.sync.Shared.with_mutex<PlayerShared, ()>(bridge, |mut b: PlayerShared| {
+        b.paused_target_delivered = true
+        b.paused_seek_active = false
+    })
+}
+
+priv fn player_bridge_paused_audio_needs_realign(
+    bridge: std.sync.Shared<std.sync.Mutex<PlayerShared>>,
+) -> bool {
+    std.sync.Shared.with_mutex<PlayerShared, bool>(bridge, |mut b: PlayerShared| -> bool {
+        b.paused_audio_needs_realign
+    })
+}
+
+priv fn player_bridge_note_paused_audio_realign(
+    bridge: std.sync.Shared<std.sync.Mutex<PlayerShared>>,
+) {
+    std.sync.Shared.with_mutex<PlayerShared, ()>(bridge, |mut b: PlayerShared| {
+        b.paused_audio_needs_realign = true
+    })
+}
+
+priv fn player_bridge_take_paused_audio_realign(
+    bridge: std.sync.Shared<std.sync.Mutex<PlayerShared>>,
+) -> bool {
+    std.sync.Shared.with_mutex<PlayerShared, bool>(bridge, |mut b: PlayerShared| -> bool {
+        let needed: bool = b.paused_audio_needs_realign
+        b.paused_audio_needs_realign = false
+        needed
     })
 }
 
@@ -295,8 +344,10 @@ priv fn player_bridge_note_audio_opened(
         b.audio_open_error = .None
         b.audio_done = false
         b.audio_eof = false
+        b.audio_eof_mono_ns = 0u64
         b.audio_waiting_for_packets = false
         b.audio_paused = start_paused
+        b.seek_audio_unblock = false
         b.device_lost = false
         b.generation = generation
         b.sample_rate = config.sample_rate
@@ -307,7 +358,25 @@ priv fn player_bridge_note_audio_opened(
         b.device_frames_consumed = 0u64
         b.underruns = 0u64
         b.underrun_epoch = 0u64
+        b.speed_applied_seq = b.speed_request_seq
+        b.speed_transitions = []
         b.last_update_mono_ns = std.perf.now_ns()
+    })
+}
+
+priv fn player_bridge_note_seek_audio_unblock(
+    bridge: std.sync.Shared<std.sync.Mutex<PlayerShared>>,
+) {
+    std.sync.Shared.with_mutex<PlayerShared, ()>(bridge, |mut b: PlayerShared| {
+        b.seek_audio_unblock = true
+    })
+}
+
+priv fn player_bridge_is_audio_paused(
+    bridge: std.sync.Shared<std.sync.Mutex<PlayerShared>>,
+) -> bool {
+    std.sync.Shared.with_mutex<PlayerShared, bool>(bridge, |mut b: PlayerShared| -> bool {
+        b.audio_paused
     })
 }
 
@@ -344,9 +413,11 @@ priv fn player_bridge_apply_position(
     played: u64,
     underruns: u64,
     dev_consumed: u64,
+    delay_frames: u64,
 ) {
     b.frames_played = played
     b.underruns = std.num.max(b.underruns, underruns)
+    b.resampler_delay_frames = delay_frames
     if dev_consumed > b.device_frames_consumed {
         b.device_frames_consumed = dev_consumed
         b.last_update_mono_ns = std.perf.now_ns()
@@ -358,9 +429,10 @@ priv fn player_bridge_note_position(
     pos: bobine.audio.OutputPosition,
     played: u64,
     dev_consumed: u64,
+    delay_frames: u64,
 ) {
     std.sync.Shared.with_mutex<PlayerShared, ()>(bridge, |mut b: PlayerShared| {
-        player_bridge_apply_position(mut b, played, pos.underruns, dev_consumed)
+        player_bridge_apply_position(mut b, played, pos.underruns, dev_consumed, delay_frames)
     })
 }
 
@@ -369,9 +441,10 @@ priv fn player_bridge_note_paused(
     played: u64,
     underruns: u64,
     dev_consumed: u64,
+    delay_frames: u64,
 ) {
     std.sync.Shared.with_mutex<PlayerShared, ()>(bridge, |mut b: PlayerShared| {
-        player_bridge_apply_position(mut b, played, underruns, dev_consumed)
+        player_bridge_apply_position(mut b, played, underruns, dev_consumed, delay_frames)
         b.audio_paused = true
         b.audio_waiting_for_packets = false
     })
@@ -382,10 +455,12 @@ priv fn player_bridge_note_resumed(
     played: u64,
     underruns: u64,
     dev_consumed: u64,
+    delay_frames: u64,
 ) {
     std.sync.Shared.with_mutex<PlayerShared, ()>(bridge, |mut b: PlayerShared| {
-        player_bridge_apply_position(mut b, played, underruns, dev_consumed)
+        player_bridge_apply_position(mut b, played, underruns, dev_consumed, delay_frames)
         b.audio_paused = false
+        b.paused_seek_active = false
         b.last_update_mono_ns = std.perf.now_ns()
     })
 }
@@ -398,6 +473,8 @@ priv fn player_bridge_set_audio_paused(
         b.audio_paused = paused
         if paused {
             b.audio_waiting_for_packets = false
+        } else {
+            b.paused_seek_active = false
         }
     })
 }
@@ -463,11 +540,13 @@ priv fn player_bridge_note_gap_rebase(
     anchor_ns: i64,
     anchor_device_frames: u64,
 ) {
+    let now_ns: u64 = std.perf.now_ns()
     std.sync.Shared.with_mutex<PlayerShared, ()>(bridge, |mut b: PlayerShared| {
         b.audio_anchor_ns = anchor_ns
         b.audio_anchor_device_frames = anchor_device_frames
         b.gap_rebase_epoch += 1u64
         b.audio_waiting_for_packets = false
+        b.last_update_mono_ns = now_ns
     })
 }
 
@@ -476,9 +555,10 @@ priv fn player_bridge_note_underrun(
     pos: bobine.audio.OutputPosition,
     played: u64,
     dev_consumed: u64,
+    delay_frames: u64,
 ) {
     std.sync.Shared.with_mutex<PlayerShared, ()>(bridge, |mut b: PlayerShared| {
-        player_bridge_apply_position(mut b, played, pos.underruns, dev_consumed)
+        player_bridge_apply_position(mut b, played, pos.underruns, dev_consumed, delay_frames)
         b.underrun_epoch += 1u64
     })
 }
@@ -510,6 +590,7 @@ priv fn player_bridge_note_audio_done(
         b.audio_waiting_for_packets = false
         if eof {
             b.audio_eof = true
+            b.audio_eof_mono_ns = std.perf.now_ns()
         }
     })
 }
@@ -545,10 +626,11 @@ priv fn player_bridge_inc_decoded(
 priv fn player_clock_sample(
     frames_played: u64,
     sample_rate: u32,
+    delay_frames: u64,
 ) -> bobine.playback.AudioClockSample {
     bobine.playback.AudioClockSample {
         frames_played: frames_played
-        resampler_delay_frames: 0u64
+        resampler_delay_frames: delay_frames
         underrun_silence_frames: 0u64
         sample_rate: sample_rate
     }
@@ -618,129 +700,5 @@ priv fn player_media_ns_to_out_frames(target_ns: i64, sample_rate: u32) -> u64 {
     match result {
         .Ok(v) => if v <= 0i64 { 0u64 } else { v.to_u64() }
         .Err(_) => 0u64
-    }
-}
-
-priv fn player_signed_ns_to_samples_round(ns: i64, sample_rate: u32) -> i64 {
-    if sample_rate == 0u32 {
-        return 0i64
-    }
-    let negative: bool = ns < 0i64
-    let samples_u: u64 = bobine.codec.ns_to_samples_round(std.i64.unsigned_abs(ns), sample_rate)
-    if samples_u > std.i64.MAX.to_u64() {
-        if negative {
-            return std.i64.MIN
-        }
-        return std.i64.MAX
-    }
-    let samples: i64 = samples_u.to_i64()
-    if negative {
-        -samples
-    } else {
-        samples
-    }
-}
-
-priv fn player_signed_div_round_nearest(value: i64, divisor: u64) -> i64 {
-    if divisor == 0u64 {
-        return 0i64
-    }
-    let negative: bool = value < 0i64
-    let abs_value: u64 = std.i64.unsigned_abs(value)
-    let quotient: u64 = abs_value / divisor
-    let remainder: u64 = abs_value % divisor
-    let rounded_mag: u64 = if remainder > 0u64 && remainder >= divisor - remainder {
-        std.u64.saturating_add(quotient, 1u64)
-    } else {
-        quotient
-    }
-    if rounded_mag > std.i64.MAX.to_u64() {
-        if negative {
-            return std.i64.MIN
-        }
-        return std.i64.MAX
-    }
-    let rounded: i64 = rounded_mag.to_i64()
-    if negative {
-        -rounded
-    } else {
-        rounded
-    }
-}
-
-priv fn player_audio_snap_pts_sample(
-    st: PlayerAudioState,
-    raw_sample: i64,
-    frame_frames: u64,
-    frame_rate: u32,
-) -> i64 {
-    if st.audio_frame_samples == 0u64
-        || st.audio_frame_samples > std.i64.MAX.to_u64()
-        || frame_frames != st.audio_frame_samples
-        || frame_rate == 0u32 {
-        return raw_sample
-    }
-    let origin: i64 = match st.audio_origin_sample {
-        .Some(value) => value
-        .None => return raw_sample
-    }
-    let delta: i64 = std.i64.saturating_sub(raw_sample, origin)
-    let steps: i64 = player_signed_div_round_nearest(delta, st.audio_frame_samples)
-    let step_samples: i64 = st.audio_frame_samples.to_i64()
-    let snapped_delta: i64 = std.i64.saturating_mul(steps, step_samples)
-    let snapped: i64 = std.i64.saturating_add(origin, snapped_delta)
-    let error: u64 = std.i64.unsigned_abs(std.i64.saturating_sub(snapped, raw_sample))
-    let max_quant_samples: u64 =
-        std.u64.saturating_add(
-            bobine.codec.ns_to_samples_round(st.timestamp_scale_ns, frame_rate),
-            1u64,
-        )
-    if error <= max_quant_samples {
-        snapped
-    } else {
-        raw_sample
-    }
-}
-
-priv fn player_samples_to_ns(sample_index: i64, sample_rate: u32) -> i64 {
-    if sample_rate == 0u32 {
-        return 0i64
-    }
-    let negative: bool = sample_index < 0i64
-    let wide = std.u64.mul_wide(std.i64.unsigned_abs(sample_index), 1_000_000_000u64)
-    let qr = std.u64.div_rem_wide(wide, sample_rate.to_u64()) catch {
-        std.DivByZero { .. } | std.Overflow { .. } => {
-            if negative {
-                return std.i64.MIN
-            }
-            return std.i64.MAX
-        }
-    }
-    if negative {
-        if qr.0 >= 9_223_372_036_854_775_808u64 {
-            std.i64.MIN
-        } else {
-            -qr.0.to_i64()
-        }
-    } else if qr.0 > std.i64.MAX.to_u64() {
-        std.i64.MAX
-    } else {
-        qr.0.to_i64()
-    }
-}
-
-priv fn player_max_queued_frames(sample_rate: u32) -> u64 {
-    let raw: u64 = (sample_rate.to_u64() * MAX_QUEUED_PCM_MS) / 1_000u64
-    std.num.max(1u64, raw)
-}
-
-priv fn player_resampler_opt(
-    in_rate: u32,
-    out_rate: u32,
-) -> Option<bobine.resample.StereoResampler> {
-    try { .Some(bobine.resample.StereoResampler.new(in_rate, out_rate)?) } catch {
-        bobine.resample.ResampleError.InvalidSampleRate
-        | bobine.resample.ResampleError.InvalidStereoSlice
-        | bobine.resample.ResampleError.ChannelDesync => .None
     }
 }

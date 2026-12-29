@@ -1,0 +1,742 @@
+namespace bobine.pipeline
+
+priv const PLAYER_SPEED_REFERENCE_MP4: str = "fixtures/reference-h264-aac.mp4"
+
+priv fn player_speed_test_state(rate_milli: u32) -> Result<PlayerAudioState, PlayerError> {
+    let wsola = match player_wsola_opt(48_000u32, rate_milli) {
+        .Some(value) => value
+        .None => return .Err(.Decoder { err: .UnsupportedFormat })
+    }
+    .Ok(PlayerAudioState {
+        generation: 1u64
+        out_rate: 48_000u32
+        period_frames: 960u64
+        device_buffer_frames: 4_800u64
+        can_pause: true
+        max_queued_frames: 48_000u64
+        decoded_rate: 48_000u32
+        wsola: .Some(wsola)
+        speed_milli: rate_milli
+        ring: player_replay_ring_new(1u64)
+    })
+}
+
+priv fn player_speed_test_process(
+    mut st: PlayerAudioState,
+    input: [f32],
+    mut out: Vec<f32>,
+) -> Result<u64, PlayerError> {
+    let scaler_opt = std.mem.replace(mut st.wsola, .None)
+    let scaler = match scaler_opt {
+        .Some(value) => value
+        .None => return .Err(.Decoder { err: .Internal })
+    }
+    let process_result: Result<u64, bobine.resample.WsolaError> =
+        try scaler.process(input, mut out)
+    st.wsola = .Some(scaler)
+    match process_result {
+        .Ok(produced) => .Ok(produced)
+        .Err(_) => .Err(.Decoder { err: .Internal })
+    }
+}
+
+priv fn player_test_copy_bytes(src: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(src.len())
+    for b in src {
+        out.push(b)
+    }
+    out
+}
+
+priv fn player_speed_delay_audio_track(src: Vec<u8>) -> Vec<u8> {
+    let bytes: Vec<u8> = Vec.with_capacity(src.len() + 32u64)
+    let si: u64 = 0u64
+    while si < src.len() {
+        bytes.push(src[si])
+        si += 1u64
+    }
+    let mvhd: u64 = player_edit_find_tag(bytes.view_of(), [109u8, 118u8, 104u8, 100u8], false)
+    let mvhd_dur: u32 = player_edit_read_u32_be(bytes.view_of(), mvhd + 20u64)
+    player_edit_write_u32_be(mut bytes, mvhd + 20u64, mvhd_dur + 24_000u32)
+    let tkhd: u64 = player_edit_find_tag(bytes.view_of(), [116u8, 107u8, 104u8, 100u8], true)
+    let tkhd_dur: u32 = player_edit_read_u32_be(bytes.view_of(), tkhd + 24u64)
+    player_edit_write_u32_be(mut bytes, tkhd + 24u64, tkhd_dur + 24_000u32)
+    let elst: u64 = player_edit_find_tag(bytes.view_of(), [101u8, 108u8, 115u8, 116u8], true)
+    player_edit_write_u32_be(mut bytes, elst + 8u64, 2u32)
+    bytes = player_edit_insert_empty_edit(mut bytes, true, 12u32)
+    bytes
+}
+
+priv fn player_test_add_secondary_audio_packets(
+    mut packets: Vec<PlayerSyntheticPacket>,
+    enabled: bool,
+) {
+    if !enabled {
+        return
+    }
+    let extra_src: Vec<u8> = []
+    let extra_pts: i64 = 0i64
+    for packet in packets {
+        if packet.track_number == 2u64 && extra_src.len() == 0u64 {
+            extra_pts = packet.pts_ns
+            extra_src = player_test_copy_bytes(packet.data.view_of())
+        }
+    }
+    let extra_i: u64 = 0u64
+    while extra_i < 4u64 && extra_src.len() > 0u64 {
+        packets.push(PlayerSyntheticPacket {
+            track_number: 3u64
+            pts_ns: std.i64.saturating_add(
+                extra_pts,
+                extra_i.to_i64() * 1_000_000i64,
+            )
+            keyframe: true
+            data: player_test_copy_bytes(extra_src.view_of())
+        })
+        extra_i += 1u64
+    }
+}
+
+priv fn player_speed_test_burst(
+    sample_rate: u32,
+    frames: u64,
+    center: u64,
+    half: u64,
+) -> Vec<f32> {
+    let out: Vec<f32> = Vec.filled(frames * 2u64, 0.0f32)
+    let len: u64 = half * 2u64
+    for k in (center - half)..(center + half) {
+        let u: f64 = (k - (center - half)).to_f64() / len.to_f64()
+        let env: f64 = 0.5f64 - 0.5f64 * std.f64.cos(std.f64.TAU * u)
+        let t: f64 = (k.to_f64() - center.to_f64()) / sample_rate.to_f64()
+        let v: f32 = (std.f64.sin(std.f64.TAU * 1000.0 * t) * 0.5f64 * env).to_f32()
+        out[k * 2u64] = v
+        out[k * 2u64 + 1u64] = v
+    }
+    out
+}
+
+@timeout(ms: 5000)
+test "seek anchor keeps raw frames before applying resampler delay" {
+    let sample_rate: u32 = 48_000u32
+    let session = bobine.playback.PlaybackSession.new()
+    let id = bobine.playback.begin_open(mut session)
+    assert bobine.playback.probe_succeeded(mut session, id, 0i64)
+    let gen = session.generation
+    let bridge = std.sync.Shared.new_mutex<PlayerShared>(PlayerShared {
+        generation: gen
+        sample_rate: sample_rate
+        audio_opened: true
+        start_anchor_known: true
+        start_media_ns: 1_000_000_000i64
+        start_media_frames: 48_000u64
+        resampler_delay_frames: 378u64
+    })
+    defer std.sync.Shared.release_mutex<PlayerShared>(move bridge)
+    let state = PlayerState {
+        session: session
+        clock: player_make_media_clock(1_000_000_000i64, 0u64, sample_rate, .AudioMaster)
+        clock_anchored: false
+        has_audio: true
+    }
+    state.clock.paused = true
+    state.clock.rate_milli = 4_000u32
+    let snap = player_bridge_snapshot(bridge)
+    player_anchor_clock_from_bridge(mut state, snap, 0u64, false)
+    assert state.clock.anchor_audio_frames == 48_000u64
+    let sample = player_clock_sample(
+        48_000u64 + 14_240u64 + 378u64,
+        sample_rate,
+        378u64,
+    )
+    let reported: i64 = bobine.playback.update_audio(mut state.clock, sample, 1u64)?
+    let expected: i64 = player_samples_to_ns(104_960i64, sample_rate)
+    assert reported == expected
+}
+
+@timeout(ms: 10000)
+test "speed pipeline marker timing stays within 30 ms across speeds" {
+    let sample_rate: u32 = 48_000u32
+    let frames: u64 = 80_000u64
+    let center: u64 = 56_960u64
+    let input = player_speed_test_burst(sample_rate, frames, center, 4_800u64)
+    let rates: [u32; 4] = [1_000u32, 1_500u32, 2_000u32, 4_000u32]
+    for rate in rates {
+        let st = player_speed_test_state(rate)?
+        let out: Vec<f32> = Vec.with_capacity<f32>(160_000u64)
+        let produced: u64 = player_speed_test_process(mut st, input.view_of(), mut out)?
+        st.device_frames_written = produced
+        let delay_frames: u64 = player_audio_resampler_delay_frames(st)
+        let peak: f32 = 0.0f32
+        let peak_frame: u64 = 0u64
+        let i: u64 = 0u64
+        while i < out.len() / 2u64 {
+            let raw: f32 = out[i * 2u64]
+            let mag: f32 = if raw < 0.0f32 { -raw } else { raw }
+            if mag > peak {
+                peak = mag
+                peak_frame = i
+            }
+            i += 1u64
+        }
+        assert peak > 0.1f32
+        let clk = player_make_media_clock(0i64, 0u64, sample_rate, .AudioMaster)
+        clk.rate_milli = rate
+        let sample = player_clock_sample(peak_frame, sample_rate, delay_frames)
+        let media_ns: i64 = bobine.playback.update_audio(mut clk, sample, 0u64)?
+        let expected_ns: i64 =
+            (center.to_i64() * 1_000_000_000i64) / sample_rate.to_i64()
+        let diff: i64 = std.i64.saturating_sub(media_ns, expected_ns)
+        let error: u64 = std.i64.unsigned_abs(diff)
+        assert error < 30_000_000u64
+    }
+}
+
+@timeout(ms: 15000)
+test "speed transitions preserve exact clock across sixteen alternating switches" {
+    let sample_rate: u32 = 48_000u32
+    let generation: u64 = 1u64
+    let st = player_speed_test_state(1_000u32)?
+    let bridge = std.sync.Shared.new_mutex<PlayerShared>(PlayerShared {
+        generation: generation
+    })
+    defer std.sync.Shared.release_mutex<PlayerShared>(move bridge)
+    let clk = player_make_media_clock(0i64, 0u64, sample_rate, .AudioMaster)
+    clk.rate_milli = 1_000u32
+    let initial_delay: u64 = player_audio_resampler_delay_frames(st)
+    let initial_sample = player_clock_sample(0u64, sample_rate, initial_delay)
+    let _ = bobine.playback.update_audio(mut clk, initial_sample, 0u64)?
+    let input: Vec<f32> = Vec.filled(1_600u64 * 2u64, 0.0f32)
+    let out: Vec<f32> = Vec.with_capacity<f32>(8_000u64)
+    let prev_frame: u64 = 0u64
+    let expected_ns: i64 = 0i64
+    let seq: u64 = 0u64
+    let i: u64 = 0u64
+    while i < 16u64 {
+        let old_rate: u32 = st.speed_milli
+        let produced: u64 =
+            player_speed_test_process(mut st, input.view_of(), mut out)?
+        st.device_frames_written =
+            std.u64.saturating_add(st.device_frames_written, produced)
+        let switch_frame: u64 =
+            std.u64.saturating_add(st.media_base_frame, st.device_frames_written)
+        let old_delay_expected: u64 = player_audio_resampler_delay_frames(st)
+        let new_rate: u32 = if old_rate == 1_000u32 { 2_000u32 } else { 1_000u32 }
+        seq += 1u64
+        player_audio_apply_speed(mut st, new_rate, seq, bridge)
+        let new_snapshot_delay: u64 = player_audio_resampler_delay_frames(st)
+        if switch_frame > 0u64 {
+            let before: u64 = switch_frame - 1u64
+            let delay_before: u64 = player_clock_delay_frames_for_snapshot(
+                bridge,
+                generation,
+                before,
+                new_snapshot_delay,
+            )
+            assert delay_before == old_delay_expected
+            if before > prev_frame {
+                let mid_sample = player_clock_sample(before, sample_rate, delay_before)
+                let _ = bobine.playback.update_audio(mut clk, mid_sample, 0u64)?
+            }
+        }
+        let due: Vec<PlayerSpeedTransition> =
+            player_bridge_take_due_speed_transitions(bridge, generation, switch_frame)
+        let di: u64 = 0u64
+        while di < due.len() {
+            clk = player_apply_speed_transition_to_clock(
+                mut clk,
+                due[di],
+                sample_rate,
+                0u64,
+            )
+            di += 1u64
+        }
+        let frames_delta: u64 = std.u64.saturating_sub(switch_frame, prev_frame)
+        let delta_ns: u64 = ((frames_delta * old_rate.to_u64() * 1_000_000_000u64)
+            / (sample_rate.to_u64() * 1_000u64))
+        expected_ns = std.i64.saturating_add(expected_ns, delta_ns.to_i64())
+        prev_frame = switch_frame
+        i += 1u64
+    }
+    let final_delay: u64 = player_audio_resampler_delay_frames(st)
+    let final_sample = player_clock_sample(prev_frame, sample_rate, final_delay)
+    let _ = bobine.playback.update_audio(mut clk, final_sample, 0u64)?
+    let diff: i64 = std.i64.saturating_sub(clk.last_media_ns, expected_ns)
+    let error: u64 = std.i64.unsigned_abs(diff)
+    assert error < 5_000_000u64
+}
+
+@timeout(ms: 10000)
+test "live speed switch keeps 4x marker within 30 ms" {
+    for tone in [false, true] {
+        let st = PlayerAudioState {
+            generation: 1u64
+            out_rate: 48000u32
+            period_frames: 960u64
+            device_buffer_frames: 3840u64
+            can_pause: false
+            max_queued_frames: 12000u64
+            ring: player_replay_ring_new(100u64)
+            speed_milli: 1000u32
+        }
+        let session = bobine.playback.PlaybackSession.new()
+        let id = bobine.playback.begin_open(mut session)
+        assert bobine.playback.probe_succeeded(mut session, id, 0i64)
+        let gen = session.generation
+        st.generation = gen
+        assert bobine.playback.buffering_ready(mut session, gen)
+        let state = PlayerState {
+            session: session
+            clock: player_make_media_clock(0i64, 0u64, 48000u32, .AudioMaster)
+            clock_anchored: true
+            has_audio: true
+        }
+        let bridge = std.sync.Shared.new_mutex<PlayerShared>(PlayerShared {
+            speed_milli: 1000u32
+            generation: gen
+            sample_rate: 48000u32
+            audio_opened: true
+        })
+        defer std.sync.Shared.release_mutex<PlayerShared>(move bridge)
+        let out: Vec<f32> = []
+        let pcm: Vec<f32> = Vec.filled(2048u64, 0.0f32)
+        let marker: u64 = 0u64
+        let reported: i64 = 0i64
+        let i: u64 = 0u64
+        while i < 128u64 {
+            if i == 15u64 {
+                let rate: u32 = 4000u32
+                player_set_speed_milli(mut state, bridge, rate, i + 1u64)
+                let (req, seq, _applied) = player_bridge_speed_request(bridge)
+                player_audio_apply_speed(mut st, req, seq, bridge)
+            }
+            let j: u64 = 0u64
+            while j < 2048u64 {
+                let frame = i * 1024u64 + j / 2u64
+                let onset = 15u64 * 1024u64 + 56960u64
+                let value: f32 = if frame < onset || frame >= onset + 7200u64 {
+                    0.0f32
+                } else if tone {
+                    (0.5f64 * std.f64.sin(std.f64.TAU * (frame - onset).to_f64() / 48.0f64)).to_f32()
+                } else {
+                    0.5f32
+                }
+                pcm[j] = value
+                j += 1u64
+            }
+            let info = bobine.codec.AudioFrameInfo {
+                pts_ns: .Some(player_samples_to_ns((i * 1024u64).to_i64(), 48000u32))
+                sample_rate: 48000u32
+                frames: 1024u32
+                src_channels: 2u16
+            }
+            let _ = player_audio_consume_frame(mut st, mut out, pcm.view_of(), info, bridge)?
+            let n = player_audio_pending_frames(st)
+            let k: u64 = 0u64
+            while k < n {
+                let v = st.pending[k * 2u64]
+                if marker == 0u64 && (v > 0.25f32 || v < -0.25f32) {
+                    marker = st.device_frames_written + k
+                }
+                k += 1u64
+            }
+            st.device_frames_written += n
+            st.pending.clear()
+            let played = std.u64.saturating_sub(st.device_frames_written, 3840u64)
+            let at_marker = marker != 0u64 && played >= marker
+            let actual = if at_marker { marker } else { played }
+            player_audio_record_position(mut st, bridge, bobine.audio.OutputPosition {
+                frames_played: actual
+                delay_frames: st.device_frames_written - actual
+            })
+            let snap = player_bridge_snapshot(bridge)
+            let wall = actual * 1_000_000_000u64 / 48_000u64
+            player_apply_due_speed_transitions(mut state, bridge, snap, wall)
+            let delay = player_clock_delay_frames_for_snapshot(
+                bridge,
+                gen,
+                actual,
+                snap.resampler_delay_frames,
+            )
+            let sample = player_clock_sample(snap.frames_played, 48000u32, delay)
+            let value_reported = bobine.playback.update_audio(mut state.clock, sample, wall)?
+            if at_marker {
+                reported = value_reported
+                break
+            }
+            i += 1u64
+        }
+        assert marker > 0u64
+        let first_crossing: i64 = if tone { 72325i64 } else { 72320i64 }
+        let expected: i64 = player_samples_to_ns(first_crossing, 48000u32)
+        let diff: i64 = std.i64.saturating_sub(reported, expected)
+        let error: u64 = std.i64.unsigned_abs(diff)
+        assert error < 30_000_000u64
+    }
+}
+
+priv fn player_speed_patch_edit_end(mut bytes: Vec<u8>, end_ticks: u32) {
+    let i: u64 = 4u64
+    while i + 24u64 <= bytes.len() {
+        if bytes[i] == 101u8 && bytes[i + 1u64] == 108u8
+            && bytes[i + 2u64] == 115u8 && bytes[i + 3u64] == 116u8
+            && bytes[i + 4u64] == 0u8 {
+            let count: u32 = std.bytes.load_u32_be(bytes.view_of(), i + 8u64)
+            if count == 1u32 {
+                let u: u64 = end_ticks.to_u64()
+                bytes[i + 12u64] = ((u >> 24u64) & 0xFFu64).to_u8()
+                bytes[i + 13u64] = ((u >> 16u64) & 0xFFu64).to_u8()
+                bytes[i + 14u64] = ((u >> 8u64) & 0xFFu64).to_u8()
+                bytes[i + 15u64] = (u & 0xFFu64).to_u8()
+            }
+        }
+        i += 1u64
+    }
+}
+
+@timeout(ms: 12000)
+test "live speed change during leading audio gap advances at new rate" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        ui.WindowHost,
+        std.tasks.PoolTasks,
+        std.sys.HostTelemetry.Live,
+        bobine.codec.FfmpegRaw,
+    } {
+        let env_dir: str = player_test_env_lib_dir()
+        if env_dir.len() == 0u64 {
+            assert env_dir.len() == 0u64
+        } else {
+            let temp = std.test.TempDir.with_prefix("bobine-player-speed-gap")?
+            defer std.test.TempDir.close_quiet(move temp)
+            let dir_path: str = std.test.TempDir.path(temp)
+            let src = std.sys.Fs.read(PLAYER_SPEED_REFERENCE_MP4)?
+            let patched = player_speed_delay_audio_track(src)
+            let path = std.path.OsPath.from_str(
+                std.path.join(dir_path, "delayed-audio.mp4"),
+            )
+            std.sys.Fs.write_os(path, patched)?
+            let report = run_player_fake_headless(PlayerConfig {
+                path: path
+                ffmpeg_lib_dir: env_dir
+                headless: true
+                script_speed_at_ms: .Some(100u64)
+                script_speed_milli: 2_000u32
+                duration_ms: 1_200u64
+            })?
+            assert report.speed_milli == 2_000u32
+            assert report.speed_changes == 1u64
+            assert report.audio_frames_played > 0u64
+            assert report.underruns == 0u64
+            assert report.last_shown_pts_ns is .Some(pts) && pts > 2_100_000_000i64
+            assert !report.silent_fallback
+        }
+    }
+}
+
+@timeout(ms: 12000)
+test "live edited MP4 stops at the shortened edit list" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        ui.WindowHost,
+        std.tasks.PoolTasks,
+        std.sys.HostTelemetry.Live,
+        bobine.codec.FfmpegRaw,
+    } {
+        let env_dir: str = player_test_env_lib_dir()
+        if env_dir.len() == 0u64 {
+            assert env_dir.len() == 0u64
+        } else {
+            let temp = std.test.TempDir.with_prefix("bobine-player-edit-list")?
+            defer std.test.TempDir.close_quiet(move temp)
+            let dir_path: str = std.test.TempDir.path(temp)
+            let patched = std.sys.Fs.read(PLAYER_SPEED_REFERENCE_MP4)?
+            player_speed_patch_edit_end(mut patched, 40_800u32)
+            let path = std.path.OsPath.from_str(
+                std.path.join(dir_path, "edited-850ms.mp4"),
+            )
+            std.sys.Fs.write_os(path, patched)?
+            let report = run_player_fake_headless(PlayerConfig {
+                path: path.clone()
+                ffmpeg_lib_dir: env_dir
+                headless: true
+                play_to_end: true
+            })?
+            assert report.video_eof
+            assert report.reached_ended
+            assert report.frames_rendered == 26u64
+            assert report.last_shown_pts_ns is .Some(pts) && pts < 850_000_000i64
+        }
+    }
+}
+
+@timeout(ms: 20000)
+test "live paused stepping finishes sixty frames without audio queue stall" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        ui.WindowHost,
+        std.tasks.PoolTasks,
+        std.sys.HostTelemetry.Live,
+        bobine.codec.FfmpegRaw,
+    } {
+        let env_dir: str = player_test_env_lib_dir()
+        if env_dir.len() == 0u64 {
+            assert env_dir.len() == 0u64
+        } else {
+            let report = run_player_fake_headless(PlayerConfig {
+                path: std.path.OsPath.from_str(PLAYER_SPEED_REFERENCE_MP4)
+                ffmpeg_lib_dir: env_dir
+                headless: true
+                pause_at_ms: 120u64
+                pause_ms: 3_500u64
+                script_step_at_ms: .Some(250u64)
+                script_step_count: 60u64
+                duration_ms: 2_500u64
+            })?
+            assert report.paused_step_pts_ns.len() == 60u64
+            assert report.frames_rendered >= 60u64
+            assert !report.silent_fallback
+        }
+    }
+}
+
+@timeout(ms: 5000)
+test "gap hold releases raw audio scaled at the new speed" {
+    let sample_rate: u32 = 48_000u32
+    let frames: u64 = 2_048u64
+    let pcm_in: Vec<f32> = Vec.with_capacity<f32>(frames * 2u64)
+    let i: u64 = 0u64
+    while i < frames {
+        let v: f32 = if i % 2u64 == 0u64 { 0.25f32 } else { -0.25f32 }
+        pcm_in.push(v)
+        pcm_in.push(v)
+        i += 1u64
+    }
+    let session = bobine.playback.PlaybackSession.new()
+    let id = bobine.playback.begin_open(mut session)
+    assert bobine.playback.probe_succeeded(mut session, id, 0i64)
+    let gen = session.generation
+    let bridge = std.sync.Shared.new_mutex<PlayerShared>(PlayerShared {
+        generation: gen
+    })
+    defer std.sync.Shared.release_mutex<PlayerShared>(move bridge)
+    let st = PlayerAudioState {
+        generation: gen
+        out_rate: sample_rate
+        period_frames: 960u64
+        device_buffer_frames: 4_800u64
+        can_pause: true
+        max_queued_frames: 48_000u64
+        target_ns: 0i64
+        timestamp_scale_ns: 1_000_000u64
+        speed_milli: 1_000u32
+        ring: player_replay_ring_new(1u64)
+    }
+    let out_buf: Vec<f32> = []
+    let info = bobine.codec.AudioFrameInfo {
+        pts_ns: .Some(578_666_666i64)
+        sample_rate: sample_rate
+        frames: frames.to_u32()
+        src_channels: 2u16
+    }
+    let gap_held: bool = player_audio_consume_frame(
+        mut st,
+        mut out_buf,
+        pcm_in.view_of(),
+        info,
+        bridge,
+    )?
+    assert gap_held
+    assert st.gap_hold_active
+    assert st.gap_hold_raw.len() == frames * 2u64
+    assert player_audio_pending_frames(st) == 0u64
+    player_audio_apply_speed(mut st, 4_000u32, 1u64, bridge)
+    assert st.speed_milli == 4_000u32
+    let release_buf: Vec<f32> = Vec.filled(st.out_cap_frames * 2u64, 0.0f32)
+    let release_result: Result<(), PlayerError> =
+        player_audio_release_gap_hold(mut st, mut release_buf, bridge)
+    assert release_result is .Ok(_)
+    assert st.gap_hold_raw.len() == 0u64
+    let released: u64 = player_audio_pending_frames(st)
+    assert released > 0u64
+    assert released < frames
+
+    let reference = PlayerAudioState {
+        generation: gen
+        out_rate: sample_rate
+        period_frames: 960u64
+        device_buffer_frames: 4_800u64
+        can_pause: true
+        max_queued_frames: 48_000u64
+        target_ns: 0i64
+        timestamp_scale_ns: 1_000_000u64
+        speed_milli: 4_000u32
+        ring: player_replay_ring_new(1u64)
+    }
+    let ref_dummy: Vec<f32> = []
+    let ensure_ref: Result<(), PlayerError> =
+        player_audio_ensure_rate(mut reference, mut ref_dummy, sample_rate)
+    assert ensure_ref is .Ok(_)
+    let ref_buf: Vec<f32> = Vec.filled(reference.out_cap_frames * 2u64, 0.0f32)
+    let ref_result: Result<(), PlayerError> = player_audio_scale_and_resample(
+        mut reference,
+        mut ref_buf,
+        pcm_in.view_of(),
+    )
+    assert ref_result is .Ok(_)
+    assert released == player_audio_pending_frames(reference)
+    let count: u64 = st.pending.len()
+    let j: u64 = 0u64
+    while j < count {
+        assert st.pending[j] == reference.pending[j]
+        j += 1u64
+    }
+}
+
+@timeout(ms: 5000)
+test "quarter speed bounds queued PCM within the device ceiling" {
+    let max_queued: u64 = player_max_queued_frames(48_000u32)
+    let st = PlayerAudioState {
+        generation: 1u64
+        out_rate: 48_000u32
+        period_frames: 960u64
+        device_buffer_frames: 3840u64
+        can_pause: false
+        max_queued_frames: max_queued
+        ring: player_replay_ring_new(100u64)
+        speed_milli: 250u32
+    }
+    let bridge = std.sync.Shared.new_mutex<PlayerShared>(PlayerShared {generation: 1u64})
+    defer std.sync.Shared.release_mutex<PlayerShared>(move bridge)
+    let out: Vec<f32> = []
+    let pcm: Vec<f32> = Vec.filled(2048u64, 0.3f32)
+    let info = bobine.codec.AudioFrameInfo {
+        pts_ns: .Some(0i64)
+        sample_rate: 8000u32
+        frames: 1024u32
+        src_channels: 2u16
+    }
+    let _ = player_audio_consume_frame(mut st, mut out, pcm.view_of(), info, bridge)?
+    let first: u64 = player_audio_pending_frames(st)
+    assert first > 0u64
+    assert first <= max_queued
+    st.pending_head_frames = first
+    let info2 = bobine.codec.AudioFrameInfo {
+        pts_ns: .Some(128_000_000i64)
+        sample_rate: 8000u32
+        frames: 1024u32
+        src_channels: 2u16
+    }
+    let _ = player_audio_consume_frame(mut st, mut out, pcm.view_of(), info2, bridge)?
+    let second: u64 = player_audio_pending_frames(st)
+    assert second > 0u64
+    assert second <= max_queued
+}
+
+@timeout(ms: 10000)
+test "eight kilohertz quarter speed drains retained wsola and flushes within ceiling" {
+    let bridge = std.sync.Shared.new_mutex<PlayerShared>(PlayerShared {generation: 1u64})
+    defer std.sync.Shared.release_mutex<PlayerShared>(move bridge)
+    let reply_ch = std.sync.Channel.new<PlayerAudioReply>(16u64)
+    defer std.sync.Channel.release<PlayerAudioReply>(move reply_ch)
+    for seek in [1_000_000i64, 4_000_000i64] {
+        let st = PlayerAudioState {
+            generation: 1u64
+            out_rate: 48000u32
+            period_frames: 960u64
+            device_buffer_frames: 3840u64
+            can_pause: false
+            max_queued_frames: player_max_queued_frames(48000u32)
+            ring: player_replay_ring_new(100u64)
+            speed_milli: 4000u32
+            target_ns: seek
+        }
+        let out: Vec<f32> = []
+        let pcm: Vec<f32> = Vec.filled(2048u64, 0.3f32)
+        let info = bobine.codec.AudioFrameInfo {
+            pts_ns: .Some(0i64)
+            sample_rate: 8000u32
+            frames: 1024u32
+            src_channels: 2u16
+        }
+        let _ = player_audio_consume_frame(mut st, mut out, pcm.view_of(), info, bridge)?
+        let initial: u64 = player_audio_pending_frames(st)
+        assert initial > 0u64 && initial <= st.max_queued_frames
+        st.pending_head_frames = initial
+        st.device_frames_written = initial
+        player_audio_apply_speed(mut st, 250u32, 1u64, bridge)
+        let info2 = bobine.codec.AudioFrameInfo {
+            pts_ns: .Some(128_000_000i64)
+            sample_rate: 8000u32
+            frames: 1024u32
+            src_channels: 2u16
+        }
+        let _ = player_audio_consume_frame(mut st, mut out, pcm.view_of(), info2, bridge)?
+        let rounds: u64 = 0u64
+        while rounds < 64u64
+            && (player_audio_decoded_pending_frames(st) > 0u64
+                || player_audio_pending_frames(st) > 0u64
+                || player_audio_wsola_pending_work(st)) {
+            if player_audio_pending_frames(st) > 0u64 {
+                assert player_audio_pending_frames(st) <= st.max_queued_frames
+                st.pending_head_frames = st.pending.len() / 2u64
+            }
+            let _ = player_audio_pump_decoded_budget(mut st, mut out, bridge)?
+            assert player_audio_pending_frames(st) <= st.max_queued_frames
+            rounds += 1u64
+        }
+        assert rounds < 64u64
+        assert player_audio_decoded_pending_frames(st) == 0u64
+        assert player_audio_pending_frames(st) == 0u64
+        st.source_eof_drained = true
+        let flush_rounds: u64 = 0u64
+        while flush_rounds < 64u64 && !st.input_finished {
+            if player_audio_pending_frames(st) > 0u64 {
+                st.pending_head_frames = st.pending.len() / 2u64
+            }
+            let _ = player_audio_try_finish_eof(mut st, mut out, bridge, reply_ch)?
+            assert player_audio_pending_frames(st) <= st.max_queued_frames
+            flush_rounds += 1u64
+        }
+        assert flush_rounds < 64u64
+        assert st.input_finished
+        assert player_audio_pending_frames(st) == 0u64
+        assert st.wsola_eof_flushed && st.resampler_eof_flushed
+    }
+}
+
+@timeout(ms: 5000)
+test "gap rebase anchors clock on raw frames without subtracting resampler delay" {
+    let sample_rate: u32 = 48_000u32
+    let session = bobine.playback.PlaybackSession.new()
+    let id = bobine.playback.begin_open(mut session)
+    assert bobine.playback.probe_succeeded(mut session, id, 0i64)
+    let gen = session.generation
+    assert bobine.playback.buffering_ready(mut session, gen)
+    let clk = player_make_media_clock(0i64, 0u64, sample_rate, .AudioMaster)
+    clk.rate_milli = 4_000u32
+    let state = PlayerState {
+        session: session
+        clock: clk
+        has_audio: true
+        audio_sample_rate: sample_rate
+    }
+    let snap = PlayerShared {
+        generation: gen
+        sample_rate: sample_rate
+        audio_opened: true
+        audio_anchor_ns: 578_666_666i64
+        audio_anchor_device_frames: 27_775u64
+        gap_rebase_epoch: 1u64
+        resampler_delay_frames: 378u64
+    }
+    player_rebase_clock_on_gap(mut state, snap, 0u64)
+    assert state.last_gap_rebase_epoch == 1u64
+    assert state.clock.anchor_audio_frames == 27_775u64
+    assert state.clock.last_audio_frames == 27_775u64
+    assert state.clock.anchor_media_ns == 578_666_666i64
+    assert state.clock.rate_milli == 4_000u32
+}

@@ -118,12 +118,14 @@ priv fn run_probe_mkv(path: std.path.OsPath) -> u8 needs {
     }
 }
 
-@derive(Copy)
 priv struct DecodeCheckVideoStats {
     frames: u64 = 0u64
     last_pts: Option<i64> = .None
     monotonic: bool = true
     saw_eof: bool = false
+    edit_start_ns: Option<i64> = .None
+    edit_end_ns: Option<i64> = .None
+    packet_durations: Vec<DecodeCheckPacketDuration> = []
 }
 
 @derive(Copy)
@@ -147,19 +149,81 @@ priv fn decode_check_receive_video(
             try bobine.codec.VideoDecoder.receive(mut y, mut u, mut v)
         match outcome {
             .Ok(.Frame { value: info }) => {
-                stats.frames += 1u64
-                match info.pts_ns {
+                let pts_opt = info.pts_ns
+                let duration_opt: Option<u64> =
+                    decode_check_take_video_duration(mut stats, pts_opt)
+                let effective_pts: Option<i64> = pts_opt
+                let suppressed: bool = match pts_opt {
                     .Some(pts) => {
-                        if stats.last_pts is .Some(previous) {
-                            if pts <= previous {
-                                stats.monotonic = false
+                        let after_end: bool = match stats.edit_end_ns {
+                            .Some(end_ns) => pts >= end_ns
+                            .None => false
+                        }
+                        if after_end {
+                            true
+                        } else {
+                            match stats.edit_start_ns {
+                                .Some(start_ns) => {
+                                    if pts < start_ns {
+                                        match duration_opt {
+                                            .Some(dur) => {
+                                                let dur_i64: i64 =
+                                                    if dur > std.i64.MAX.to_u64() {
+                                                        std.i64.MAX
+                                                    } else {
+                                                        dur.to_i64()
+                                                    }
+                                                let raw_end: i64 =
+                                                    std.i64.saturating_add(pts, dur_i64)
+                                                if raw_end <= start_ns {
+                                                    true
+                                                } else {
+                                                    let clamped_end: i64 =
+                                                        match stats.edit_end_ns {
+                                                            .Some(end_ns) => {
+                                                                if raw_end > end_ns {
+                                                                    end_ns
+                                                                } else {
+                                                                    raw_end
+                                                                }
+                                                            }
+                                                            .None => raw_end
+                                                        }
+                                                    if clamped_end <= start_ns {
+                                                        true
+                                                    } else {
+                                                        effective_pts = .Some(start_ns)
+                                                        false
+                                                    }
+                                                }
+                                            }
+                                            .None => true
+                                        }
+                                    } else {
+                                        false
+                                    }
+                                }
+                                .None => false
                             }
                         }
-                        stats.last_pts = .Some(pts)
                     }
-                    .None => {
-                        stats.monotonic = false
-                    },
+                    .None => false
+                }
+                if !suppressed {
+                    stats.frames += 1u64
+                    match effective_pts {
+                        .Some(pts) => {
+                            if stats.last_pts is .Some(previous) {
+                                if pts <= previous {
+                                    stats.monotonic = false
+                                }
+                            }
+                            stats.last_pts = .Some(pts)
+                        }
+                        .None => {
+                            stats.monotonic = false
+                        },
+                    }
                 }
             }
             .Ok(.NeedInput) => {
@@ -398,12 +462,16 @@ priv fn decode_check_find_configs(
     video_track_number: u64,
     audio_track_number: Option<u64>,
     ffmpeg_lib_dir: str,
-) -> Option<(bobine.codec.VideoDecoderConfig, Option<(u64, bobine.codec.AudioDecoderConfig, u64)>)> {
+) -> Option<(bobine.codec.VideoDecoderConfig, Option<(u64, bobine.codec.AudioDecoderConfig, u64)>, Option<i64>, Option<i64>)> {
     let video_cfg: Option<bobine.codec.VideoDecoderConfig> = .None
     let audio_entry: Option<(u64, bobine.codec.AudioDecoderConfig, u64)> = .None
+    let video_edit_start_ns: Option<i64> = .None
+    let video_edit_end_ns: Option<i64> = .None
     for track in tracks {
         if track.track_number == video_track_number && track.kind is .Video && track.codec_id is .H264 {
             if track.video is .Some(info) {
+                video_edit_start_ns = info.edit_start_ns
+                video_edit_end_ns = info.edit_end_ns
                 video_cfg = .Some(bobine.codec.VideoDecoderConfig {
                     width: info.pixel_width
                     height: info.pixel_height
@@ -438,7 +506,7 @@ priv fn decode_check_find_configs(
         }
     }
     match video_cfg {
-        .Some(cfg) => .Some((cfg, audio_entry))
+        .Some(cfg) => .Some((cfg, audio_entry, video_edit_start_ns, video_edit_end_ns))
         .None => .None,
     }
 }
@@ -470,8 +538,8 @@ priv fn run_decode_check(path: std.path.OsPath, ffmpeg_lib_dir: str) -> u8 needs
     let display_path = file.display_path()
 
     provide { bobine.io.MediaReader.File(move file) } {
-        let open_demux_result: Result<bobine.demux.MkvDemuxer, bobine.demux.DemuxError> =
-            try bobine.demux.MkvDemuxer.open(bobine.demux.DemuxLimits {})
+        let open_demux_result: Result<bobine.demux.MediaDemuxer, bobine.demux.DemuxError> =
+            try bobine.demux.MediaDemuxer.open(bobine.demux.DemuxLimits {})
         let demuxer = match open_demux_result {
             .Ok(value) => value
             .Err(err) => {
@@ -480,16 +548,16 @@ priv fn run_decode_check(path: std.path.OsPath, ffmpeg_lib_dir: str) -> u8 needs
             }
         }
 
-        let primary_video = bobine.demux.primary_video_track(demuxer)
-        let primary_audio = bobine.demux.primary_audio_track(demuxer)
-        let configs = bobine.demux.tracks(demuxer)
-        let selected: Option<(bobine.codec.VideoDecoderConfig, Option<(u64, bobine.codec.AudioDecoderConfig, u64)>)> =
+        let primary_video = bobine.demux.media_primary_video_track(demuxer)
+        let primary_audio = bobine.demux.media_primary_audio_track(demuxer)
+        let configs = bobine.demux.media_tracks(demuxer)
+        let selected: Option<(bobine.codec.VideoDecoderConfig, Option<(u64, bobine.codec.AudioDecoderConfig, u64)>, Option<i64>, Option<i64>)> =
             if primary_video is .Some(video_number) {
                 decode_check_find_configs(configs, video_number, primary_audio, ffmpeg_lib_dir)
             } else {
                 .None
             }
-        let (video_cfg, audio_entry) = match selected {
+        let (video_cfg, audio_entry, video_edit_start_ns, video_edit_end_ns) = match selected {
             .Some(value) => value
             .None => {
                 std.sys.Stdio.eprintln("bobine --decode-check: no H.264 video track found")
@@ -529,7 +597,10 @@ priv fn run_decode_check(path: std.path.OsPath, ffmpeg_lib_dir: str) -> u8 needs
                 let u: Vec<u8> = []
                 let v: Vec<u8> = []
                 let pcm: Vec<f32> = []
-                let video_stats = DecodeCheckVideoStats {}
+                let video_stats = DecodeCheckVideoStats {
+                    edit_start_ns: video_edit_start_ns
+                    edit_end_ns: video_edit_end_ns
+                }
                 let audio_stats = DecodeCheckAudioStats {}
                 let video_track_number: u64 = match primary_video {
                     .Some(value) => value
@@ -541,7 +612,7 @@ priv fn run_decode_check(path: std.path.OsPath, ffmpeg_lib_dir: str) -> u8 needs
                 let decoder_failure: Option<bobine.codec.DecoderError> = .None
                 while running {
                     let packet_result: Result<Option<bobine.demux.DemuxPacket>, bobine.demux.DemuxError> =
-                        try bobine.demux.next_packet(mut demuxer)
+                        try bobine.demux.media_next_packet(mut demuxer)
                     match packet_result {
                         .Err(err) => {
                             demux_failure = .Some(err)
@@ -557,6 +628,11 @@ priv fn run_decode_check(path: std.path.OsPath, ffmpeg_lib_dir: str) -> u8 needs
                                 keyframe: packet.keyframe
                             }
                             if packet.track_number == video_track_number {
+                                decode_check_record_video_duration(
+                                    mut video_stats,
+                                    packet.pts_ns,
+                                    packet.duration_ns,
+                                )
                                 let step: Result<(), bobine.codec.DecoderError> =
                                     decode_check_send_video(
                                         packet.data.view_of(),

@@ -1,0 +1,101 @@
+namespace bobine.pipeline
+
+priv fn player_maybe_report_eof_input(mut state: PlayerState) {
+    if state.session.state is .Playing
+        && state.video_eof
+        && (!state.has_audio || state.audio_eof) {
+        let gen: u64 = state.session.generation
+        let _ = bobine.playback.report_eof_input(mut state.session, gen)
+    }
+}
+
+priv fn player_audio_eof_tail_remaining(state: PlayerState, now_ns: u64) -> bool {
+    if !state.video_eof {
+        return true
+    }
+    match state.last_shown_end_ns {
+        .Some(end_ns) => {
+            let clk_probe = state.clock
+            let media_probe: i64 = player_live_media_ns(mut clk_probe, now_ns)
+            media_probe < end_ns
+        }
+        .None => false,
+    }
+}
+
+/// Anchors the clock on the final audio position once audio ends while video or its last picture still has time left.
+priv fn player_reconcile_audio_eof(
+    mut state: PlayerState,
+    bridge: std.sync.Shared<std.sync.Mutex<PlayerShared>>,
+    snap: PlayerShared,
+    now_ns: u64,
+) {
+    if snap.generation == state.session.generation && snap.audio_eof && !state.audio_eof {
+        state.audio_eof = true
+    }
+    let tail_remaining: bool = player_audio_eof_tail_remaining(state, now_ns)
+    if (state.session.state is .Playing || state.session.state is .Draining)
+        && state.audio_eof
+        && state.clock.source is .AudioMaster
+        && tail_remaining {
+        let eof_mono: u64 = if snap.audio_eof_mono_ns > 0u64
+            && snap.audio_eof_mono_ns <= now_ns {
+            snap.audio_eof_mono_ns
+        } else {
+            now_ns
+        }
+        let eof_rate: u32 = player_clock_sample_rate(snap, state.clock.sample_rate)
+        player_apply_speed_transitions_at(
+            mut state,
+            bridge,
+            snap.generation,
+            snap.frames_played,
+            eof_rate,
+            eof_mono,
+        )
+        player_reconcile_audio_then_monotonic(mut state, bridge, snap, eof_mono)
+        state.audio_final_media_ns = .Some(state.clock.last_media_ns)
+        let clk = state.clock
+        clk.paused = state.phase_paused || state.session.state is .Paused
+        state.clock = clk
+        state.next_frame_deadline_ns = .None
+    } else if (state.session.state is .Playing || state.session.state is .Draining)
+        && state.audio_eof
+        && snap.generation == state.session.generation
+        && snap.audio_opened
+        && state.clock.source is .AudioMaster
+        && !tail_remaining {
+        let eof_mono: u64 = if snap.audio_eof_mono_ns > 0u64
+            && snap.audio_eof_mono_ns <= now_ns {
+            snap.audio_eof_mono_ns
+        } else {
+            now_ns
+        }
+        let eof_rate: u32 = player_clock_sample_rate(snap, state.clock.sample_rate)
+        player_apply_speed_transitions_at(
+            mut state,
+            bridge,
+            snap.generation,
+            snap.frames_played,
+            eof_rate,
+            eof_mono,
+        )
+        let delay: u64 = player_clock_delay_frames_for_snapshot(
+            bridge,
+            snap.generation,
+            snap.frames_played,
+            snap.resampler_delay_frames,
+        )
+        let sample = player_clock_sample(snap.frames_played, eof_rate, delay)
+        let clk = state.clock
+        let upd: Result<i64, bobine.playback.ClockError> =
+            try bobine.playback.update_audio(mut clk, sample, eof_mono)
+        match upd {
+            .Ok(_) => ()
+            .Err(_) => ()
+        }
+        state.clock = clk
+        state.audio_final_media_ns = .Some(clk.last_media_ns)
+    }
+    player_maybe_report_eof_input(mut state)
+}
