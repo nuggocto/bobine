@@ -1,0 +1,479 @@
+namespace bobine.pipeline
+
+priv const ASS_FILM: str = "fixtures/reference-h264-aac-ass.mkv"
+
+priv fn subtitle_scene_text(scene: ui.Scene<PlayerMsg>) -> str {
+    let decl: view ui.engine.Decl = scene.slab.v.decl
+    let .Some(root) = decl.find(player_root_id().child("subtitles")) else { return "" }
+    let text = ""
+    for i in root.to_u64()..decl.end[root.to_u64()].to_u64() {
+        let start = decl.text_at[i].to_u64()
+        let end = start + decl.text_len[i].to_u64()
+        text.push(std.text.from_utf8_slice(decl.bytes[start..end]) catch { std.Malformed { .. } => "<invalid>" })
+    }
+    text
+}
+
+priv fn check_subtitle_scene(state: PlayerState) -> str {
+    let scene = player_controls_scene_open(state)
+    let findings: Vec<ui.LayoutFinding> = []
+    ui.lint_contrast(scene, ui.ContrastConfig {
+        theme: state.theme.tokens_theme()
+        min_text: if state.theme is .HighContrast { 7.0 } else { 4.5 }
+    }, mut findings)
+    assert findings.is_empty()
+    for finding in ui.lint_layout(scene, ui.LayoutLintConfig { overflow_tol_pt: 0.0 }) {
+        assert !(finding.rule is .ContentOverflow)
+        assert !(finding.rule is .AuditDefect { kind: .TextOverflow })
+    }
+
+    let last_y = player_storage_notice_h(state)
+    let root = player_root_id().child("subtitles")
+    for group in ["top", "middle", "bottom"] {
+        for i in 0..SUBTITLE_ROWS {
+            let id = root.child(group).child("line-$i").child("pill")
+            let .Some(rect) = scene.rect_of(id) else { break }
+            assert rect.h > 0.0 && rect.w > 0.0 && rect.y > last_y
+            assert rect.x >= 0.0 && rect.x + rect.w <= state.vp_w
+            last_y = rect.y + rect.h
+        }
+    }
+    assert last_y > player_storage_notice_h(state)
+    if state.transport.visible { assert last_y < player_transport_bar_rect(state).y }
+    subtitle_scene_text(scene)
+}
+
+test "external subtitle probes render accented and Japanese overlaps and shift both ends across zero" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Fixed, bobine.codec.FfmpegRaw } {
+        let dir = player_test_env_lib_dir()
+        if dir.is_empty() { return }
+        let path = std.path.OsPath.from_str(PLAYER_REFERENCE_FIXTURE)
+        for ext in ["srt", "vtt"] {
+            let file = std.path.OsPath.from_str("fixtures/reference-subtitles.$ext")
+            let film = player_probe_film(path, dir, .Some(file))?
+            assert film.subtitles.tracks.len() == 1
+            let state = player_transport_test_state(true)
+            let original = player_controls_scene_open(state)
+            let settings = PlayerFilmSettings { file: path.clone() }
+            let _ = player_apply_film_settings(mut state, settings, move film, false)
+            assert state.subtitle_track_key.starts_with("ext:")
+            state.clock.last_media_ns = 0
+            assert subtitle_scene_text(player_controls_scene_open(state)).is_empty()
+            for i in 0..3 { player_queue_storage_edit(mut state, .SubtitleDelayEarlier) }
+            let early = player_controls_scene_open(state)
+            assert subtitle_scene_text(early) == "Où es-tu ?"
+            assert early.routing.displayed.tabs.len() == original.routing.displayed.tabs.len()
+            state.clock.last_media_ns = 700_000_000
+            assert subtitle_scene_text(player_controls_scene_open(state)).is_empty()
+            player_queue_storage_edit(mut state, .SubtitleDelayReset)
+            player_queue_storage_edit(mut state, .SubtitleDelayLater)
+            state.clock.last_media_ns = 399_999_999
+            assert subtitle_scene_text(player_controls_scene_open(state)).is_empty()
+            state.clock.last_media_ns += 1
+            assert check_subtitle_scene(state) == "Où es-tu ?"
+            state.clock.last_media_ns = 3_300_000_000
+            for viewport in [(320.0f32, 180.0f32), (960.0, 540.0)] {
+                state.vp_w = viewport.0
+                state.vp_h = viewport.1
+                for theme in [bobine.controls.ThemeKind.Dark, .Light, .HighContrast] {
+                    state.theme = theme
+                    let text = check_subtitle_scene(state)
+                    assert text.contains("quai") && text.contains("café")
+                    assert text.contains("駅") && text.contains("待って")
+                }
+            }
+            state.has_film = false
+            assert subtitle_scene_text(player_controls_scene_open(state)).is_empty()
+        }
+    }
+}
+
+test "dual ASS subtitles keep separate saved delays on reopen and render line breaks above controls" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Fixed, bobine.codec.FfmpegRaw } {
+        let dir = player_test_env_lib_dir()
+        if dir.is_empty() { return }
+        let temp = std.test.TempDir.with_prefix("bobine-dual")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let path = std.path.OsPath.from_str(ASS_FILM)
+        let cfg = PlayerConfig { config_dir: temp.path().clone(), path: path.clone() }
+        let state = player_transport_test_state(true)
+        state.prefs.default_subtitle_lang = "fr"
+        state.prefs.secondary_subtitle_lang = "ja"
+        let store = player_open_store(cfg)?
+        let film = player_probe_film(path, dir) catch {
+            err => {
+                bobine.storage.BobineStore.close(move store)
+                fail err
+            }
+        }
+        let _ = storage_test_restore(mut state, mut store, move film, false)
+        assert state.subtitle_track_key == "sub:3" && state.secondary_subtitle_track_key == "sub:4"
+        assert state.subtitles.warning.contains("move, k")
+        state.clock.last_media_ns = 3_200_000_000
+        state.storage_notice = .Some("Profile warning")
+        for size in [50u32, 100, 250] {
+            state.prefs.subtitle_scale_pct = size
+            let text = check_subtitle_scene(state)
+            assert text.contains("quai") && text.contains("déjà")
+            assert text.contains("駅") && text.contains("着いた")
+        }
+        state.vp_w = 960.0
+        state.vp_h = 540.0
+        state.clock.last_media_ns = 5_200_000_000
+        let text = check_subtitle_scene(state)
+        assert text.contains("Je devrais être là") && text.contains("à temps.") && text.contains("間に合うよ")
+        let scene = player_controls_scene_open(state)
+        assert scene.rect_of(player_root_id().child("subtitles").child("bottom").child("line-1")).is_some()
+
+        storage_test_command(mut state, mut store, cfg, .SubtitleDelayEarlier)
+        storage_test_command(mut state, mut store, cfg, .NextSubtitleTrack)
+        assert state.subtitle_track_key == "sub:4" && state.subtitle_delay_ms == 0
+        assert state.secondary_subtitle_track_key.is_empty()
+        storage_test_command(mut state, mut store, cfg, .SubtitleDelayLater)
+        storage_test_command(mut state, mut store, cfg, .NextSubtitleTrack)
+        storage_test_command(mut state, mut store, cfg, .SubtitleDelayReset)
+        assert state.transport.live_status == "No subtitle track active"
+        storage_test_command(mut state, mut store, cfg, .NextSubtitleTrack)
+        assert state.subtitle_delay_ms == -100
+        storage_test_command(mut state, mut store, cfg, .CycleSecondarySubtitle)
+        storage_test_command(mut state, mut store, cfg, .SubtitleSizeDown)
+        bobine.storage.BobineStore.close(move store)
+
+        let reopened = player_open_store(cfg)?
+        defer bobine.storage.BobineStore.close(move reopened)
+        let next = player_transport_test_state(false)
+        player_apply_profile(mut next, cfg, player_load_profile(cfg)?)
+        assert next.prefs.subtitle_scale_pct == 240
+        let again = player_probe_film(path, dir)?
+        let _ = storage_test_restore(mut next, mut reopened, move again, false)
+        assert next.subtitle_track_key == "sub:3" && next.secondary_subtitle_track_key == "sub:4"
+        assert next.subtitle_delay_ms == -100 && next.subtitles.tracks[1].delay_ms == 100
+        next.clock.last_media_ns = 200_000_000
+        assert check_subtitle_scene(next) == "Où es-tu ?"
+        next.clock.last_media_ns = 400_000_000
+        assert check_subtitle_scene(next).contains("どこ？")
+        next.clock.last_media_ns = 900_000_000
+        assert check_subtitle_scene(next) == "どこ？"
+    }
+}
+
+test "subtitle menu from overflow and palette pages bitmap notices and clamps size" {
+    let state = player_transport_test_state(true)
+    let cmds = ui.Cmds.new<PlayerMsg>()
+    for i in 0..9 {
+        subtitle_add(mut state.subtitles, bobine.subtitles.SubtitleTrackData {
+            key: "sub:${i + 3}", language: "fre", format: .BitmapPgs, is_bitmap: true,
+            searchable: false, warning: .Some("Bitmap: no image rendering or text search"),
+        })
+    }
+    subtitle_add(mut state.subtitles, bobine.subtitles.SubtitleTrackData {
+        key: "sub:12", language: "fra", format: .Ass
+    })
+    assert subtitle_for_language(state.subtitles, "fr", "") == "sub:12"
+    player_handle_msg(mut state, .TransportToggleMenu { menu: .Overflow }, mut cmds)
+    let overflow = player_controls_scene_open(state)
+    assert overflow.a11y.speak(player_menu_content_id().child("menu-subtitles")).contains("Subtitles")
+    player_handle_msg(mut state, .TransportMenuActivate {
+        action: .Command { id: .OpenSubtitles }, key: .Some(.Enter),
+    }, mut cmds)
+    assert player_transport_menu_open(state) && state.transport.active_menu is .Subtitles
+    player_handle_msg(mut state, .TransportSubtitle(.Select(.Some(0))), mut cmds)
+    assert state.transport.live_status.contains("text search")
+    let menu = player_controls_scene_open(state)
+    assert menu.a11y.speak(player_menu_content_id().child("subtitle-0")).contains("PGS [Bitmap]")
+    assert menu.a11y.speak(player_menu_content_id().child("menu-heading")).contains("no rendering")
+    assert subtitle_scene_text(menu).is_empty()
+    player_handle_msg(mut state, .TransportSubtitle(.Page(true)), mut cmds)
+    assert state.transport.subtitle_page > 0
+    player_handle_msg(mut state, .TransportSubtitle(.Secondary(true)), mut cmds)
+    player_handle_msg(mut state, .TransportSubtitle(.Select(.Some(0))), mut cmds)
+    assert state.secondary_subtitle_track_key.is_empty()
+    player_handle_msg(mut state, .TransportSubtitle(.Select(.Some(2))), mut cmds)
+    assert state.secondary_subtitle_track_key == "sub:5"
+    for i in 0..25 { player_handle_msg(mut state, .TransportSubtitle(.Adjust(.SubtitleSizeUp)), mut cmds) }
+    assert state.prefs.subtitle_scale_pct == 250
+    for i in 0..25 { player_handle_msg(mut state, .TransportSubtitle(.Adjust(.SubtitleSizeDown)), mut cmds) }
+    assert state.prefs.subtitle_scale_pct == 50
+    player_handle_msg(mut state, .Escape, mut cmds)
+    player_execute_command(mut state, .OpenCommandPalette, mut cmds)
+    let _ = player_controls_drain_modal_ops(mut state, 1)
+    player_palette_select_and_activate(mut state, .OpenSubtitles, state.palette_session_id, mut cmds)
+    let _ = player_controls_drain_modal_ops(mut state, 2)
+    assert player_transport_menu_open(state) && state.transport.active_menu is .Subtitles
+}
+
+test "raw sidecar discovery ignores a bad neighbor while explicit file errors stop opening" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Fixed, bobine.codec.FfmpegRaw } {
+        let dir = player_test_env_lib_dir()
+        if dir.is_empty() { return }
+        let temp = std.test.TempDir.with_prefix("bobine-sidecars")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let root = std.path.OsPath.from_str(temp.path())
+        let path = root.join(b"\xff.mkv")
+        let srt = root.join(b"\xff.srt")
+        let bad = root.join(b"\xff.vtt")
+        let ass = root.join(b"\xff.ass")
+        std.sys.Fs.write_os(path, std.sys.Fs.read(PLAYER_REFERENCE_FIXTURE)?)?
+        std.sys.Fs.write_os(srt, std.sys.Fs.read("fixtures/reference-subtitles.srt")?)?
+        std.sys.Fs.write_os(bad, [0xFF])?
+        std.sys.Fs.write_atomic_os(ass,
+            "[Events]\nFormat: Start, End, Text\nDialogue: 0:00:00.00,0:00:01.00,{\\u1\\c&H010101&}café\\N駅")?
+
+        let film = player_probe_film(path, dir, .Some(ass.clone()))?
+        assert film.subtitles.tracks.len() == 2 && film.subtitles.warning.contains(".vtt")
+        assert film.subtitles.tracks[0].data.format == .Ass
+        assert film.subtitles.tracks[1].data.format == .Srt
+        let key = film.subtitles.tracks[0].data.key.clone()
+        let other = player_probe_film(path, dir, .None, .Some(key.clone()))?
+        assert other.subtitles.requested == .Some(key.clone())
+        let state = player_transport_test_state(true)
+        let _ = player_apply_film_settings(mut state, PlayerFilmSettings { file: path.clone() }, move other, false)
+        state.theme = .HighContrast
+        state.clock.last_media_ns = 0
+        assert check_subtitle_scene(state) == "café駅"
+        assert player_probe_film(path, dir, .Some(bad.clone())) is .Err(.SubtitleInvalid { .. })
+        assert player_probe_film(path, dir, .Some(root.join_str("missing.srt"))) is .Err(.SubtitleRead { .. })
+        assert player_probe_film(path, dir, .None, .Some("99")) is .Err(.SubtitleMissing)
+        std.sys.Fs.write_os(bad, Vec.filled<u8>(bobine.subtitles.MAX_SUBTITLE_BYTES + 1, 0))?
+        assert player_probe_film(path, dir, .Some(bad.clone())) is .Err(.SubtitleRead { .. })
+    }
+}
+
+test "private subtitle edits leave saved track languages delays and scale unchanged" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc, std.sys.Random.Fixed, bobine.codec.FfmpegRaw } {
+        let dir = player_test_env_lib_dir()
+        if dir.is_empty() { return }
+        let temp = std.test.TempDir.with_prefix("bobine-private-subtitles")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let cfg = PlayerConfig {
+            path: std.path.OsPath.from_str(ASS_FILM)
+            config_dir: temp.path().clone()
+            private_mode: true
+        }
+        let prefs = temp.join("prefs.toml")?
+        let db = temp.join("bobine.sqlite")?
+        std.sys.write_text(prefs, "default_subtitle_lang = 'jpn'\nsubtitle_scale_pct = 200")?
+        let persistent = bobine.storage.BobineStore.open(.Persistent(db.clone()))?
+        bobine.storage.BobineStore.close(move persistent)
+        let before = std.sys.Fs.read(db)?
+        let original = std.sys.Fs.read(prefs)?
+        let state = player_transport_test_state(false)
+        player_apply_profile(mut state, cfg, player_load_profile(cfg)?)
+        let memory = player_open_store(cfg)?
+        defer bobine.storage.BobineStore.close(move memory)
+        let film = player_probe_film(cfg.path, dir)?
+        let _ = storage_test_restore(mut state, mut memory, move film, false)
+        assert state.subtitle_track_key.is_empty() && state.prefs.subtitle_scale_pct == 100
+        for cmd in [bobine.controls.CommandId.NextSubtitleTrack, .CycleSecondarySubtitle,
+            .SubtitleDelayLater, .SubtitleSizeUp] {
+            storage_test_command(mut state, mut memory, cfg, cmd)
+        }
+        assert state.subtitle_delay_ms == 100 && state.secondary_subtitle_track_key == "sub:4"
+        assert std.sys.Fs.read(db)? == before && std.sys.Fs.read(prefs)? == original
+    }
+}
+
+@timeout(ms: 60000)
+test "subtitle playback stays in sync through EOF pause resume bidirectional and near-end seeks" {
+    provide {
+        std.os.Libc, std.sys.Stdio.Null, std.sys.SystemFs, std.sys.SystemEnv, ui.WindowHost,
+        std.tasks.PoolTasks, std.sys.HostTelemetry.Live, bobine.codec.FfmpegRaw,
+    } {
+        let dir = player_test_env_lib_dir()
+        if dir.is_empty() { return }
+        for ext in ["ass", "srt", "vtt"] {
+            let embedded = ext == "ass"
+            let cfg = PlayerConfig {
+                path: std.path.OsPath.from_str(if embedded { ASS_FILM } else { PLAYER_REFERENCE_FIXTURE })
+                ffmpeg_lib_dir: dir.clone()
+                private_mode: true
+                play_to_end: true
+            }
+            if embedded {
+                cfg.initial_subtitle_track = .Some("3")
+            } else {
+                cfg.sub_file = .Some(std.path.OsPath.from_str("fixtures/reference-subtitles.$ext"))
+            }
+            let full = run_player_fake_headless(cfg)?
+            assert full.reached_ended && full.video_eof && full.audio_eof && full.end_advances == 1
+            assert full.frames_decoded >= 300 && full.frames_rendered > 0 && full.audio_frames_played > 0
+            assert full.sync_verdict is .WithinTarget && !full.audio_interrupted
+            if embedded {
+                assert full.subtitle_track_key == "sub:3" && full.subtitle_count == 2
+                assert format_player_report(full).contains("move, k")
+                cfg.initial_subtitle_track = .Some("sub:4")
+            } else {
+                assert full.subtitle_count == 1 && full.subtitle_track_key.starts_with("ext:")
+                assert !format_player_report(full).contains("reference-subtitles")
+            }
+
+            cfg.play_to_end = false
+            cfg.pause_at_ms = 150
+            cfg.pause_ms = 200
+            cfg.seek_at_ms = 500
+            cfg.seek_target_ns = .Some(5_450_000_000)
+            cfg.second_seek_at_ms = 1_000
+            cfg.second_seek_target_ns = .Some(1_200_000_000)
+            cfg.duration_ms = 1_500
+            let seek = run_player_fake_headless(cfg)?
+            assert seek.paused_ms > 0 && seek.seeks_completed == 2 && seek.frames_rendered > 0
+            if embedded { assert seek.subtitle_track_key == "sub:4" }
+
+            cfg.play_to_end = true
+            cfg.pause_at_ms = 0
+            cfg.pause_ms = 0
+            cfg.seek_at_ms = 200
+            cfg.seek_target_ns = .Some(9_800_000_000)
+            cfg.second_seek_at_ms = 0
+            cfg.second_seek_target_ns = .None
+            cfg.duration_ms = 3_000
+            let end = run_player_fake_headless(cfg)?
+            assert end.reached_ended && end.seeks_completed == 1 && end.end_advances == 1
+            assert end.last_shown_pts_ns is .Some(pts) && pts >= 9_800_000_000
+        }
+    }
+}
+
+test "subtitle cycling preserves missing series audio and announces both fallbacks" {
+    provide { std.os.Libc, std.sys.Fs.Empty } {
+        let cfg = PlayerConfig { private_mode: true }
+        let store = player_open_store(cfg)?
+        defer bobine.storage.BobineStore.close(move store)
+        store.mark_series_folder(bobine.storage.SeriesPrefs {
+            folder_bytes: std.bytes.of_str("/show"), audio_lang: "jpn", subtitle_lang: "eng",
+        })?
+        let state = player_transport_test_state(false)
+        let film = player_controls_test_film(std.path.OsPath.from_str("/show/episode.mkv"))
+        film.has_audio = true
+        film.active_audio_track = .Some(2)
+        film.audio_tracks = [
+            PlayerAudioTrackInfo { track_number: 2, language: "und", sample_rate: 48_000, channels: 2, codec_private: [] },
+        ]
+        subtitle_add(mut film.subtitles, bobine.subtitles.SubtitleTrackData {
+            key: "sub:3", language: "fre", format: .Srt,
+        })
+        let restored = storage_test_restore(mut state, mut store, move film, false)
+        let _ = player_begin_replaced_film(mut state, move restored)
+        assert state.transport.live_status.contains("Preferred audio unavailable")
+        assert state.transport.live_status.contains("Preferred subtitle language unavailable")
+        assert state.active_audio_track == .Some(2) && state.available_audio_tracks[0].language == "und"
+
+        storage_test_command(mut state, mut store, cfg, .NextSubtitleTrack)
+        assert store.get_series_folder(b"/show")? is .Some(series)
+            && series.audio_lang == "jpn" && series.subtitle_lang == "fre"
+        assert store.get_file_languages(b"/show/episode.mkv")? is .Some(file)
+            && file.audio_lang == "jpn" && file.subtitle_lang == "fre"
+    }
+}
+
+test "saving an explicit Japanese subtitle track restores its language on reopen" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Fixed, bobine.codec.FfmpegRaw } {
+        let dir = player_test_env_lib_dir()
+        if dir.is_empty() { return }
+        let cfg = PlayerConfig { path: std.path.OsPath.from_str(ASS_FILM), private_mode: true }
+        let store = player_open_store(cfg)?
+        defer bobine.storage.BobineStore.close(move store)
+        let state = player_transport_test_state(false)
+        let film = player_probe_film(cfg.path, dir, .None, .Some("4"))?
+        let _ = storage_test_restore(mut state, mut store, move film, false)
+        assert state.subtitle_track_key == "sub:4" && state.subtitle_lang == "jpn"
+        storage_test_command(mut state, mut store, cfg, .SaveLanguagePreferences)
+        assert store.get_file_languages(state.storage_file.view_of())? is .Some(choice) && choice.subtitle_lang == "jpn"
+
+        let next = player_transport_test_state(false)
+        let again = player_probe_film(cfg.path, dir)?
+        let _ = storage_test_restore(mut next, mut store, move again, false)
+        assert next.subtitle_track_key == "sub:4"
+    }
+}
+
+test "automatic subtitle saves preserve bitmap and ASS announcements through the worker" {
+    provide { std.os.Libc, std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks } {
+        let cfg = PlayerConfig { private_mode: true }
+        let state = player_transport_test_state(false)
+        state.storage_file = std.path.OsPath.from_str("/show/film.mkv")
+        subtitle_add(mut state.subtitles, bobine.subtitles.SubtitleTrackData {
+            key: "sub:3", format: .Ass, unsupported_effects: ["move", "k"],
+        })
+        subtitle_add(mut state.subtitles, bobine.subtitles.SubtitleTrackData {
+            key: "sub:4", format: .BitmapPgs, is_bitmap: true, searchable: false,
+            warning: .Some("Bitmap: no rendering or text search"),
+        })
+        let storage = player_storage_new()
+        defer player_storage_release(move storage)
+        let requests: view std.sync.Channel<PlayerStorageRequest> = storage.requests
+        let replies: view std.sync.Channel<PlayerStorageResult> = storage.replies
+        scope {
+            let worker = fork { player_storage_worker(requests, replies, cfg) }
+            assert (try storage.replies.recv()).is_ok()
+            for i in 0..2 {
+                player_select_subtitle(mut state, .Some(i), false)
+                let notice = state.transport.live_status.clone()
+                assert notice.contains(if i == 0 { "move, k" } else { "text search" })
+                player_finish_saves(mut state, storage, cfg)
+                assert state.transport.live_status == notice
+            }
+            player_queue_storage_edit(mut state, .SaveLanguagePreferences)
+            player_finish_saves(mut state, storage, cfg)
+            assert state.transport.live_status == "Language preferences saved"
+            std.sync.Channel.close(storage.requests)
+            std.tasks.Task.join_ok(move worker)
+        }
+    }
+}
+
+test "subtitle menu fits paged warnings and keeps primary delay and bitmap limitations visible" {
+    let state = player_transport_test_state(false)
+    subtitle_add(mut state.subtitles, bobine.subtitles.SubtitleTrackData {
+        key: "sub:3", format: .Ass,
+        unsupported_effects: ["move", "clip", "iclip", "scroll up", "banner", "frz", "blur", "shad", "bord"],
+    })
+    for i in 0..12 {
+        subtitle_add(mut state.subtitles, bobine.subtitles.SubtitleTrackData {
+            key: "sub:${i + 4}", language: "français".repeat(7), format: .BitmapPgs,
+            is_bitmap: true, searchable: false,
+        })
+    }
+    player_open_subtitles(mut state)
+    player_select_subtitle(mut state, .Some(0), false)
+    player_subtitle_action(mut state, .Adjust(.SubtitleDelayEarlier))
+    let heading = player_menu_content_id().child("menu-heading")
+    let delay_reset = player_menu_content_id().child("subtitle-delay").child("reset")
+    for vp in [(320.0f32, 180.0f32), (540.0, 260.0), (640.0, 360.0), (960.0, 540.0)] {
+        state.vp_w = vp.0
+        state.vp_h = vp.1
+        state.transport.subtitle_page = 0
+        for page in 0..2 {
+            let scene = player_controls_scene_open(state)
+            let label = scene.a11y.speak(heading)
+            assert label.contains("ASS effects skipped") && label.contains("bord")
+            assert scene.a11y.speak(delay_reset).contains("-100 ms")
+            let findings: Vec<ui.LayoutFinding> = []
+            ui.lint_contrast(scene, ui.ContrastConfig {
+                theme: state.theme.tokens_theme(), min_text: 4.5,
+            }, mut findings)
+            assert findings.is_empty()
+            for finding in ui.lint_layout(scene, ui.LayoutLintConfig { overflow_tol_pt: 0.0 }) {
+                assert !(finding.rule is .ContentOverflow)
+                assert !(finding.rule is .AuditDefect { kind: .TextOverflow })
+            }
+            player_subtitle_action(mut state, .Page(true))
+            assert state.transport.subtitle_page > 0
+        }
+    }
+    player_select_subtitle(mut state, .Some(1), true)
+    for vp in [(320.0f32, 180.0f32), (540.0, 260.0), (640.0, 360.0), (960.0, 540.0)] {
+        state.vp_w = vp.0
+        state.vp_h = vp.1
+        let scene = player_controls_scene_open(state)
+        assert scene.a11y.speak(delay_reset).contains("-100 ms")
+        let .Some(idx) = scene.slab.v.decl.find(heading) else { assert false; return }
+        let at = scene.slab.v.decl.text_at[idx.to_u64()].to_u64()
+        let len = scene.slab.v.decl.text_len[idx.to_u64()].to_u64()
+        let shown = std.text.from_utf8_lossy(scene.slab.v.decl.bytes[at..at + len])
+        assert shown == "Bitmap: no rendering or text search"
+    }
+    player_select_subtitle(mut state, .Some(1), false)
+    player_select_subtitle(mut state, .Some(0), true)
+    assert player_controls_scene_open(state).a11y.speak(heading).contains("Bitmap")
+}

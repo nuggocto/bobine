@@ -179,6 +179,11 @@ toggle_pause = "Alt+P"
 subtitle_delay_later = "Alt+X"
 ```
 
+An explicit shortcut takes precedence over a built-in binding. For example,
+`toggle_pause = "S"` keeps S assigned to pause and leaves **Next Subtitle
+Track** unbound. Assigning the same key combination twice in the file
+is an error.
+
 Run `./bobine --export-theme light > my-theme.toml` to get all supported
 colors and metrics. Relative saved theme paths start at the preferences
 directory. Explicit CLI paths start at the working directory. The loader
@@ -208,10 +213,65 @@ the browser directory at the instant of activation. The two folder and
 language commands and three subtitle delay commands start unbound. Assign
 them in Keyboard Shortcuts or the TOML `[shortcuts]` table.
 
-The subtitle delay commands adjust the current file and track in 100 ms
-steps, bounded to ±10 minutes. Playback currently exposes only `sub:0`. It
-restores that offset and both subtitle language preferences on open.
-Subtitle track selection and rendering are pending. See [decision 0014](decisions/0014-storage-toml-themes-and-sqlite.md).
+### Subtitles
+
+The probe reads embedded Matroska UTF-8 and ASS/SSA events, one optional
+`--sub-file PATH`, then the film stem with `.srt`, `.vtt` and `.ass` in
+that order. Discovery preserves raw path bytes and never enumerates the
+directory. Opening another film repeats discovery without carrying over
+the initial command-line overrides. An explicit file must be a readable,
+regular UTF-8 subtitle file. Invalid explicit input exits with status 1.
+Malformed neighbors and unsupported streams appear in the report.
+Matroska track titles are clipped at a UTF-8 boundary within 128 bytes.
+A bad subtitle event or duration disables the affected track. Embedded
+cue and span records share the metadata allowance left after opening
+the container and reading its seek index.
+
+`--sub-track ID` accepts a key such as `sub:3`, a Matroska track number,
+or a one-based list position when no embedded number matches. An unknown
+ID fails the open. Without an override, Bobine uses the effective subtitle
+languages from the file, the nearest marked folder or global preferences.
+Matching text wins over bitmap. With no match, the first external track
+can supply the primary unless Off was saved. The secondary must differ
+from the primary. Selecting the secondary as primary turns the secondary
+off. A subtitle switch preserves the saved file and series audio choices
+even during audio fallback. Automatic saves leave the track announcement
+in place on success. **Save Language Preferences** records the current
+choices, including the language selected with `--sub-track`.
+
+Use `S` or **Next Subtitle Track** to cycle the primary. The **Subtitles...**
+menu in Overflow and the command palette offers a role selector, paged
+track list, Off, delay controls and size controls. **Cycle Secondary Subtitle**,
+**Increase Subtitle Size** and **Decrease Subtitle Size** start unbound.
+Their TOML keys are `cycle_secondary_subtitle`, `subtitle_size_up` and
+`subtitle_size_down`. The other two keys are `next_subtitle_track` and
+`open_subtitles`.
+
+The primary delay changes by 100 ms up to ±10 minutes. A negative delay
+moves both boundaries earlier. To adjust the other track, select it as
+primary. The database key combines the film identity with `sub:N` for a
+Matroska number or `ext:` plus a digest of the external path bytes. The
+storage worker restores all offsets at open. Private edits stay in memory.
+`subtitle_scale_pct` changes in ten-point steps from 50 to 250.
+
+`subtitles/` parses and indexes immutable cues. The playback clock drives
+both tracks and wakes the view at starts and ends, including gaps between
+video frames. The scheduler reuses a list of active positions per track.
+The view borrows the corresponding cues without copying their text.
+`pipeline/player/subtitles_view.blood` wraps and stacks text
+between the storage notice and transport bar. It reserves top rows for
+secondary dialogue and fits primary top, middle and bottom groups around
+them. The picture has a twelve-row ceiling and can shrink text to keep
+simultaneous dialogue separate. The overlay has no input handlers or
+Tab stops. Bold uses the host face, italics request Noto Sans Italic or
+Bold Italic, and underlines are painted under the run. Install suitable
+fonts for Japanese glyphs and italic faces. Overrides below 7:1 against
+the dark backdrop fall back to white.
+
+The [compatibility notes](../COMPATIBILITY.md#subtitle-coverage) list the
+unsupported ASS effects and bitmap limits. See [decision 0014](decisions/0014-storage-toml-themes-and-sqlite.md)
+for storage and [decision 0015](decisions/0015-subtitles-parsers-rendering-and-tracks.md)
+for parser limits and rendering tradeoffs.
 
 ### Film playback pipeline and UI (`pipeline/player/`)
 

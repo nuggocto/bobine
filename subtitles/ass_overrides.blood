@@ -1,0 +1,91 @@
+namespace bobine.subtitles
+
+@derive(Copy)
+priv struct AssRun {
+    base: Style
+    style: Style
+    drawing: bool = false
+    align: SubtitleAlign
+}
+
+priv fn record(mut report: SubtitleUnsupportedReport, name: str) {
+    if !report.effects.contains(name) { report.effects.push(name.clone()) }
+}
+
+priv fn override_tag(mut header: AssHeader, mut run: AssRun, command: str) {
+    let end: u64 = if command.starts_with("1c") || command.starts_with("1C") { 1 } else { 0 }
+    while end < command.len() && std.text.is_ascii_alpha(command.byte(end)) { end += 1 }
+    let name = std.text.ascii_lower_str(command[0..end].clone())
+    let arg = command[end..].clone().trim()
+
+    match name {
+        "b" => run.style.bold = if arg.is_empty() { run.base.bold } else { arg != "0" }
+        "i" => run.style.italic = if arg.is_empty() { run.base.italic } else { arg != "0" }
+        "u" => run.style.underline = if arg.is_empty() { run.base.underline } else { arg != "0" }
+        "an" => run.align = alignment(arg, false)
+        "c" | "1c" => run.style.color = if arg.is_empty() { run.base.color } else { ass_color(arg) }
+        "r" => run.style = run.base
+        "p" => {
+            run.drawing = (std.num.parse_u64(arg) catch { std.Malformed { .. } | std.Overflow { .. } => 0u64 }) > 0
+            if run.drawing { record(mut header.unsupported, name) }
+        }
+        "move" | "pos" | "org" | "k" | "kf" | "ko" | "kt" | "clip" | "iclip"
+        | "t" | "fad" | "fade" | "fr" | "frz" | "frx" | "fry" | "blur" | "be"
+        | "shad" | "bord" | "fscx" | "fscy" | "fs" | "fsp" | "alpha" => {
+            record(mut header.unsupported, name)
+        }
+        _ => ()
+    }
+}
+
+// Backslashes inside transform arguments are animated targets, not static styles.
+priv fn overrides(mut header: AssHeader, mut run: AssRun, block: str) {
+    let depth: u64 = 0
+    let start: u64 = 0
+    for i in 0..block.len() {
+        let b = block.byte(i)
+        if b == '(' { depth += 1 }
+        if b == ')' && depth > 0 { depth -= 1 }
+        if b == '\\' && depth == 0 {
+            if start != 0 { override_tag(mut header, mut run, block[start..i].clone()) }
+            start = i + 1
+        }
+    }
+    if start != 0 { override_tag(mut header, mut run, block[start..].clone()) }
+}
+
+priv fn ass_cue(
+    mut header: AssHeader,
+    name: str,
+    text: str,
+    start_ns: i64,
+    end_ns: i64,
+    id: u64,
+) -> SubtitleCue fails { SubtitleError } {
+    if text.len() > MAX_TEXT_BYTES || name.len() > 128 { fail .TooLarge }
+    let base = header.styles.get_cloned(name) ?? header.styles.get_cloned("Default") ?? Style {}
+    let run = AssRun { base: base, style: base, align: base.align }
+    let cue = SubtitleCue {
+        id: id
+        start_ns: start_ns
+        end_ns: end_ns
+        style_name: name.clone()
+        align: base.align
+    }
+
+    let at: u64 = 0
+    while at < text.len() {
+        let open = std.text.find_byte_in(text, at, text.len(), '{')
+        if !run.drawing && open > at {
+            let visible = text[at..open].clone().replace("\\N", "\n").replace("\\n", "\n").replace("\\h", " ")
+            append_text(mut cue, run.style, visible)?
+        }
+        if open == text.len() { break }
+        let close = std.text.find_byte_in(text, open + 1, text.len(), '}')
+        if close == text.len() { fail .Malformed }
+        overrides(mut header, mut run, text[open + 1..close].clone())
+        cue.align = run.align
+        at = close + 1
+    }
+    cue
+}

@@ -1,0 +1,40 @@
+namespace bobine
+
+test "subtitle flags require a film and preserve raw path bytes" {
+    provide { std.sys.Stdio.Null } {
+        let args = cli_args(["--sub-track", "sub:4", "film.mkv", "--sub-file"])
+        let raw = std.bytes.Bytes.new()
+        raw.push_bytes(b"\xff.ass")
+        args.push(move raw)
+        let .Some(opts) = parse_cli(args) else { assert false; return }
+        assert opts.sub_file is .Some(path) && path.eq_bytes(b"\xff.ass")
+        assert opts.sub_track == .Some("sub:4")
+        assert parse_cli(cli_args(["--sub-file", "a.srt"])).is_none()
+        assert parse_cli(cli_args(["--sub-track", "2"])).is_none()
+        assert parse_cli(cli_args(["--tone", "--sub-file", "a.srt"])).is_none()
+        assert parse_cli(cli_args(["film.mkv", "--sub-file", "a.srt", "--sub-file", "b.vtt"])).is_none()
+    }
+}
+
+test "explicit subtitle read and parse errors return playback exit code one" {
+    provide {
+        std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Fixed, std.sys.Stdio.Null,
+        ui.WindowHost, bobine.audio.AlsaRaw, bobine.audio.AlsaWake, std.tasks.PoolTasks,
+        std.sys.HostTelemetry.Live, bobine.codec.FfmpegRaw,
+        bobine.browser.DirReader.Memory(bobine.browser.MemoryDirTree { dirs: [] }),
+    } {
+        let dir = std.sys.Env.var("BOBINE_FFMPEG_LIB_DIR") ?? ""
+        if dir.is_empty() { return }
+        let temp = std.test.TempDir.with_prefix("bobine-sub-cli")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let path = temp.join("bad.srt")?
+        for i in 0..3 {
+            if i == 1 { std.sys.write_text(path, "invalid timing")? }
+            if i == 2 { std.sys.Fs.write(path, Vec.filled<u8>(8_388_609, 0))? }
+            let args = cli_args(["fixtures/reference-h264-aac.mkv", "--ffmpeg-lib-dir", dir.clone(),
+                "--private", "--headless", "--duration-ms", "100", "--sub-file", path.clone()])
+            let .Some(opts) = parse_cli(args) else { assert false; return }
+            assert run_play_cli(move opts) == 1
+        }
+    }
+}

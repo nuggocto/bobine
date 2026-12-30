@@ -1,0 +1,160 @@
+namespace bobine.pipeline
+
+@derive(Copy, Eq)
+priv enum PlayerSubtitleAction {
+    Secondary(bool)
+    Select(Option<u64>)
+    Page(bool)
+    Adjust(bobine.controls.CommandId)
+}
+
+priv fn subtitle_label(data: bobine.subtitles.SubtitleTrackData, index: u64) -> str {
+    let format = match data.format {
+        .Srt => "SRT"
+        .WebVtt => "WebVTT"
+        .Ass => "ASS"
+        .BitmapPgs => "PGS [Bitmap]"
+        .BitmapVobSub => "VobSub [Bitmap]"
+        .Unsupported => "Unsupported"
+    }
+    let id = if data.key.starts_with("ext:") { "External ${index + 1}" } else { data.key.clone() }
+    "$id · ${data.language} · $format"
+}
+
+priv fn player_open_subtitles(mut state: PlayerState) {
+    player_clear_pointer_drags(mut state)
+    state.transport.active_menu = .Subtitles
+    state.transport.subtitle_secondary = false
+    state.transport.subtitle_page = 0
+    state.transport.visible = true
+    state.transport.hide_deadline_ns = .None
+    state.overlays.open(.Menu)
+}
+
+priv fn subtitle_rows(state: PlayerState) -> u64 {
+    let metrics = player_menu_metrics(state)
+    let total = state.subtitles.tracks.len()
+    let rows = std.num.min(6u64, total)
+    while rows > 1 {
+        let extra: u64 = if total > rows { 5 } else { 4 }
+        if player_menu_column_height(metrics, rows + extra) <= player_modal_vp_h(state) - 2.0 * metrics.margin {
+            break
+        }
+        rows -= 1
+    }
+    rows
+}
+
+priv fn player_subtitle_menu_height(state: PlayerState) -> f32 {
+    let rows = subtitle_rows(state)
+    let extra: u64 = if state.subtitles.tracks.len() > rows { 5 } else { 4 }
+    player_menu_column_height(player_menu_metrics(state), rows + extra)
+}
+
+priv fn player_subtitle_action(mut state: PlayerState, action: PlayerSubtitleAction) {
+    if !state.has_film || !(state.transport.active_menu is .Subtitles) { return }
+    match action {
+        .Secondary(second) => state.transport.subtitle_secondary = second
+        .Select(index) => player_select_subtitle(mut state, index, state.transport.subtitle_secondary)
+        .Page(forward) => {
+            let count = state.subtitles.tracks.len()
+            let rows = subtitle_rows(state)
+            if count <= rows { return }
+            let start = std.num.min(state.transport.subtitle_page, count - rows)
+            state.transport.subtitle_page = player_scroll_by_delta(
+                start, if forward { rows.to_i64() } else { -rows.to_i64() }, count, rows,
+            )
+        }
+        .Adjust(cmd) => {
+            if cmd is .SubtitleSizeUp || cmd is .SubtitleSizeDown {
+                player_resize_subtitles(mut state, cmd is .SubtitleSizeUp)
+            } else {
+                player_queue_storage_edit(mut state, cmd)
+            }
+        }
+    }
+    state.transport.needs_repaint = true
+}
+
+priv fn subtitle_heading(state: PlayerState) -> str {
+    if state.subtitles.tracks.is_empty() { return "No subtitle tracks" }
+    let note = ""
+    for track in state.subtitles.tracks {
+        if track.data.key != state.subtitle_track_key && track.data.key != state.secondary_subtitle_track_key {
+            continue
+        }
+        if track.data.is_bitmap { return "Bitmap: no rendering or text search" }
+        if note.is_empty() { note = subtitle_note(track.data) }
+    }
+    if note.is_empty() { "Subtitles" } else { note }
+}
+
+priv fn player_draw_subtitle_menu(
+    state: PlayerState,
+    mut v: ui.View<PlayerMsg>,
+    title: ui.StyleId,
+    title_font: ui.Font,
+    muted: ui.StyleId,
+    button: ui.StyleId,
+    selected: ui.StyleId,
+    metrics: PlayerMenuMetrics,
+) {
+    let width = player_menu_panel_w(state) - 2.0 * metrics.pad
+    let heading = subtitle_heading(state)
+    let fitted = player_fit_single_line_font(mut v, heading, title_font, width - 18.0)
+    v.text_box("menu-heading", fitted, .Fill, .Fixed { pt: metrics.heading_h }, title)
+    v.describe_heading()
+    v.describe_label(heading)
+
+    let row = ui.Box { w: .Fill, gap: metrics.gap, align: .Center }
+    let h = metrics.row_h
+    let second = state.transport.subtitle_secondary
+    let current = if second { state.secondary_subtitle_track_key.clone() } else { state.subtitle_track_key.clone() }
+    v.row("subtitle-role", row) { mut v =>
+        player_menu_button_nav(mut v, "primary", "Primary", if second { button } else { selected },
+            h, .Subtitle(.Secondary(false)), .Some(player_menu_close_id()), .None)
+        v.describe_radio(!second)
+        player_menu_button(mut v, "secondary", "Secondary", if second { selected } else { button },
+            h, .Subtitle(.Secondary(true)))
+        v.describe_radio(second)
+        player_menu_button(mut v, "off", "Off", if current.is_empty() { selected } else { button },
+            h, .Subtitle(.Select(.None)))
+        v.describe_radio(current.is_empty())
+    }
+    let total = state.subtitles.tracks.len()
+    let rows = subtitle_rows(state)
+    let start = std.num.min(state.transport.subtitle_page, total - rows)
+    for i in start..start + rows {
+        let data: view bobine.subtitles.SubtitleTrackData = state.subtitles.tracks[i].data
+        let label = subtitle_label(data, i)
+        if data.key == state.subtitle_track_key { label.push(" · Primary") }
+        if data.key == state.secondary_subtitle_track_key { label.push(" · Secondary") }
+        let active = data.key == current
+        let text = player_fit_single_line(mut v, label, width - 28.0)
+        player_menu_button(mut v, "subtitle-$i", text, if active { selected } else { button },
+            h, .Subtitle(.Select(.Some(i))))
+        v.describe_label(label)
+        v.describe_radio(active)
+    }
+    if total > rows {
+        v.row("subtitle-page", row) { mut v =>
+            player_menu_button(mut v, "prev", "Previous", button, h, .Subtitle(.Page(false)))
+            v.text_box("range", "${start + 1}–${start + rows} / $total", .Fill, .Fixed { pt: h }, muted)
+            player_menu_button(mut v, "next", "Next", button, h, .Subtitle(.Page(true)))
+        }
+    }
+    v.row("subtitle-delay", row) { mut v =>
+        player_menu_button(mut v, "earlier", "-100 ms", button, h, .Subtitle(.Adjust(.SubtitleDelayEarlier)))
+        let delay_label = "${state.subtitle_delay_ms} ms"
+        player_menu_button(mut v, "reset", delay_label, button, h, .Subtitle(.Adjust(.SubtitleDelayReset)))
+        v.describe_label("Reset subtitle delay ($delay_label)")
+        player_menu_button(mut v, "later", "+100 ms", button, h, .Subtitle(.Adjust(.SubtitleDelayLater)))
+    }
+    v.row("subtitle-size", row) { mut v =>
+        player_menu_button(mut v, "smaller", "Size -", button, h, .Subtitle(.Adjust(.SubtitleSizeDown)))
+        v.text_box("size", "${state.prefs.subtitle_scale_pct}%", .Fill, .Fixed { pt: h }, muted)
+        player_menu_button(mut v, "larger", "Size +", button, h, .Subtitle(.Adjust(.SubtitleSizeUp)))
+    }
+    player_menu_button_nav(mut v, "menu-close", "Close", button, h, .Close,
+        .None, .Some(player_menu_first_item_id(.Subtitles, state)))
+}

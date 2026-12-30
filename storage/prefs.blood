@@ -57,6 +57,11 @@ priv fn command_key(command: bobine.controls.CommandId) -> str {
         .ToggleReducedMotion => "toggle_reduced_motion",
         .ToggleSeriesFolder => "toggle_series_folder",
         .SaveLanguagePreferences => "save_language_preferences",
+        .OpenSubtitles => "open_subtitles",
+        .NextSubtitleTrack => "next_subtitle_track",
+        .CycleSecondarySubtitle => "cycle_secondary_subtitle",
+        .SubtitleSizeUp => "subtitle_size_up",
+        .SubtitleSizeDown => "subtitle_size_down",
         .SubtitleDelayEarlier => "subtitle_delay_earlier",
         .SubtitleDelayLater => "subtitle_delay_later",
         .SubtitleDelayReset => "subtitle_delay_reset",
@@ -74,7 +79,11 @@ priv fn prefs_number(entry: toml.Entry, lo: i64, hi: i64) -> u32 fails { PrefsEr
     std.num.clamp(value, lo, hi).to_u32()
 }
 
-priv fn set_shortcut(mut map: bobine.controls.ShortcutMap, entry: toml.Entry) fails { PrefsError } {
+priv fn set_shortcut(
+    mut map: bobine.controls.ShortcutMap,
+    mut assigned: Vec<ui.KeyChord>,
+    entry: toml.Entry,
+) fails { PrefsError } {
     let raw = prefs_string(entry)?
     let .Some(chord) = bobine.controls.parse_chord(raw) else { fail .Invalid(entry.key.clone()) }
     for i in 0..map.bindings.len() {
@@ -83,6 +92,12 @@ priv fn set_shortcut(mut map: bobine.controls.ShortcutMap, entry: toml.Entry) fa
         let secondary = entry.key == "${key}_secondary"
         if entry.key != key && !secondary { continue }
         if !binding.accepts_chord(chord, secondary) { fail .Invalid(entry.key.clone()) }
+
+        if chord.key_code != 0 {
+            if assigned.contains(chord) { fail .Invalid(entry.key.clone()) }
+            assigned.push(chord)
+            map.clear_chord(chord)
+        }
 
         if secondary {
             map.bindings[i].secondary = if chord.key_code == 0 { .None } else { .Some(chord) }
@@ -97,20 +112,8 @@ priv fn set_shortcut(mut map: bobine.controls.ShortcutMap, entry: toml.Entry) fa
 priv fn read_shortcuts(value: toml.Value) -> bobine.controls.ShortcutMap fails { PrefsError } {
     let .Table(entries) = value else { fail .Invalid("shortcuts") }
     let map = bobine.controls.ShortcutMap.defaults()
-    for entry in entries { set_shortcut(mut map, entry)? }
-
-    // Validate the final map so a swap is independent of TOML key order.
-    for i in 0..map.bindings.len() {
-        let binding = map.bindings[i]
-        let key = command_key(binding.command)
-        if binding.primary.key_code != 0 && map.find_command(binding.primary) != .Some(binding.command) {
-            fail .Invalid(key)
-        }
-        if binding.secondary is .Some(sec) {
-            if map.find_command(sec) != .Some(binding.command) { fail .Invalid(key) }
-            if sec == binding.primary { map.bindings[i].secondary = .None }
-        }
-    }
+    let assigned: Vec<ui.KeyChord> = []
+    for entry in entries { set_shortcut(mut map, mut assigned, entry)? }
     map
 }
 
@@ -170,15 +173,18 @@ priv fn edit_shortcuts(
     previous: bobine.controls.ShortcutMap,
     current: bobine.controls.ShortcutMap,
 ) fails { PrefsError } {
+    let defaults = bobine.controls.ShortcutMap.defaults()
     for binding in current.bindings {
         let key = command_key(binding.command)
         let .Some(old) = previous.binding_for(binding.command) else { fail .Invalid(key) }
-        if old.primary != binding.primary {
+        let .Some(base) = defaults.binding_for(binding.command) else { fail .Invalid(key) }
+        // Persist displaced defaults when the overriding chord moves elsewhere.
+        if old.primary != binding.primary || (binding.primary.key_code == 0 && base.primary.key_code != 0) {
             set_string(mut edits, "shortcuts.$key", bobine.controls.format_chord(binding.primary))?
         }
         // Moving off an inherited alternate must not silently restore it on reload.
         if old.secondary != binding.secondary
-            || (old.primary != binding.primary && binding.secondary.is_none() && old.primary.key_code != 0) {
+            || (binding.secondary.is_none() && base.secondary.is_some()) {
             set_string(mut edits, "shortcuts.${key}_secondary", secondary_label(binding))?
         }
     }

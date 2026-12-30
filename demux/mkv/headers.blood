@@ -343,6 +343,17 @@ priv fn codec_from_str(name: str) -> CodecId {
     }
 }
 
+priv fn subtitle_codec(name: str) -> SubtitleCodec {
+    match name {
+        "S_TEXT/UTF8" => .Utf8
+        "S_TEXT/ASS" => .Ass
+        "S_TEXT/SSA" => .Ssa
+        "S_HDMV/PGS" => .Pgs
+        "S_VOBSUB" => .VobSub
+        _ => .Unsupported
+    }
+}
+
 priv fn parse_track_entry(
     mut d: MkvDemuxer,
     hdr: ElementHeader,
@@ -357,6 +368,7 @@ priv fn parse_track_entry(
     let codec_id: CodecId = .Unsupported
     let codec_id_str: str = ""
     let language = ""
+    let track_name = ""
     let bcp47 = ""
     let codec_private: Vec<u8> = []
     let default_duration_ns: Option<u64> = .None
@@ -384,6 +396,15 @@ priv fn parse_track_entry(
             } else {
                 kind = .Other
             }
+        } else if child.id == 0x536E {
+            let size = require_known_size(child)?
+            let stop = element_end(mut d, size, end)?
+            let prefix = read_exact_payload(mut d, std.num.min(size, 128), stop)?
+            d.pos = stop
+
+            let bytes = prefix.view_of()
+            let len = if size > 128 { std.bytes.utf8_safe_prefix_len(bytes, 128) } else { size }
+            track_name = (decode_utf8_trimmed(bytes[0..len]) catch { err => fail map_ebml(err) }).trim()
         } else if child.id == 0x22B59C || child.id == 0x22B59D {
             let tag = read_text_body(mut d, child, end, 64)?.trim()
             if !tag.is_empty() {
@@ -444,13 +465,16 @@ priv fn parse_track_entry(
         fail .InvalidElement
     }
     if !bcp47.is_empty() { language = bcp47 }
-    charge_metadata(mut d, std.mem.size_of<TrackInfo>() + codec_id_str.len() + language.len())?
+    charge_metadata(mut d, std.mem.size_of<TrackInfo>() + codec_id_str.len() + language.len() + track_name.len())?
+    let subtitle: SubtitleCodec = if kind == .Subtitle { subtitle_codec(codec_id_str) } else { .Unsupported }
 
     TrackInfo {
         track_number: track_number
         kind: kind
         codec_id: codec_id
         codec_id_str: codec_id_str
+        track_name: track_name
+        subtitle_codec: subtitle
         language: if language.is_empty() { "und" } else { language }
         codec_private: codec_private
         default_duration_ns: default_duration_ns

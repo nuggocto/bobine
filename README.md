@@ -58,22 +58,43 @@ Use `--private` to ignore the saved profile and discard changes on exit.
 Press `Ctrl+K` and choose **Toggle Series Folder** to mark or unmark a film's
 folder. **Save Language Preferences** saves the current choices for the film
 and its nearest marked folder. Switching audio tracks also saves the language.
-Search for **Subtitle Delay** to move earlier or later by 100 ms or reset to
-zero. Bobine remembers the offset for each track. Subtitle rendering is still
-pending.
+
+## Subtitles
+
+Press `S` to cycle the primary track through the available tracks and Off.
+Open **Subtitles...** from the overflow menu or `Ctrl+K` to choose a second
+language, adjust the primary delay by 100 ms, reset it or change the text
+size. Bobine remembers the delay separately for each film and track.
+
+```sh
+./bobine fixtures/reference-h264-aac.mkv --sub-file fixtures/reference-subtitles.vtt
+./bobine fixtures/reference-h264-aac-ass.mkv --sub-track 3 --report
+```
+
+Bobine checks for matching `.srt`, `.vtt` and `.ass` names beside the film.
+Use one `--sub-file` for another UTF-8 file up to 8 MiB. A bad explicit file
+exits with status 1. A bad discovered file produces a warning. Use
+`--sub-track` with a track key or number to override the initial selection.
+For automatic dual subtitles, set `default_subtitle_lang = "fr"` and
+`secondary_subtitle_lang = "ja"` in `prefs.toml`. File and marked series
+choices take priority.
+
+Basic ASS styles and line breaks are supported. The menu and report flag
+skipped effects such as movement and karaoke. Bitmap PGS and VobSub tracks
+are listed without rendering or text search. See the [compatibility notes](COMPATIBILITY.md#subtitle-coverage).
 
 ## Playing a film
 
 The bottom transport bar shows play/pause, time, mute and volume, speed, audio track, overflow menu, and fullscreen. While playing, the bar hides after 3 seconds of pointer idle; move the pointer over the video or press `Tab` to bring it back. Drag the scrubber to preview a position and release to seek.
 
-The Audio Tracks, Playback Speed, and overflow menus open above the video. Click outside a menu or press `Esc` to close it. `Esc` closes a menu before leaving fullscreen.
+The Audio Tracks, Subtitles, Playback Speed and overflow menus open above the video. Click outside a menu or press `Esc` to close it. `Esc` closes a menu before leaving fullscreen.
 
 ## Keyboard shortcuts
 
 - `Space` or `K`: pause and resume
 - `Left`/`Right` or `J`/`L`: seek back and forward 5 seconds
 - `Up`/`Down`: change volume
-- `M`: mute; `A`: next audio track
+- `M` toggles mute, `A` cycles audio tracks and `S` cycles primary subtitles
 - `[` and `]`: lower and raise playback speed
 - `.`: step one frame while paused
 - `F`: toggle fullscreen

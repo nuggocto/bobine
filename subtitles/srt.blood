@@ -1,0 +1,120 @@
+namespace bobine.subtitles
+
+pub fn parse_srt(bytes: [u8]) -> Result<SubtitleTrackData, SubtitleError> {
+    try parse_blocks(bytes, .Srt)
+}
+
+pub fn parse_utf8_mkv_event(
+    bytes: [u8],
+    start_ns: i64,
+    duration_ns: i64,
+    next_id: u64,
+) -> Result<SubtitleCue, SubtitleError> {
+    if bytes.len() > MAX_TEXT_BYTES { return .Err(.TooLarge) }
+    let text = decode(bytes) catch { err => return .Err(err) }
+    let end_ns = packet_end(start_ns, duration_ns, next_id) catch { err => return .Err(err) }
+    try inline_cue(next_id, start_ns, end_ns, .BottomCenter, text.replace("\r\n", "\n"))
+}
+
+priv fn html_color(tag: str) -> Option<u32> {
+    let parts = tag.splitn("color", 2)
+    if parts.len() != 2 { return .None }
+    let value = parts[1].trim()
+    if !value.starts_with("=") { return .None }
+    let hex = value[1..].trim().trim_matches("\"").trim_matches("'")
+    if hex.len() != 7 || !hex.starts_with("#") { return .None }
+    let rgb = std.enc.hex_decode_vec(hex[1..]) catch { std.Malformed { .. } => return .None }
+    .Some((rgb[0].to_u32() << 16) | (rgb[1].to_u32() << 8) | rgb[2].to_u32())
+}
+
+priv fn inline_cue(
+    id: u64,
+    start_ns: i64,
+    end_ns: i64,
+    align: SubtitleAlign,
+    text: str,
+    format: SubtitleFormat = .Srt,
+) -> SubtitleCue fails { SubtitleError } {
+    let cue = SubtitleCue { id: id, start_ns: start_ns, end_ns: end_ns, align: align }
+    let style = Style {}
+    let colors: Vec<Option<u32>> = []
+    let at: u64 = 0
+
+    while at < text.len() {
+        let open = std.text.find_byte_in(text, at, text.len(), '<')
+        let close = if open == text.len() { open } else { std.text.find_byte_in(text, open + 1, text.len(), '>') }
+        let stop = if close == text.len() { close } else { open }
+        let run = text[at..stop].clone()
+        append_text(mut cue, style, if format == .WebVtt { vtt_text(run) } else { run })?
+        if close == text.len() { break }
+
+        let tag = std.text.ascii_lower_str(text[open + 1..close].trim())
+        match tag {
+            "b" => style.bold = true
+            "/b" => style.bold = false
+            "i" => style.italic = true
+            "/i" => style.italic = false
+            "u" => style.underline = true
+            "/u" => style.underline = false
+            "br" | "br/" | "br /" => append_text(mut cue, style, "\n")?
+            "/font" => style.color = colors.pop() catch { std.NotFound { .. } => .None }
+            _ => {
+                if tag.starts_with("font ") {
+                    if colors.len() >= MAX_SPANS { fail .TooLarge }
+                    colors.push(style.color)
+                    if html_color(tag) is .Some(color) { style.color = .Some(color) }
+                }
+            }
+        }
+        at = close + 1
+    }
+    cue
+}
+
+priv fn parse_blocks(bytes: [u8], format: SubtitleFormat) -> SubtitleTrackData fails { SubtitleError } {
+    let source = decode(bytes)?
+    if source.is_empty() { fail .Empty }
+    let track = SubtitleTrackData { format: format }
+    let at: u64 = 0
+    if format == .WebVtt {
+        let header = next_line(source, mut at)?
+        if !vtt_keyword(header, "WEBVTT") || header.contains("-->") { fail .Malformed }
+        skip_block(source, mut at)?
+    }
+
+    while at < source.len() {
+        let line = next_line(source, mut at)?.trim()
+        if line.is_empty() { continue }
+        if format == .WebVtt && vtt_metadata(line) {
+            skip_block(source, mut at)?
+            continue
+        }
+        if !line.contains("-->") {
+            if format == .Srt { let _ = number(line)? }
+            line = next_line(source, mut at)?.trim()
+        }
+        let sides = line.splitn("-->", 2)
+        if sides.len() != 2 { fail .Malformed }
+        let settings = sides[1].split_whitespace()
+        if settings.is_empty() { fail .Malformed }
+        let start = timestamp(sides[0].trim(), format)?
+        let end = timestamp(settings[0], format)?
+        if end <= start { fail .Malformed }
+        let align: SubtitleAlign = if format == .WebVtt { vtt_align(settings) } else { .BottomCenter }
+
+        let text = ""
+        while at < source.len() {
+            let part = next_line(source, mut at)?
+            if part.trim().is_empty() { break }
+            if !text.is_empty() { text.push("\n") }
+            if text.len() + part.len() > MAX_TEXT_BYTES { fail .TooLarge }
+            text.push(part)
+        }
+
+        if track.cues.len() >= MAX_CUES { fail .TooManyCues }
+        let cue = inline_cue(track.cues.len() + 1, start, end, align, text, format)?
+        if !cue.plain_text.is_empty() { track.cues.push(move cue) }
+    }
+    if track.cues.is_empty() { fail .Empty }
+    track
+}
