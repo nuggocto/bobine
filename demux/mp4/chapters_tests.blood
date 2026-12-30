@@ -1,0 +1,105 @@
+namespace bobine.demux
+
+priv fn mp4_chapter_fixture(chpl: [u8]) -> Vec<u8> {
+    let data = std.bytes.Bytes.new()
+    mp4_test_push_ftyp(mut data, 0x69736F6D, 0)
+    let track = mp4_test_video_track()
+    let base = data.len() + 8
+    let mdat = std.bytes.Bytes.new()
+    mp4_test_append_mdat_track(mut mdat, track)
+    mp4_test_box(mut data, MP4_MDAT, mdat.view_of())
+
+    let udta = std.bytes.Bytes.new()
+    mp4_test_box(mut udta, MP4_CHPL, chpl)
+    let moov = mp4_test_mvhd(Mp4TestMovie {})
+    mp4_test_box(mut moov, MP4_UDTA, udta.view_of())
+    moov.push_bytes(mp4_test_trak(track, base, 0).view_of())
+    mp4_test_box(mut data, MP4_MOOV, moov.view_of())
+    data.into_vec()
+}
+
+priv fn push_nero_chapter(mut out: std.bytes.Bytes, ticks: u64, title: [u8]) {
+    out.push_u64_be(ticks)
+    out.push_byte(title.len().to_u8())
+    out.push_bytes(title)
+}
+
+test "Nero chapter versions use 100 ns units and stable time ordering with fallback titles" {
+    for version in [0u8, 1u8] {
+        let body = std.bytes.Bytes.new()
+        body.push_byte(version)
+        body.push_u24_be(0)
+        if version == 1 { body.push_u32_be(0) }
+        body.push_byte(3)
+        push_nero_chapter(mut body, 10_000_000, std.bytes.of_str("日本語"))
+        push_nero_chapter(mut body, 12, [])
+        push_nero_chapter(mut body, 10_000_000, b"two")
+        let data = mp4_chapter_fixture(body.view_of())
+        provide { bobine.io.MediaReader.Memory(data) } {
+            let d = MediaDemuxer.open(DemuxLimits {})?
+            let chapters = media_info(d).chapters
+            assert chapters.len() == 3
+            assert chapters[0] == Chapter { start_ns: 1200, title: "Chapter 1" }
+            assert chapters[1] == Chapter { start_ns: 1_000_000_000, title: "日本語" }
+            assert chapters[2] == Chapter { start_ns: 1_000_000_000, title: "two" }
+        }
+    }
+}
+
+priv fn expect_ignored_chpl(body: [u8], limits: DemuxLimits) fails { DemuxError } {
+    let data = mp4_chapter_fixture(body)
+    provide { bobine.io.MediaReader.Memory(data) } {
+        let d = Mp4Demuxer.open(limits)?
+        assert d.info().chapters.is_empty() && d.primary_video_track().is_some()
+    }
+}
+
+test "Nero malformed UTF-8, truncation, timestamp overflow and retained memory limits are isolated" {
+    let body = std.bytes.Bytes.new()
+    body.push_u32_be(0)
+    body.push_byte(1)
+    push_nero_chapter(mut body, 1, b"title")
+    for n in 0..body.len() {
+        expect_ignored_chpl(body.view_of()[0..n], DemuxLimits {})?
+    }
+    body.clear()
+    body.push_u32_be(0)
+    body.push_byte(1)
+    push_nero_chapter(mut body, std.u64.MAX, b"x")
+    expect_ignored_chpl(body.view_of(), DemuxLimits {})?
+    body.clear()
+    body.push_u32_be(0)
+    body.push_byte(1)
+    push_nero_chapter(mut body, 0, b"\xff")
+    expect_ignored_chpl(body.view_of(), DemuxLimits {})?
+    body.clear()
+    body.push_u32_be(0)
+    body.push_byte(255)
+    for i in 0..255 { push_nero_chapter(mut body, i, []) }
+    expect_ignored_chpl(body.view_of(), DemuxLimits { max_metadata_bytes: 4096 })?
+}
+
+test "malformed MP4 chpl box size inside udta is isolated and valid video still opens" {
+    let data = std.bytes.Bytes.new()
+    mp4_test_push_ftyp(mut data, 0x69736F6D, 0)
+    let track = mp4_test_video_track()
+    let base = data.len() + 8
+    let mdat = std.bytes.Bytes.new()
+    mp4_test_append_mdat_track(mut mdat, track)
+    mp4_test_box(mut data, MP4_MDAT, mdat.view_of())
+
+    let udta = std.bytes.Bytes.new()
+    udta.push_u32_be(54)
+    udta.push_u32_be(MP4_CHPL)
+    udta.push_bytes(Vec.filled(16, 0u8).view_of())
+    let moov = mp4_test_mvhd(Mp4TestMovie {})
+    mp4_test_box(mut moov, MP4_UDTA, udta.view_of())
+    moov.push_bytes(mp4_test_trak(track, base, 0).view_of())
+    mp4_test_box(mut data, MP4_MOOV, moov.view_of())
+
+    provide { bobine.io.MediaReader.Memory(data.into_vec()) } {
+        let d = MediaDemuxer.open(DemuxLimits {})?
+        assert media_info(d).chapters.is_empty()
+        assert media_primary_video_track(d).is_some()
+    }
+}

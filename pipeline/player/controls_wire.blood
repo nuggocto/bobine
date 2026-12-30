@@ -130,15 +130,22 @@ priv fn player_launch_probe_request(
     path: std.path.OsPath,
     interactive: bool,
     runner_now_ns: u64,
+    from_auto_advance: bool = false,
+    pending_queue_index: Option<u64> = .None,
+    move pending_playlist_items: Option<Vec<bobine.queue.QueueItem>> = .None,
 ) -> bool {
     let open_id: u64 = bobine.playback.begin_open(mut state.session)
     if open_id == 0u64 {
         return false
     }
+    state.queue_pending_open_auto = false
     let request = PlayerProbeRequest {
         open_id: open_id
         path: path.clone()
         interactive: interactive
+        from_auto_advance: from_auto_advance
+        pending_queue_index: pending_queue_index
+        pending_playlist_items: move pending_playlist_items
     }
     std.sync.Shared.with_mutex<PlayerProbeSlot, ()>(
         probe_slot,
@@ -261,6 +268,12 @@ priv fn player_execute_command(
             player_study_command(mut state, cmd)
             if cmd is .OpenDialoguePanel { player_focus_top_overlay(mut state, mut cmds) }
         }
+        .OpenQueue | .NextQueueItem | .PrevQueueItem | .ToggleAutoAdvance | .SavePlaylist
+        | .NextChapter | .PrevChapter | .OpenChapters | .OpenHistory
+        | .ForgetCurrentFile | .ClearHistory => {
+            player_queue_command(mut state, cmd)
+            if player_queue_changes_modal(cmd, state.private_mode) { player_focus_top_overlay(mut state, mut cmds) }
+        }
         .CycleTheme => player_cycle_theme(mut state)
         .ToggleReducedMotion => player_toggle_reduced_motion(mut state)
         .Quit => {
@@ -297,10 +310,15 @@ priv fn player_focus_top_overlay(
     }
     match state.overlays.topmost() {
         .Some(.ShortcutCapture) => cmds.focus(player_shortcut_capture_id())
+        .Some(.ConfirmDialog) => cmds.focus(player_confirm_cancel_id())
+        .Some(.ResumePrompt) => cmds.focus(player_resume_accept_id())
         .Some(.Palette) => cmds.focus(player_palette_query_id())
         .Some(.FileBrowser) => cmds.focus(player_browser_query_id())
         .Some(.DialoguePanel) => cmds.focus(player_dialogue_query_id())
         .Some(.Menu) => cmds.focus(ui.Id.none())
+        .Some(.QueuePanel) | .Some(.ChaptersPanel) | .Some(.HistoryPanel) => {
+            player_focus_list_modal_initial(mut state, mut cmds)
+        }
         .None => {
             state.transport.suppress_space_repeat = true
             state.transport.suppress_enter_repeat = true
@@ -324,6 +342,11 @@ priv fn player_handle_escape(mut state: PlayerState, mut cmds: ui.Cmds<PlayerMsg
     match state.overlays.dismiss_topmost(state.fullscreen) {
         .Dismissed { kind } => {
             match kind {
+                .ConfirmDialog => player_confirm_cancel(mut state)
+                .ResumePrompt => player_resume_start_over(mut state)
+                .QueuePanel | .ChaptersPanel | .HistoryPanel => {
+                    player_clear_queue_modal_focus_state(mut state)
+                }
                 .DialoguePanel => player_close_dialogue(mut state)
                 .ShortcutCapture => player_close_shortcut_capture(mut state)
                 .Menu => {

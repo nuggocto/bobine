@@ -7,11 +7,11 @@ Bobine declares the full UI contract today. Five Linux shell limitations in
 Blood prevent parts of that contract from reaching the desktop. Headless
 verification still covers Bobine's side of each gap.
 
-| Gap | Where in Blood | Effect in Bobine | Workaround today |
+| Gap | Where in Blood | Effect in Bobine | Workaround / Upstream |
 | --- | --- | --- | --- |
-| AT-SPI screen-reader bridge disabled | `pkg/ui/linux/a11y_linux.c:1-4`; `pkg/ui/linux/shell_linux.c:18-19, 2209-2213` | Semantic nodes and live regions do not reach Orca | Verified headlessly with `Scene.a11y`, `FakeShell`, and `OutlineText` |
-| OS file drag-and-drop not wired | `pkg/ui/linux/wayland_linux.c:411-420, 423-434, 675-685`; `pkg/ui/linux/x11_linux.c` | Dropping a film from a file manager does nothing | In-app file browser (`Ctrl+O` or bare startup) and `bobine -- film.mkv` |
-| No hidden OS pointer cursor | `pkg/ui/host/abi.blood:195-206` | The bottom bar hides, but the OS cursor stays visible in fullscreen | None in the shell; bar still auto-hides |
+| AT-SPI screen-reader bridge disabled | `pkg/ui/linux/a11y_linux.c:1-4`; `pkg/ui/linux/shell_linux.c:18-19, 2209-2213` | Semantic nodes and live regions do not reach Orca | Verified headlessly with `Scene.a11y`, `FakeShell`, and `OutlineText` ([anomalyco/blood#13154](https://github.com/anomalyco/blood/issues/13154)) |
+| OS file drag-and-drop not wired | `pkg/ui/linux/wayland_linux.c:411-420, 423-434, 675-685`; `pkg/ui/linux/x11_linux.c` | Dropping a film from a file manager does nothing | In-app file browser (`Ctrl+O` or bare startup) and `bobine -- film.mkv` ([anomalyco/blood#13153](https://github.com/anomalyco/blood/issues/13153)) |
+| No hidden OS pointer cursor | `pkg/ui/host/abi.blood:195-206` | The bottom bar hides, but the OS cursor stays visible in fullscreen | Bar still auto-hides ([anomalyco/blood#13152](https://github.com/anomalyco/blood/issues/13152)) |
 | Shell-owned chords intercepted | `pkg/ui/linux/shell_linux.c:839-843` | Ctrl+Q, bare F11, and Ctrl+Super+F never reach app key dispatch | Reserved in `ShortcutMap.rebind`; capture cancels cleanly on `EV_QUIT` |
 | Printable key repeats | `pkg/ui/linux/shell_linux.c:818-856` and `pkg/ui/step.blood:3030-3034` | Holding a printable shortcut can trigger it repeatedly | Bobine accepts rapid text input and suppresses explicit key repeats |
 

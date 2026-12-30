@@ -1,0 +1,597 @@
+namespace bobine.pipeline
+
+priv fn qv6_post_scroll_only(host: u64, dy: f32) needs { ui.WindowHost } {
+    let wy: i64 = (0.0f32 - dy * 16.0f32).to_i32().to_i64()
+    assert ui.WindowHost.post_event(host, ui.engine.EV_SCROLL.to_u64(), 0u64, 0i64, wy) == 1u64
+}
+
+priv fn qv6_list_id(top: Option<bobine.controls.OverlayKind>) -> ui.Id {
+    match top {
+        .Some(.QueuePanel) => player_queue_modal_id("queue").child("queue-list")
+        .Some(.ChaptersPanel) => player_queue_modal_id("chapters").child("chapters-list")
+        _ => player_queue_modal_id("history").child("history-list")
+    }
+}
+
+priv fn qv6_row_id(cmd: bobine.controls.CommandId, pos: u64) -> ui.Id {
+    match cmd {
+        .OpenQueue => player_queue_row_id(pos)
+        .OpenChapters => player_chapter_row_id(pos)
+        _ => player_history_row_id(pos)
+    }
+}
+
+test "same-row replacement followed by scroll and repeat Escape without move keeps modals open" {
+    provide {
+        bobine.browser.DirReader.Memory(bobine.browser.MemoryDirTree { dirs: [] }),
+        ui.WindowHost,
+    } {
+        let storage = player_storage_new()
+        let probe_slot = std.sync.Shared.new_mutex<PlayerProbeSlot>(PlayerProbeSlot {})
+        let probe_req_ch = std.sync.Channel.new<u8>(1u64)
+        defer player_storage_release(move storage)
+        defer std.sync.Shared.release_mutex<PlayerProbeSlot>(move probe_slot)
+        defer std.sync.Channel.release<u8>(move probe_req_ch)
+        let cfg = PlayerConfig { headless: true }
+
+        let state = qv3_fifty_state()
+        let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+        defer runner.close()
+        player_transport_test_open_runner(mut runner, mut state)
+        let host: u64 = runner.window_handle(.Main)
+
+        // ChaptersPanel: ch-0 -> ch-0 replacement, then EV_SCROLL + MOD_REPEAT Escape with no EV_MOVE.
+        let _ = runner.send(mut state, .Main, .ShortcutCommand { id: .OpenChapters }, player_handle_msg)
+        qv5_prod_redraw(mut runner, mut state, storage, probe_slot, probe_req_ch, cfg)
+        let ch_rect = player_transport_test_rect(mut runner, qv6_list_id(.Some(.ChaptersPanel))) ?? ui.Rect.zero()
+        player_transport_test_move(host, ch_rect.x + 12.0, ch_rect.y + 12.0)
+        let _ = qv5_prod_turn(mut runner, mut state, storage, probe_slot, probe_req_ch, cfg)
+        assert player_transport_test_focus(mut runner) == player_chapter_row_id(0u64)
+
+        let next_path = std.path.OsPath.from_str("/s/next.mkv")
+        let next_id = bobine.storage.FileIdentity { dev: 2, ino: 9, size: 12, mtime_ns: 9 }
+        let next_film = queue_test_film(next_path, next_id)
+        for i in 0..50u64 {
+            next_film.chapters.push(bobine.demux.Chapter {
+                title: "Next $i",
+                start_ns: (i * 1_000_000_000u64).to_i64(),
+            })
+        }
+        let _ = player_begin_replaced_film(mut state, move next_film)
+        let _ = player_reconcile_replaced_list_modal_focus(mut runner, mut state)
+        assert state.chapters_focused_row == .Some(0u64)
+        qv6_post_scroll_only(host, 480.0)
+        player_transport_test_key(host, ui.engine.HOST_KEY_ESCAPE, ui.engine.MOD_REPEAT)
+        let _ = qv5_prod_turn(mut runner, mut state, storage, probe_slot, probe_req_ch, cfg)
+        assert state.overlays.topmost() is .Some(.ChaptersPanel)
+        assert player_transport_test_focus(mut runner) == player_overlays_id()
+
+        // QueuePanel: jump-0 -> jump-0 replacement, then EV_SCROLL + MOD_REPEAT Escape with no EV_MOVE.
+        state.overlays.clear()
+        let _ = runner.send(mut state, .Main, .ShortcutCommand { id: .OpenQueue }, player_handle_msg)
+        qv5_prod_redraw(mut runner, mut state, storage, probe_slot, probe_req_ch, cfg)
+        let q_rect = player_transport_test_rect(mut runner, qv6_list_id(.Some(.QueuePanel))) ?? ui.Rect.zero()
+        player_transport_test_move(host, q_rect.x + 12.0, q_rect.y + 12.0)
+        let _ = qv5_prod_turn(mut runner, mut state, storage, probe_slot, probe_req_ch, cfg)
+        assert player_transport_test_focus(mut runner) == player_queue_row_id(0u64)
+
+        let replacement: Vec<bobine.queue.QueueItem> = []
+        for i in 0..50u64 {
+            replacement.push(bobine.queue.QueueItem.from_path(std.path.OsPath.from_str("/r/ep-$i.mkv")))
+        }
+        let _ = state.queue.set_items(move replacement)
+        player_reset_queue_view(mut state)
+        let _ = player_reconcile_replaced_list_modal_focus(mut runner, mut state)
+        assert state.queue_focused_row == .Some(0u64)
+        qv6_post_scroll_only(host, 480.0)
+        player_transport_test_key(host, ui.engine.HOST_KEY_ESCAPE, ui.engine.MOD_REPEAT)
+        let _ = qv5_prod_turn(mut runner, mut state, storage, probe_slot, probe_req_ch, cfg)
+        assert state.overlays.topmost() is .Some(.QueuePanel)
+        assert player_transport_test_focus(mut runner) == player_overlays_id()
+    }
+}
+
+test "immediate scroll and repeat Escape without move after open, HistoryLoaded, and ModalEscape keeps modals open" {
+    provide {
+        bobine.browser.DirReader.Memory(bobine.browser.MemoryDirTree { dirs: [] }),
+        ui.WindowHost,
+    } {
+        let storage = player_storage_new()
+        let probe_slot = std.sync.Shared.new_mutex<PlayerProbeSlot>(PlayerProbeSlot {})
+        let probe_req_ch = std.sync.Channel.new<u8>(1u64)
+        defer player_storage_release(move storage)
+        defer std.sync.Shared.release_mutex<PlayerProbeSlot>(move probe_slot)
+        defer std.sync.Channel.release<u8>(move probe_req_ch)
+        let cfg = PlayerConfig { headless: true }
+
+        let state = qv3_fifty_state()
+        let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+        defer runner.close()
+        player_transport_test_open_runner(mut runner, mut state)
+        let host: u64 = runner.window_handle(.Main)
+
+        // Position pointer inside each list once, then reopen and scroll with NO EV_MOVE.
+        for cmd in [bobine.controls.CommandId.OpenQueue, .OpenChapters, .OpenHistory] {
+            state.overlays.clear()
+            let _ = runner.send(mut state, .Main, .ShortcutCommand { id: cmd }, player_handle_msg)
+            qv5_prod_redraw(mut runner, mut state, storage, probe_slot, probe_req_ch, cfg)
+            let top = state.overlays.topmost()
+            let rect = player_transport_test_rect(mut runner, qv6_list_id(top)) ?? ui.Rect.zero()
+            assert rect.w > 0.0 && rect.h > 0.0
+            state.overlays.clear()
+            player_transport_test_move(host, rect.x + 12.0, rect.y + 12.0)
+            let _ = qv5_prod_turn(mut runner, mut state, storage, probe_slot, probe_req_ch, cfg)
+
+            let _ = runner.send(mut state, .Main, .ShortcutCommand { id: cmd }, player_handle_msg)
+            qv5_prod_redraw(mut runner, mut state, storage, probe_slot, probe_req_ch, cfg)
+            qv6_post_scroll_only(host, 480.0)
+            player_transport_test_key(host, ui.engine.HOST_KEY_ESCAPE, ui.engine.MOD_REPEAT)
+            let _ = qv5_prod_turn(mut runner, mut state, storage, probe_slot, probe_req_ch, cfg)
+            assert state.overlays.topmost() == top
+            assert player_transport_test_focus(mut runner) == player_overlays_id()
+        }
+
+        // Post-HistoryLoaded without EV_MOVE.
+        let hstate = player_transport_test_state(false)
+        player_overlay_test_resize(mut hstate, 960.0, 540.0)
+        let hrunner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+        defer hrunner.close()
+        player_transport_test_open_runner(mut hrunner, mut hstate)
+        let hhost: u64 = hrunner.window_handle(.Main)
+        let _ = hrunner.send(mut hstate, .Main, .ShortcutCommand { id: .OpenHistory }, player_handle_msg)
+        qv5_prod_redraw(mut hrunner, mut hstate, storage, probe_slot, probe_req_ch, cfg)
+        let hrect = player_transport_test_rect(mut hrunner, qv6_list_id(.Some(.HistoryPanel))) ?? ui.Rect.zero()
+        player_transport_test_move(hhost, hrect.x + 12.0, hrect.y + 12.0)
+        let _ = qv5_prod_turn(mut hrunner, mut hstate, storage, probe_slot, probe_req_ch, cfg)
+
+        let entries: Vec<bobine.storage.HistoryEntry> = []
+        for i in 0..50u64 {
+            entries.push(bobine.storage.HistoryEntry {
+                file_key: std.bytes.of_str("/s/ep-$i.mkv"), display_name: "ep-$i.mkv",
+                last_position_ns: 0i64, duration_ns: 60_000_000_000i64, play_count: 1, updated_at: 10
+            })
+        }
+        player_storage_feedback(mut hstate, PlayerStorageResult { history: .Some(move entries) })
+        player_reconcile_history_focus(mut hrunner, mut hstate)
+        qv5_prod_redraw(mut hrunner, mut hstate, storage, probe_slot, probe_req_ch, cfg)
+        qv6_post_scroll_only(hhost, 480.0)
+        player_transport_test_key(hhost, ui.engine.HOST_KEY_ESCAPE, ui.engine.MOD_REPEAT)
+        let _ = qv5_prod_turn(mut hrunner, mut hstate, storage, probe_slot, probe_req_ch, cfg)
+        assert hstate.overlays.topmost() is .Some(.HistoryPanel)
+        assert player_transport_test_focus(mut hrunner) == player_overlays_id()
+
+        // Post-ModalEscape over QueuePanel without EV_MOVE.
+        state.overlays.clear()
+        let _ = runner.send(mut state, .Main, .ShortcutCommand { id: .OpenQueue }, player_handle_msg)
+        qv5_prod_redraw(mut runner, mut state, storage, probe_slot, probe_req_ch, cfg)
+        let qrect = player_transport_test_rect(mut runner, qv6_list_id(.Some(.QueuePanel))) ?? ui.Rect.zero()
+        player_transport_test_move(host, qrect.x + 12.0, qrect.y + 12.0)
+        let _ = qv5_prod_turn(mut runner, mut state, storage, probe_slot, probe_req_ch, cfg)
+        player_open_confirm(mut state, .ClearHistory, "Clear?", "Body", "Clear")
+        qv5_prod_redraw(mut runner, mut state, storage, probe_slot, probe_req_ch, cfg)
+        state.pending_modal_ops.push(.ModalEscape)
+        qv5_prod_step_no_draw(mut runner, mut state, storage, probe_slot, probe_req_ch, cfg)
+        qv5_prod_redraw(mut runner, mut state, storage, probe_slot, probe_req_ch, cfg)
+        qv6_post_scroll_only(host, 480.0)
+        player_transport_test_key(host, ui.engine.HOST_KEY_ESCAPE, ui.engine.MOD_REPEAT)
+        let _ = qv5_prod_turn(mut runner, mut state, storage, probe_slot, probe_req_ch, cfg)
+        assert state.overlays.topmost() is .Some(.QueuePanel)
+        assert player_transport_test_focus(mut runner) == player_overlays_id()
+    }
+}
+
+test "player_sync_list_focused_row reconciles from probe focus and clears on playlist-path focus" {
+    provide {
+        bobine.browser.DirReader.Memory(bobine.browser.MemoryDirTree { dirs: [] }),
+        ui.WindowHost,
+    } {
+        let storage = player_storage_new()
+        let probe_slot = std.sync.Shared.new_mutex<PlayerProbeSlot>(PlayerProbeSlot {})
+        let probe_req_ch = std.sync.Channel.new<u8>(1u64)
+        defer player_storage_release(move storage)
+        defer std.sync.Shared.release_mutex<PlayerProbeSlot>(move probe_slot)
+        defer std.sync.Channel.release<u8>(move probe_req_ch)
+        let cfg = PlayerConfig { headless: true }
+
+        let state = qv3_fifty_state()
+        let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+        defer runner.close()
+        player_transport_test_open_runner(mut runner, mut state)
+
+        for cmd in [bobine.controls.CommandId.OpenQueue, .OpenChapters, .OpenHistory] {
+            state.overlays.clear()
+            let _ = runner.send(mut state, .Main, .ShortcutCommand { id: cmd }, player_handle_msg)
+            qv5_prod_redraw(mut runner, mut state, storage, probe_slot, probe_req_ch, cfg)
+            let row2 = qv6_row_id(cmd, 2u64)
+            let _ = runner.send(mut state, .Main, .FocusNode { id: row2 }, player_handle_msg)
+            state.queue_focused_row = .None
+            state.chapters_focused_row = .None
+            state.history_focused_row = .None
+            player_reconcile_queue_modal_focus(mut runner, mut state)
+            match cmd {
+                .OpenQueue => assert state.queue_focused_row == .Some(2u64)
+                .OpenChapters => assert state.chapters_focused_row == .Some(2u64)
+                _ => assert state.history_focused_row == .Some(2u64)
+            }
+        }
+
+        // Queue secondary button up-2 also maps to row 2; playlist-path focus clears queue_focused_row.
+        state.overlays.clear()
+        let _ = runner.send(mut state, .Main, .ShortcutCommand { id: .OpenQueue }, player_handle_msg)
+        qv5_prod_redraw(mut runner, mut state, storage, probe_slot, probe_req_ch, cfg)
+        let up2 = player_queue_modal_id("queue").child("queue-list").child("q-2").child("up-2")
+        let _ = runner.send(mut state, .Main, .FocusNode { id: up2 }, player_handle_msg)
+        state.queue_focused_row = .None
+        player_reconcile_queue_modal_focus(mut runner, mut state)
+        assert state.queue_focused_row == .Some(2u64)
+
+        let field_id = player_queue_modal_id("queue").child("playlist-path")
+        let _ = runner.send(mut state, .Main, .FocusNode { id: field_id }, player_handle_msg)
+        let _ = qv5_prod_turn(mut runner, mut state, storage, probe_slot, probe_req_ch, cfg)
+        assert state.queue_focused_row.is_none()
+    }
+}
+
+test "Tab to row 3 then Down then Enter activates row 4 in Queue, Chapters, and History" {
+    provide {
+        bobine.browser.DirReader.Memory(bobine.browser.MemoryDirTree { dirs: [] }),
+        ui.WindowHost,
+    } {
+        let storage = player_storage_new()
+        let probe_slot = std.sync.Shared.new_mutex<PlayerProbeSlot>(PlayerProbeSlot {})
+        let probe_req_ch = std.sync.Channel.new<u8>(1u64)
+        defer player_storage_release(move storage)
+        defer std.sync.Shared.release_mutex<PlayerProbeSlot>(move probe_slot)
+        defer std.sync.Channel.release<u8>(move probe_req_ch)
+        let cfg = PlayerConfig { headless: true }
+
+        let state = qv3_fifty_state()
+        state.duration_ns = .Some(60_000_000_000u64)
+        let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+        defer runner.close()
+        player_transport_test_open_runner(mut runner, mut state)
+        let host: u64 = runner.window_handle(.Main)
+
+        for cmd in [bobine.controls.CommandId.OpenQueue, .OpenChapters, .OpenHistory] {
+            state.overlays.clear()
+            let _ = runner.send(mut state, .Main, .ShortcutCommand { id: cmd }, player_handle_msg)
+            qv5_prod_redraw(mut runner, mut state, storage, probe_slot, probe_req_ch, cfg)
+            let row3 = qv6_row_id(cmd, 3u64)
+            for _ in 0..24u64 {
+                if player_transport_test_focus(mut runner) == row3 { break }
+                player_transport_test_key(host, ui.engine.HOST_KEY_TAB, 0u32)
+                let _ = qv5_prod_turn(mut runner, mut state, storage, probe_slot, probe_req_ch, cfg)
+            }
+            assert player_transport_test_focus(mut runner) == row3
+            player_transport_test_key(host, ui.engine.HOST_KEY_DOWN, 0u32)
+            let _ = qv5_prod_turn(mut runner, mut state, storage, probe_slot, probe_req_ch, cfg)
+            qv5_prod_redraw(mut runner, mut state, storage, probe_slot, probe_req_ch, cfg)
+            assert player_transport_test_focus(mut runner) == qv6_row_id(cmd, 4u64)
+            qv5_assert_row_enter(mut runner, mut state, storage, probe_slot, probe_req_ch, cfg, host, cmd, 4u64)
+        }
+    }
+}
+
+priv fn qv6_node_text(scene: ui.Scene<PlayerMsg>, id: ui.Id) -> str {
+    let .Some(idx) = scene.slab.v.decl.find(id) else { return "" }
+    let i = idx.to_u64()
+    let at = scene.slab.v.decl.text_at[i].to_u64()
+    let len = scene.slab.v.decl.text_len[i].to_u64()
+    std.text.from_utf8_lossy(scene.slab.v.decl.bytes[at..at + len])
+}
+
+test "Command Palette open and ModalEscape over QueuePanel eagerly sync focused row without idle redraw" {
+    provide {
+        bobine.browser.DirReader.Memory(bobine.browser.MemoryDirTree { dirs: [] }),
+        ui.WindowHost,
+    } {
+        let storage = player_storage_new()
+        let probe_slot = std.sync.Shared.new_mutex<PlayerProbeSlot>(PlayerProbeSlot {})
+        let probe_req_ch = std.sync.Channel.new<u8>(1u64)
+        defer player_storage_release(move storage)
+        defer std.sync.Shared.release_mutex<PlayerProbeSlot>(move probe_slot)
+        defer std.sync.Channel.release<u8>(move probe_req_ch)
+        let cfg = PlayerConfig { headless: true }
+
+        let state = qv3_fifty_state()
+        let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+        defer runner.close()
+        player_transport_test_open_runner(mut runner, mut state)
+        let host: u64 = runner.window_handle(.Main)
+
+        // Establish an initial pointer position once; no EV_MOVE is sent during or after open/ModalEscape.
+        player_transport_test_move(host, 480.0, 270.0)
+        let _ = qv5_prod_turn(mut runner, mut state, storage, probe_slot, probe_req_ch, cfg)
+
+        // Open each list modal via Command Palette, scroll immediately + repeat Escape with NO extra idle redraw or EV_MOVE.
+        for cmd in [bobine.controls.CommandId.OpenQueue, .OpenChapters, .OpenHistory] {
+            state.overlays.clear()
+            qv5_prod_redraw(mut runner, mut state, storage, probe_slot, probe_req_ch, cfg)
+            state.pending_modal_ops.push(.RunCommand { cmd })
+            qv5_prod_step_no_draw(mut runner, mut state, storage, probe_slot, probe_req_ch, cfg)
+            match cmd {
+                .OpenQueue => assert state.queue_focused_row == .Some(0u64)
+                .OpenChapters => assert state.chapters_focused_row == .Some(0u64)
+                _ => assert state.history_focused_row == .Some(0u64)
+            }
+            let top = state.overlays.topmost()
+            qv5_prod_redraw(mut runner, mut state, storage, probe_slot, probe_req_ch, cfg)
+            qv6_post_scroll_only(host, 480.0)
+            player_transport_test_key(host, ui.engine.HOST_KEY_ESCAPE, ui.engine.MOD_REPEAT)
+            let _ = qv5_prod_turn(mut runner, mut state, storage, probe_slot, probe_req_ch, cfg)
+            assert state.overlays.topmost() == top
+            assert player_transport_test_focus(mut runner) == player_overlays_id()
+        }
+
+        // Deferred ModalEscape dismissing ConfirmDialog over QueuePanel without an extra idle redraw or EV_MOVE.
+        state.overlays.clear()
+        let _ = runner.send(mut state, .Main, .ShortcutCommand { id: .OpenQueue }, player_handle_msg)
+        qv5_prod_redraw(mut runner, mut state, storage, probe_slot, probe_req_ch, cfg)
+        player_open_confirm(mut state, .ClearHistory, "Clear?", "Body", "Clear")
+        qv5_prod_redraw(mut runner, mut state, storage, probe_slot, probe_req_ch, cfg)
+        state.queue_focused_row = .None
+        state.pending_modal_ops.push(.ModalEscape)
+        qv5_prod_step_no_draw(mut runner, mut state, storage, probe_slot, probe_req_ch, cfg)
+        assert state.overlays.topmost() is .Some(.QueuePanel)
+        assert state.queue_focused_row == .Some(0u64)
+        qv5_prod_redraw(mut runner, mut state, storage, probe_slot, probe_req_ch, cfg)
+        qv6_post_scroll_only(host, 480.0)
+        player_transport_test_key(host, ui.engine.HOST_KEY_ESCAPE, ui.engine.MOD_REPEAT)
+        let _ = qv5_prod_turn(mut runner, mut state, storage, probe_slot, probe_req_ch, cfg)
+        assert state.overlays.topmost() is .Some(.QueuePanel)
+        assert player_transport_test_focus(mut runner) == player_overlays_id()
+    }
+}
+
+test "initial film restore clears pending_audio_fallback so later storage warnings do not append" {
+    provide {
+        bobine.browser.DirReader.Memory(bobine.browser.MemoryDirTree { dirs: [] }),
+    } {
+        let storage = player_storage_new()
+        defer player_storage_release(move storage)
+        let path = std.path.OsPath.from_str("/s/init.mkv")
+        let film = player_controls_test_film(path)
+        film.audio_tracks = [
+            PlayerAudioTrackInfo { track_number: 1u64, language: "eng", sample_rate: 48_000u32, channels: 2u16, codec_private: [] },
+        ]
+        film.active_audio_track = .Some(1u64)
+        let settings = PlayerFilmSettings {
+            file: path
+            languages: .Some(bobine.storage.FileLanguageChoice {
+                file_bytes: [], audio_lang: "jpn", subtitle_lang: "deu", secondary_subtitle_lang: "",
+            })
+            warning: "Cannot read bookmarks. Check storage."
+        }
+        assert storage.replies.send(PlayerStorageResult { settings: .Some(settings) }).is_ok()
+        let state = player_controls_test_state()
+        let _ = player_begin_initial_film(mut state, storage, move film, false)
+        assert !state.pending_audio_fallback
+        assert state.transport.live_status.contains("Preferred audio unavailable")
+
+        state.transport.live_status = "Paused"
+        player_show_storage_warning(mut state, "Cannot save bookmarks.")
+        assert state.transport.live_status == "Cannot save bookmarks."
+        player_show_storage_warning(mut state, "Cannot save history.")
+        assert state.transport.live_status == "Cannot save history."
+    }
+}
+
+test "SQLite and ASS restore preserves combined warnings in ResumePrompt, a11y, 320x180 layout, and post-resume status" {
+    let wake = bobine.audio.FakeWakeState.new()
+    provide {
+        std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Fixed, std.sys.Clock.Live,
+        bobine.browser.DirReader.Memory(bobine.browser.MemoryDirTree { dirs: [] }),
+        bobine.codec.FfmpegRaw,
+        ui.WindowHost,
+        bobine.audio.AudioWake.Fake(move wake),
+        std.sys.HostTelemetry.Live,
+    } {
+        let lib_dir = std.sys.Env.var("BOBINE_FFMPEG_LIB_DIR") ?? ""
+        if lib_dir.is_empty() { return }
+        let temp = std.test.TempDir.with_prefix("bobine-qv6-resume-warnings")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let profile = temp.join("profile")?
+        let dir = std.path.OsPath.from_str(temp.path())
+        let dst = dir.join_str("ass.mkv")
+        std.sys.Fs.write_atomic_os(dst, std.sys.Fs.read(ASS_FILM)?)?
+        let st = std.sys.Fs.stat_follow_os(dst)?
+        let id = bobine.storage.FileIdentity { dev: st.dev, ino: st.inode, size: st.len, mtime_ns: st.modified.ns }
+        std.sys.Fs.create_dir_mode(profile, 0o700)?
+        let db = std.path.join(profile, "bobine.sqlite")
+        let film = player_probe_film(dst, lib_dir, .None)?
+        let store = bobine.storage.BobineStore.open(.Persistent(db))?
+        assert (try store.save_resume_point(dst.view_of(), id, 9_000_000_000i64, 60_000_000_000i64, 100)).is_ok()
+
+        let prefs = bobine.storage.BobinePrefs {
+            default_audio_lang: "jpn",
+            default_subtitle_lang: "deu",
+        }
+        let settings = player_read_film_settings(mut store, prefs, dst, subtitle_keys(film.subtitles), .Some(id), false)
+        bobine.storage.BobineStore.close(move store)
+        settings.warning = "Cannot read bookmarks. Check storage."
+
+        let state = qv2_state_with_film(dst, id)
+        film.audio_tracks = [PlayerAudioTrackInfo {
+            track_number: 1u64, language: "eng", sample_rate: 48_000u32,
+            channels: 2u16, codec_private: []
+        }]
+        film.active_audio_track = .Some(1u64)
+        let _ = player_apply_film_settings(mut state, settings, move film, false)
+
+        assert state.overlays.is_open(.ResumePrompt)
+        assert state.transport.live_status.contains("Resume at")
+        assert state.transport.live_status.contains("Preferred subtitle language unavailable")
+        assert state.transport.live_status.contains("Cannot read bookmarks. Check storage.")
+        assert state.transport.live_status.contains("Preferred audio unavailable")
+        assert state.resume_prompt_warning.contains("Preferred subtitle language unavailable")
+        assert state.resume_prompt_warning.contains("Cannot read bookmarks. Check storage.")
+        assert state.resume_prompt_warning.contains("Preferred audio unavailable")
+
+        let dlg_id = player_queue_modal_id("resume")
+        let title_id = dlg_id.child("title")
+        let warn_scroll_id = dlg_id.child("warning-scroll")
+        let warn_id = warn_scroll_id.child("warning")
+        let actions_id = dlg_id.child("actions")
+
+        // Check rendered warning text (no ellipsis), a11y, and non-clipping wrapped layout at 960x540 and 320x180.
+        for compact in [false, true] {
+            if compact { player_overlay_test_resize(mut state, 320.0, 180.0) }
+            else { player_overlay_test_resize(mut state, 960.0, 540.0) }
+            let scene = player_controls_scene_open(state)
+            let warn_rendered = qv6_node_text(scene, warn_id)
+            assert !warn_rendered.contains("...")
+            assert warn_rendered.contains("Preferred subtitle language unavailable")
+            assert warn_rendered.contains("Cannot read bookmarks. Check storage.")
+            assert warn_rendered.contains("Preferred audio unavailable")
+
+            let dlg_spoken = scene.a11y.speak(dlg_id)
+            let warn_spoken = scene.a11y.speak(warn_id)
+            assert dlg_spoken.contains("Preferred subtitle language unavailable")
+            assert dlg_spoken.contains("Cannot read bookmarks. Check storage.")
+            assert dlg_spoken.contains("Preferred audio unavailable")
+            assert warn_spoken.contains("Preferred subtitle language unavailable")
+            assert warn_spoken.contains("Preferred audio unavailable")
+
+            let dlg_rect = scene.rect_of(dlg_id) ?? ui.Rect.zero()
+            let title_rect = scene.rect_of(title_id) ?? ui.Rect.zero()
+            let warn_rect = scene.rect_of(warn_scroll_id) ?? ui.Rect.zero()
+            let act_rect = scene.rect_of(actions_id) ?? ui.Rect.zero()
+            assert player_transport_test_inside(dlg_rect, state.vp_w, state.vp_h)
+            if state.storage_notice.is_some() {
+                let notice_rect = scene.rect_of(player_root_id().child("storage-notice")) ?? ui.Rect.zero()
+                assert dlg_rect.y >= notice_rect.y + notice_rect.h
+            }
+            assert warn_rect.w > 0.0 && warn_rect.h > 0.0
+            assert warn_rect.y >= title_rect.y + title_rect.h
+            assert warn_rect.x >= dlg_rect.x && warn_rect.x + warn_rect.w <= dlg_rect.x + dlg_rect.w
+            assert warn_rect.y >= dlg_rect.y && warn_rect.y + warn_rect.h <= dlg_rect.y + dlg_rect.h
+            if compact {
+                assert warn_rect.h > title_rect.h * 2.0
+            }
+            assert act_rect.y >= warn_rect.y + warn_rect.h
+            assert act_rect.y + act_rect.h <= dlg_rect.y + dlg_rect.h
+        }
+
+        let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+        defer runner.close()
+        player_transport_test_open_runner(mut runner, mut state)
+
+        // Accept survives player_process_pending_actions and a11y live region redraw without "Seek to" overwrite.
+        state.pending_audio_fallback = false
+        player_resume_accept(mut state)
+        assert state.resume_prompt_warning.is_empty()
+        let accept_outcome = player_v8_process_pending(runner, mut state)
+        assert accept_outcome is .Seek { .. }
+        assert !state.transport.live_status.contains("Seek to")
+        assert state.transport.live_status.contains("Resumed at")
+        assert state.transport.live_status.contains("Preferred subtitle language unavailable")
+        assert state.transport.live_status.contains("Cannot read bookmarks. Check storage.")
+        assert state.transport.live_status.contains("Preferred audio unavailable")
+        let accept_scene = player_controls_scene_open(state)
+        let accept_live = accept_scene.a11y.speak(player_transport_live_id())
+        assert !accept_live.contains("Seek to")
+        assert accept_live.contains("Resumed at")
+        assert accept_live.contains("Preferred audio unavailable")
+
+        // Start over also survives player_process_pending_actions and a11y live region redraw.
+        player_open_resume_prompt(mut state, bobine.storage.ResumePoint {
+            position_ns: 9_000_000_000i64, duration_ns: 60_000_000_000i64, updated_at: 100
+        })
+        player_append_live_status(mut state, "Preferred audio unavailable. Using the default track.")
+        player_resume_start_over(mut state)
+        assert state.resume_prompt_warning.is_empty()
+        let start_over_outcome = player_v8_process_pending(runner, mut state)
+        assert start_over_outcome is .Seek { .. }
+        assert !state.transport.live_status.contains("Seek to")
+        assert state.transport.live_status.contains("Starting from beginning")
+        assert state.transport.live_status.contains("Preferred audio unavailable")
+        let start_over_scene = player_controls_scene_open(state)
+        let start_over_live = start_over_scene.a11y.speak(player_transport_live_id())
+        assert !start_over_live.contains("Seek to")
+        assert start_over_live.contains("Starting from beginning")
+        assert start_over_live.contains("Preferred audio unavailable")
+    }
+}
+
+test "shrinking viewport below extended threshold clears transport-prev and transport-next focus" {
+    provide { ui.WindowHost } {
+        for control in ["transport-prev", "transport-next"] {
+            let state = player_transport_test_state(false)
+            player_overlay_test_resize(mut state, 960.0, 540.0)
+            let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+            defer runner.close()
+            player_transport_test_open_runner(mut runner, mut state)
+            let ctrl_id = player_transport_bar_id().child("transport-controls").child(control)
+            state.transport.focused_control = .Some(control.clone())
+            let _ = runner.send(mut state, .Main, .FocusNode { id: ctrl_id }, player_handle_msg)
+            let _ = runner.send(
+                mut state,
+                .Main,
+                .Changed { info: ui.WindowInfo { w: 720.0, h: 540.0, scale: 1.0 } },
+                player_handle_msg,
+            )
+            assert state.transport.focused_control.is_none()
+            assert player_transport_test_focus(mut runner) == player_root_id()
+        }
+    }
+}
+
+test "ResumePrompt bounds long bitmap subtitle warnings and keeps actions on-screen" {
+    provide { ui.WindowHost } {
+        let cases: [(f32, f32, u64)] = [
+            (320.0, 180.0, 4u64),
+            (320.0, 180.0, 5u64),
+            (960.0, 540.0, 24u64),
+        ]
+        let dlg_id = player_queue_modal_id("resume")
+        let warn_scroll_id = dlg_id.child("warning-scroll")
+        let warn_id = warn_scroll_id.child("warning")
+        let accept_id = player_resume_accept_id()
+        let start_over_id = dlg_id.child("actions").child("resume-start-over")
+
+        for (w, h, track_count) in cases {
+            for with_notice in [false, true] {
+                let state = player_transport_test_state(false)
+                player_overlay_test_resize(mut state, w, h)
+                if with_notice {
+                    state.storage_notice = .Some("Cannot write profile.")
+                }
+                player_open_resume_prompt(mut state, bobine.storage.ResumePoint {
+                    position_ns: 9_000_000_000i64, duration_ns: 60_000_000_000i64, updated_at: 100
+                })
+                let subs = PlayerSubtitles {}
+                for i in 0u64..track_count {
+                    subtitle_warning(
+                        mut subs,
+                        "sub:$i Bitmap subtitle tracks (PGS/VobSub) cannot be rendered or searched as text",
+                    )
+                }
+                player_append_live_status(mut state, subs.warning)
+
+                let scene = player_controls_scene_open(state)
+                let dlg_rect = scene.rect_of(dlg_id) ?? ui.Rect.zero()
+                let scroll_rect = scene.rect_of(warn_scroll_id) ?? ui.Rect.zero()
+                let accept_rect = scene.rect_of(accept_id) ?? ui.Rect.zero()
+                let start_rect = scene.rect_of(start_over_id) ?? ui.Rect.zero()
+
+                assert player_transport_test_inside(dlg_rect, w, h)
+                assert player_transport_test_inside(accept_rect, w, h)
+                assert player_transport_test_inside(start_rect, w, h)
+                assert accept_rect.y >= scroll_rect.y + scroll_rect.h
+                assert start_rect.y >= scroll_rect.y + scroll_rect.h
+                assert accept_rect.y + accept_rect.h <= dlg_rect.y + dlg_rect.h
+                assert start_rect.y + start_rect.h <= dlg_rect.y + dlg_rect.h
+                if with_notice {
+                    let notice_rect = scene.rect_of(player_root_id().child("storage-notice")) ?? ui.Rect.zero()
+                    assert dlg_rect.y >= notice_rect.y + notice_rect.h
+                }
+
+                let last_key = "sub:${track_count - 1u64}"
+                let dlg_spoken = scene.a11y.speak(dlg_id)
+                let warn_spoken = scene.a11y.speak(warn_id)
+                assert dlg_spoken.contains("sub:0") && dlg_spoken.contains(last_key)
+                assert warn_spoken.contains("sub:0") && warn_spoken.contains(last_key)
+            }
+        }
+    }
+}

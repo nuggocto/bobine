@@ -59,6 +59,21 @@ Press `Ctrl+K` and choose **Toggle Series Folder** to mark or unmark a film's
 folder. **Save Language Preferences** saves the current choices for the film
 and its nearest marked folder. Switching audio tracks also saves the language.
 
+## Queues, playlists, chapters, resume, and history
+
+Pass multiple local media files on the command line to start with them queued,
+or load a versioned `.bobine-playlist` with `--playlist PATH`. Use
+`--auto-advance` to advance on natural EOF and `--no-resume` to skip saved
+resume prompts.
+
+Open **Play Queue**, **Chapters**, or **History** from the overflow menu or
+`Ctrl+K`. Series folders populate naturally ordered episodes and preview the
+next file before enabling auto-advance. Resume prompts verify the file's
+device, inode, size, and modification time before offering "Resume at HH:MM:SS"
+or "Start over". **Forget This File** and **Clear History** require
+confirmation and never delete media on disk; saving a playlist in `--private`
+mode also requires an explicit destination and confirmation.
+
 ## Subtitles
 
 Press `S` to cycle the primary track through the available tracks and Off.

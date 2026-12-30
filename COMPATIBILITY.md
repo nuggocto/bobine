@@ -470,4 +470,4 @@ audio interruption on resume, so the benchmark remains incomplete.
 
 With `BOBINE_FFMPEG_LIB_DIR=/tmp/bobine-ffmpeg-lgpl-prefix/lib`, both
 `blood test` and `BLOOD_THREADS=1 blood test` reported
-`listed=0 picked=1237 executed=1237 passed=1237 failed=0 skipped=0 refused=0`.
+`listed=0 picked=1309 executed=1309 passed=1309 failed=0 skipped=0 refused=0`.

@@ -1,0 +1,102 @@
+namespace bobine.demux
+
+priv fn mkv_chapter_fixture(payload: [u8], after_cluster: bool) -> Vec<u8> {
+    let tracks = make_default_tracks()
+    let info = make_default_info()
+    let cluster = make_cluster(0, [])
+    let chapters = std.bytes.Bytes.new()
+    append_elem(mut chapters, ID_CHAPTERS, payload)
+    let segment = std.bytes.Bytes.new()
+    if after_cluster {
+        let seek = make_seek_head([(ID_CHAPTERS, 0u64)])
+        let offset = seek.len() + info.len() + tracks.len() + make_fixed_width_cue_cues(0).len() + cluster.len()
+        segment.push_bytes(make_seek_head([(ID_CHAPTERS, offset)]).view_of())
+    } else {
+        segment.push_bytes(chapters.view_of())
+    }
+    segment.push_bytes(info.view_of())
+    segment.push_bytes(tracks.view_of())
+    let cluster_pos = segment.len() + make_fixed_width_cue_cues(0).len()
+    segment.push_bytes(make_fixed_width_cue_cues(cluster_pos).view_of())
+    segment.push_bytes(cluster.view_of())
+    if after_cluster { segment.push_bytes(chapters.view_of()) }
+    wrap_document(make_default_ebml(), segment.view_of(), false).into_vec()
+}
+
+priv fn chapter_atom_body(start: u64, title: str) -> std.bytes.Bytes {
+    let atom = std.bytes.Bytes.new()
+    append_uint(mut atom, ID_CHAPTER_START, start)
+    if !title.is_empty() {
+        let display = std.bytes.Bytes.new()
+        append_str(mut display, ID_CHAP_STRING, title)
+        append_elem(mut atom, ID_CHAPTER_DISPLAY, display.view_of())
+    }
+    atom
+}
+
+test "Matroska exposes visible chapters in stable time order both before clusters and via SeekHead" {
+    let edition = std.bytes.Bytes.new()
+    let later = chapter_atom_body(500, "été")
+    append_uint(mut later, ID_CHAPTER_END, 900)
+    append_elem(mut later, ID_CHAPTER_ATOM, chapter_atom_body(500, "child").view_of())
+    append_elem(mut edition, ID_CHAPTER_ATOM, later.view_of())
+    append_elem(mut edition, ID_CHAPTER_ATOM, chapter_atom_body(20, "").view_of())
+    let hidden = chapter_atom_body(1, "hidden")
+    append_uint(mut hidden, ID_CHAPTER_HIDDEN, 1)
+    append_elem(mut edition, ID_CHAPTER_ATOM, hidden.view_of())
+
+    let payload = std.bytes.Bytes.new()
+    append_elem(mut payload, ID_EDITION_ENTRY, edition.view_of())
+    append_uint(mut edition, ID_EDITION_HIDDEN, 1)
+    append_elem(mut payload, ID_EDITION_ENTRY, edition.view_of())
+    for after in [false, true] {
+        let data = mkv_chapter_fixture(payload.view_of(), after)
+        provide { bobine.io.MediaReader.Memory(data) } {
+            let d = MediaDemuxer.open(DemuxLimits {})?
+            let chapters = media_info(d).chapters
+            assert chapters.len() == 3
+            assert chapters[0] == Chapter { start_ns: 20, title: "Chapter 1" }
+            assert chapters[1] == Chapter { start_ns: 500, end_ns: .Some(900), title: "été" }
+            assert chapters[2] == Chapter { start_ns: 500, title: "child" }
+        }
+    }
+}
+
+priv fn expect_ignored_chapters(payload: [u8], limits: DemuxLimits) fails { DemuxError } {
+    let data = mkv_chapter_fixture(payload, false)
+    provide { bobine.io.MediaReader.Memory(data) } {
+        let d = MkvDemuxer.open(limits)?
+        assert d.chapters.is_empty() && primary_video_track(d).is_some()
+    }
+}
+
+test "Matroska ignores corrupt, overflowing, over-budget and excessively nested chapters" {
+    let edition = std.bytes.Bytes.new()
+    append_elem(mut edition, ID_CHAPTER_ATOM, chapter_atom_body(0, "valid").view_of())
+    let payload = std.bytes.Bytes.new()
+    append_elem(mut payload, ID_EDITION_ENTRY, edition.view_of())
+    payload.push_byte(0x45)
+    expect_ignored_chapters(payload.view_of(), DemuxLimits {})?
+
+    for start in [0u64, std.u64.MAX] {
+        let large = chapter_atom_body(start, "x".repeat(8192))
+        edition.clear()
+        append_elem(mut edition, ID_CHAPTER_ATOM, large.view_of())
+        payload.clear()
+        append_elem(mut payload, ID_EDITION_ENTRY, edition.view_of())
+        let limit: u64 = if start == 0 { 4096 } else { 65_536 }
+        expect_ignored_chapters(payload.view_of(), DemuxLimits { max_metadata_bytes: limit })?
+    }
+
+    let atom = chapter_atom_body(1, "inner")
+    for _ in 0..32 {
+        let outer = chapter_atom_body(0, "")
+        append_elem(mut outer, ID_CHAPTER_ATOM, atom.view_of())
+        atom = outer
+    }
+    edition.clear()
+    append_elem(mut edition, ID_CHAPTER_ATOM, atom.view_of())
+    payload.clear()
+    append_elem(mut payload, ID_EDITION_ENTRY, edition.view_of())
+    expect_ignored_chapters(payload.view_of(), DemuxLimits { max_nesting: 64 })?
+}

@@ -116,7 +116,7 @@ priv fn player_epoch(
             let gen: u64 = state.session.generation
             let _ = bobine.playback.buffering_ready(mut state.session, gen)
             state.clock_anchored = true
-            if silent_leading_edit {
+            if silent_leading_edit || start_paused {
                 state.phase_paused = start_paused
                 state.first_frame_hold = false
                 state.clock.paused = start_paused
@@ -324,6 +324,7 @@ priv fn player_event_loop(
     bobine.audio.AudioWake,
     bobine.codec.FfmpegRaw,
     bobine.browser.DirReader,
+    std.sys.Fs,
     std.tasks.Tasks,
     std.sys.HostTelemetry,
 } {
@@ -341,6 +342,27 @@ priv fn player_event_loop(
             break
         }
         state.window_opened = true
+        if cfg.headless
+            && cfg.play_to_end
+            && cfg.exit_at_ms == 0u64
+            && cfg.duration_ms == 0u64
+            && state.overlays.is_open(.ResumePrompt) {
+            player_begin_close(mut state)
+            state.quitting = true
+            outcome = .Quit
+            break
+        }
+        if state.resume_prompt_focus_pending {
+            state.resume_prompt_focus_pending = false
+            if state.overlays.is_open(.ResumePrompt) {
+                let _ = runner.send(
+                    mut state,
+                    .Main,
+                    .FocusNode { id: player_resume_accept_id() },
+                    player_handle_msg,
+                )
+            }
+        }
         if !state.timers_armed {
             let rnow: u64 = player_current_runner_ns(runner)
             if rnow != 0u64 {
@@ -361,6 +383,12 @@ priv fn player_event_loop(
                 )
             }
         }
+        player_drain_queue_and_playlist_ops(
+            mut state,
+            probe_slot,
+            probe_req_ch,
+            player_current_runner_ns(runner),
+        )
         let replacing = player_runner_control_turn(
             mut runner,
             mut state,
@@ -369,6 +397,7 @@ priv fn player_event_loop(
             cfg,
         )
         player_storage_turn(mut runner, mut state, storage, cfg)
+        player_apply_pending_series_populate(mut state)
         if replacing {
             outcome = .Replace
             break
@@ -422,6 +451,23 @@ priv fn player_event_loop(
             }
         }
     }
+}
+
+priv fn player_begin_initial_film(
+    mut state: PlayerState,
+    storage: PlayerStorage,
+    move film: PlayerFilm,
+    explicit_track: bool,
+) -> PlayerFilm needs { bobine.browser.DirReader } {
+    let restored = player_restore_film(mut state, storage, move film, explicit_track)
+    state.pending_audio_fallback = false
+    player_apply_film_metadata(mut state, restored)
+    state.history_play_counted = false
+    if !state.overlays.is_open(.ResumePrompt) {
+        player_record_history_snapshot(mut state, 0i64, true)
+        state.history_play_counted = true
+    }
+    restored
 }
 
 priv fn player_run_ui(
@@ -508,6 +554,8 @@ priv fn player_run_ui(
         session: session
         clock: clock
         open_id: open_id
+        private_mode: cfg.private_mode
+        no_resume: cfg.no_resume
         film_path: std.path.OsPath.from_str("")
         overlays: overlays
         file_browser: browser
@@ -527,9 +575,9 @@ priv fn player_run_ui(
         browser_query_focused: !has_initial_film
     }
     player_apply_profile(mut state, cfg, profile)
+    player_init_queue(mut state, cfg)
     if std.mem.take(mut initial_film) is .Some(film) {
-        let restored = player_restore_film(mut state, storage, move film, cfg.initial_audio_track.is_some())
-        player_apply_film_metadata(mut state, restored)
+        let restored = player_begin_initial_film(mut state, storage, move film, cfg.initial_audio_track.is_some())
         initial_film = .Some(restored)
     }
     let bridge = std.sync.Shared.new_mutex<PlayerShared>(PlayerShared {
@@ -538,7 +586,10 @@ priv fn player_run_ui(
     })
     let film: Option<PlayerFilm> = initial_film
     let pending_target: i64 = 0i64
-    let pending_start_paused: bool = false
+    let pending_start_paused: bool = state.overlays.is_open(.ResumePrompt)
+    if pending_start_paused {
+        let _ = bobine.playback.PlaybackSession.pause(mut state.session)
+    }
     let pending_silent: bool = false
     let done: bool = false
     let loop_error: Option<PlayerError> = .None
@@ -618,12 +669,33 @@ priv fn player_run_ui(
                         std.mem.replace(mut state.pending_film, empty_film)
                     match new_film_opt {
                         .Some(new_film) => {
+                            if !state.reached_ended && !state.resume_suppressed
+                                && !state.overlays.is_open(.ResumePrompt) {
+                                player_record_resume_snapshot(mut state, state.clock.last_media_ns, true)
+                                player_record_history_snapshot(mut state, state.clock.last_media_ns, false)
+                            }
                             player_finish_saves(mut state, storage, cfg)
+                            player_confirm_cancel(mut state)
+                            state.resume_prompt_point = .None
+                            state.resume_prompt_path = std.path.OsPath.new()
+                            state.resume_prompt_focus_pending = false
+                            state.resume_prompt_warning = ""
+                            state.overlays.close(.ResumePrompt)
+                            state.resume_suppressed = false
                             let restored = player_restore_film(mut state, storage, move new_film, false)
                             let next_film = player_begin_replaced_film(mut state, move restored)
+                            let _ = player_reconcile_replaced_list_modal_focus(mut runner, mut state)
+                            state.history_play_counted = false
+                            if !state.overlays.is_open(.ResumePrompt) {
+                                player_record_history_snapshot(mut state, 0i64, true)
+                                state.history_play_counted = true
+                            }
                             film = .Some(next_film)
                             pending_target = 0i64
-                            pending_start_paused = false
+                            pending_start_paused = state.overlays.is_open(.ResumePrompt)
+                            if pending_start_paused {
+                                let _ = bobine.playback.PlaybackSession.pause(mut state.session)
+                            }
                             pending_silent = false
                         }
                         .None => {
@@ -645,6 +717,11 @@ priv fn player_run_ui(
         let end_now: u64 = std.perf.now_ns()
         state.playback_end_ns = end_now
         player_telemetry_accumulate(mut state, end_now)
+    }
+    if !state.reached_ended && !state.resume_suppressed
+        && !state.overlays.is_open(.ResumePrompt) {
+        player_record_resume_snapshot(mut state, state.clock.last_media_ns, true)
+        player_record_history_snapshot(mut state, state.clock.last_media_ns, false)
     }
     player_finish_saves(mut state, storage, cfg)
     player_begin_close(mut state)

@@ -1,0 +1,713 @@
+namespace bobine.pipeline
+
+priv fn player_queue_modal_id(name: str) -> ui.Id {
+    player_overlays_id().child(name).child("${name}-dialog")
+}
+
+priv fn player_resume_accept_id() -> ui.Id {
+    player_queue_modal_id("resume").child("actions").child("resume-accept")
+}
+
+priv fn player_confirm_cancel_id() -> ui.Id {
+    player_queue_modal_id("confirm").child("actions").child("confirm-cancel")
+}
+
+priv fn player_queue_row_id(pos: u64) -> ui.Id {
+    player_queue_modal_id("queue").child("queue-list").child("q-$pos").child("jump-$pos")
+}
+
+priv fn player_chapter_row_id(pos: u64) -> ui.Id {
+    player_queue_modal_id("chapters").child("chapters-list").child("ch-$pos")
+}
+
+priv fn player_history_row_id(pos: u64) -> ui.Id {
+    player_queue_modal_id("history").child("history-list").child("hist-$pos")
+}
+
+priv fn player_queue_initial_focus_id(state: PlayerState) -> ui.Id {
+    if !state.queue.items.is_empty() && state.queue_selected < state.queue.items.len() {
+        return player_queue_row_id(state.queue_selected)
+    }
+    player_queue_modal_id("queue").child("header").child("queue-close")
+}
+
+priv fn player_chapters_initial_focus_id(state: PlayerState) -> ui.Id {
+    if !state.chapters.is_empty() && state.chapters_selected < state.chapters.len() {
+        return player_chapter_row_id(state.chapters_selected)
+    }
+    player_queue_modal_id("chapters").child("header").child("chapters-close")
+}
+
+priv fn player_history_initial_focus_id(state: PlayerState) -> ui.Id {
+    if !state.history_entries.is_empty() && state.history_selected < state.history_entries.len() {
+        return player_history_row_id(state.history_selected)
+    }
+    player_queue_modal_id("history").child("header").child("history-close")
+}
+
+priv fn player_list_modal_topmost(state: PlayerState) -> bool {
+    match state.overlays.topmost() {
+        .Some(.QueuePanel) | .Some(.ChaptersPanel) | .Some(.HistoryPanel) => true
+        _ => false
+    }
+}
+
+@derive(Copy, Eq)
+priv enum PlayerListRowFocus {
+    Queue(u64)
+    Chapters(u64)
+    History(u64)
+}
+
+priv fn player_mark_list_modal_focus_pending(mut state: PlayerState) {
+    state.list_modal_focus_pending = true
+    state.list_modal_focus_draw_epoch = .None
+}
+
+priv fn player_clear_list_modal_focus_pending(mut state: PlayerState) {
+    state.list_modal_focus_pending = false
+    state.list_modal_focus_draw_epoch = .None
+}
+
+priv fn player_clear_queue_modal_focus_state(mut state: PlayerState) {
+    state.queue_focused_row = .None
+    state.chapters_focused_row = .None
+    state.history_focused_row = .None
+    state.queue_focus_needs_reconcile = false
+    state.chapters_focus_needs_reconcile = false
+    state.history_focus_needs_reconcile = false
+    player_clear_list_modal_focus_pending(mut state)
+}
+
+priv fn player_set_list_modal_focused_row(
+    mut state: PlayerState,
+    target: PlayerListRowFocus,
+    focused: bool,
+) {
+    match target {
+        .Queue(row) => {
+            if focused {
+                state.queue_focused_row = .Some(row)
+            } else if state.queue_focused_row == .Some(row) {
+                state.queue_focused_row = .None
+            }
+        }
+        .Chapters(row) => {
+            if focused {
+                state.chapters_focused_row = .Some(row)
+            } else if state.chapters_focused_row == .Some(row) {
+                state.chapters_focused_row = .None
+            }
+        }
+        .History(row) => {
+            if focused {
+                state.history_focused_row = .Some(row)
+            } else if state.history_focused_row == .Some(row) {
+                state.history_focused_row = .None
+            }
+        }
+    }
+}
+
+priv fn player_list_modal_initial_row(len: u64, selected: u64) -> Option<u64> {
+    if len > 0u64 && selected < len { .Some(selected) } else { .None }
+}
+
+priv fn player_focus_list_modal_initial(mut state: PlayerState, mut cmds: ui.Cmds<PlayerMsg>) {
+    player_mark_list_modal_focus_pending(mut state)
+    match state.overlays.topmost() {
+        .Some(.QueuePanel) => {
+            state.queue_focused_row = player_list_modal_initial_row(state.queue.items.len(), state.queue_selected)
+            cmds.focus(player_queue_initial_focus_id(state))
+        }
+        .Some(.ChaptersPanel) => {
+            state.chapters_focused_row = player_list_modal_initial_row(state.chapters.len(), state.chapters_selected)
+            cmds.focus(player_chapters_initial_focus_id(state))
+        }
+        .Some(.HistoryPanel) => {
+            state.history_focused_row = player_list_modal_initial_row(state.history_entries.len(), state.history_selected)
+            cmds.focus(player_history_initial_focus_id(state))
+        }
+        _ => ()
+    }
+}
+
+priv fn player_sync_list_focused_row(mut state: PlayerState, focus: ui.Id) {
+    match state.overlays.topmost() {
+        .Some(.QueuePanel) => {
+            let m = player_dialog_metrics(state.vp_w, player_modal_vp_h(state), 720.0, 520.0)
+            let total = state.queue.items.len()
+            let visible = player_queue_visible_rows(m)
+            let top = if state.queue_scroll_detached {
+                player_modal_window_start(state.queue_scroll_top, total, visible)
+            } else {
+                player_clamp_scroll_for_selection(state.queue_scroll_top, state.queue_selected, total, visible)
+            }
+            let end = std.num.min(total, top + visible)
+            let list_id = player_queue_modal_id("queue").child("queue-list")
+            for pos in top..end {
+                let row_id = list_id.child("q-$pos")
+                if focus == row_id.child("jump-$pos")
+                    || (!m.compact && (
+                        focus == row_id.child("up-$pos")
+                        || focus == row_id.child("dn-$pos")
+                        || focus == row_id.child("rm-$pos")
+                    )) {
+                    state.queue_focused_row = .Some(pos)
+                    return
+                }
+            }
+            state.queue_focused_row = .None
+        }
+        .Some(.ChaptersPanel) => {
+            let total = state.chapters.len()
+            let visible = player_chapters_visible_rows(state)
+            let top = if state.chapters_scroll_detached {
+                player_modal_window_start(state.chapters_scroll_top, total, visible)
+            } else {
+                player_clamp_scroll_for_selection(state.chapters_scroll_top, state.chapters_selected, total, visible)
+            }
+            let end = std.num.min(total, top + visible)
+            for pos in top..end {
+                if focus == player_chapter_row_id(pos) {
+                    state.chapters_focused_row = .Some(pos)
+                    return
+                }
+            }
+            state.chapters_focused_row = .None
+        }
+        .Some(.HistoryPanel) => {
+            let total = state.history_entries.len()
+            let visible = player_history_visible_rows(state)
+            let top = if state.history_scroll_detached {
+                player_modal_window_start(state.history_scroll_top, total, visible)
+            } else {
+                player_clamp_scroll_for_selection(state.history_scroll_top, state.history_selected, total, visible)
+            }
+            let end = std.num.min(total, top + visible)
+            for pos in top..end {
+                if focus == player_history_row_id(pos) {
+                    state.history_focused_row = .Some(pos)
+                    return
+                }
+            }
+            state.history_focused_row = .None
+        }
+        _ => ()
+    }
+}
+
+priv fn player_reset_queue_view(mut state: PlayerState) {
+    state.queue_selected = state.queue.current ?? 0u64
+    state.queue_scroll_top = 0u64
+    state.queue_scroll_detached = false
+    state.queue_focused_row = .None
+    if state.overlays.topmost() is .Some(.QueuePanel) {
+        state.queue_focus_needs_reconcile = true
+        player_mark_list_modal_focus_pending(mut state)
+    }
+}
+
+priv fn player_reset_chapters_view(mut state: PlayerState) {
+    state.chapters_selected = 0u64
+    state.chapters_scroll_top = 0u64
+    state.chapters_scroll_detached = false
+    state.chapters_focused_row = .None
+    if state.overlays.topmost() is .Some(.ChaptersPanel) {
+        state.chapters_focus_needs_reconcile = true
+        player_mark_list_modal_focus_pending(mut state)
+    }
+}
+
+priv fn player_list_scroll_step(
+    scroll_top: u64,
+    scroll_detached: bool,
+    selected: u64,
+    focused_row: Option<u64>,
+    total: u64,
+    visible: u64,
+    delta: i64,
+    mut cmds: ui.Cmds<PlayerMsg>,
+) -> (u64, bool, Option<u64>) {
+    let base = if scroll_detached {
+        player_modal_window_start(scroll_top, total, visible)
+    } else {
+        player_clamp_scroll_for_selection(scroll_top, selected, total, visible)
+    }
+    let next = player_scroll_by_delta(base, delta, total, visible)
+    let detached = scroll_detached || next != base
+    let next_focused = focused_row
+    if next != base && focused_row is .Some(row) {
+        let was_visible = row >= base && row < base + visible
+        let still_visible = row >= next && row < next + visible
+        if was_visible && !still_visible {
+            next_focused = .None
+            cmds.focus(player_overlays_id())
+        }
+    }
+    (next, detached, next_focused)
+}
+
+priv fn player_apply_queue_scroll(
+    mut state: PlayerState,
+    session_id: u64,
+    delta: i64,
+    mut cmds: ui.Cmds<PlayerMsg>,
+) {
+    if !state.overlays.is_open(.QueuePanel) || session_id != state.queue_session_id { return }
+    let total = state.queue.items.len()
+    let (top, detached, focused) = player_list_scroll_step(
+        state.queue_scroll_top,
+        state.queue_scroll_detached,
+        std.num.min(state.queue_selected, total.saturating_sub(1u64)),
+        state.queue_focused_row,
+        total,
+        player_queue_visible_rows_for_state(state),
+        delta,
+        mut cmds,
+    )
+    state.queue_scroll_top = top
+    state.queue_scroll_detached = detached
+    state.queue_focused_row = focused
+}
+
+priv fn player_apply_chapters_scroll(
+    mut state: PlayerState,
+    session_id: u64,
+    delta: i64,
+    mut cmds: ui.Cmds<PlayerMsg>,
+) {
+    if !state.overlays.is_open(.ChaptersPanel) || session_id != state.chapters_session_id { return }
+    let total = state.chapters.len()
+    let (top, detached, focused) = player_list_scroll_step(
+        state.chapters_scroll_top,
+        state.chapters_scroll_detached,
+        std.num.min(state.chapters_selected, total.saturating_sub(1u64)),
+        state.chapters_focused_row,
+        total,
+        player_chapters_visible_rows(state),
+        delta,
+        mut cmds,
+    )
+    state.chapters_scroll_top = top
+    state.chapters_scroll_detached = detached
+    state.chapters_focused_row = focused
+}
+
+priv fn player_apply_history_scroll(
+    mut state: PlayerState,
+    session_id: u64,
+    delta: i64,
+    mut cmds: ui.Cmds<PlayerMsg>,
+) {
+    if !state.overlays.is_open(.HistoryPanel) || session_id != state.history_session_id { return }
+    let total = state.history_entries.len()
+    let (top, detached, focused) = player_list_scroll_step(
+        state.history_scroll_top,
+        state.history_scroll_detached,
+        std.num.min(state.history_selected, total.saturating_sub(1u64)),
+        state.history_focused_row,
+        total,
+        player_history_visible_rows(state),
+        delta,
+        mut cmds,
+    )
+    state.history_scroll_top = top
+    state.history_scroll_detached = detached
+    state.history_focused_row = focused
+}
+
+priv fn player_queue_btn(
+    mut v: ui.View<PlayerMsg>,
+    key: str,
+    label: str,
+    style: ui.StyleId,
+    h: f32,
+    w: ui.Sizing,
+    move action: PlayerQueueModalAction,
+    row_focus: Option<PlayerListRowFocus> = .None,
+) {
+    let focused = player_focus_style(mut v, key, style)
+    v.button_box(key, label, w, .Fixed { pt: h }, focused, .QueueModal { action: move action })
+    v.on_input_masked(ui.InputMask.all().without(.Wheel), { move ev =>
+        if player_modal_consume_repeat_key(ev.kind) { return .Take }
+        if row_focus is .Some(target) {
+            match ev.kind {
+                ui.InputKind.Focus => {
+                    return .Send(.QueueModal { action: .RowFocus { target, focused: true } })
+                }
+                ui.InputKind.Blur => {
+                    return .Send(.QueueModal { action: .RowFocus { target, focused: false } })
+                }
+                _ => ()
+            }
+        }
+        .Pass
+    })
+}
+
+priv fn player_queue_dialog_on_input(mut v: ui.View<PlayerMsg>, wheel_target: Option<PlayerWheelTarget>) {
+    v.on_input { move ev =>
+        if player_modal_consume_repeat_key(ev.kind) { return .Take }
+        if wheel_target is .Some(target) {
+            return player_wheel_reply(target, ev)
+        }
+        .Pass
+    }
+}
+
+priv fn player_draw_resume_modal(
+    state: PlayerState,
+    spec: bobine.controls.ThemeSpec,
+    mut v: ui.View<PlayerMsg>,
+) {
+    let .Some(rp) = state.resume_prompt_point else { return }
+    let modal_h = player_modal_vp_h(state)
+    let m = player_dialog_metrics(state.vp_w, modal_h, 460.0, modal_h)
+    let styles = player_dialog_styles(mut v, spec, m.compact)
+    let scrim = v.style(ui.Style.plain().with_bg(spec.to_ui_theme().bg.with_alpha(0.72)))
+    let time_label = player_format_time_ns(rp.position_ns)
+    let btn_h = player_dialog_button_h(m.compact)
+    let title = "Resume at $time_label?"
+    let inner_w = m.dlg_w - m.pad * 2.0
+    let max_dlg_h = std.f32.max(1.0, ui.nonneg_f32(modal_h - m.margin_y * 2.0))
+    let title_h: f32 = if m.compact { 22.0 } else { 28.0 }
+    let file_h: f32 = if m.compact { 0.0 } else { 22.0 + m.gap }
+    let warn_max_h = std.f32.max(
+        1.0,
+        ui.nonneg_f32(max_dlg_h - m.pad * 2.0 - title_h - file_h - btn_h - m.gap * 2.0),
+    )
+    let warning = state.resume_prompt_warning.clone()
+    let dialog_label = if warning.is_empty() {
+        title.clone()
+    } else {
+        "$title · $warning"
+    }
+
+    v.col("resume", ui.Box {
+        w: .Fill, h: .Fill, align: .Center, justify: .Center, style: scrim
+    }) { mut v =>
+        v.col("resume-dialog", ui.Box {
+            w: .Fixed { pt: m.dlg_w }, h: .Hug, max_h: max_dlg_h,
+            gap: m.gap, pad: ui.Insets.all(m.pad), style: styles.panel
+        }) { mut v =>
+            v.describe_dialog()
+            v.describe_label(dialog_label)
+            v.key(.Escape, ui.Mods {}, .Escape)
+            v.text_box("title", title, .Fill, .Hug, styles.heading)
+            v.describe_label(title)
+            if !warning.is_empty() {
+                // Keep long warning lists scrollable inside the dialog so action buttons stay on-screen.
+                v.scroll("warning-scroll", ui.Box { w: .Fill, h: .Hug, max_h: warn_max_h }) { mut v =>
+                    v.text_box("warning", warning, .Fill, .Hug, styles.muted)
+                    v.describe_label(warning)
+                }
+            }
+            if !m.compact {
+                let name = state.display_path.clone()
+                v.text_box("file", player_fit_single_line(mut v, name, inner_w), .Fill, .Hug, styles.muted)
+            }
+            v.row("actions", ui.Box { w: .Fill, h: .Fixed { pt: btn_h }, gap: 6.0 }) { mut v =>
+                let resume_label = "Resume at $time_label"
+                player_queue_btn(mut v, "resume-accept", resume_label, styles.primary, btn_h, .Fill, .ResumeAccept)
+                v.describe_label(resume_label)
+                player_queue_btn(mut v, "resume-start-over", "Start over", styles.button, btn_h, .Fill, .ResumeStartOver)
+                v.describe_label("Start over")
+            }
+        }
+        player_queue_dialog_on_input(mut v, .None)
+    }
+}
+
+priv fn player_draw_confirm_modal(
+    state: PlayerState,
+    spec: bobine.controls.ThemeSpec,
+    mut v: ui.View<PlayerMsg>,
+) {
+    let m = player_dialog_metrics(state.vp_w, player_modal_vp_h(state), 520.0, 200.0)
+    let styles = player_dialog_styles(mut v, spec, m.compact)
+    let scrim = v.style(ui.Style.plain().with_bg(spec.to_ui_theme().bg.with_alpha(0.72)))
+    let btn_h = player_dialog_button_h(m.compact)
+    let inner_w = m.dlg_w - m.pad * 2.0
+
+    v.col("confirm", ui.Box {
+        w: .Fill, h: .Fill, align: .Center, justify: .Center, style: scrim
+    }) { mut v =>
+        v.col("confirm-dialog", ui.Box {
+            w: .Fixed { pt: m.dlg_w }, h: .Hug,
+            gap: m.gap, pad: ui.Insets.all(m.pad), style: styles.panel
+        }) { mut v =>
+            v.describe_dialog()
+            v.key(.Escape, ui.Mods {}, .Escape)
+            v.text_box("title", player_fit_single_line(mut v, state.confirm_title, inner_w), .Fill, .Hug, styles.heading)
+            v.text_box("body", player_fit_single_line(mut v, state.confirm_body, inner_w), .Fill, .Hug, styles.text)
+            v.row("actions", ui.Box { w: .Fill, h: .Fixed { pt: btn_h }, gap: 6.0 }) { mut v =>
+                player_queue_btn(mut v, "confirm-accept", state.confirm_label, styles.primary, btn_h, .Fill, .ConfirmAccept)
+                v.describe_label(state.confirm_label)
+                player_queue_btn(mut v, "confirm-cancel", "Cancel", styles.button, btn_h, .Fill, .ConfirmCancel)
+                v.describe_label("Cancel")
+            }
+        }
+        player_queue_dialog_on_input(mut v, .None)
+    }
+}
+
+priv fn player_queue_visible_rows(m: PlayerDialogMetrics) -> u64 {
+    let extra = player_dialog_header_h(m) + player_dialog_field_h(m)
+        + player_dialog_button_h(m.compact) * 2.0 + m.gap * 4.0
+    let avail = ui.nonneg_f32(m.dlg_h - m.pad * 2.0 - extra)
+    let stride = player_dialog_row_h(m) + player_dialog_list_gap(m)
+    std.num.max(1u64, (avail / stride).to_u64())
+}
+
+priv fn player_queue_visible_rows_for_state(state: PlayerState) -> u64 {
+    let m = player_dialog_metrics(state.vp_w, player_modal_vp_h(state), 720.0, 520.0)
+    player_queue_visible_rows(m)
+}
+
+priv fn player_chapters_visible_rows(state: PlayerState) -> u64 {
+    let m = player_dialog_metrics(state.vp_w, player_modal_vp_h(state), 560.0, 440.0)
+    let row_h = player_dialog_row_h(m)
+    let avail = ui.nonneg_f32(m.dlg_h - m.pad * 2.0 - player_dialog_header_h(m) - m.gap)
+    std.num.max(1u64, (avail / (row_h + player_dialog_list_gap(m))).to_u64())
+}
+
+priv fn player_history_visible_rows(state: PlayerState) -> u64 {
+    let m = player_dialog_metrics(state.vp_w, player_modal_vp_h(state), 680.0, 500.0)
+    let row_h = player_dialog_row_h(m)
+    let search_rows = if m.compact { 0u64 } else { std.num.min(3u64, state.recent_searches.len()) }
+    let list_h = ui.nonneg_f32(m.dlg_h - m.pad * 2.0 - player_dialog_header_h(m) - m.gap - (search_rows.to_f32() * (row_h + 2.0)))
+    std.num.max(1u64, (list_h / (row_h + player_dialog_list_gap(m))).to_u64())
+}
+
+priv fn player_draw_queue_modal(
+    state: PlayerState,
+    spec: bobine.controls.ThemeSpec,
+    mut v: ui.View<PlayerMsg>,
+) {
+    let m = player_dialog_metrics(state.vp_w, player_modal_vp_h(state), 720.0, 520.0)
+    let styles = player_dialog_styles(mut v, spec, m.compact)
+    let scrim = v.style(ui.Style.plain().with_bg(spec.to_ui_theme().bg.with_alpha(0.72)))
+    let input = v.style(spec.input_style().with_pad_xy(6.0, 2.0))
+    let btn_h = player_dialog_button_h(m.compact)
+    let row_h = player_dialog_row_h(m)
+    let inner_w = m.dlg_w - m.pad * 2.0
+    let total = state.queue.items.len()
+    let visible = player_queue_visible_rows(m)
+    let top = if state.queue_scroll_detached {
+        player_modal_window_start(state.queue_scroll_top, total, visible)
+    } else {
+        player_clamp_scroll_for_selection(state.queue_scroll_top, state.queue_selected, total, visible)
+    }
+    let end = std.num.min(total, top + visible)
+    let next_text = match player_queue_next_preview(state) {
+        .Some(name) => "Next: $name"
+        .None => "Next: none"
+    }
+
+    v.col("queue", ui.Box {
+        w: .Fill, h: .Fill, align: .Center, justify: .Center, style: scrim
+    }) { mut v =>
+        v.col("queue-dialog", ui.Box {
+            w: .Fixed { pt: m.dlg_w }, h: .Fixed { pt: m.dlg_h },
+            gap: m.gap, pad: ui.Insets.all(m.pad), style: styles.panel
+        }) { mut v =>
+            v.describe_dialog()
+            v.key(.Escape, ui.Mods {}, .Escape)
+            for key in [ui.KeyIn.Up, .Down, .Home, .End, .PageUp, .PageDown] {
+                v.key(key, ui.Mods {}, .QueueModal { action: .QueueNavigate { key } })
+            }
+            player_register_modal_shortcuts(mut v, state.shortcuts)
+            v.row("header", ui.Box {
+                w: .Fill, h: .Fixed { pt: player_dialog_header_h(m) }, gap: 6.0, align: .Center
+            }) { mut v =>
+                v.text_box("title", "Play Queue", .Fill, .Hug, styles.heading)
+                if !m.compact {
+                    v.text("next-preview", player_fit_single_line(mut v, next_text, inner_w * 0.45), styles.muted)
+                }
+                player_queue_btn(mut v, "queue-close", "Close", styles.button, btn_h, .Hug, .Close)
+            }
+            v.row("queue-controls", ui.Box { w: .Fill, h: .Fixed { pt: btn_h }, gap: 4.0 }) { mut v =>
+                let auto_label = if state.queue.auto_advance { "Auto: On" } else { "Auto: Off" }
+                let auto_style = if state.queue.auto_advance { styles.primary } else { styles.button }
+                player_queue_btn(mut v, "queue-auto", auto_label, auto_style, btn_h, .Hug, .QueueToggleAutoAdvance)
+                v.describe_switch(state.queue.auto_advance)
+                player_queue_btn(mut v, "queue-add", "Add", styles.button, btn_h, .Hug, .QueueEnqueueCurrent)
+                player_queue_btn(mut v, "queue-clear", "Clear", styles.button, btn_h, .Hug, .QueueClear)
+                player_queue_btn(mut v, "queue-save", "Save", styles.button, btn_h, .Hug, .QueueSavePlaylist)
+                player_queue_btn(mut v, "queue-load", "Load", styles.button, btn_h, .Hug, .QueueLoadPlaylist)
+            }
+            let field_style = player_focus_style(mut v, "playlist-path", input)
+            v.text_field("playlist-path", "Playlist path (.bobine-playlist)", state.playlist_path_field, ui.FieldSpec {
+                h: .Fixed { pt: player_dialog_field_h(m) }, style: field_style
+            }) { move change => PlayerMsg.QueueModal { action: .QueuePathEdit(move change) } }
+            v.on_input_masked(ui.InputMask.all().without(.Wheel), { move ev =>
+                if player_modal_consume_repeat_key(ev.kind) { return .Take }
+                if ev.kind is ui.InputKind.Focus {
+                    return .Send(.QueueModal { action: .QueuePathFocus })
+                }
+                player_study_repeat(state, ev, true)
+            })
+
+            v.col("queue-list", ui.Box {
+                w: .Fill, h: .Fill, gap: player_dialog_list_gap(m), style: styles.list,
+                pad: ui.Insets.all(player_dialog_list_pad(m))
+            }) { mut v =>
+                if total == 0u64 {
+                    v.text("empty", "Queue is empty", styles.muted)
+                }
+                for pos in top..end {
+                    let item = state.queue.items[pos]
+                    let is_current = state.queue.current == .Some(pos)
+                    let row_style = if pos == state.queue_selected { styles.selected } else { styles.row }
+                    let prefix = if is_current { "▶ " } else { "" }
+                    let label = player_fit_single_line(mut v, "$prefix${item.display}", ui.nonneg_f32(inner_w - 140.0))
+                    v.row("q-$pos", ui.Box {
+                        w: .Fill, h: .Fixed { pt: row_h }, gap: 4.0, align: .Center,
+                        style: row_style, pad: ui.Insets.xy(4.0, 1.0)
+                    }) { mut v =>
+                        player_queue_btn(mut v, "jump-$pos", label, row_style, btn_h, .Fill, .QueueJump(pos), .Some(.Queue(pos)))
+                        v.describe_label("$prefix${item.display}")
+                        if !m.compact {
+                            player_queue_btn(mut v, "up-$pos", "↑", styles.button, btn_h, .Hug, .QueueMoveUp(pos), .Some(.Queue(pos)))
+                            player_queue_btn(mut v, "dn-$pos", "↓", styles.button, btn_h, .Hug, .QueueMoveDown(pos), .Some(.Queue(pos)))
+                            player_queue_btn(mut v, "rm-$pos", "×", styles.button, btn_h, .Hug, .QueueRemove(pos), .Some(.Queue(pos)))
+                        }
+                    }
+                }
+            }
+        }
+        player_queue_dialog_on_input(mut v, .Some(.Queue(state.queue_session_id)))
+    }
+}
+
+priv fn player_draw_chapters_modal(
+    state: PlayerState,
+    spec: bobine.controls.ThemeSpec,
+    mut v: ui.View<PlayerMsg>,
+) {
+    let m = player_dialog_metrics(state.vp_w, player_modal_vp_h(state), 560.0, 440.0)
+    let styles = player_dialog_styles(mut v, spec, m.compact)
+    let scrim = v.style(ui.Style.plain().with_bg(spec.to_ui_theme().bg.with_alpha(0.72)))
+    let btn_h = player_dialog_button_h(m.compact)
+    let row_h = player_dialog_row_h(m)
+    let inner_w = m.dlg_w - m.pad * 2.0
+    let total = state.chapters.len()
+    let visible = player_chapters_visible_rows(state)
+    let top = if state.chapters_scroll_detached {
+        player_modal_window_start(state.chapters_scroll_top, total, visible)
+    } else {
+        player_clamp_scroll_for_selection(state.chapters_scroll_top, state.chapters_selected, total, visible)
+    }
+    let end = std.num.min(total, top + visible)
+
+    v.col("chapters", ui.Box {
+        w: .Fill, h: .Fill, align: .Center, justify: .Center, style: scrim
+    }) { mut v =>
+        v.col("chapters-dialog", ui.Box {
+            w: .Fixed { pt: m.dlg_w }, h: .Fixed { pt: m.dlg_h },
+            gap: m.gap, pad: ui.Insets.all(m.pad), style: styles.panel
+        }) { mut v =>
+            v.describe_dialog()
+            v.key(.Escape, ui.Mods {}, .Escape)
+            for key in [ui.KeyIn.Up, .Down, .Home, .End, .PageUp, .PageDown] {
+                v.key(key, ui.Mods {}, .QueueModal { action: .ChapterNavigate { key } })
+            }
+            player_register_modal_shortcuts(mut v, state.shortcuts)
+            v.row("header", ui.Box {
+                w: .Fill, h: .Fixed { pt: player_dialog_header_h(m) }, gap: 6.0, align: .Center
+            }) { mut v =>
+                v.text_box("title", "Chapters", .Fill, .Hug, styles.heading)
+                player_queue_btn(mut v, "chapters-close", "Close", styles.button, btn_h, .Hug, .Close)
+            }
+            v.col("chapters-list", ui.Box {
+                w: .Fill, h: .Fill, gap: player_dialog_list_gap(m), style: styles.list,
+                pad: ui.Insets.all(player_dialog_list_pad(m))
+            }) { mut v =>
+                if total == 0u64 {
+                    v.text("empty", "No chapters in this file", styles.muted)
+                }
+                for pos in top..end {
+                    let ch = state.chapters[pos]
+                    let stamp = player_format_time_ns(ch.start_ns)
+                    let row_style = if pos == state.chapters_selected { styles.selected } else { styles.row }
+                    let label = player_fit_single_line(mut v, "$stamp   ${ch.title}", ui.nonneg_f32(inner_w - 20.0))
+                    player_queue_btn(mut v, "ch-$pos", label, row_style, row_h, .Fill, .ChapterJump(pos), .Some(.Chapters(pos)))
+                    v.describe_label("$stamp ${ch.title}")
+                }
+            }
+        }
+        player_queue_dialog_on_input(mut v, .Some(.Chapters(state.chapters_session_id)))
+    }
+}
+
+priv fn player_draw_history_modal(
+    state: PlayerState,
+    spec: bobine.controls.ThemeSpec,
+    mut v: ui.View<PlayerMsg>,
+) {
+    let m = player_dialog_metrics(state.vp_w, player_modal_vp_h(state), 680.0, 500.0)
+    let styles = player_dialog_styles(mut v, spec, m.compact)
+    let scrim = v.style(ui.Style.plain().with_bg(spec.to_ui_theme().bg.with_alpha(0.72)))
+    let btn_h = player_dialog_button_h(m.compact)
+    let row_h = player_dialog_row_h(m)
+    let inner_w = m.dlg_w - m.pad * 2.0
+    let total = state.history_entries.len()
+    let search_rows = if m.compact { 0u64 } else { std.num.min(3u64, state.recent_searches.len()) }
+    let visible = player_history_visible_rows(state)
+    let top = if state.history_scroll_detached {
+        player_modal_window_start(state.history_scroll_top, total, visible)
+    } else {
+        player_clamp_scroll_for_selection(state.history_scroll_top, state.history_selected, total, visible)
+    }
+    let end = std.num.min(total, top + visible)
+
+    v.col("history", ui.Box {
+        w: .Fill, h: .Fill, align: .Center, justify: .Center, style: scrim
+    }) { mut v =>
+        v.col("history-dialog", ui.Box {
+            w: .Fixed { pt: m.dlg_w }, h: .Fixed { pt: m.dlg_h },
+            gap: m.gap, pad: ui.Insets.all(m.pad), style: styles.panel
+        }) { mut v =>
+            v.describe_dialog()
+            v.key(.Escape, ui.Mods {}, .Escape)
+            for key in [ui.KeyIn.Up, .Down, .Home, .End, .PageUp, .PageDown] {
+                v.key(key, ui.Mods {}, .QueueModal { action: .HistoryNavigate { key } })
+            }
+            player_register_modal_shortcuts(mut v, state.shortcuts)
+            v.row("header", ui.Box {
+                w: .Fill, h: .Fixed { pt: player_dialog_header_h(m) }, gap: 6.0, align: .Center
+            }) { mut v =>
+                v.text_box("title", "History", .Fill, .Hug, styles.heading)
+                player_queue_btn(mut v, "history-close", "Close", styles.button, btn_h, .Hug, .Close)
+            }
+            v.col("history-list", ui.Box {
+                w: .Fill, h: .Fill, gap: player_dialog_list_gap(m), style: styles.list,
+                pad: ui.Insets.all(player_dialog_list_pad(m))
+            }) { mut v =>
+                if total == 0u64 {
+                    v.text("empty", "No playback history yet", styles.muted)
+                }
+                for pos in top..end {
+                    let entry = state.history_entries[pos]
+                    let stamp = player_format_time_ns(entry.last_position_ns)
+                    let row_style = if pos == state.history_selected { styles.selected } else { styles.row }
+                    let label = player_fit_single_line(mut v, "$stamp   ${entry.display_name}", ui.nonneg_f32(inner_w - 20.0))
+                    player_queue_btn(mut v, "hist-$pos", label, row_style, row_h, .Fill, .HistoryOpen(pos), .Some(.History(pos)))
+                    v.describe_label("$stamp ${entry.display_name}")
+                }
+            }
+            if !m.compact && !state.recent_searches.is_empty() {
+                v.col("recent-searches", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                    v.text("searches-title", "Recent searches", styles.muted)
+                    for i in 0..search_rows {
+                        let q = state.recent_searches[i].query.clone()
+                        let fitted = player_fit_single_line(mut v, q, ui.nonneg_f32(inner_w - 20.0))
+                        player_queue_btn(mut v, "search-$i", fitted, styles.button, btn_h, .Fill, .HistorySearchPick(i))
+                    }
+                }
+            }
+        }
+        player_queue_dialog_on_input(mut v, .Some(.History(state.history_session_id)))
+    }
+}

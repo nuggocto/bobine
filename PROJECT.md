@@ -663,7 +663,7 @@ and quit during a seek without stale output or a hang.
       any missing bridge work and resolve it before release.
 - [x] Add dark, light, and custom `ThemeSpec` high-contrast themes plus
       an in-app reduced-motion toggle (`w.prefer(.Reduced)`).
-- [ ] Probe and document Linux host gaps (OS file drag-and-drop, pointer
+- [x] Probe and document Linux host gaps (OS file drag-and-drop, pointer
       hiding); wire them if supported or file minimal upstream repros.
 
 **Pass:** someone new can open a film, switch audio tracks, scrub, and
@@ -691,7 +691,7 @@ loop.
 
 ### Phase 4 · The next episode · `0.0.4`
 
-- [ ] Save local queues as versioned Bobine playlists with lossless
+- [x] Save local queues as versioned Bobine playlists with lossless
       path bytes. Add natural episode ordering, auto-advance,
       chapters, resume prompts, history controls and private playback.
 - [ ] Write streaming WAV and FLAC readers in Blood so 2-hour lossless

@@ -95,9 +95,9 @@ priv fn argv_display(raw: [u8]) -> str {
 }
 
 priv fn print_usage() needs { std.sys.Stdio } {
-    std.sys.Stdio.eprintln("usage: bobine [--pattern-check | --window-demo [--pattern a|b] [--switch-ms N] [--exit-ms N] [--width W] [--height H] | --tone [--ms N] [--hz F] [--device NAME] | --sync-demo [--width W] [--height H] [--duration-ms N] [--pause-at-ms N] [--pause-ms N] [--device NAME] [--headless] | --ffv1-demo [--width W] [--height H] [--duration-ms N] [--pause-at-ms N] [--pause-ms N] [--device NAME] [--headless] [--corrupt-once] | --probe-mkv <path> | --decode-check <file.mkv|file.mp4> [--ffmpeg-lib-dir DIR] | [--] [<file.mkv|file.mp4>] [--device NAME] [--ffmpeg-lib-dir DIR] [--volume N] [--mute] [--headless] [--play-to-end] [--duration-ms N] [--exit-at-ms N] [--pause-at-ms N] [--pause-ms N] [--seek-at-ms N] [--seek-to-ms N | --seek-delta-ms S] [--open-second PATH] [--open-second-at-ms N] [--speed-milli N] [--speed-at-ms N --speed-to-milli N] [--audio-track ID] [--sub-file PATH] [--sub-track ID] [--switch-audio-at-ms N --switch-audio-track ID] [--private] [--config-dir DIR] [--theme dark|light|high-contrast | --theme-file PATH] [--reduced-motion] [--report]]")
+    std.sys.Stdio.eprintln("usage: bobine [--pattern-check | --window-demo [--pattern a|b] [--switch-ms N] [--exit-ms N] [--width W] [--height H] | --tone [--ms N] [--hz F] [--device NAME] | --sync-demo [--width W] [--height H] [--duration-ms N] [--pause-at-ms N] [--pause-ms N] [--device NAME] [--headless] | --ffv1-demo [--width W] [--height H] [--duration-ms N] [--pause-at-ms N] [--pause-ms N] [--device NAME] [--headless] [--corrupt-once] | --probe-mkv <path> | --decode-check <file.mkv|file.mp4> [--ffmpeg-lib-dir DIR] | [--] [<file.mkv|file.mp4> ...] [--playlist PATH] [--no-resume] [--auto-advance] [--device NAME] [--ffmpeg-lib-dir DIR] [--volume N] [--mute] [--headless] [--play-to-end] [--duration-ms N] [--exit-at-ms N] [--pause-at-ms N] [--pause-ms N] [--seek-at-ms N] [--seek-to-ms N | --seek-delta-ms S] [--open-second PATH] [--open-second-at-ms N] [--speed-milli N] [--speed-at-ms N --speed-to-milli N] [--audio-track ID] [--sub-file PATH] [--sub-track ID] [--switch-audio-at-ms N --switch-audio-track ID] [--private] [--config-dir DIR] [--theme dark|light|high-contrast | --theme-file PATH] [--reduced-motion] [--report]]")
     std.sys.Stdio.eprintln("       bobine --export-theme [dark|light|high-contrast]")
-    std.sys.Stdio.eprintln("       bobine [<file.mkv|file.mp4>] opens the player window; without a film path it opens the file browser. --window-demo opens the test pattern window.")
+    std.sys.Stdio.eprintln("       bobine [<file.mkv|file.mp4> ...] opens the player window; without a film path it opens the file browser. --window-demo opens the test pattern window.")
 }
 
 priv fn usage_error(msg: str) -> Option<CliOptions> needs { std.sys.Stdio } {
@@ -130,16 +130,52 @@ priv fn parse_cli(args: Vec<std.bytes.Bytes>) -> Option<CliOptions> needs { std.
             continue
         }
         if end_of_options || raw.len() == 0u64 || raw[0u64] != '-' {
-            if opts.play_path is .Some(_) {
-                return usage_error("playback accepts only one film path")
+            if opts.playlist_path.is_some() {
+                return usage_error("cannot combine --playlist with positional media paths")
             }
-            if saw_mode {
+            if opts.play_path is .None {
+                if saw_mode {
+                    return usage_error("specify only one mode")
+                }
+                let owned_path = args[i].clone()
+                let os_path = std.path.OsPath.from_owned_bytes(move owned_path)
+                opts.play_path = .Some(os_path.clone())
+                opts.play_queue_paths.push(os_path)
+                opts.mode = .Play
+                saw_mode = true
+            } else {
+                if opts.play_queue_paths.len() >= bobine.queue.MAX_QUEUE_ITEMS {
+                    return usage_error("too many queued media paths (limit 10000)")
+                }
+                let owned_path = args[i].clone()
+                opts.play_queue_paths.push(std.path.OsPath.from_owned_bytes(move owned_path))
+            }
+        } else if std.bytes.eq(raw, b"--playlist") {
+            i += 1u64
+            if i >= args.len() || args[i].is_empty() || opts.playlist_path.is_some() {
+                return usage_error("--playlist needs a single playlist path")
+            }
+            if opts.play_path.is_some() {
+                return usage_error("cannot combine --playlist with positional media paths")
+            }
+            if saw_mode && !(opts.mode is .Play) {
                 return usage_error("specify only one mode")
             }
             let owned_path = args[i].clone()
-            opts.play_path = .Some(std.path.OsPath.from_owned_bytes(move owned_path))
+            let os_path = std.path.OsPath.from_owned_bytes(move owned_path)
+            if os_path.has_nul() {
+                return usage_error("--playlist path must not contain NUL bytes")
+            }
+            opts.playlist_path = .Some(os_path)
             opts.mode = .Play
             saw_mode = true
+            saw_play_option = true
+        } else if std.bytes.eq(raw, b"--no-resume") {
+            opts.no_resume = true
+            saw_play_option = true
+        } else if std.bytes.eq(raw, b"--auto-advance") {
+            opts.auto_advance = true
+            saw_play_option = true
         } else if std.bytes.eq(raw, b"--pattern-check") {
             if saw_mode {
                 return usage_error("specify only one mode")
@@ -542,7 +578,7 @@ priv fn parse_cli(args: Vec<std.bytes.Bytes>) -> Option<CliOptions> needs { std.
         && !saw_window_option && !saw_dimension_option {
         opts.mode = .Play
     }
-    if opts.mode is .Play && opts.play_path is .None && !film_only_flags.is_empty() {
+    if opts.mode is .Play && opts.play_path is .None && opts.playlist_path is .None && !film_only_flags.is_empty() {
         let flag: str = film_only_flags[0u64].clone()
         return usage_error("$flag requires a film path")
     }

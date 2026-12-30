@@ -1,0 +1,74 @@
+namespace bobine.queue
+
+test "natural ordering handles padding, huge digit runs, multiple numbers and raw suffixes" {
+    assert natural_cmp_bytes(b"ep2.mkv", b"ep10.mkv") is .Less
+    assert natural_cmp_bytes(b"S01E02.mkv", b"S01E10.mkv") is .Less
+    assert natural_cmp_bytes(b"S1E10", b"S01E2") is .Greater
+    assert natural_cmp_bytes(b"episode 9.mkv", b"episode 10.mkv") is .Less
+    assert natural_cmp_bytes(b"02.mkv", b"10.mkv") is .Less
+    assert natural_cmp_bytes(b"0", b"00") is .Less
+    assert natural_cmp_bytes(b"005", b"05") is .Greater
+    assert natural_cmp_bytes(b"\xff", b"\xff") is .Equal
+    assert natural_cmp_bytes(b"0\xfe", b"0\xff") is .Less
+    assert natural_cmp_bytes(b"18446744073709551616", b"18446744073709551617") is .Less
+    assert natural_cmp_bytes(b"9999999999999999999999", b"10000000000000000000000") is .Less
+}
+
+test "series preview precedes auto advance and explicit edits survive a refresh" {
+    let entries: Vec<bobine.browser.MemoryDirEntry> = []
+    for name in ["ep10.mkv", "ep2.mkv", "ep3.srt"] {
+        entries.push(bobine.browser.MemoryDirEntry {
+            name_bytes: std.bytes.of_str(name), kind: .RegularFile, size_bytes: 42
+        })
+    }
+    entries.push(bobine.browser.MemoryDirEntry {
+        name_bytes: b"ep11\xff.mkv".to_vec(), kind: .RegularFile, size_bytes: 12
+    })
+    let dir = bobine.browser.MemoryDir { path_bytes: b"/show".to_vec(), entries }
+    let tree = bobine.browser.MemoryDirTree { dirs: [dir] }
+    provide { bobine.browser.DirReader.Memory(tree) } {
+        let q = QueueState {}
+        let folder = std.path.OsPath.from_str("/show")
+        let path = folder.join_str("ep2.mkv")
+        q.set_single(path)
+        assert q.populate_series(folder, path)?
+        assert q.items.len() == 3
+        assert q.peek_next() is .Some(next) && next.display == "ep10.mkv" && next.is_series_auto
+        assert q.peek_advance_index().is_none()
+        q.auto_advance = true
+        assert q.peek_advance_index() == .Some(1)
+        assert q.jump_to(1) is .Some(next) && next.display == "ep10.mkv"
+        assert q.peek_next_index() == .Some(2)
+        assert q.jump_to(2) is .Some(next) && next.path.eq_bytes(b"/show/ep11\xff.mkv")
+        assert q.peek_advance_index().is_none()
+        assert q.peek_prev_index() == .Some(1)
+        assert q.jump_to(1) is .Some(prev) && prev.display == "ep10.mkv"
+        assert q.move_item(0, 2)
+        assert !q.populate_series(folder, path)?
+        assert q.current is .Some(0)
+        assert q.move_item(2, 0)
+        assert q.current is .Some(1)
+        assert q.move_item(1, 2)
+        assert q.current is .Some(2)
+        assert q.remove_at(0)
+        assert q.current is .Some(1)
+        assert !q.remove_at(2) && !q.move_item(0, 2)
+        q.clear()
+        assert q.current.is_none() && q.items.is_empty()
+    }
+}
+
+test "failed opens consume candidates and manual queue limits leave the playing item intact" {
+    let q = QueueState {}
+    let item = QueueItem.from_path(std.path.OsPath.from_str("a"))
+    assert q.enqueue(item.clone()) && q.manual_override
+    assert q.enqueue(QueueItem.from_path(std.path.OsPath.from_str("b")))
+    assert q.jump_to(2).is_none()
+    assert q.mark_deleted_skip() is .Some(next) && next.display == "b"
+    assert q.mark_deleted_skip().is_none() && q.mark_deleted_skip().is_none()
+    assert q.items.is_empty()
+    assert q.set_items(Vec.filled(MAX_QUEUE_ITEMS, item.clone()))
+    assert !q.enqueue(item.clone())
+    assert !q.set_items(Vec.filled(MAX_QUEUE_ITEMS + 1, item.clone()))
+    assert q.items.len() == MAX_QUEUE_ITEMS && q.current is .Some(0)
+}

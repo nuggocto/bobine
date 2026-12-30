@@ -4,13 +4,23 @@ priv const PLAYER_SAVE_BATCHES: u64 = 8
 
 priv enum PlayerStorageRequest {
     Save(Vec<PlayerStorageEdit>)
-    Restore { path: std.path.OsPath, keys: Vec<str>, prefs: bobine.storage.BobinePrefs }
+    Restore {
+        path: std.path.OsPath
+        keys: Vec<str>
+        prefs: bobine.storage.BobinePrefs
+        file_identity: Option<bobine.storage.FileIdentity>
+        skip_resume: bool
+    }
+    LoadHistory { scope: str }
 }
 
 priv struct PlayerStorageResult {
     status: str = ""
     warning: str = ""
     settings: Option<PlayerFilmSettings> = .None
+    toggled_series: Option<bobine.storage.SeriesPrefs> = .None
+    history: Option<Vec<bobine.storage.HistoryEntry>> = .None
+    searches: Option<Vec<bobine.storage.RecentSearch>> = .None
 }
 
 priv linear struct PlayerStorage {
@@ -35,11 +45,16 @@ priv fn player_log_storage_warning(message: str) needs { std.sys.Stdio } {
     if !message.is_empty() { std.sys.Stdio.eprintln("bobine: warning: $message") }
 }
 
+priv fn player_unix_now_s(provided: i64) -> i64 needs { std.sys.Clock } {
+    if provided > 0i64 { return provided }
+    std.time.wall_ns() / 1_000_000_000i64
+}
+
 priv fn player_write_storage_edit(
     mut store: bobine.storage.BobineStore,
     edit: PlayerStorageEdit,
     config_dir: str,
-) -> PlayerStorageResult needs { std.os.Libc, std.sys.Fs } {
+) -> PlayerStorageResult needs { std.os.Libc, std.sys.Fs, std.sys.Clock } {
     let result = PlayerStorageResult {}
     match edit {
         .Toggle { folder, choice } => {
@@ -50,10 +65,48 @@ priv fn player_write_storage_edit(
                     result.status = "Series folder unmarked"
                 } else {
                     player_mark_series(mut store, key.view_of(), choice)?
+                    result.toggled_series = store.get_series_folder(key.view_of())?
                     result.status = "Series folder marked"
                 }
             }
             if saved.is_err() { result.warning = "Cannot mark series. Check folder access." }
+        }
+        .ToggleAutoAdvance { file, folder, auto_advance } => {
+            let file_key = if file.view_of().is_empty() {
+                std.path.OsPath.new()
+            } else {
+                player_storage_key(file, false, store.is_private())
+            }
+            let folder_key = if folder.view_of().is_empty() {
+                std.path.OsPath.new()
+            } else {
+                player_storage_key(folder, true, store.is_private())
+            }
+            let saved = try {
+                let existing: Option<bobine.storage.SeriesPrefs> = if !file_key.view_of().is_empty() {
+                    store.resolve_series_for_file(file_key.view_of())?
+                } else {
+                    .None
+                }
+                let target: Option<bobine.storage.SeriesPrefs> = if existing.is_some() {
+                    existing
+                } else if !folder_key.view_of().is_empty() {
+                    store.get_series_folder(folder_key.view_of())?
+                } else {
+                    .None
+                }
+                // Keep auto-advance session-scoped when no series folder is marked.
+                if target is .Some(prev) {
+                    store.mark_series_folder(bobine.storage.SeriesPrefs {
+                        folder_bytes: prev.folder_bytes.clone()
+                        auto_advance
+                        audio_lang: prev.audio_lang.clone()
+                        subtitle_lang: prev.subtitle_lang.clone()
+                        secondary_subtitle_lang: prev.secondary_subtitle_lang.clone()
+                    })?
+                }
+            }
+            if saved.is_err() { result.warning = "Cannot save auto-advance setting." }
         }
         .Languages { choice, subtitles_only, announce } => {
             let saved = try {
@@ -95,6 +148,38 @@ priv fn player_write_storage_edit(
                 result.warning = "Cannot remove bookmark. Check storage."
             }
         }
+        .Resume { file, identity, position_ns, duration_ns, now_unix_s } => {
+            let now = player_unix_now_s(now_unix_s)
+            if (try store.save_resume_point(file.view_of(), identity, position_ns, duration_ns, now)).is_err() {
+                result.warning = "Cannot save resume point. Check storage."
+            }
+        }
+        .History { file, display_name, position_ns, duration_ns, now_unix_s, count_play } => {
+            let now = player_unix_now_s(now_unix_s)
+            if (try store.record_history(file.view_of(), display_name, position_ns, duration_ns, now, count_play)).is_err() {
+                result.warning = "Cannot record history. Check storage."
+            }
+        }
+        .Search { scope, query, now_unix_s } => {
+            let now = player_unix_now_s(now_unix_s)
+            if (try store.record_recent_search(scope, query, now)).is_err() {
+                result.warning = "Cannot save recent search. Check storage."
+            }
+        }
+        .ForgetFile { file } => {
+            if (try store.forget_file(file.view_of())).is_err() {
+                result.warning = "Cannot forget file data. Check storage."
+            } else {
+                result.status = "Saved data forgotten for this file"
+            }
+        }
+        .ClearHistory => {
+            if (try store.clear_history()).is_err() {
+                result.warning = "Cannot clear history. Check storage."
+            } else {
+                result.status = "History cleared"
+            }
+        }
         .Preferences(prefs) => {
             let path = std.path.join(config_dir, "prefs.toml")
             let saved: Option<()> = try {
@@ -113,7 +198,7 @@ priv fn player_write_storage_batch(
     mut store: bobine.storage.BobineStore,
     edits: Vec<PlayerStorageEdit>,
     config_dir: str,
-) -> PlayerStorageResult needs { std.os.Libc, std.sys.Fs, std.sys.Stdio } {
+) -> PlayerStorageResult needs { std.os.Libc, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
     let result = PlayerStorageResult {}
     for edit in edits {
         let saved = player_write_storage_edit(mut store, edit, config_dir)
@@ -122,6 +207,7 @@ priv fn player_write_storage_batch(
             result.warning = saved.warning.clone()
         }
         if !saved.status.is_empty() { result.status = saved.status.clone() }
+        if saved.toggled_series.is_some() { result.toggled_series = saved.toggled_series.clone() }
     }
     result
 }
@@ -130,7 +216,7 @@ priv fn player_storage_worker(
     requests: std.sync.Channel<PlayerStorageRequest>,
     replies: std.sync.Channel<PlayerStorageResult>,
     cfg: PlayerConfig,
-) needs { std.os.Libc, std.sys.Fs, std.sys.Stdio, std.sys.Random } {
+) needs { std.os.Libc, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Clock } {
     defer std.sync.Channel.close(replies)
     let ready = PlayerStorageResult {}
     let store = match move (try player_open_store(cfg)) {
@@ -151,17 +237,39 @@ priv fn player_storage_worker(
         let request = requests.recv() catch { std.sync.ChannelClosed {} => break }
         let result = match move request {
             .Save(edits) => player_write_storage_batch(mut store, edits, cfg.config_dir),
-            .Restore { path, keys, prefs } => {
-                let settings = player_read_film_settings(mut store, prefs, path, keys)
+            .Restore { path, keys, prefs, file_identity, skip_resume } => {
+                let settings = player_read_film_settings(mut store, prefs, path, keys, file_identity, skip_resume)
                 player_log_storage_warning(settings.warning)
                 PlayerStorageResult { settings: .Some(move settings) }
+            },
+            .LoadHistory { scope } => {
+                let history = (try store.list_history(100)).ok()
+                let searches = (try store.list_recent_searches(scope, 20)).ok()
+                PlayerStorageResult { history, searches }
             },
         }
         if replies.send(move result).is_err() { break }
     }
 }
 
-priv fn player_storage_feedback(mut state: PlayerState, result: PlayerStorageResult) {
+priv fn player_storage_feedback(mut state: PlayerState, move result: PlayerStorageResult) {
+    if result.toggled_series is .Some(series) {
+        state.pending_series_populate = .Some(series)
+    }
+    if result.history is .Some(entries) {
+        let was_empty = state.history_entries.is_empty()
+        state.history_entries = entries
+        if state.overlays.topmost() is .Some(.HistoryPanel) {
+            if was_empty && !state.history_entries.is_empty() {
+                state.history_focus_needs_reconcile = true
+            } else if state.history_entries.is_empty() {
+                state.history_focus_needs_reconcile = false
+            }
+        }
+    }
+    if result.searches is .Some(searches) {
+        state.recent_searches = searches
+    }
     if !result.warning.is_empty() {
         player_show_storage_warning(mut state, result.warning)
     } else if !result.status.is_empty() {
@@ -182,6 +290,7 @@ priv fn player_storage_turn(
         player_storage_feedback(mut state, result)
         runner.invalidate(.Main)
     }
+    player_reconcile_history_focus(mut runner, mut state)
 
     if state.storage_pending < PLAYER_SAVE_BATCHES {
         player_collect_preferences(mut state, cfg)
@@ -193,6 +302,12 @@ priv fn player_storage_turn(
                 player_show_storage_warning(mut state, "Storage stopped. Restart to save changes.")
             }
             runner.invalidate(.Main)
+        }
+    }
+    if state.history_refresh_requested && state.storage_pending < PLAYER_SAVE_BATCHES {
+        state.history_refresh_requested = false
+        if storage.requests.try_send(.LoadHistory { scope: "dialogue" }).is_ok() {
+            state.storage_pending += 1
         }
     }
     if state.storage_pending == 0 {
@@ -222,16 +337,21 @@ priv fn player_restore_film(
     storage: PlayerStorage,
     move film: PlayerFilm,
     explicit_track: bool,
-) -> PlayerFilm {
+) -> PlayerFilm needs { bobine.browser.DirReader } {
     let request = PlayerStorageRequest.Restore {
         path: film.path.clone()
         keys: subtitle_keys(film.subtitles)
         prefs: state.prefs.clone()
+        file_identity: film.file_identity
+        skip_resume: state.no_resume || state.private_mode
     }
     if storage.requests.send(move request).is_ok()
         && (try storage.replies.recv()) is .Ok(reply)
         && reply.settings is .Some(settings) {
-        return player_apply_film_settings(mut state, settings, move film, explicit_track)
+        let series = settings.series.clone()
+        let applied = player_apply_film_settings(mut state, settings, move film, explicit_track)
+        player_maybe_populate_series(mut state, series)
+        return applied
     }
     let fallback = PlayerFilmSettings {
         file: std.path.OsPath.new()
