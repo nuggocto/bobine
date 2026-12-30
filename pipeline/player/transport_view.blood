@@ -75,93 +75,15 @@ priv fn player_transport_live_id() -> ui.Id {
     player_transport_layer_id().child("transport-live")
 }
 
-priv fn player_draw_empty_canvas(
-    state: PlayerState,
+// Blood draws its native focus outline only when the anchor names the
+// actual scoped control. Each row or menu can reuse the same base style.
+priv fn player_focus_style(
     mut v: ui.View<PlayerMsg>,
-) {
-    let spec = bobine.controls.ThemeSpec.for_kind(state.theme)
-    let compact: bool = player_compact_viewport(state.vp_w, state.vp_h)
-    let card_style = v.style(spec.panel_style())
-    let title_style = v.style(
-        spec.text_style(false).with_font(
-            ui.Font.sized(if compact { 16.0 } else { 24.0 }, ui.FACE_BOLD),
-        ),
-    )
-    let body_style = v.style(
-        spec.text_style(false).with_font(
-            ui.Font.sized(if compact { 11.0 } else { 14.0 }, ui.FACE_MEDIUM),
-        ),
-    )
-    let muted_style = v.style(
-        spec.text_style(true).with_font(
-            ui.Font.sized(if compact { 10.0 } else { 12.0 }, ui.FACE_REGULAR),
-        ),
-    )
-    let accent_style = v.style(spec.button_style(.Accent))
-
-    let card_max: f32 = if compact { 280.0 } else { 420.0 }
-    let margin: f32 = if compact { 8.0 } else { 24.0 }
-    let avail: f32 = state.vp_w - margin * 2.0
-    let card_w: f32 = if avail < card_max {
-        if avail > 0.0 {
-            avail
-        } else {
-            0.0
-        }
-    } else {
-        card_max
-    }
-
-    v.col("empty-canvas", ui.Box {
-        style: card_style
-        w: .Fixed { pt: card_w }
-        gap: if compact { 4.0 } else { 10.0 }
-        pad: ui.Insets.all(if compact { 10.0 } else { 22.0 })
-        align: .Center
-    }, |mut v| {
-        v.text("empty-title", "Bobine", title_style)
-        v.describe_heading()
-
-        v.text(
-            "empty-subtitle",
-            "No film open",
-            body_style,
-        )
-        v.text(
-            "empty-hint",
-            "Press Ctrl+O or open a local MKV or MP4 file",
-            muted_style,
-        )
-
-        v.button_box(
-            "empty-open-file",
-            "Open File...",
-            .Hug,
-            .Fixed { pt: if compact { 24.0 } else { 32.0 } },
-            accent_style,
-            PlayerMsg.TransportAction { action: .OpenFileBrowser },
-        )
-        v.describe_label("Open File")
-        v.describe_click_label("Open file browser")
-        v.on_input { move ev =>
-            match ev.kind {
-                ui.InputKind.Key { key, repeat } => {
-                    if player_transport_take_repeat_key(ev.mods, key, repeat) {
-                        return .Take
-                    }
-                    let activates: bool = (key is ui.KeyIn.Space
-                        || key is ui.KeyIn.Enter)
-                        && player_mods_none(ev.mods)
-                    if activates {
-                        .Send(PlayerMsg.TransportActionKey { action: .OpenFileBrowser, key: key })
-                    } else {
-                        .Pass
-                    }
-                }
-                _ => .Pass,
-            }
-        }
-    })
+    key: str,
+    base: ui.StyleId,
+) -> ui.StyleId {
+    let style = v.lookup_style(base).with_focus_for(v.scope_id().child(key))
+    v.style(style)
 }
 
 priv fn player_transport_button(
@@ -173,12 +95,13 @@ priv fn player_transport_button(
     h: f32,
     action: PlayerTransportAction,
 ) {
+    let focused = player_focus_style(mut v, control_key, style)
     v.button_box(
         control_key,
         label,
         width,
         .Fixed { pt: h },
-        style,
+        focused,
         PlayerMsg.TransportAction { action: action },
     )
     v.on_input { move ev =>
@@ -291,6 +214,39 @@ priv fn player_volume_on_input(move ev: ui.InputEvent) -> ui.Reply<PlayerMsg> {
     }
 }
 
+priv fn player_slider_style(spec: bobine.controls.ThemeSpec, id: ui.Id) -> ui.Style {
+    ui.Style.plain()
+        .with_focus_for(id)
+        .with_border(spec.focus_w, ui.Color.clear())
+        .with_pressed_border(ui.Color.from_rgb(spec.focus_ring_rgb, 1.0))
+        .with_hover_bg(ui.Color.from_rgb(spec.hover_rgb, 1.0))
+        .with_radius(spec.radius_sm)
+}
+
+priv fn player_slider_thumb(
+    mut v: ui.View<PlayerMsg>,
+    key: str,
+    spec: bobine.controls.ThemeSpec,
+    fill: ui.Color,
+    track_w: f32,
+    track_h: f32,
+    fill_w: f32,
+) {
+    let diameter = std.num.min(track_w, track_h + 6.0f32)
+    let x = (fill_w - diameter * 0.5).clamp(0.0, track_w - diameter)
+    v.row(key, ui.Box.fill()) { mut v =>
+        v.decorative()
+        let _ = v.paint_rect(ui.PaintRect {
+            at: ui.Rect.new(x, 0.0, diameter, diameter)
+            pin_y: .Center
+            fill: fill
+            radius: diameter * 0.5
+            border_w: spec.border_w
+            border_color: spec.to_ui_theme().bg
+        })
+    }
+}
+
 priv fn player_draw_transport_scrubber(
     state: PlayerState,
     mut v: ui.View<PlayerMsg>,
@@ -300,22 +256,18 @@ priv fn player_draw_transport_scrubber(
 ) {
     let scrub_h: f32 = if compact { 18.0 } else { 22.0 }
     let track_h: f32 = if compact { 6.0 } else { 8.0 }
-    let rail_style = v.style(
-        ui.Style.plain()
-            .with_bg(ui.Color.from_rgb(spec.surface_raised_rgb, 1.0))
-            .with_radius(spec.radius_sm),
-    )
-    let fill_style = v.style(
-        ui.Style.plain()
-            .with_bg(ui.Color.from_rgb(spec.accent_rgb, 1.0))
-            .with_radius(spec.radius_sm),
-    )
+    let slider = v.style(player_slider_style(spec, player_transport_scrubber_id()))
+    let rail_style = v.style(spec.rail_style())
+    let gold = ui.Color.from_rgb(spec.highlight_rgb, 1.0)
+    let fill_style = v.style(ui.Style.plain().with_bg(gold).with_corners(.Capsule))
+    let seekable = player_has_seekable_duration(state.duration_ns)
     let pos_ns: i64 = player_transport_display_position_ns(state)
     let ratio: f32 = player_scrub_ns_to_ratio(pos_ns, state.duration_ns)
     let track_w: f32 = if inner_w > 0.0 { inner_w } else { 0.0 }
     let fill_w: f32 = track_w * ratio
 
     let scrubber = v.open_row("transport-scrubber", ui.Box {
+        style: slider
         w: .Fill
         h: .Fixed { pt: scrub_h }
         align: .Center
@@ -332,10 +284,12 @@ priv fn player_draw_transport_scrubber(
             h: .Fill
             style: fill_style
         })
+        if seekable {
+            player_slider_thumb(mut v, "transport-playhead", spec, gold, track_w, track_h, fill_w)
+        }
     })
     v.end(move scrubber)
     v.on_click(.TransportScrubActivate)
-    let seekable: bool = player_has_seekable_duration(state.duration_ns)
     if seekable {
         v.on_drag { ev =>
             match ev.kind {
@@ -382,34 +336,33 @@ priv fn player_draw_transport_volume(
     let vol_w: f32 = if state.vp_w >= 820.0f32 { 80.0f32 } else { 56.0f32 }
     let vol_pct: u8 = player_transport_effective_volume_pct(state)
     let ratio: f32 = vol_pct.to_f32() / 100.0f32
-    let rail_style = v.style(
-        ui.Style.plain()
-            .with_bg(ui.Color.from_rgb(spec.surface_raised_rgb, 1.0))
-            .with_radius(spec.radius_sm),
-    )
-    let fill_style = v.style(
-        ui.Style.plain()
-            .with_bg(ui.Color.from_rgb(spec.accent_rgb, 1.0))
-            .with_radius(spec.radius_sm),
-    )
+    let id = v.scope_id().child("transport-volume")
+    let slider = v.style(player_slider_style(spec, id))
+    let rail_style = v.style(spec.rail_style())
+    let accent = spec.to_ui_theme().accent
+    let fill_style = v.style(ui.Style.plain().with_bg(accent).with_corners(.Capsule))
+    let track_h: f32 = 6.0
+    let fill_w = vol_w * ratio
 
     let volume = v.open_row("transport-volume", ui.Box {
+        style: slider
         w: .Fixed { pt: vol_w }
         h: .Fixed { pt: controls_h }
         align: .Center
     })
     v.stack("transport-volume-track", ui.Box {
         w: .Fill
-        h: .Fixed { pt: 6.0 }
+        h: .Fixed { pt: track_h }
         align: .Start
         justify: .Start
         style: rail_style
     }, |mut v| {
         v.rect("transport-volume-fill", ui.Box {
-            w: .Fixed { pt: vol_w * ratio }
+            w: .Fixed { pt: fill_w }
             h: .Fill
             style: fill_style
         })
+        player_slider_thumb(mut v, "transport-volume-thumb", spec, accent, vol_w, track_h, fill_w)
     })
     v.end(move volume)
     v.on_click(.TransportSetVolume { percent: vol_pct.to_f32() })
@@ -451,29 +404,15 @@ priv fn player_draw_transport_controls(
     let gap: f32 = if compact { 2.0 } else { 6.0 }
     let pad_x: f32 = if compact { 3.0 } else { 8.0 }
     let pad_y: f32 = if compact { 1.0 } else { 2.0 }
-    let button_font: ui.Font = if compact {
-        ui.Font.sized(9.0, ui.FACE_MEDIUM)
-    } else {
-        ui.Font.body()
-    }
-    let button_style = v.style(
-        spec.button_style(.Default)
-            .with_font(button_font)
-            .with_pad_xy(pad_x, pad_y),
-    )
-    let accent_button_style = v.style(
-        spec.button_style(.Accent)
-            .with_font(button_font)
-            .with_pad_xy(pad_x, pad_y),
-    )
-    let timer_style = v.style(
-        spec.text_style(true).with_font(
-            ui.Font.sized(
-                if compact { 9.0 } else { 12.0 },
-                ui.FACE_TABULAR_MONO,
-            ),
-        ),
-    )
+    let font = ui.Font.aligned(if compact { 9.0 } else { 13.0 }, ui.FACE_MEDIUM, .Center)
+    let button_style = v.style(spec.button_style(.Default).with_font(font).with_pad_xy(pad_x, pad_y))
+    let accent_button_style = v.style(spec.button_style(.Accent).with_font(font).with_pad_xy(pad_x, pad_y))
+    let active_style = v.style(spec.button_style(.Active).with_font(font).with_pad_xy(pad_x, pad_y))
+    let active_menu = state.transport.active_menu
+    let time_box = v.style(spec.surface_style().with_bg(spec.to_ui_theme().bg).with_corners(.Capsule))
+    let timer_style = v.style(spec.text_style(false).with_font(
+        ui.Font.aligned(12.0, ui.FACE_TABULAR_MONO, .Center),
+    ))
     let extended: bool = player_transport_shows_extended_controls(
         state.vp_w,
         state.vp_h,
@@ -493,7 +432,7 @@ priv fn player_draw_transport_controls(
                 "transport-play",
                 play_label,
                 .Fixed { pt: if compact { 44.0f32 } else { 62.0f32 } },
-                button_style,
+                accent_button_style,
                 controls_h,
                 .TogglePause,
             )
@@ -503,11 +442,12 @@ priv fn player_draw_transport_controls(
             let time_label: str = player_transport_time_label(state)
             if !compact {
                 v.row("transport-time-box", ui.Box {
+                    style: time_box
                     w: .Fixed { pt: 128.0f32 }
                     h: .Fixed { pt: controls_h }
                     align: .Center
                 }, |mut v| {
-                    v.text("transport-time", time_label, timer_style)
+                    v.text_box("transport-time", time_label, .Fill, .Fill, timer_style)
                 })
             }
 
@@ -533,7 +473,7 @@ priv fn player_draw_transport_controls(
                 "transport-mute",
                 mute_label,
                 .Fixed { pt: if compact { 56.0f32 } else { 78.0f32 } },
-                button_style,
+                if muted { active_style } else { button_style },
                 controls_h,
                 .ToggleMute,
             )
@@ -578,7 +518,7 @@ priv fn player_draw_transport_controls(
                 "transport-speed",
                 speed_label,
                 .Hug,
-                button_style,
+                if active_menu is .Speed { active_style } else { button_style },
                 controls_h,
                 .ToggleSpeedMenu,
             )
@@ -596,7 +536,7 @@ priv fn player_draw_transport_controls(
                 "transport-audio",
                 audio_label,
                 .Hug,
-                button_style,
+                if active_menu is .AudioTracks { active_style } else { button_style },
                 controls_h,
                 .ToggleAudioMenu,
             )
@@ -608,7 +548,7 @@ priv fn player_draw_transport_controls(
                 "transport-overflow",
                 "...",
                 .Hug,
-                button_style,
+                if active_menu is .Overflow { active_style } else { button_style },
                 controls_h,
                 .ToggleOverflowMenu,
             )
@@ -621,7 +561,7 @@ priv fn player_draw_transport_controls(
                 "transport-fullscreen",
                 full_label,
                 .Hug,
-                button_style,
+                if state.fullscreen { active_style } else { button_style },
                 controls_h,
                 .ToggleFullscreen,
             )
@@ -657,7 +597,7 @@ priv fn player_draw_transport_controls(
                 "transport-overflow",
                 "...",
                 .Hug,
-                button_style,
+                if active_menu is .Overflow { active_style } else { button_style },
                 controls_h,
                 .ToggleOverflowMenu,
             )
@@ -670,7 +610,7 @@ priv fn player_draw_transport_controls(
                 "transport-fullscreen",
                 full_label,
                 .Hug,
-                button_style,
+                if state.fullscreen { active_style } else { button_style },
                 controls_h,
                 .ToggleFullscreen,
             )
@@ -682,9 +622,9 @@ priv fn player_draw_transport_controls(
 
 priv fn player_draw_transport_bar(
     state: PlayerState,
+    spec: bobine.controls.ThemeSpec,
     mut v: ui.View<PlayerMsg>,
 ) {
-    let spec = bobine.controls.ThemeSpec.for_kind(state.theme)
     let compact: bool = player_compact_viewport(state.vp_w, state.vp_h)
     let pad_x: f32 = if compact { 6.0 } else { 12.0 }
     let pad_y: f32 = if compact { 4.0 } else { 8.0 }
@@ -695,10 +635,7 @@ priv fn player_draw_transport_bar(
         0.0
     }
     let bar_style = v.style(
-        ui.Style.plain()
-            .with_bg(ui.Color.from_rgb(spec.surface_rgb, 0.94))
-            .with_border(spec.border_w, ui.Color.from_rgb(spec.border_rgb, 1.0))
-            .with_color(ui.Color.from_rgb(spec.text_rgb, 1.0)),
+        spec.panel_gradient(player_effective_motion(state), spec.surface_raised_rgb).with_corners(.Sharp),
     )
     let live_style = v.style(
         ui.Style.plain()
@@ -731,8 +668,8 @@ priv fn player_draw_transport_bar(
                         inner_w
                     }
                     let compact_time_style = v.style(
-                        spec.text_style(true).with_font(
-                            ui.Font.sized(9.0, ui.FACE_TABULAR_MONO),
+                        spec.text_style(false).with_font(
+                            ui.Font.aligned(9.0, ui.FACE_TABULAR_MONO, .Center),
                         ),
                     )
                     v.row("transport-scrubber-row", ui.Box {
@@ -741,6 +678,14 @@ priv fn player_draw_transport_bar(
                         gap: gap
                         align: .Center
                     }, |mut v| {
+                        if compact {
+                            let _ = v.paint_rect(ui.PaintRect {
+                                at: ui.Rect.new(0.0, 0.0, 98.0, scrub_h)
+                                pin_x: .End
+                                fill: spec.to_ui_theme().bg
+                                radius: scrub_h * 0.5
+                            })
+                        }
                         player_draw_transport_scrubber(
                             state,
                             mut v,

@@ -147,10 +147,33 @@ priv fn player_controls_within(
         && inner.y + inner.h <= outer.y + outer.h + 0.001
 }
 
+priv fn player_step_modal_ops(
+    mut state: PlayerState,
+    probe_slot: std.sync.Shared<std.sync.Mutex<PlayerProbeSlot>>,
+    probe_req_ch: std.sync.Channel<u8>,
+    runner_now_ns: u64,
+    cfg: PlayerConfig,
+) -> PlayerModalStepResult needs { bobine.browser.DirReader } {
+    let clipboard = PlayerLocalClipboard { text: state.clipboard_text.clone() }
+    let result = player_step_modal_ops_core(
+        mut state,
+        probe_slot,
+        probe_req_ch,
+        runner_now_ns,
+        cfg,
+        { move request: PlayerClipboardRequest =>
+            player_local_clipboard_request(mut clipboard, move request)
+        },
+        player_field_hostless_hit_with_scroll,
+    )
+    state.clipboard_text = clipboard.text
+    result
+}
+
 priv fn player_controls_drain_modal_ops(
     mut state: PlayerState,
     now_ns: u64,
-) -> Option<ui.Id> {
+) -> PlayerModalStepResult {
     let probe_slot = std.sync.Shared.new_mutex<PlayerProbeSlot>(PlayerProbeSlot {})
     defer std.sync.Shared.release_mutex<PlayerProbeSlot>(move probe_slot)
     let probe_req_ch = std.sync.Channel.new<u8>(1u64)
@@ -159,14 +182,13 @@ priv fn player_controls_drain_modal_ops(
     provide {
         bobine.browser.DirReader.Memory(bobine.browser.MemoryDirTree { dirs: [] }),
     } {
-        let result = player_step_modal_ops(
+        return player_step_modal_ops(
             mut state,
             probe_slot,
             probe_req_ch,
             now_ns,
             cfg,
         )
-        return result.focus_target_id
     }
 }
 
@@ -175,7 +197,7 @@ priv fn player_controls_drain_modal_ops_focus(
     mut state: PlayerState,
     now_ns: u64,
 ) {
-    let focus_target = player_controls_drain_modal_ops(mut state, now_ns)
+    let focus_target = player_controls_drain_modal_ops(mut state, now_ns).focus_target_id
     if focus_target is .Some(target_id) {
         ui.dispatch_with(
             mut scene,

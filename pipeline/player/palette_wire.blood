@@ -11,29 +11,13 @@ priv fn player_palette_field_focus_changed(mut state: PlayerState, focused: bool
     state.query_blurred_in_batch = !focused
 }
 
-priv fn player_palette_move_page_up(mut state: PlayerState) {
-    let step: u64 = player_palette_visible_rows_for_state(state)
-    let amount: u64 = if step == 0u64 { 1u64 } else { step }
-    if amount >= state.palette.selected {
-        state.palette.selected = 0u64
-    } else {
-        state.palette.selected -= amount
-    }
-    state.palette_scroll_detached = false
-    player_palette_sync_scroll(mut state)
-}
-
-priv fn player_palette_move_page_down(mut state: PlayerState) {
-    let total: u64 = state.palette.matches.len()
-    let step: u64 = player_palette_visible_rows_for_state(state)
-    let amount: u64 = if step == 0u64 { 1u64 } else { step }
-    if total == 0u64 {
-        state.palette.selected = 0u64
-    } else {
-        let max_index: u64 = total - 1u64
-        let next: u64 = std.u64.saturating_add(state.palette.selected, amount)
-        state.palette.selected = if next > max_index { max_index } else { next }
-    }
+priv fn player_palette_page_move(mut state: PlayerState, down: bool) {
+    state.palette.selected = player_page_selection(
+        state.palette.selected,
+        state.palette.matches.len(),
+        player_palette_visible_rows_for_state(state),
+        down,
+    )
     state.palette_scroll_detached = false
     player_palette_sync_scroll(mut state)
 }
@@ -65,8 +49,7 @@ priv fn player_has_pending_palette_activate(state: PlayerState) -> bool {
         let op: PlayerModalOp = state.pending_modal_ops[i].clone()
         match move op {
             .Palette { op: palette_op } => {
-                if palette_op is .ActivateSelected
-                    || player_palette_op_is_space(palette_op) {
+                if player_palette_op_may_activate(palette_op) {
                     return true
                 }
             }
@@ -83,16 +66,8 @@ priv fn player_palette_field_changed(
     mut state: PlayerState,
     change: ui.FieldChange,
 ) {
-    let operation: ui.FieldOperation = change.operation
-    let selection: ui.doc.Selection = change.selection
-    let text: str = change.text.clone()
-    let time_ns: u64 = change.time_ns
-    let _ = state.palette_query_field.apply_change(change)
-    state.pending_modal_ops.push(.Palette {
-        op: .FieldOp {
-            op: .NativeChange { operation, selection, text, time_ns }
-        }
-    })
+    let op = player_apply_native_change(mut state.palette_query_field, change)
+    state.pending_modal_ops.push(.Palette { op: .FieldOp { op: op } })
 }
 
 priv fn player_palette_up(mut state: PlayerState) {
@@ -155,7 +130,7 @@ priv fn player_palette_page_up(mut state: PlayerState) {
         state.pending_modal_ops.push(.Palette { op: .PageUp })
         return
     }
-    player_palette_move_page_up(mut state)
+    player_palette_page_move(mut state, false)
 }
 
 priv fn player_palette_page_down(mut state: PlayerState) {
@@ -166,7 +141,7 @@ priv fn player_palette_page_down(mut state: PlayerState) {
         state.pending_modal_ops.push(.Palette { op: .PageDown })
         return
     }
-    player_palette_move_page_down(mut state)
+    player_palette_page_move(mut state, true)
 }
 
 priv fn player_palette_activate(mut state: PlayerState) {
@@ -174,12 +149,6 @@ priv fn player_palette_activate(mut state: PlayerState) {
         return
     }
     state.pending_modal_ops.push(.Palette { op: .ActivateSelected })
-}
-
-priv struct PlayerPaletteStepResult {
-    changed: bool
-    cmd: Option<bobine.controls.CommandId>
-    trailing_browser_ops: Vec<PlayerBrowserDeferredOp>
 }
 
 priv fn player_palette_op_is_pointer_click(
@@ -371,28 +340,6 @@ priv fn player_browser_op_to_palette(
         | .Parent { session_id: _ }
         | .ToggleHidden { session_id: _ }
         | .ActivateEntry { entry: _ } => .None
-    }
-}
-
-priv fn player_step_palette_ops(
-    mut state: PlayerState,
-) -> PlayerPaletteStepResult needs { bobine.browser.DirReader } {
-    let probe_slot = std.sync.Shared.new_mutex<PlayerProbeSlot>(PlayerProbeSlot {})
-    defer std.sync.Shared.release_mutex<PlayerProbeSlot>(move probe_slot)
-    let probe_req_ch = std.sync.Channel.new<u8>(1u64)
-    defer std.sync.Channel.release<u8>(move probe_req_ch)
-    let cfg = PlayerConfig { path: std.path.OsPath.from_str(".") }
-    let result = player_step_modal_ops(
-        mut state,
-        probe_slot,
-        probe_req_ch,
-        0u64,
-        cfg,
-    )
-    PlayerPaletteStepResult {
-        changed: result.changed
-        cmd: result.palette_cmd
-        trailing_browser_ops: []
     }
 }
 

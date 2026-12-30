@@ -432,15 +432,7 @@ priv fn mp4_parse_sample_entry(
         mp4_parse_mp4a_entry(mut d, raw, entry, depth, mut out)?
         return
     }
-    if kind is .Video {
-        mp4_parse_unknown_video_entry(mut d, raw, entry, depth, mut out)?
-        return
-    }
-    if kind is .Audio {
-        mp4_parse_unknown_audio_entry(mut d, raw, entry, depth, mut out)?
-        return
-    }
-    fail .InvalidBox
+    mp4_parse_unknown_entry(mut d, raw, entry, depth, kind, mut out)?
 }
 
 priv fn mp4_parse_video_header(
@@ -509,25 +501,28 @@ priv fn mp4_parse_avc_entry(
     }
 }
 
-priv fn mp4_parse_unknown_video_entry(
-    mut d: Mp4Demuxer,
+priv fn mp4_parse_audio_header(
     raw: [u8],
     entry: Mp4BoxHeader,
-    depth: u64,
     mut out: Mp4ParsedSampleEntry,
-) -> () fails { DemuxError } {
-    mp4_parse_video_header(raw, entry, mut out, d.limits)?
-    let codec_name: str = mp4_fourcc_str(entry.box_type)
-    mp4_charge(mut d, codec_name.len())?
-    out.codec_id_str = codec_name
-    let pos: u64 = entry.payload_offset + 78u64
-    while pos < entry.end {
-        let child = mp4_slice_header(raw, pos, entry.end)?
-        let child_depth: u64 = depth + 1u64
-        mp4_check_depth(d, child_depth)?
-        mp4_skip_box_or_container(mut d, raw, child, child_depth)?
-        pos = child.end
+) -> u64 fails { DemuxError } {
+    if entry.payload_len < 28u64 {
+        fail .InvalidBox
     }
+    let p: u64 = entry.payload_offset
+    let version: u16 = std.bytes.load_u16_be(raw, p + 8u64)
+    let child_start: u64 = match version {
+        0u16 => p + 28u64
+        1u16 if entry.payload_len >= 44u64 => p + 44u64
+        _ => fail .InvalidBox
+    }
+
+    let sample_size: u32 = std.bytes.load_u16_be(raw, p + 18u64).to_u32()
+    let fixed_rate: u32 = std.bytes.load_u32_be(raw, p + 24u64)
+    out.audio_channels = std.bytes.load_u16_be(raw, p + 16u64).to_u32()
+    out.audio_sample_rate = (fixed_rate >> 16u32).to_f64()
+    out.audio_bit_depth = if sample_size > 0u32 { .Some(sample_size) } else { .None }
+    child_start
 }
 
 priv fn mp4_parse_mp4a_entry(
@@ -537,30 +532,9 @@ priv fn mp4_parse_mp4a_entry(
     depth: u64,
     mut out: Mp4ParsedSampleEntry,
 ) -> () fails { DemuxError } {
-    if entry.payload_len < 28u64 {
-        fail .InvalidBox
-    }
-    let p: u64 = entry.payload_offset
-    let version: u16 = std.bytes.load_u16_be(raw, p + 8u64)
-    let child_start: u64 = 0u64
-    if version == 0u16 {
-        child_start = p + 28u64
-    } else if version == 1u16 {
-        if entry.payload_len < 44u64 {
-            fail .InvalidBox
-        }
-        child_start = p + 44u64
-    } else {
-        fail .InvalidBox
-    }
-    let channels: u32 = std.bytes.load_u16_be(raw, p + 16u64).to_u32()
-    let sample_size: u32 = std.bytes.load_u16_be(raw, p + 18u64).to_u32()
-    let fixed_rate: u32 = std.bytes.load_u32_be(raw, p + 24u64)
-    let sample_rate: u32 = fixed_rate >> 16u32
-    out.audio_bit_depth = if sample_size > 0u32 { .Some(sample_size) } else { .None }
+    let pos: u64 = mp4_parse_audio_header(raw, entry, mut out)?
     mp4_charge(mut d, 4u64)?
     out.codec_id_str = "mp4a"
-    let pos: u64 = child_start
     while pos < entry.end {
         let child = mp4_slice_header(raw, pos, entry.end)?
         let child_depth: u64 = depth + 1u64
@@ -584,56 +558,42 @@ priv fn mp4_parse_mp4a_entry(
         match mp4_decode_asc(asc_view) {
             .Some(info) => {
                 if info.0 > 0u32 {
-                    sample_rate = info.0
+                    out.audio_sample_rate = info.0.to_f64()
                 }
-                if channels == 0u32 && info.1 > 0u32 {
-                    channels = info.1
+                if out.audio_channels == 0u32 && info.1 > 0u32 {
+                    out.audio_channels = info.1
                 }
             }
             .None => ()
         }
     }
-    out.audio_channels = channels
-    out.audio_sample_rate = sample_rate.to_f64()
 }
 
-priv fn mp4_parse_unknown_audio_entry(
+priv fn mp4_parse_unknown_entry(
     mut d: Mp4Demuxer,
     raw: [u8],
     entry: Mp4BoxHeader,
     depth: u64,
+    kind: TrackKind,
     mut out: Mp4ParsedSampleEntry,
 ) -> () fails { DemuxError } {
-    if entry.payload_len < 28u64 {
-        fail .InvalidBox
-    }
-    let p: u64 = entry.payload_offset
-    let version: u16 = std.bytes.load_u16_be(raw, p + 8u64)
-    let child_start: u64 = 0u64
-    if version == 0u16 {
-        child_start = p + 28u64
-    } else if version == 1u16 {
-        if entry.payload_len < 44u64 {
-            fail .InvalidBox
+    let pos: u64 = match kind {
+        .Video => {
+            mp4_parse_video_header(raw, entry, mut out, d.limits)?
+            entry.payload_offset + 78u64
         }
-        child_start = p + 44u64
-    } else {
-        fail .InvalidBox
+        .Audio => {
+            let child_start = mp4_parse_audio_header(raw, entry, mut out)?
+            if out.audio_channels == 0u32 || out.audio_sample_rate == 0.0f64 {
+                fail .InvalidBox
+            }
+            child_start
+        }
+        _ => fail .InvalidBox
     }
-    let channels: u32 = std.bytes.load_u16_be(raw, p + 16u64).to_u32()
-    let sample_size: u32 = std.bytes.load_u16_be(raw, p + 18u64).to_u32()
-    let fixed_rate: u32 = std.bytes.load_u32_be(raw, p + 24u64)
-    let sample_rate: u32 = fixed_rate >> 16u32
-    if channels == 0u32 || sample_rate == 0u32 {
-        fail .InvalidBox
-    }
-    out.audio_channels = channels
-    out.audio_sample_rate = sample_rate.to_f64()
-    out.audio_bit_depth = if sample_size > 0u32 { .Some(sample_size) } else { .None }
     let codec_name: str = mp4_fourcc_str(entry.box_type)
     mp4_charge(mut d, codec_name.len())?
     out.codec_id_str = codec_name
-    let pos: u64 = child_start
     while pos < entry.end {
         let child = mp4_slice_header(raw, pos, entry.end)?
         let child_depth: u64 = depth + 1u64

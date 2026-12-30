@@ -570,10 +570,10 @@ and test results. No public release or website is required for Phase 0.
 
 #### 0A · Open a window and play a tone
 
-- [ ] Follow [[#Bootstrap the implementation repository]] and
+- [x] Follow [[#Bootstrap the implementation repository]] and
       [[#Linux prerequisites and host limits]]. Commit the licence,
       manifest, lockfile, build instructions and initial CI checks.
-- [ ] Make the graphics job fail if headers, the shared library, Vulkan
+- [x] Make the graphics job fail if headers, the shared library, Vulkan
       initialization or a test image are missing. Blood's upstream
       [Linux tests](https://github.com/anomalyco/blood/blob/v0.0.19/pkg/ui/linux_shell_tests.blood#L203-L240)
       can skip rendering when prerequisites are missing.
@@ -585,7 +585,7 @@ and test results. No public release or website is required for Phase 0.
       as 48 kHz stereo PCM through the default ALSA device. Record the
       negotiated format, queued frames and playback position. Exercise
       interruption, unavailable output and teardown.
-- [ ] Start the pinned LGPL decoder recipe and a Nix sandbox build of
+- [x] Start the pinned LGPL decoder recipe and a Nix sandbox build of
       the window example. Record missing inputs and hard-coded paths.
 
 **Pass:** a real window shows both patterns, the tone is audible,
@@ -594,7 +594,7 @@ window and device. Headless results alone cannot pass this step.
 
 #### 0B · Synchronize generated picture and sound
 
-- [ ] Generate numbered moving frames at 320×180 and 60 fps. Once per
+- [x] Generate numbered moving frames at 320×180 and 60 fps. Once per
       second flash for one frame and play a short tone at the same
       media timestamp. Drive the display from audio progress.
 - [ ] Implement pause, resume, resize, fullscreen and close. Check
@@ -609,19 +609,19 @@ misses and identify the slowest stage before changing the renderer.
 
 #### 0C · Decode the first compressed frames
 
-- [ ] Generate planar YUV420p frames, encode with `ffv1.encode` and
+- [x] Generate planar YUV420p frames, encode with `ffv1.encode` and
       decode with `ffv1.Decoder.decode_into` into exact-sized buffers.
       Keep one decoder per stream. Verify the planes byte for byte.
-- [ ] Use the [supported FFV1 profile](https://github.com/anomalyco/blood/blob/v0.0.19/pkg/ffv1/README.md):
+- [x] Use the [supported FFV1 profile](https://github.com/anomalyco/blood/blob/v0.0.19/pkg/ffv1/README.md):
       version 3, 8-bit 4:2:0, intra frames, default range coder, 2×2
       CRC-protected slices, dimensions 16–4096 divisible by four.
-- [ ] Implement scalar YUV420p to RGBA8, then compare `std.simd` output
+- [x] Implement scalar YUV420p to RGBA8, then compare `std.simd` output
       against it. Include BT.601 and BT.709, limited and full range,
       padded strides, chroma placement and scalar tails. Test odd sizes
       directly on the converter outside the FFV1 fixture.
-- [ ] Compare streaming resampling against a reference across irregular
+- [x] Compare streaming resampling against a reference across irregular
       chunk boundaries. Test channel alignment, reset, latency and EOF.
-- [ ] Force queue saturation, corrupt packets, a seek during decode and
+- [x] Force queue saturation, corrupt packets, a seek during decode and
       close during a blocked send. Verify bounded shutdown.
 
 **Pass:** compressed video and PCM play together in the same window,
@@ -630,21 +630,21 @@ within one 8-bit code value per channel, and all teardown tests pass.
 
 ### Phase 1 · One film · `0.0.1`
 
-- [ ] Choose one redistributable indexed MKV with H.264 8-bit 4:2:0 SDR
+- [x] Choose one redistributable indexed MKV with H.264 8-bit 4:2:0 SDR
       and AAC-LC stereo. Add known A/V markers near the beginning,
       middle and end of the test copy. Record its checksum, duration,
       tracks, marker times and reference seeks in `COMPATIBILITY.md`.
-- [ ] Accept one local CLI path as raw bytes. Read Matroska headers,
+- [x] Accept one local CLI path as raw bytes. Read Matroska headers,
       tracks, codec configuration, clusters, blocks and seek cues with
       bounded memory. Reject unsupported features explicitly.
-- [ ] Verify the LGPL libraries and implement the decoder contract.
+- [x] Verify the LGPL libraries and implement the decoder contract.
       Test reordered frames, delayed audio, a short final packet and EOF.
-- [ ] Route decoded video and resampled PCM through the Phase 0 pipeline.
-- [ ] Add pause, bidirectional seek with generation numbers, volume,
+- [x] Route decoded video and resampled PCM through the Phase 0 pipeline.
+- [x] Add pause, bidirectional seek with generation numbers, volume,
       mute, resize, fullscreen, and clean channel-closing shutdown.
-- [ ] Test a missing file, a non-UTF-8 filename, opening a second file
+- [x] Test a missing file, a non-UTF-8 filename, opening a second file
       mid-playback, and closing mid-seek.
-- [ ] Verify a clean Nix sandbox build of the player with locked sources.
+- [x] Verify a clean Nix sandbox build of the player with locked sources.
 
 **Pass:** watch the entire reference film, confirm sync within 40 ms
 at the start, middle and end, seek both ways while playing and paused,
@@ -652,16 +652,16 @@ and quit during a seek without stale output or a hang.
 
 ### Phase 2 · The controls disappear · `0.0.2`
 
-- [ ] Add desktop file association and a Blood file browser. Preserve
+- [x] Add desktop file association and a Blood file browser. Preserve
       non-UTF-8 paths, spaces and filenames beginning with a dash.
-- [ ] Add MP4 with H.264/AAC, silent video and rotated variable-rate
+- [x] Add MP4 with H.264/AAC, silent video and rotated variable-rate
       footage. Test audio switching with different sample rates.
-- [ ] Add the bottom transport bar, seek scrubber, track menu, playback
+- [x] Add the bottom transport bar, seek scrubber, track menu, playback
       speed control, rebindable shortcuts, and `fuzzy` command palette.
 - [ ] Verify keyboard navigation, focus rings, semantic labels and
       scalable text. Test AT-SPI with a real screen reader. Document
       any missing bridge work and resolve it before release.
-- [ ] Add dark, light, and custom `ThemeSpec` high-contrast themes plus
+- [x] Add dark, light, and custom `ThemeSpec` high-contrast themes plus
       an in-app reduced-motion toggle (`w.prefer(.Reduced)`).
 - [ ] Probe and document Linux host gaps (OS file drag-and-drop, pointer
       hiding); wire them if supported or file minimal upstream repros.

@@ -334,6 +334,7 @@ priv struct PlayerState {
     film_path: std.path.OsPath = std.path.OsPath.from_str(".")
     theme: bobine.controls.ThemeKind = .Dark
     motion: bobine.controls.MotionSetting = .System
+    system_reduced_motion: bool = false
     shortcuts: bobine.controls.ShortcutMap = bobine.controls.ShortcutMap.defaults()
     palette: bobine.controls.CommandPaletteState =
         bobine.controls.CommandPaletteState.new(bobine.controls.ShortcutMap.defaults())
@@ -415,6 +416,9 @@ priv fn player_telemetry_accumulate(mut state: PlayerState, now_wall_ns: u64) ne
     state.last_wall_ns = now_wall_ns
 }
 
+priv fn player_effective_motion(state: PlayerState) -> ui.MotionPref {
+    state.motion.to_motion_pref(state.system_reduced_motion)
+}
 
 priv fn player_declare_shell(state: PlayerState, mut sh: ui.app.Shell<PlayerWinId, PlayerMsg>) {
     sh.window_with(
@@ -423,7 +427,7 @@ priv fn player_declare_shell(state: PlayerState, mut sh: ui.app.Shell<PlayerWinI
         ui.app.WindowSpec {
             kind: .Standard { initial_size: ui.Size { w: state.vp_w, h: state.vp_h } }
             theme: state.theme.tokens_theme()
-            motion: state.motion.to_motion_pref(false)
+            motion: player_effective_motion(state)
         },
     )
     sh.on_close(.HostClose)
@@ -514,9 +518,22 @@ priv fn player_declare_shell(state: PlayerState, mut sh: ui.app.Shell<PlayerWinI
 
 priv fn player_draw_window(_id: PlayerWinId, state: PlayerState, mut v: ui.View<PlayerMsg>) {
     v.stack("player-root", ui.Box { w: .Fill, h: .Fill }, |mut v| {
-        let root_style = v.style(ui.Style { bg: .Some(ui.Color.srgb(0u8, 0u8, 0u8, 1.0)) })
-        player_draw_overlays(state, mut v)
-        v.col("root", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: root_style }) { mut v =>
+        let spec = bobine.controls.ThemeSpec.for_kind(state.theme)
+        let canvas = if state.has_film { ui.Color.from_rgb(0x000000, 1.0) } else { spec.to_ui_theme().bg }
+        let root_style = v.style(ui.Style.plain().with_bg(canvas))
+        let pad = ui.Insets.zero()
+        if !state.has_film && state.transport.visible {
+            pad.bottom = player_transport_bar_rect(state).h
+        }
+        player_draw_overlays(state, spec, mut v)
+        v.col("root", ui.Box {
+            w: .Fill
+            h: .Fill
+            align: .Center
+            justify: .Center
+            style: root_style
+            pad
+        }) { mut v =>
             if !state.frame_id.is_none() {
                 let rect = bobine.fit_rect(
                     state.vp_w,
@@ -532,7 +549,7 @@ priv fn player_draw_window(_id: PlayerWinId, state: PlayerState, mut v: ui.View<
                 }
             }
             if !state.has_film {
-                player_draw_empty_canvas(state, mut v)
+                player_draw_empty_canvas(state, spec, mut v)
             }
             if !state.shortcuts.is_capturing() && state.overlays.topmost() is .None {
                 player_register_shortcuts(mut v, state.shortcuts)
@@ -542,7 +559,7 @@ priv fn player_draw_window(_id: PlayerWinId, state: PlayerState, mut v: ui.View<
                 v.key(ui.KeyIn.Tab, ui.Mods { shift: true }, .TransportRevealAndFocus)
             }
         }
-        player_draw_transport_bar(state, mut v)
+        player_draw_transport_bar(state, spec, mut v)
     })
     v.on_input { move ev => player_root_on_input(state, move ev) }
 }

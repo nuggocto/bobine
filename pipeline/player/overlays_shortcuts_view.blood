@@ -91,7 +91,7 @@ priv fn player_shortcuts_wheel_reply(dy: f32) -> ui.Reply<PlayerMsg> {
 priv fn player_shortcuts_action_button(
     state: PlayerState,
     mut v: ui.View<PlayerMsg>,
-    capturing: bool,
+    locked_style: Option<ui.StyleId>,
     key: str,
     label: str,
     style: ui.StyleId,
@@ -100,9 +100,9 @@ priv fn player_shortcuts_action_button(
     session_id: u64,
     move msg: PlayerMsg,
 ) {
-    if capturing {
+    if locked_style is .Some(locked) {
         let h: f32 = player_dialog_button_h(compact)
-        v.text_box(key, label, .Hug, .Fixed { pt: h }, style)
+        v.text_box(key, label, .Hug, .Fixed { pt: h }, locked)
     } else {
         player_dialog_button(
             state, mut v, key, label, style, compact, focus, session_id,
@@ -157,40 +157,20 @@ priv fn player_draw_shortcuts_modal(
     let scrim_style = v.style(ui.Style {
         overlay: false
         blocks_input: false
-        opacity: if ghost { 0.001 } else { 1.0 }
         bg: .Some(ui_theme.bg.with_alpha(0.72))
     })
-    let panel_style = v.style(spec.panel_style())
-    let surface_style = v.style(spec.surface_style())
-    let title_style = v.style(spec.text_style(false))
-    let muted_style = v.style(spec.text_style(true))
-    let button_base = if compact {
-        spec.button_style(.Default).with_pad_xy(6.0, 2.0)
+    let styles = player_dialog_styles(mut v, spec, compact)
+    let locked_style: Option<ui.StyleId> = if capturing {
+        let button = v.lookup_style(styles.button)
+        .Some(v.style(button.with_color(ui_theme.muted)))
     } else {
-        spec.button_style(.Default)
+        .None
     }
-    let accent_button_base = if compact {
-        spec.button_style(.Accent).with_pad_xy(6.0, 2.0)
-    } else {
-        spec.button_style(.Accent)
-    }
-    let button_style = v.style(button_base)
-    let accent_button_style = v.style(accent_button_base)
-    let row_normal_style = v.style(spec.row_style(.Normal))
-    let row_selected_style = v.style(spec.row_style(.Selected))
-    let selected_text_style = v.style(
-        spec.text_style(false).with_color(ui.Color.from_rgb(spec.accent_text_rgb, 1.0)),
-    )
-    let capture_pad_x: f32 = if compact { 4.0 } else { 8.0 }
-    let capture_pad_y: f32 = if compact { 1.0 } else { 2.0 }
-    let capture_style = v.style(
-        ui.Style.plain()
-            .with_bg(ui.Color.from_rgb(spec.accent_rgb, 1.0))
-            .with_border(spec.focus_w, ui.Color.from_rgb(spec.focus_ring_rgb, 1.0))
-            .with_color(ui.Color.from_rgb(spec.accent_text_rgb, 1.0))
-            .with_radius(spec.radius_md)
-            .with_pad_xy(capture_pad_x, capture_pad_y),
-    )
+    let capture_style = v.style(spec.button_style(.Active)
+        .with_border(spec.focus_w, ui_theme.accent)
+        .with_font(ui.Font.aligned(if compact { 11.0 } else { 13.0 }, ui.FACE_SEMIBOLD, .Center))
+        .with_pad_xy(4.0, 1.0))
+
     let status_text: str = "${state.theme.label()} · Motion ${state.motion.label()}"
 
     let total: u64 = state.shortcuts.bindings.len()
@@ -215,9 +195,8 @@ priv fn player_draw_shortcuts_modal(
     let content_w: f32 = metrics.dlg_w - metrics.pad * 2.0
     let list_inner_w: f32 = content_w - list_pad * 2.0
     let row_inner_w: f32 = list_inner_w - row_pad_x * 2.0
-    let rebind_pad_x: f32 = if compact { 12.0 } else { 16.0 }
-    let rebind_w: f32 = v.measure_text("Rebind", font) + rebind_pad_x + 2.0
-    let row_text_budget_raw: f32 = row_inner_w - rebind_w - row_gap * 2.0
+    let rebind_w = player_dialog_action_width(mut v, "Rebind", styles.button)
+    let row_text_budget_raw: f32 = row_inner_w - rebind_w - row_gap * 2.0 - 12.0
     let row_text_budget: f32 = if row_text_budget_raw > 0.0 {
         row_text_budget_raw
     } else {
@@ -233,7 +212,7 @@ priv fn player_draw_shortcuts_modal(
             pad: ui.Insets.xy(metrics.margin_x, metrics.margin_y)
         }, |mut v| {
             v.col("shortcuts-dialog", ui.Box {
-                style: panel_style
+                style: styles.panel
                 w: .Fixed { pt: metrics.dlg_w }
                 h: .Fixed { pt: metrics.dlg_h }
                 gap: metrics.gap
@@ -269,9 +248,9 @@ priv fn player_draw_shortcuts_modal(
                     gap: header_gap
                     align: .Center
                 }, |mut v| {
-                    v.text("shortcuts-title", header_title, title_style)
+                    v.text("shortcuts-title", header_title, styles.heading)
                     if !compact {
-                        v.text("shortcuts-status", status_text, muted_style)
+                        v.text_box("shortcuts-status", status_text, .Fill, .Hug, styles.muted)
                     }
                     let reset_label: str = if compact { "Reset" } else { "Reset Defaults" }
                     v.row_ix(state.shortcuts_session_id, ui.Box {
@@ -280,16 +259,16 @@ priv fn player_draw_shortcuts_modal(
                         align: .Center
                     }, |mut v| {
                         player_shortcuts_action_button(
-                            state, mut v, capturing, "shortcuts-reset", reset_label,
-                            accent_button_style, compact, .ShortcutsReset,
+                            state, mut v, locked_style, "shortcuts-reset", reset_label,
+                            styles.primary, compact, .ShortcutsReset,
                             state.shortcuts_session_id,
                             .ShortcutResetDefaults {
                                 session_id: state.shortcuts_session_id
                             },
                         )
                         player_shortcuts_action_button(
-                            state, mut v, capturing, "shortcuts-close", "Close",
-                            button_style, compact, .ShortcutsClose,
+                            state, mut v, locked_style, "shortcuts-close", "Close",
+                            styles.button, compact, .ShortcutsClose,
                             state.shortcuts_session_id,
                             .ShortcutClose {
                                 session_id: state.shortcuts_session_id
@@ -299,12 +278,13 @@ priv fn player_draw_shortcuts_modal(
                 })
 
                 if capturing {
+                    let focused = player_focus_style(mut v, "shortcut-capture", capture_style)
                     v.button_box(
                         "shortcut-capture",
                         "Press a new key chord (Esc to cancel)",
                         .Fill,
                         .Fixed { pt: banner_h },
-                        capture_style,
+                        focused,
                         .ShortcutCancelCapture,
                     )
                     v.on_input { move ev =>
@@ -324,9 +304,8 @@ priv fn player_draw_shortcuts_modal(
                     }
                 }
 
-                let list_style = surface_style
                 v.col("shortcuts-list", ui.Box {
-                    style: list_style
+                    style: styles.list
                     w: .Fill
                     h: .Fill
                     gap: list_gap
@@ -336,24 +315,14 @@ priv fn player_draw_shortcuts_modal(
                         let binding = state.shortcuts.bindings[i]
                         let selected: bool = i == state.shortcuts_selected
                         let row_style: ui.StyleId = if selected {
-                            row_selected_style
+                            styles.selected
                         } else {
-                            row_normal_style
-                        }
-                        let action_style: ui.StyleId = if selected {
-                            selected_text_style
-                        } else {
-                            title_style
-                        }
-                        let key_style: ui.StyleId = if selected {
-                            selected_text_style
-                        } else {
-                            muted_style
+                            styles.row
                         }
                         let rebind_style: ui.StyleId = if selected {
-                            accent_button_style
+                            styles.primary
                         } else {
-                            button_style
+                            styles.button
                         }
                         let label: str = bobine.controls.format_chord(binding.primary)
                         let key_cap: f32 = row_text_budget * 0.45
@@ -378,10 +347,21 @@ priv fn player_draw_shortcuts_modal(
                             align: .Center
                             pad: ui.Insets.xy(row_pad_x, row_pad_y)
                         }, |mut v| {
-                            v.text("shortcut-action", fitted_action, action_style)
-                            v.text("shortcut-key", fitted_key, key_style)
+                            let offset = if compact {
+                                row_pad_x + v.measure_text(fitted_action, font) + row_gap
+                            } else {
+                                0.0 - row_pad_x - row_gap - rebind_w
+                            }
+                            let key_w = player_keycap(
+                                mut v, spec, fitted_key, styles.keycap, offset, compact,
+                            )
+                            let title_w: ui.Sizing = if compact { .Hug } else { .Fill }
+                            v.text_box("shortcut-action", fitted_action, title_w, .Hug, styles.text)
+                            v.text_box(
+                                "shortcut-key", fitted_key, .Fixed { pt: key_w }, .Hug, styles.keycap,
+                            )
                             player_shortcuts_action_button(
-                                state, mut v, capturing, "shortcut-rebind",
+                                state, mut v, locked_style, "shortcut-rebind",
                                 "Rebind", rebind_style, compact,
                                 .ShortcutsRebind { index: i },
                                 state.shortcuts_session_id,

@@ -1,0 +1,132 @@
+namespace bobine.pipeline
+
+// Paint marks belong to the strip, so its perforations and star have no hit
+// targets or accessibility nodes. The last frame holds Suie's single star.
+priv fn player_film_strip(
+    mut v: ui.View<PlayerMsg>,
+    spec: bobine.controls.ThemeSpec,
+    compact: bool,
+) {
+    let unit: f32 = if compact { 1.0 } else { 2.0 }
+    let stock = v.style(spec.surface_style().with_bg(spec.to_ui_theme().subtle))
+    let sprocket = ui.Color.from_rgb(spec.bg_rgb, 1.0)
+    let star = ui.Color.from_rgb(spec.star_rgb, 1.0)
+
+    v.row("empty-film", ui.Box {
+        w: .Fixed { pt: 66.0 * unit }
+        h: .Fixed { pt: 24.0 * unit }
+        style: stock
+    }) { mut v =>
+        v.decorative()
+        for i in 0..12u64 {
+            for y in [2.0f32, 20.0f32] {
+                let x = 4.0f32 + i.to_f32() * 5.0
+                let _ = v.paint_rect(ui.PaintRect {
+                    at: ui.Rect.new(x * unit, y * unit, 3.0 * unit, 2.0 * unit)
+                    radius: 0.5 * unit
+                    fill: sprocket
+                })
+            }
+        }
+        for i in 0..3u64 {
+            let frame = match i {
+                0 => spec.card_rgb
+                1 => spec.active_rgb
+                _ => spec.bg_rgb
+            }
+            let _ = v.paint_rect(ui.PaintRect {
+                at: ui.Rect.new((4.0 + 20.0 * i.to_f32()) * unit, 6.0 * unit, 18.0 * unit, 12.0 * unit)
+                radius: unit
+                fill: ui.Color.from_rgb(frame, 1.0)
+            })
+        }
+        let widths = [1.0f32, 1.0, 3.0, 5.0, 11.0, 5.0, 3.0, 1.0, 1.0]
+        for i in 0..widths.len() {
+            let w = widths[i]
+            let _ = v.paint_rect(ui.PaintRect {
+                at: ui.Rect.new((53.0 - w * 0.5) * unit, (7.5 + i.to_f32()) * unit, w * unit, unit)
+                fill: star
+            })
+        }
+    }
+}
+
+priv fn player_draw_empty_canvas(
+    state: PlayerState,
+    spec: bobine.controls.ThemeSpec,
+    mut v: ui.View<PlayerMsg>,
+) {
+    let compact = player_compact_viewport(state.vp_w, state.vp_h) || state.vp_h < 340.0
+    let card_style = v.style(spec.panel_gradient(player_effective_motion(state), spec.card_rgb))
+    let title_style = v.style(spec.text_style(false).with_font(
+        ui.Font.sized(if compact { 18.0 } else { 30.0 }, ui.FACE_BOLD),
+    ))
+    let body_style = v.style(spec.text_style(true).with_font(
+        ui.Font.sized(if compact { 11.0 } else { 14.0 }, ui.FACE_REGULAR),
+    ))
+    let hint_style = v.style(spec.highlight_style().with_font(
+        ui.Font.sized(if compact { 10.0 } else { 12.0 }, ui.FACE_MEDIUM),
+    ))
+    let card_w = (state.vp_w - 16.0).clamp(0.0, if compact { 280.0 } else { 400.0 })
+    let open = state.shortcuts.primary_label(.OpenFileBrowser)
+    let palette = state.shortcuts.primary_label(.OpenCommandPalette)
+    let hint = if open.is_empty() && palette.is_empty() {
+        "Set a shortcut in Keyboard Shortcuts"
+    } else if open.is_empty() {
+        "${palette}  Commands"
+    } else if palette.is_empty() {
+        "${open}  Open"
+    } else {
+        "${open}  Open    ·    ${palette}  Commands"
+    }
+    let fitted_hint = player_fit_single_line(mut v, hint, card_w - if compact { 16.0 } else { 48.0 })
+
+    v.col("empty-canvas", ui.Box {
+        style: card_style
+        w: .Fixed { pt: card_w }
+        gap: if compact { 3.0 } else { 12.0 }
+        pad: ui.Insets.all(if compact { 8.0 } else { 24.0 })
+        align: .Center
+    }, |mut v| {
+        player_film_strip(mut v, spec, compact)
+        v.text("empty-title", "Bobine", title_style)
+        v.describe_heading()
+        v.text("empty-subtitle", "Open a local MKV or MP4 film", body_style)
+
+        let size: ui.kit.ButtonSize = if compact { .Sm } else { .Lg }
+        let metrics = size.metrics()
+        let accent_style = v.style(spec.button_style(.Accent)
+            .with_font(ui.Font.aligned(metrics.font_pt, ui.FACE_SEMIBOLD, .Center))
+            .with_pad(metrics.pad)
+            .with_focus_for(v.scope_id().child("empty-open-file")))
+        v.button_box(
+            "empty-open-file",
+            "Open File",
+            .Hug,
+            .Fixed { pt: metrics.h },
+            accent_style,
+            PlayerMsg.TransportAction { action: .OpenFileBrowser },
+        )
+        v.describe_label("Open File")
+        v.describe_click_label("Open file browser")
+        v.on_input { move ev =>
+            match ev.kind {
+                ui.InputKind.Key { key, repeat } => {
+                    if player_transport_take_repeat_key(ev.mods, key, repeat) {
+                        return .Take
+                    }
+                    let activates: bool = (key is ui.KeyIn.Space
+                        || key is ui.KeyIn.Enter)
+                        && player_mods_none(ev.mods)
+                    if activates {
+                        .Send(PlayerMsg.TransportActionKey { action: .OpenFileBrowser, key: key })
+                    } else {
+                        .Pass
+                    }
+                }
+                _ => .Pass,
+            }
+        }
+        v.text("empty-hint", fitted_hint, hint_style)
+    })
+}
