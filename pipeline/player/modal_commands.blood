@@ -1,33 +1,5 @@
 namespace bobine.pipeline
 
-priv fn player_modal_after_command(
-    mut r: PlayerModalReplayState,
-    cmd: bobine.controls.CommandId,
-) {
-    if r.need_quit {
-        player_modal_clear_handoff(mut r)
-        return
-    }
-    match cmd {
-        .OpenFileBrowser => {
-            r.handoff_target = .Browser
-            r.handoff_focus = .BrowserQuery
-        }
-        .OpenCommandPalette => {
-            r.handoff_target = .Palette
-            r.handoff_focus = .PaletteQuery
-        }
-        .OpenShortcuts => {
-            r.handoff_target = .Shortcuts
-            r.handoff_focus = .ShortcutsNone
-        }
-        .Quit => {
-            player_modal_clear_handoff(mut r)
-        }
-        _ => ()
-    }
-}
-
 priv fn player_modal_dispatch_canvas_key(
     mut state: PlayerState,
     mut r: PlayerModalReplayState,
@@ -48,7 +20,6 @@ priv fn player_modal_dispatch_canvas_key(
                 mut r,
                 cfg,
             )
-            player_modal_after_command(mut r, cmd)
         }
         _ => ()
     }
@@ -74,10 +45,7 @@ priv fn player_modal_execute_command_in_loop(
             state.transport.suppress_space_repeat = true
             if r.shortcuts_session_open {
                 r.shortcuts_session_open = false
-                state.shortcuts.cancel_capture()
-                state.overlays.close(.ShortcutCapture)
-                state.shortcuts_panel_open = false
-                state.overlays.close(.Menu)
+                player_hide_shortcuts_panel(mut state)
             }
             if target_session_id != 0u64 {
                 r.active_browser_session_id = target_session_id
@@ -112,10 +80,7 @@ priv fn player_modal_execute_command_in_loop(
             state.transport.suppress_space_repeat = true
             if r.shortcuts_session_open {
                 r.shortcuts_session_open = false
-                state.shortcuts.cancel_capture()
-                state.overlays.close(.ShortcutCapture)
-                state.shortcuts_panel_open = false
-                state.overlays.close(.Menu)
+                player_hide_shortcuts_panel(mut state)
             }
             player_modal_bump_browser_session(mut r)
             if target_session_id != 0u64 {
@@ -158,13 +123,9 @@ priv fn player_modal_execute_command_in_loop(
                 r.next_shortcuts_session_id += 1u64
             }
             r.shortcuts_session_open = true
-            state.shortcuts_panel_open = true
-            state.shortcuts_selected = 0u64
-            state.shortcuts_scroll_top = 0u64
-            state.shortcuts_scroll_detached = false
-            state.overlays.open(.Menu)
+            player_show_shortcuts_panel(mut state, true)
             r.handoff_target = .Shortcuts
-            r.handoff_focus = .ShortcutsNone
+            r.handoff_focus = .Overlays
             r.handoff_capture_active = false
         }
         .TogglePause => player_toggle_pause_pending(mut state)
@@ -188,6 +149,21 @@ priv fn player_modal_execute_command_in_loop(
         | .SubtitleDelayEarlier | .SubtitleDelayLater | .SubtitleDelayReset => {
             player_queue_storage_edit(mut state, cmd)
         }
+        .OpenDialoguePanel | .ReplayLine | .PrevSubtitleCue | .NextSubtitleCue
+        | .LoopCueTwice | .ToggleLoopCue | .ToggleAbRepeat | .TogglePauseAtCueEnd
+        | .AddBookmark | .CopySubtitleLine => {
+            player_study_command(mut state, cmd)
+            if cmd is .OpenDialoguePanel && state.overlays.topmost() is .Some(.DialoguePanel) {
+                r.handoff_target = .Dialogue
+                r.handoff_focus = .DialogueQuery
+                if r.browser_session_open { r.browser_closed_in_batch = true }
+                if r.palette_session_open { r.palette_closed_in_batch = true }
+                r.browser_session_open = false
+                r.palette_session_open = false
+                r.shortcuts_session_open = false
+                r.handoff_capture_active = false
+            }
+        }
         .CycleTheme => player_cycle_theme(mut state)
         .ToggleReducedMotion => player_toggle_reduced_motion(mut state)
         .Quit => {
@@ -195,8 +171,7 @@ priv fn player_modal_execute_command_in_loop(
             state.overlays.clear()
             state.palette_opened_in_batch = false
             state.browser_opened_in_batch = false
-            state.shortcuts_panel_open = false
-            state.shortcuts.cancel_capture()
+            player_hide_shortcuts_panel(mut state)
             state.file_browser.close()
             state.palette.close_palette()
             r.browser_session_open = false
@@ -229,9 +204,7 @@ priv fn player_modal_activate_command(
         mut r,
         cfg,
     )
-    if player_modal_command_changes_modal(cmd) || keep_palette {
-        player_modal_after_command(mut r, cmd)
-    } else {
+    if !player_modal_command_changes_modal(cmd) {
         player_modal_retarget_after_close(mut state, mut r)
     }
 }
@@ -394,7 +367,7 @@ priv fn player_modal_feed_shortcut_capture(
     }
     if !state.shortcuts.is_capturing() {
         r.handoff_capture_active = false
-        r.handoff_focus = .ShortcutsNone
+        r.handoff_focus = .Overlays
         r.handoff_focus_explicit = true
     }
 }
@@ -445,18 +418,16 @@ priv fn player_modal_feed_shortcuts_nav_capture(
             },
         ),
         .Escape => {
-            state.shortcuts.cancel_capture()
-            state.overlays.close(.ShortcutCapture)
+            player_close_shortcut_capture(mut state)
             r.handoff_capture_active = false
-            r.shortcuts_session_open = true
-            state.shortcuts_panel_open = true
-            state.overlays.open(.Menu)
-            player_shortcuts_reclamp(mut state)
+            r.handoff_focus = .ShortcutsClose
+            r.handoff_focus_explicit = true
+            return
         }
     }
     if !state.shortcuts.is_capturing() {
         r.handoff_capture_active = false
-        r.handoff_focus = .ShortcutsNone
+        r.handoff_focus = .Overlays
         r.handoff_focus_explicit = true
     }
 }
@@ -561,10 +532,8 @@ priv fn player_modal_apply_shortcuts_nav_op(
             if (session_id == 0u64 || session_id == state.shortcuts_session_id)
                 && !state.shortcuts.is_capturing()
                 && player_shortcuts_panel_active(state) {
-                state.shortcuts.begin_capture(cmd)
-                state.overlays.open(.ShortcutCapture)
+                player_start_shortcut_capture(mut state, cmd)
                 r.handoff_capture_active = true
-                player_shortcuts_reclamp(mut state)
             }
         }
         .ResetDefaults { session_id } => {
@@ -635,10 +604,8 @@ priv fn player_modal_activate_shortcuts_button(
             if index < state.shortcuts.bindings.len() {
                 let cmd: bobine.controls.CommandId =
                     state.shortcuts.bindings[index].command
-                state.shortcuts.begin_capture(cmd)
-                state.overlays.open(.ShortcutCapture)
+                player_start_shortcut_capture(mut state, cmd)
                 r.handoff_capture_active = true
-                player_shortcuts_reclamp(mut state)
             }
         }
         _ => ()

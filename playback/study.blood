@@ -1,0 +1,314 @@
+namespace bobine.playback
+
+pub fn adjusted_cue_window(cue: bobine.subtitles.SubtitleCue, delay_ms: i64) -> (i64, i64) {
+    let offset = std.i64.saturating_mul(delay_ms, 1_000_000)
+    let start = std.num.max(0i64, std.i64.saturating_add(cue.start_ns, offset))
+    (start, std.num.max(start, std.i64.saturating_add(cue.end_ns, offset)))
+}
+
+pub fn replay_start_ns(display_start_ns: i64, lead_in_ms: u32) -> i64 {
+    std.num.max(0i64, std.i64.saturating_sub(display_start_ns, lead_in_ms.to_i64() * 1_000_000))
+}
+
+pub fn resolve_replay_cue_index(
+    cues: [bobine.subtitles.SubtitleCue],
+    media_time_ns: i64,
+    delay_ms: i64,
+    track_key: str,
+    selected_track_key: str,
+    selected_cue_id: Option<u64>,
+) -> Option<u64> {
+    let selected: Option<u64> = if track_key == selected_track_key { selected_cue_id } else { .None }
+    let best: Option<u64> = .None
+    let best_start = -1i64
+    let best_active = false
+    for i in 0..cues.len() {
+        if selected == .Some(cues[i].id) { return .Some(i) }
+
+        let (start, end) = adjusted_cue_window(cues[i], delay_ms)
+        if start > media_time_ns { continue }
+        let active = media_time_ns < end
+        if best_active && !active { continue }
+        if active == best_active && best is .Some(previous) {
+            // The index sorts equal starts by end time. IDs retain file order.
+            if start < best_start || (start == best_start && cues[i].id >= cues[previous].id) {
+                continue
+            }
+        }
+        best = .Some(i)
+        best_start = start
+        best_active = active
+    }
+    best
+}
+
+@derive(Copy, Eq, Show)
+pub enum StudyLoop {
+    Off
+    CueFinite { cue_id: u64, cue_start_ns: i64, start_ns: i64, end_ns: i64, remaining: u32 }
+    CueContinuous { cue_id: u64, cue_start_ns: i64, start_ns: i64, end_ns: i64 }
+    AbRepeat { a_ns: i64, b_ns: i64 }
+}
+
+pub fn StudyLoop.bounds(mode: StudyLoop) -> Option<(i64, i64)> {
+    match mode {
+        .Off => .None
+        .CueFinite { start_ns, end_ns, .. } => .Some((start_ns, end_ns))
+        .CueContinuous { start_ns, end_ns, .. } => .Some((start_ns, end_ns))
+        .AbRepeat { a_ns, b_ns } => .Some((a_ns, b_ns))
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum StudyStepAction {
+    None
+    LoopSeek { target_ns: i64 }
+    PauseAtCueEnd { cue_id: u64 }
+}
+
+pub struct StudyState {
+    pub panel_open: bool = false
+    pub query: str = ""
+    pub selected_track_key: str = ""
+    pub selected_cue_id: Option<u64> = .None
+    pub bookmarks_only: bool = false
+    pub loop_mode: StudyLoop = .Off
+    pub ab_point_a: Option<i64> = .None
+    pub pause_at_cue_end: bool = false
+    pub replay_end: Option<(u64, i64)> = .None
+    pub paused_cue_id: Option<u64> = .None
+    pub study_speed_active: bool = false
+}
+
+// Results are indices in the current track. Selection survives reordering by ID.
+pub fn study_filter_cues(
+    mut state: StudyState,
+    track_key: str,
+    cues: [bobine.subtitles.SubtitleCue],
+    bookmarks: Set<u64> = Set.new(),
+) -> Vec<u64> {
+    let needle = std.text.lower(state.query.trim())
+    let matches: Vec<u64> = []
+    let retained = false
+    for i in 0..cues.len() {
+        if state.bookmarks_only && !bookmarks.contains(cues[i].id) { continue }
+        if !needle.is_empty() && !std.text.lower(cues[i].plain_text).contains(needle) { continue }
+
+        matches.push(i)
+        if state.selected_cue_id == .Some(cues[i].id) { retained = true }
+    }
+    if !retained || state.selected_track_key != track_key {
+        state.selected_track_key = track_key.clone()
+        state.selected_cue_id = if matches.is_empty() { .None } else { .Some(cues[matches[0]].id) }
+    }
+    matches
+}
+
+priv fn cue_loop(
+    cue_id: u64,
+    cue_start_ns: i64,
+    end_ns: i64,
+    lead_in_ms: u32,
+    repeats: Option<u32>,
+) -> StudyLoop {
+    // An offset can move the entire cue before the film and collapse its window.
+    if end_ns <= cue_start_ns || repeats == .Some(0) { return .Off }
+    let start_ns = replay_start_ns(cue_start_ns, lead_in_ms)
+    if repeats is .Some(remaining) {
+        return .CueFinite { cue_id, cue_start_ns, start_ns, end_ns, remaining }
+    }
+    .CueContinuous { cue_id, cue_start_ns, start_ns, end_ns }
+}
+
+pub trait StudyTransitions {
+    fn open_panel(mut state: Self);
+    fn close_panel(mut state: Self) -> bool;
+    fn start_cue_loop(
+        mut state: Self,
+        cue_id: u64,
+        display_start_ns: i64,
+        display_end_ns: i64,
+        lead_in_ms: u32,
+        finite_repeats: Option<u32>,
+    ) -> i64;
+    fn toggle_ab_point(
+        mut state: Self,
+        media_time_ns: i64,
+        duration_ns: Option<i64>,
+    ) -> (str, Option<i64>);
+    fn on_user_seek(mut state: Self, target_ns: i64);
+    fn cancel_loop_past_end(mut state: Self, terminal_ns: i64) -> bool;
+    fn on_playback_ended(mut state: Self);
+    fn on_delay_changed(
+        mut state: Self,
+        cues: [bobine.subtitles.SubtitleCue],
+        delay_ms: i64,
+        lead_in_ms: u32,
+    );
+    fn step(
+        mut state: Self,
+        media_time_ns: i64,
+        primary_cue_end: Option<(u64, i64)>,
+    ) -> StudyStepAction;
+}
+
+impl StudyTransitions for StudyState {
+    fn open_panel(mut state: Self) {
+        state.panel_open = true
+        state.study_speed_active = true
+    }
+
+    fn close_panel(mut state: Self) -> bool {
+        let restore = state.study_speed_active
+        state.panel_open = false
+        state.loop_mode = .Off
+        state.ab_point_a = .None
+        state.pause_at_cue_end = false
+        state.paused_cue_id = .None
+        state.replay_end = .None
+        state.study_speed_active = false
+        restore
+    }
+
+    fn start_cue_loop(
+        mut state: Self,
+        cue_id: u64,
+        display_start_ns: i64,
+        display_end_ns: i64,
+        lead_in_ms: u32,
+        finite_repeats: Option<u32>,
+    ) -> i64 {
+        state.ab_point_a = .None
+        state.paused_cue_id = .None
+        state.loop_mode = cue_loop(cue_id, display_start_ns, display_end_ns, lead_in_ms, finite_repeats)
+        replay_start_ns(display_start_ns, lead_in_ms)
+    }
+
+    fn toggle_ab_point(
+        mut state: Self,
+        media_time_ns: i64,
+        duration_ns: Option<i64>,
+    ) -> (str, Option<i64>) {
+        if state.loop_mode is .AbRepeat { .. } {
+            state.loop_mode = .Off
+            return ("A-B repeat off", .None)
+        }
+
+        let limit = std.num.max(0i64, duration_ns ?? std.i64.MAX)
+        let point = std.num.clamp(media_time_ns, 0i64, limit)
+        let .Some(first) = state.ab_point_a else {
+            state.loop_mode = .Off
+            state.ab_point_a = .Some(point)
+            return ("Point A set", .None)
+        }
+
+        let a_ns = std.num.min(first, point)
+        let b_ns = std.num.min(limit, std.num.max(first, point))
+        if a_ns == b_ns { return ("Choose a different point B", .None) }
+
+        state.ab_point_a = .None
+        state.paused_cue_id = .None
+        state.loop_mode = .AbRepeat { a_ns, b_ns }
+        ("A-B repeat on", .Some(a_ns))
+    }
+
+    fn cancel_loop_past_end(mut state: Self, terminal_ns: i64) -> bool {
+        // A playable lead-in alone cannot make an unreachable line repeatable.
+        let start = match state.loop_mode {
+            .CueFinite { cue_start_ns, .. } => cue_start_ns
+            .CueContinuous { cue_start_ns, .. } => cue_start_ns
+            .AbRepeat { a_ns, .. } => a_ns
+            .Off => return false
+        }
+        if start < terminal_ns { return false }
+
+        state.loop_mode = .Off
+        state.replay_end = .None
+        true
+    }
+
+    fn on_playback_ended(mut state: Self) {
+        state.replay_end = .None
+        state.paused_cue_id = .None
+    }
+
+    fn on_user_seek(mut state: Self, target_ns: i64) {
+        state.paused_cue_id = .None
+        state.replay_end = .None
+        let .Some((start, end)) = state.loop_mode.bounds() else { return }
+        if target_ns < start || target_ns >= end { state.loop_mode = .Off }
+    }
+
+    fn on_delay_changed(
+        mut state: Self,
+        cues: [bobine.subtitles.SubtitleCue],
+        delay_ms: i64,
+        lead_in_ms: u32,
+    ) {
+        if state.replay_end is .Some((id, _)) {
+            state.replay_end = .None
+            for cue in cues {
+                if cue.id == id {
+                    state.replay_end = .Some((id, adjusted_cue_window(cue, delay_ms).1))
+                    break
+                }
+            }
+        }
+        let pair: (u64, Option<u32>) = match state.loop_mode {
+            .CueFinite { cue_id, remaining, .. } => (cue_id, .Some(remaining))
+            .CueContinuous { cue_id, .. } => (cue_id, .None)
+            .Off | .AbRepeat { .. } => return
+        }
+
+        let (id, repeats) = pair
+        for cue in cues {
+            if cue.id != id { continue }
+            let (start, end) = adjusted_cue_window(cue, delay_ms)
+            state.loop_mode = cue_loop(id, start, end, lead_in_ms, repeats)
+            return
+        }
+        state.loop_mode = .Off
+    }
+
+    fn step(
+        mut state: Self,
+        media_time_ns: i64,
+        primary_cue_end: Option<(u64, i64)>,
+    ) -> StudyStepAction {
+        // A repeat owns playback until its last pass, even across nested cues.
+        match state.loop_mode {
+            .CueFinite { cue_id, cue_start_ns, start_ns, end_ns, remaining } => {
+                if media_time_ns < end_ns { return .None }
+                if remaining > 1 {
+                    state.loop_mode = .CueFinite { cue_id, cue_start_ns, start_ns, end_ns, remaining: remaining - 1 }
+                    return .LoopSeek { target_ns: start_ns }
+                }
+                state.loop_mode = .Off
+            }
+            .CueContinuous { start_ns, end_ns, .. } => {
+                if media_time_ns < end_ns { return .None }
+                return .LoopSeek { target_ns: start_ns }
+            }
+            .AbRepeat { a_ns, b_ns } => {
+                if media_time_ns < b_ns { return .None }
+                return .LoopSeek { target_ns: a_ns }
+            }
+            .Off => ()
+        }
+
+        // The lead-in may still be playing the preceding line.
+        let edge = if state.replay_end.is_some() { state.replay_end } else { primary_cue_end }
+        let .Some(primary) = edge else {
+            state.paused_cue_id = .None
+            return .None
+        }
+        let (cue_id, end_ns) = primary
+        if state.paused_cue_id == .Some(cue_id) { return .None }
+        state.paused_cue_id = .None
+        if !state.pause_at_cue_end || media_time_ns < end_ns { return .None }
+
+        state.replay_end = .None
+        state.paused_cue_id = .Some(cue_id)
+        .PauseAtCueEnd { cue_id }
+    }
+}

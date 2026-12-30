@@ -70,7 +70,7 @@ priv fn player_step_modal_ops_core(
         state.palette_committed_open = state.palette.open
         state.shortcuts_committed_open = state.shortcuts_panel_open
         return PlayerModalStepResult {
-            changed: false
+            changed: player_copy_dialogue_line(mut state, clipboard)
             opened_browser_from_palette: false
             reopened_browser: false
             reopened_palette: false
@@ -129,10 +129,7 @@ priv fn player_step_modal_ops_core(
                 }
                 if r.shortcuts_session_open {
                     r.shortcuts_session_open = false
-                    state.shortcuts.cancel_capture()
-                    state.overlays.close(.ShortcutCapture)
-                    state.shortcuts_panel_open = false
-                    state.overlays.close(.Menu)
+                    player_hide_shortcuts_panel(mut state)
                 }
                 if session_id != 0u64 {
                     r.active_browser_session_id = session_id
@@ -185,10 +182,7 @@ priv fn player_step_modal_ops_core(
                 player_close_transport_menu(mut state)
                 if r.shortcuts_session_open {
                     r.shortcuts_session_open = false
-                    state.shortcuts.cancel_capture()
-                    state.overlays.close(.ShortcutCapture)
-                    state.shortcuts_panel_open = false
-                    state.overlays.close(.Menu)
+                    player_hide_shortcuts_panel(mut state)
                 }
                 player_modal_bump_browser_session(mut r)
                 if session_id != 0u64 {
@@ -241,7 +235,7 @@ priv fn player_step_modal_ops_core(
                 state.transport.suppress_space_repeat = true
                 player_clear_pointer_drags(mut state)
                 player_close_transport_menu(mut state)
-                r.handoff_focus = .ShortcutsNone
+                r.handoff_focus = .Overlays
                 player_modal_bump_browser_session(mut r)
                 player_modal_bump_palette_session(mut r)
                 if session_id != 0u64 {
@@ -254,11 +248,7 @@ priv fn player_step_modal_ops_core(
                     r.next_shortcuts_session_id += 1u64
                 }
                 r.shortcuts_session_open = true
-                state.shortcuts_panel_open = true
-                state.shortcuts_selected = 0u64
-                state.shortcuts_scroll_top = 0u64
-                state.shortcuts_scroll_detached = false
-                state.overlays.open(.Menu)
+                player_show_shortcuts_panel(mut state, true)
             }
             .ShortcutsDismiss => {
                 r.handoff_capture_active = false
@@ -302,7 +292,7 @@ priv fn player_step_modal_ops_core(
                     if r.handoff_target is .Browser {
                         r.handoff_focus = .BrowserQuery
                     } else if r.handoff_target is .Shortcuts {
-                        r.handoff_focus = .ShortcutsNone
+                        r.handoff_focus = .Overlays
                     } else {
                         r.handoff_focus = .PaletteQuery
                     }
@@ -402,6 +392,13 @@ priv fn player_step_modal_ops_core(
                             .None => ()
                         }
                     }
+                } else if r.handoff_target is .Dialogue {
+                    if op is .Escape {
+                        player_close_dialogue(mut state)
+                        player_modal_retarget_after_close(mut state, mut r)
+                    } else if player_shortcuts_nav_to_palette(move op) is .Some(edit) {
+                        player_replay_dialogue_op(mut state, mut r, move edit, cfg, clipboard, click_at)
+                    }
                 } else if r.handoff_target is .Canvas {
                     if op is .Escape {
                         if r.fs_active {
@@ -429,7 +426,6 @@ priv fn player_step_modal_ops_core(
                 )
             }
             .RunCommand { cmd } => {
-                let modal_cmd: bool = player_modal_command_changes_modal(cmd)
                 player_modal_execute_command_in_loop(
                     mut state,
                     cmd,
@@ -437,18 +433,13 @@ priv fn player_step_modal_ops_core(
                     mut r,
                     cfg,
                 )
-                if modal_cmd {
-                    player_modal_after_command(mut r, cmd)
-                }
             }
             .HostClose => {
                 if state.shortcuts.is_capturing() || r.handoff_capture_active {
-                    state.shortcuts.cancel_capture()
-                    state.overlays.close(.ShortcutCapture)
+                    player_close_shortcut_capture(mut state)
                     r.handoff_capture_active = false
-                    r.handoff_focus = .ShortcutsNone
+                    r.handoff_focus = .Overlays
                     r.handoff_focus_explicit = true
-                    player_shortcuts_reclamp(mut state)
                 } else {
                     r.need_quit = true
                 }
@@ -456,12 +447,10 @@ priv fn player_step_modal_ops_core(
             .ModalEscape => {
                 player_clear_pointer_drags(mut state)
                 if state.shortcuts.is_capturing() || r.handoff_capture_active {
-                    state.shortcuts.cancel_capture()
-                    state.overlays.close(.ShortcutCapture)
+                    player_close_shortcut_capture(mut state)
                     r.handoff_capture_active = false
                     r.handoff_focus = .ShortcutsClose
                     r.handoff_focus_explicit = true
-                    player_shortcuts_reclamp(mut state)
                 } else if !(state.transport.active_menu is .None) {
                     player_close_transport_menu(mut state)
                 } else if r.shortcuts_session_open {
@@ -474,6 +463,9 @@ priv fn player_step_modal_ops_core(
                     }
                 } else if r.browser_session_open {
                     player_modal_close_browser_in_replay(mut state, mut r)
+                } else if state.study.panel_open {
+                    player_close_dialogue(mut state)
+                    player_modal_retarget_after_close(mut state, mut r)
                 } else if r.fs_active {
                     r.fs_active = false
                 }
@@ -483,6 +475,11 @@ priv fn player_step_modal_ops_core(
             | .PaletteDismiss { cancels_pending: _, session_id: _ }
             | .ShortcutsOpen { session_id: _ }
             | .ShortcutsDismiss => ()
+        }
+        // Scrolling or removing a bookmark can unmount the focused row before the next key.
+        if r.handoff_focus is .DialogueRow { pos } {
+            let (start, end) = player_dialogue_window(state)
+            if pos < start || pos >= end { r.handoff_focus = .DialogueQuery }
         }
         idx += 1u64
     }
@@ -546,19 +543,24 @@ priv fn player_step_modal_ops_core(
         state.palette_committed_field = ui.TextField {}
         state.palette_committed_query = ""
     }
-    let focus_target_id: Option<ui.Id> = if state.transport.active_menu is .Subtitles {
+    let _ = player_copy_dialogue_line(mut state, clipboard)
+    state.shortcuts_focused_rebind = .None
+    let focus_target_id: Option<ui.Id> = if state.overlays.topmost() is .Some(.DialoguePanel) {
+        let focus = if r.handoff_focus_explicit { r.handoff_focus } else { PlayerHandoffFocus.DialogueQuery }
+        .Some(player_handoff_focus_target_id(state, focus))
+    } else if state.transport.active_menu is .Subtitles {
         .Some(player_menu_first_item_id(.Subtitles, state))
     } else if r.handoff_capture_active
         || state.shortcuts.is_capturing() {
         .Some(player_shortcut_capture_id())
-    } else if r.handoff_focus is .Default
-        || !r.handoff_focus_explicit {
-        if r.shortcuts_session_open {
-            .Some(ui.Id.none())
-        } else {
-            .None
-        }
+    } else if r.shortcuts_session_open && !r.handoff_focus_explicit {
+        .Some(player_overlays_id())
+    } else if r.handoff_focus is .Default || !r.handoff_focus_explicit {
+        .None
     } else {
+        if r.shortcuts_session_open && r.handoff_focus is .ShortcutsRebind { index } {
+            state.shortcuts_focused_rebind = .Some(index)
+        }
         .Some(player_handoff_focus_target_id(state, r.handoff_focus))
     }
     PlayerModalStepResult {

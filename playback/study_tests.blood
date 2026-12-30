@@ -1,0 +1,156 @@
+namespace bobine.playback
+
+priv fn study_cues() -> Vec<bobine.subtitles.SubtitleCue> {
+    [
+        bobine.subtitles.SubtitleCue {
+            id: 1, start_ns: 100_000_000, end_ns: 2_000_000_000, plain_text: "Où est le quai ?"
+        },
+        bobine.subtitles.SubtitleCue {
+            id: 2, start_ns: 1_000_000_000, end_ns: 1_800_000_000, plain_text: "Café du quai"
+        },
+        bobine.subtitles.SubtitleCue {
+            id: 3, start_ns: 1_000_000_000, end_ns: 1_500_000_000, plain_text: "駅で待って"
+        },
+    ]
+}
+
+test "adjusted windows saturate, clamp at film start and never rewrite the source" {
+    let cue = bobine.subtitles.SubtitleCue { id: 1, start_ns: 10_000_000_000, end_ns: 11_000_000_000 }
+    assert adjusted_cue_window(cue, -300) == (9_700_000_000i64, 10_700_000_000i64)
+    assert adjusted_cue_window(cue, 300) == (10_300_000_000i64, 11_300_000_000i64)
+    assert adjusted_cue_window(cue, -10_500) == (0i64, 500_000_000i64)
+    assert adjusted_cue_window(cue, std.i64.MIN) == (0i64, 0i64)
+    assert adjusted_cue_window(cue, std.i64.MAX) == (std.i64.MAX, std.i64.MAX)
+    assert replay_start_ns(9_700_000_000, 250) == 9_450_000_000
+    assert replay_start_ns(100_000_000, 250) == 0
+    assert replay_start_ns(std.i64.MIN, std.u32.MAX) == 0
+    assert cue.start_ns == 10_000_000_000 && cue.end_ns == 11_000_000_000
+}
+
+test "replay prefers a valid selection, active lines, then the latest past start in file order" {
+    let index = bobine.subtitles.SubtitleIndex.new(study_cues())
+    let cues = index.cue_view()
+    assert resolve_replay_cue_index(cues, 0, 0, "fr", "fr", .None) is .None
+    assert resolve_replay_cue_index(cues, 0, 0, "fr", "fr", .Some(3)) == .Some(1u64)
+    assert resolve_replay_cue_index(cues, 0, 0, "fr", "ja", .Some(3)) is .None
+
+    // The short reply precedes the longer reply in the index, but follows it in the file.
+    assert resolve_replay_cue_index(cues, 700_000_000, -300, "fr", "fr", .Some(99)) == .Some(2u64)
+    assert resolve_replay_cue_index(cues, 1_000_000_000, 300, "fr", "ja", .Some(2)) == .Some(0u64)
+    assert resolve_replay_cue_index(cues, 1_800_000_000, 0, "fr", "fr", .None) == .Some(0u64)
+    assert resolve_replay_cue_index(cues, 2_000_000_000, 0, "fr", "fr", .None) == .Some(2u64)
+    assert resolve_replay_cue_index(cues, 0, -1100, "fr", "fr", .None) == .Some(0u64)
+}
+
+test "dialogue search keeps matching track and cue IDs and clamps removed results" {
+    let cues = study_cues()
+    let state = StudyState { selected_track_key: "fr", selected_cue_id: .Some(2), query: "QUAI" }
+    assert study_filter_cues(mut state, "fr", cues) == [0u64, 1u64]
+    assert state.selected_cue_id == .Some(2u64)
+    state.query = " CAFÉ "
+    assert study_filter_cues(mut state, "fr", cues) == [1u64]
+    state.query = "OÙ"
+    assert study_filter_cues(mut state, "fr", cues) == [0u64]
+    assert state.selected_cue_id == .Some(1u64)
+    for query in ["駅", "待って"] {
+        state.query = query.clone()
+        assert study_filter_cues(mut state, "ja", cues) == [2u64]
+        assert state.selected_track_key == "ja" && state.selected_cue_id == .Some(3u64)
+    }
+
+    state.query = ""
+    let _ = study_filter_cues(mut state, "fr", cues)
+    assert state.selected_cue_id == .Some(1u64)
+    state.bookmarks_only = true
+    let bookmarks = Set.new<u64>()
+    let _ = bookmarks.insert(2)
+    assert study_filter_cues(mut state, "fr", cues, bookmarks) == [1u64]
+    assert state.selected_cue_id == .Some(2u64)
+    state.query = "missing"
+    assert study_filter_cues(mut state, "fr", cues, bookmarks).is_empty()
+    assert state.selected_cue_id.is_none()
+}
+
+test "two passes include the lead-in and delay updates preserve the remaining play count" {
+    let cues = study_cues()
+    let state = StudyState { pause_at_cue_end: true }
+    let start = state.start_cue_loop(2, 1_000_000_000, 1_800_000_000, 250, .Some(2))
+    assert start == 750_000_000
+    assert state.step(1_799_999_999, .Some((3, 1_500_000_000))) is .None
+    assert state.step(1_800_000_000, .Some((2, 1_800_000_000))) == .LoopSeek { target_ns: start }
+    state.on_delay_changed(cues, -1200, 250)
+    assert state.loop_mode == .CueFinite { cue_id: 2, cue_start_ns: 0, start_ns: 0, end_ns: 600_000_000, remaining: 1 }
+    state.on_delay_changed(cues, 100, 250)
+    assert state.loop_mode == .CueFinite { cue_id: 2, cue_start_ns: 1_100_000_000, start_ns: 850_000_000, end_ns: 1_900_000_000, remaining: 1 }
+    assert state.step(1_900_000_000, .Some((2, 1_900_000_000))) == .PauseAtCueEnd { cue_id: 2 }
+    assert state.loop_mode is .Off
+}
+
+test "continuous loops end on an outside seek, missing cue or fully clipped window" {
+    let state = StudyState {}
+    let cues = study_cues()
+    let _ = state.start_cue_loop(1, 100_000_000, 2_000_000_000, 250, .None)
+    state.on_delay_changed(cues, 500, 250)
+    for i in 0..3 {
+        assert state.step(2_500_000_000, .None) == .LoopSeek { target_ns: 350_000_000 }
+    }
+    state.on_user_seek(350_000_000)
+    assert state.loop_mode is .CueContinuous { .. }
+    state.on_user_seek(349_999_999)
+    assert state.loop_mode is .Off
+
+    let _ = state.start_cue_loop(1, 100_000_000, 2_000_000_000, 250, .None)
+    state.on_delay_changed(cues, -2000, 250)
+    assert state.loop_mode is .Off
+    let _ = state.start_cue_loop(9, 100_000_000, 2_000_000_000, 250, .None)
+    state.on_delay_changed(cues, 0, 250)
+    assert state.loop_mode is .Off
+}
+
+test "A-B clamps, orders distinct endpoints and exits on a third press or a seek to B" {
+    let state = StudyState {}
+    let (_, first) = state.toggle_ab_point(15, .Some(10))
+    assert first.is_none() && state.ab_point_a == .Some(10i64)
+    let (_, same) = state.toggle_ab_point(10, .None)
+    assert same.is_none() && state.loop_mode is .Off
+    let (_, seek) = state.toggle_ab_point(-1, .None)
+    assert seek == .Some(0i64)
+    assert state.step(9, .None) is .None
+    assert state.step(10, .None) == .LoopSeek { target_ns: 0 }
+    let _ = state.toggle_ab_point(5, .None)
+    assert state.loop_mode is .Off && state.ab_point_a.is_none()
+
+    let _ = state.toggle_ab_point(5, .None)
+    let _ = state.toggle_ab_point(9, .None)
+    state.on_user_seek(8)
+    assert state.loop_mode == .AbRepeat { a_ns: 5, b_ns: 9 }
+    state.on_user_seek(9)
+    assert state.loop_mode is .Off
+}
+
+test "resume cannot pause twice on the same line until a seek or cue change" {
+    let state = StudyState { pause_at_cue_end: true }
+    let cue: Option<(u64, i64)> = .Some((1, 10))
+    assert state.step(9, cue) is .None
+    assert state.step(10, cue) == .PauseAtCueEnd { cue_id: 1 }
+    assert state.step(11, cue) is .None
+    state.on_user_seek(5)
+    assert state.step(10, cue) == .PauseAtCueEnd { cue_id: 1 }
+    assert state.step(11, .None) is .None
+    assert state.step(12, cue) == .PauseAtCueEnd { cue_id: 1 }
+    assert state.step(13, .Some((2, 13))) == .PauseAtCueEnd { cue_id: 2 }
+}
+
+test "closing study mode requests normal speed once and releases playback" {
+    let state = StudyState {}
+    state.open_panel()
+    state.pause_at_cue_end = true
+    let _ = state.toggle_ab_point(4, .None)
+    assert state.close_panel()
+    assert !state.panel_open && !state.pause_at_cue_end && state.ab_point_a.is_none()
+    assert !state.close_panel()
+    state.open_panel()
+    let _ = state.start_cue_loop(1, 100, 200, 0, .None)
+    assert state.close_panel()
+    assert state.loop_mode is .Off && state.step(200, .Some((1, 200))) is .None
+}

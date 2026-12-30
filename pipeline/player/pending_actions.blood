@@ -91,6 +91,7 @@ priv fn player_command_requires_film(cmd: bobine.controls.CommandId) -> bool {
         || cmd is .NextAudioTrack || cmd is .SaveLanguagePreferences
         || cmd is .NextSubtitleTrack || cmd is .CycleSecondarySubtitle || cmd is .OpenSubtitles
         || cmd is .SubtitleSizeUp || cmd is .SubtitleSizeDown
+        || player_study_shortcut(cmd)
         || cmd is .SubtitleDelayEarlier || cmd is .SubtitleDelayLater || cmd is .SubtitleDelayReset
 }
 
@@ -116,6 +117,8 @@ priv fn player_replay_from_ended(mut state: PlayerState) -> PlayerStepOutcome {
     match gen_opt {
         .Some(_gen) => {
             let _ = bobine.playback.PlaybackSession.resume(mut state.session)
+            state.study.on_playback_ended()
+            state.study_cue_end = .None
             state.seek_target_ns = 0i64
             state.pending_step_forward_count = 0u64
             state.paused_step_realign_ns = .None
@@ -130,6 +133,13 @@ priv fn player_begin_replaced_film(
     mut state: PlayerState,
     move restored: PlayerFilm,
 ) -> PlayerFilm {
+    state.overlays.close(.DialoguePanel)
+    let restore_speed = state.study.close_panel()
+    if restore_speed { state.speed_milli = 1000 }
+    state.study = bobine.playback.StudyState {}
+    state.study_cue_end = .None
+    state.dialogue_query_field = ui.TextField {}
+    state.dialogue_matches.clear()
     let keep_status: bool = state.pending_audio_fallback
     state.pending_audio_fallback = false
     if !keep_status {
@@ -273,7 +283,8 @@ priv fn player_process_pending_actions(
         }
     }
 
-    if state.pending_resume {
+    let resume_seek = state.pending_resume && state.pending_seek_abs_ns.is_some()
+    if state.pending_resume && !resume_seek {
         state.pending_resume = false
         state.pending_step_forward_count = 0u64
         if state.session.state is .Ended {
@@ -383,11 +394,20 @@ priv fn player_process_pending_actions(
         }
         let clamped: i64 =
             player_transport_clamp_position_ns(target, state.duration_ns)
+        // Absolute seeks already reset study state before replay arms its cue.
+        if abs_opt.is_none() || had_steps || legacy_delta != 0 {
+            state.study.on_user_seek(clamped)
+            state.study_cue_end = .None
+        }
         state.transport.live_status = "Seek to ${player_format_time_ns(clamped)}"
         let _ = player_observe_audio_health(mut state, bridge, now_ns)
         let gen_opt = bobine.playback.begin_seek(mut state.session, clamped)
         match gen_opt {
             .Some(_gen) => {
+                if resume_seek {
+                    state.pending_resume = false
+                    let _ = state.session.resume()
+                }
                 state.seek_target_ns = clamped
                 if !(state.session.intent is .Pause) {
                     state.pending_step_forward_count = 0u64

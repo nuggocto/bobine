@@ -678,10 +678,10 @@ return to fullscreen without reading a guide.
 - [x] Parse external SRT/WebVTT and embedded ASS in Blood. Implement
       basic styling, line breaks, size, placement, contrast and delay.
       Evaluate a shaping fallback only against failing real-world samples.
-- [ ] Build the dialogue panel: text search, line replay with lead-in,
+- [x] Build the dialogue panel: text search, line replay with lead-in,
       dual subtitles, bookmarks, optional end-of-cue pause, and A-B
       repeat.
-- [ ] Test French accents, Japanese glyphs and IME input, overlapping
+- [x] Test French accents, Japanese glyphs and IME input, overlapping
       cues, bitmap fallback, offsets crossing zero, focus and loop exit.
       Verify seeking during a loop with `verify` state tests.
 

@@ -1,0 +1,495 @@
+namespace bobine.pipeline
+
+priv enum DialogueAction {
+    Edit(ui.FieldChange)
+    Navigate { key: ui.KeyIn, row: Option<u64> }
+    Scroll(i64)
+    Activate(u64)
+    Command(bobine.controls.CommandId)
+    Filter
+    Close
+}
+
+priv fn player_primary_track(state: PlayerState) -> Option<u64> {
+    for i in 0..state.subtitles.tracks.len() {
+        if state.subtitles.tracks[i].data.key == state.subtitle_track_key { return .Some(i) }
+    }
+    .None
+}
+
+priv fn player_dialogue_bitmap(state: PlayerState) -> bool {
+    let .Some(i) = player_primary_track(state) else { return false }
+    state.subtitles.tracks[i].data.is_bitmap
+}
+
+priv fn player_dialogue_times_only(state: PlayerState) -> bool {
+    let .Some(i) = player_primary_track(state) else { return true }
+    state.subtitles.tracks[i].index.cue_view().is_empty()
+}
+
+priv fn player_dialogue_can_replay(state: PlayerState) -> bool {
+    if state.dialogue_selected < state.dialogue_matches.len() { return true }
+    let .Some(i) = player_primary_track(state) else { return false }
+    let track: view PlayerSubtitleTrack = state.subtitles.tracks[i]
+    let cues = track.index.cue_view()
+    let now = state.pending_seek_abs_ns ?? state.clock.last_media_ns
+    !cues.is_empty() && bobine.playback.adjusted_cue_window(cues[0], track.delay_ms).0 <= now
+}
+
+priv fn player_dialogue_sync_scroll(mut state: PlayerState) {
+    state.dialogue_scroll_top = player_clamp_scroll_for_selection(
+        state.dialogue_scroll_top, state.dialogue_selected,
+        state.dialogue_matches.len(), player_dialogue_visible_rows(state),
+    )
+}
+
+priv fn player_mark_label(key: str, cue_id: u64) -> str {
+    "$key#$cue_id"
+}
+
+priv fn player_dialogue_refresh(mut state: PlayerState) {
+    state.dialogue_matches.clear()
+    state.dialogue_selected = 0
+    let bitmap = player_dialogue_bitmap(state)
+    if bitmap != state.dialogue_query_field.read_only {
+        state.dialogue_query_field = ui.TextField { read_only: bitmap }
+        if bitmap { state.dialogue_query_field.set("Bitmap images have no searchable text") }
+    }
+    state.study.query = if bitmap { "" } else { state.dialogue_query_field.value.clone() }
+    if player_dialogue_times_only(state) {
+        state.study.selected_cue_id = .None
+        if state.study.bookmarks_only {
+            for i in 0..state.bookmarks.len() { state.dialogue_matches.push(i) }
+        }
+    } else if player_primary_track(state) is .Some(i) {
+        let cues = state.subtitles.tracks[i].index.cue_view()
+        let marked = Set.new<u64>()
+        if state.study.bookmarks_only {
+            let prefix = "${state.subtitle_track_key}#"
+            for mark in state.bookmarks {
+                if !mark.label.starts_with(prefix) { continue }
+                let parsed: Option<u64> = try std.num.parse_u64(mark.label[prefix.len()..mark.label.len()])
+                let .Some(id) = parsed else { continue }
+                let _ = marked.insert(id)
+            }
+        }
+        let matches = bobine.playback.study_filter_cues(mut state.study, state.subtitle_track_key, cues, marked)
+        for pos in 0..matches.len() {
+            if state.study.selected_cue_id == .Some(cues[matches[pos]].id) {
+                state.dialogue_selected = pos
+                break
+            }
+        }
+        state.dialogue_matches = move matches
+    }
+    player_dialogue_sync_scroll(mut state)
+}
+
+priv fn player_dialogue_select(mut state: PlayerState, pos: u64) {
+    if pos >= state.dialogue_matches.len() { return }
+    state.dialogue_selected = pos
+    if !player_dialogue_times_only(state) && player_primary_track(state) is .Some(i) {
+        let cues = state.subtitles.tracks[i].index.cue_view()
+        state.study.selected_cue_id = .Some(cues[state.dialogue_matches[pos]].id)
+    }
+    player_dialogue_sync_scroll(mut state)
+}
+
+priv fn player_dialogue_action(mut state: PlayerState, move action: DialogueAction, mut cmds: ui.Cmds<PlayerMsg>) {
+    match move action {
+        .Edit(change) => {
+            state.held_study_key = .None
+            if state.dialogue_query_field.read_only { return }
+            let _ = state.dialogue_query_field.apply_change(change)
+            if state.study.query != state.dialogue_query_field.value {
+                player_dialogue_refresh(mut state)
+            }
+        }
+        .Navigate { key, row } => {
+            let total = state.dialogue_matches.len()
+            let step = if key is .PageUp || key is .PageDown { player_dialogue_visible_rows(state) } else { 1u64 }
+            let pos = match key {
+                .Home => 0u64
+                .End => total.saturating_sub(1)
+                _ => player_page_selection(row ?? state.dialogue_selected, total, step, key is .Down || key is .PageDown)
+            }
+            player_dialogue_select(mut state, pos)
+            if row.is_some() && pos < total {
+                cmds.focus(player_dialogue_row_id(state, pos))
+            }
+        }
+        .Scroll(delta) => {
+            state.dialogue_scroll_top = player_scroll_by_delta(
+                state.dialogue_scroll_top, delta, state.dialogue_matches.len(), player_dialogue_visible_rows(state),
+            )
+        }
+        .Activate(index) => {
+            for pos in 0..state.dialogue_matches.len() {
+                if state.dialogue_matches[pos] != index { continue }
+                player_dialogue_select(mut state, pos)
+                player_study_command(mut state, .ReplayLine)
+                cmds.focus(player_dialogue_query_id())
+                break
+            }
+        }
+        .Command(cmd) => player_execute_command(mut state, cmd, mut cmds)
+        .Filter => {
+            state.study.bookmarks_only = !state.study.bookmarks_only
+            player_dialogue_refresh(mut state)
+        }
+        .Close => player_handle_escape(mut state, mut cmds)
+    }
+}
+
+priv fn player_close_dialogue(mut state: PlayerState) {
+    state.overlays.close(.DialoguePanel)
+    state.study_cue_end = .None
+    if state.study.close_panel() && player_transport_effective_speed_milli(state) != 1000 {
+        player_set_pending_speed(mut state, 1000)
+    }
+}
+
+priv fn player_copy_dialogue_line(
+    mut state: PlayerState,
+    clipboard: (move PlayerClipboardRequest) -> PlayerClipboardReply,
+) -> bool {
+    let .Some(text) = std.mem.replace(mut state.dialogue_copy, .None) else { return false }
+    state.transport.live_status = if clipboard(.Write { text }) is .Write { ok: true } {
+        "Subtitle copied"
+    } else {
+        "Cannot copy subtitle"
+    }
+    true
+}
+
+priv fn player_toggle_bookmark(mut state: PlayerState, time_ns: i64, label: str, text: str) {
+    for i in 0..state.bookmarks.len() {
+        if state.bookmarks[i].label != label { continue }
+        if label.is_empty() && state.bookmarks[i].time_ns != time_ns { continue }
+        let mark = state.bookmarks.remove(i) catch { NotFound {} => return }
+        state.storage_commands.push(.RemoveBookmark(move mark))
+        state.transport.live_status = "Bookmark removed"
+        if state.study.panel_open { player_dialogue_refresh(mut state) }
+        return
+    }
+    let mark = bobine.storage.BookmarkRecord {
+        id: 0
+        file_bytes: state.storage_file.view_of().to_vec()
+        time_ns
+        label: label.clone()
+        cue_text: text.clone()
+    }
+    state.bookmarks.push(mark.clone())
+    state.storage_commands.push(.AddBookmark(move mark))
+    state.transport.live_status = "Bookmark added"
+    if state.study.panel_open { player_dialogue_refresh(mut state) }
+}
+
+priv fn player_study_target(state: PlayerState, now: i64) -> Option<(u64, u64)> {
+    let .Some(i) = player_primary_track(state) else { return .None }
+    let track: view PlayerSubtitleTrack = state.subtitles.tracks[i]
+    let selected: Option<u64> = if state.study.panel_open { state.study.selected_cue_id } else { .None }
+    let .Some(pos) = bobine.playback.resolve_replay_cue_index(
+        track.index.cue_view(), now, track.delay_ms, track.data.key, state.study.selected_track_key, selected,
+    ) else { return .None }
+    .Some((i, pos))
+}
+
+priv fn player_navigate_cue(mut state: PlayerState, now: i64, next: bool) {
+    state.transport.live_status = if next { "No next subtitle cue" } else { "No previous subtitle cue" }
+    let .Some(i) = player_primary_track(state) else { return }
+    let cues = state.subtitles.tracks[i].index.cue_view()
+    let target: Option<i64> = .None
+    for cue in cues {
+        let (start, _) = bobine.playback.adjusted_cue_window(cue, state.subtitle_delay_ms)
+        if next && start > now {
+            target = .Some(start)
+            break
+        }
+        if !next && start < now { target = .Some(start) }
+    }
+    if target is .Some(time) { player_queue_absolute_seek(mut state, time) }
+}
+
+priv fn player_replay_seek(mut state: PlayerState, target: i64) {
+    player_queue_absolute_seek(mut state, target)
+    state.pending_toggle_pause = false
+    state.pending_pause = false
+    state.pending_resume = state.phase_paused || state.session.intent is .Pause || state.session.state is .Ended
+}
+
+priv fn player_study_command(mut state: PlayerState, cmd: bobine.controls.CommandId) {
+    let now = state.pending_seek_abs_ns ?? state.clock.last_media_ns
+    match cmd {
+        .OpenDialoguePanel => {
+            player_clear_pointer_drags(mut state)
+            player_close_transport_menu(mut state)
+            state.file_browser.close()
+            state.overlays.close(.FileBrowser)
+            state.browser_opened_in_batch = false
+            state.browser_query_focused = false
+            state.browser_committed_open = false
+
+            state.palette.close_palette()
+            state.overlays.close(.Palette)
+            state.palette_opened_in_batch = false
+            state.palette_query_focused = false
+            state.palette_committed_open = false
+            player_reset_palette_query(mut state)
+
+            player_hide_shortcuts_panel(mut state)
+            state.shortcuts_committed_open = false
+
+            state.overlays.open(.DialoguePanel)
+            state.dialogue_session_id = state.dialogue_next_session_id
+            state.dialogue_next_session_id += 1
+            state.dialogue_scroll_top = 0
+            state.dialogue_query_field = ui.TextField {}
+            state.study.bookmarks_only = false
+            if player_study_target(state, now) is .Some(target) {
+                state.study.selected_track_key = state.subtitle_track_key.clone()
+                state.study.selected_cue_id = .Some(state.subtitles.tracks[target.0].index.cue_view()[target.1].id)
+            } else {
+                state.study.selected_cue_id = .None
+            }
+            if state.prefs.pause_at_cue_end { state.study.pause_at_cue_end = true }
+            state.study.open_panel()
+            player_dialogue_refresh(mut state)
+            return
+        }
+        .PrevSubtitleCue | .NextSubtitleCue => {
+            player_navigate_cue(mut state, now, cmd is .NextSubtitleCue)
+            return
+        }
+        .ToggleAbRepeat => {
+            let limit = player_transport_clamp_position_ns(std.i64.MAX, state.duration_ns)
+            let (status, target) = state.study.toggle_ab_point(now, .Some(limit))
+            if target is .Some(time) { player_replay_seek(mut state, time) }
+            state.transport.live_status = status
+            return
+        }
+        .TogglePauseAtCueEnd => {
+            state.study.pause_at_cue_end = !state.study.pause_at_cue_end
+            state.study.replay_end = .None
+            state.study_cue_end = .None
+            state.transport.live_status = if state.study.pause_at_cue_end {
+                "Pause at cue end on"
+            } else {
+                "Pause at cue end off"
+            }
+            return
+        }
+        .ToggleLoopCue if state.study.loop_mode != .Off => {
+            state.study.loop_mode = .Off
+            state.transport.live_status = "Loop off"
+            return
+        }
+        _ => ()
+    }
+
+    if state.study.panel_open && state.study.bookmarks_only && player_dialogue_times_only(state)
+        && state.dialogue_selected < state.dialogue_matches.len() {
+        let mark = state.dialogue_matches[state.dialogue_selected]
+        let time = state.bookmarks[mark].time_ns
+        if cmd is .ReplayLine {
+            player_replay_seek(mut state, time)
+            return
+        }
+        if cmd is .AddBookmark {
+            let label = state.bookmarks[mark].label.clone()
+            player_toggle_bookmark(mut state, time, label, "")
+            return
+        }
+    }
+
+    let .Some(target) = player_study_target(state, now) else {
+        if cmd is .AddBookmark {
+            player_toggle_bookmark(mut state, std.num.max(0i64, now), "", "")
+        } else {
+            state.transport.live_status = "No subtitle cue available"
+        }
+        return
+    }
+    let (i, pos) = target
+    let cue: view bobine.subtitles.SubtitleCue = state.subtitles.tracks[i].index.cue_view()[pos]
+    let (start, end) = bobine.playback.adjusted_cue_window(cue, state.subtitle_delay_ms)
+    let id = cue.id
+    let lead = state.prefs.replay_lead_in_ms
+    match cmd {
+        .AddBookmark => {
+            let label = player_mark_label(state.subtitle_track_key, id)
+            let text = cue.plain_text.clone()
+            player_toggle_bookmark(mut state, start, label, text)
+        }
+        .CopySubtitleLine => {
+            if cue.plain_text.is_empty() || player_dialogue_bitmap(state) {
+                state.transport.live_status = "No subtitle text available"
+            } else {
+                state.dialogue_copy = .Some(cue.plain_text.clone())
+            }
+        }
+        .LoopCueTwice | .ToggleLoopCue => {
+            if start >= player_transport_clamp_position_ns(std.i64.MAX, state.duration_ns) {
+                state.study.loop_mode = .Off
+                state.transport.live_status = "Cannot loop a cue past the end of the film"
+                return
+            }
+            let count: Option<u32> = if cmd is .LoopCueTwice { .Some(2) } else { .None }
+            let time = state.study.start_cue_loop(id, start, end, lead, count)
+            if state.study.loop_mode == .Off {
+                state.transport.live_status = "Cue ends before playback starts"
+                return
+            }
+            player_replay_seek(mut state, time)
+            state.transport.live_status = if count.is_some() { "Loop ×2" } else { "Loop ∞" }
+        }
+        .ReplayLine => {
+            player_replay_seek(mut state, bobine.playback.replay_start_ns(start, lead))
+            if state.study.pause_at_cue_end && end > start {
+                state.study.replay_end = .Some((id, end))
+            }
+        }
+        _ => ()
+    }
+}
+
+// Keep the previous edge until it has been tested. At the exact end timestamp
+// the subtitle index has already removed that line, even for adjacent cues.
+priv fn player_study_step(mut state: PlayerState, now: i64) {
+    let edge = state.study_cue_end
+    state.study_cue_end = .None
+    if state.study.pause_at_cue_end && player_primary_track(state) is .Some(i) {
+        let track: view PlayerSubtitleTrack = state.subtitles.tracks[i]
+        let scratch: Vec<u64> = []
+        let cues = track.index.cue_view()
+        let latest = -1i64
+        track.index.active_cue_indices_into(now, track.delay_ms, mut scratch)
+        for pos in scratch {
+            let (start, end) = bobine.playback.adjusted_cue_window(cues[pos], track.delay_ms)
+            if start < latest { continue }
+            if start == latest && state.study_cue_end is .Some(previous) && previous.0 < cues[pos].id { continue }
+            latest = start
+            state.study_cue_end = .Some((cues[pos].id, end))
+        }
+        if state.study.loop_mode is .CueFinite { cue_id, end_ns, .. } {
+            edge = .Some((cue_id, end_ns))
+        }
+    }
+    match state.study.step(now, edge) {
+        .LoopSeek { target_ns } => player_queue_absolute_seek(mut state, target_ns)
+        .PauseAtCueEnd { .. } => state.pending_pause = true
+        .None => ()
+    }
+}
+
+priv fn player_activate_dialogue_focus(
+    mut state: PlayerState,
+    mut r: PlayerModalReplayState,
+    mut cmds: ui.Cmds<PlayerMsg>,
+) {
+    let action: DialogueAction = match r.handoff_focus {
+        .DialogueClose => .Close
+        .DialogueQuery => {
+            if !player_dialogue_can_replay(state) { return }
+            .Command(.ReplayLine)
+        }
+        .DialogueButton { index } => {
+            let buttons = player_dialogue_buttons(state)
+            let (_, action, enabled) = buttons[index].clone()
+            if !enabled { return }
+            move action
+        }
+        .DialogueRow { pos } => {
+            r.handoff_focus = .DialogueQuery
+            .Activate(state.dialogue_matches[pos])
+        }
+        _ => return
+    }
+    player_dialogue_action(mut state, move action, mut cmds)
+    if !state.study.panel_open { player_modal_retarget_after_close(mut state, mut r) }
+}
+
+priv fn player_replay_dialogue_key(
+    mut state: PlayerState,
+    mut r: PlayerModalReplayState,
+    key: ui.KeyIn,
+    mods: ui.Mods,
+    cfg: PlayerConfig,
+) -> Option<PlayerFieldOp> needs { bobine.browser.DirReader } {
+    if key is .Tab && !player_modal_shortcut_mods_allowed(mods) {
+        r.handoff_focus = player_handoff_dialogue_step(state, r.handoff_focus, !mods.shift)
+        r.handoff_focus_explicit = true
+        return .None
+    }
+
+    let query = r.handoff_focus is .DialogueQuery
+    if player_mods_none(mods) {
+        let cmds = ui.Cmds.new<PlayerMsg>()
+        if key is .Escape {
+            player_close_dialogue(mut state)
+            player_modal_retarget_after_close(mut state, mut r)
+            return .None
+        }
+        if key is .Enter || (!query && key is .Space) {
+            player_activate_dialogue_focus(mut state, mut r, mut cmds)
+            return .None
+        }
+        if player_key_is_plain_field_nav(key) {
+            let row: Option<u64> = match r.handoff_focus {
+                .DialogueRow { pos } => .Some(pos)
+                _ => .None
+            }
+            player_dialogue_action(mut state, .Navigate { key, row }, mut cmds)
+            if row.is_some() {
+                r.handoff_focus = .DialogueRow { pos: state.dialogue_selected }
+                r.handoff_focus_explicit = true
+            }
+            return .None
+        }
+    }
+
+    if query {
+        let field = player_shortcuts_nav_raw_key_field_op(key, mods)
+        if field.is_some() { return field }
+    }
+    if player_modal_shortcut_mods_allowed(mods) {
+        player_modal_dispatch_canvas_key(mut state, mut r, key, mods, cfg)
+    } else if !query && player_dispatch_canvas_key_with_case_fallback(mut state.shortcuts, key, mods)
+        is .Command { id: .ReplayLine } {
+        player_study_command(mut state, .ReplayLine)
+    }
+    .None
+}
+
+priv fn player_replay_dialogue_op(
+    mut state: PlayerState,
+    mut r: PlayerModalReplayState,
+    move op: PlayerPaletteDeferredOp,
+    cfg: PlayerConfig,
+    clipboard: (move PlayerClipboardRequest) -> PlayerClipboardReply,
+    click_at: (mut ui.TextField, f32, f32, bool) -> u64,
+) needs { bobine.browser.DirReader } {
+    if player_palette_op_is_pointer_click(op) { r.handoff_focus = .DialogueQuery }
+    let edit: Option<PlayerFieldOp> = match move op {
+        .FieldOp { op: field } if r.handoff_focus is .DialogueQuery => {
+            if player_replay_typed_shortcut(mut state, mut r, field, cfg) { return }
+            .Some(move field)
+        }
+        .FieldOp { op: .Type { repeat: true, .. } } => return
+        .Scroll { delta } => {
+            let cmds = ui.Cmds.new<PlayerMsg>()
+            player_dialogue_action(mut state, .Scroll(delta), mut cmds)
+            .None
+        }
+        other => {
+            let .Some((key, mods)) = player_palette_handoff_key(move other) else { return }
+            player_replay_dialogue_key(mut state, mut r, key, mods, cfg)
+        }
+    }
+
+    if !state.dialogue_query_field.read_only && edit is .Some(change)
+        && player_replay_field_op(mut state.dialogue_query_field, change.clone(), false, clipboard, click_at) {
+        state.held_study_key = .None
+        player_dialogue_refresh(mut state)
+    }
+}

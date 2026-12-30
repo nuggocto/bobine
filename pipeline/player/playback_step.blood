@@ -300,17 +300,11 @@ priv fn player_playback_step(
                 media_schedule,
             )
             state.next_frame_deadline_ns = .Some(deadline)
-        } else if state.session.state is .Draining {
-            state.next_frame_deadline_ns = .Some(std.u64.saturating_add(
-                player_current_runner_ns(runner),
-                PLAYER_DRAIN_RETRY_NS,
-            ))
         }
-    } else if state.session.state is .Draining {
-        state.next_frame_deadline_ns = .Some(std.u64.saturating_add(
-            player_current_runner_ns(runner),
-            PLAYER_DRAIN_RETRY_NS,
-        ))
+    }
+    if state.session.state is .Draining {
+        // The last picture can be held for seconds. Schedule its actual edges below.
+        state.next_frame_deadline_ns = .None
     }
     if (state.session.state is .Playing || state.session.state is .Draining)
         && !state.audio_eof
@@ -330,6 +324,12 @@ priv fn player_playback_step(
         }
     }
     player_schedule_subtitles(mut runner, mut state)
+    if !state.phase_paused && !player_draining_last_frame(state) {
+        let before = state.study.loop_mode
+        player_study_step(mut state, media_ns)
+        if state.study.loop_mode != before || state.pending_pause { runner.invalidate(.Main) }
+        player_schedule_study(runner, mut state, media_ns)
+    }
     player_apply_speed_wake_deadline(runner, mut state, bridge)
     let _ = media_schedule
     let ui_clock_end = state.clock
@@ -356,55 +356,72 @@ priv fn player_terminal_media_ns(state: PlayerState) -> i64 {
     }
 }
 
+priv fn player_draining_last_frame(state: PlayerState) -> bool {
+    state.session.state is .Draining && state.video_eof && (state.audio_eof || !state.has_audio)
+}
+
+priv fn player_schedule_study(
+    runner: ui.app.Runner<PlayerWinId, PlayerMsg>,
+    mut state: PlayerState,
+    media_ns: i64,
+) {
+    let edge = if state.study.loop_mode.bounds() is .Some(bounds) {
+        bounds.1
+    } else if state.study.replay_end is .Some(replay) {
+        replay.1
+    } else if state.study_cue_end is .Some(cue) {
+        cue.1
+    } else {
+        return
+    }
+    let wall = player_current_runner_ns(runner)
+    if bobine.playback.next_deadline_from_ns(state.clock, media_ns, edge, wall) is .Some(deadline) {
+        state.next_frame_deadline_ns = .Some(std.num.min(state.next_frame_deadline_ns ?? std.u64.MAX, deadline))
+    }
+}
+
 priv fn player_check_drain_end(
     runner: ui.app.Runner<PlayerWinId, PlayerMsg>,
     mut state: PlayerState,
     play_to_end: bool,
 ) -> PlayerStepOutcome {
-    if state.session.state is .Draining
-        && state.video_eof
-        && (state.audio_eof || !state.has_audio) {
+    if player_draining_last_frame(state) {
         let now_ns: u64 = std.perf.now_ns()
         let clk_now = state.clock
         let media_ns: i64 = player_live_media_ns(mut clk_now, now_ns)
-        let hold_until: Option<i64> = if state.clock.paused {
-            .None
-        } else {
-            match state.last_shown_end_ns {
-                .Some(end_ns) => {
-                    if media_ns < end_ns {
-                        .Some(end_ns)
-                    } else {
-                        .None
-                    }
-                }
-                .None => .None
-            }
+        let terminal_ns = player_terminal_media_ns(state)
+        let holding = !state.clock.paused && media_ns < (state.last_shown_end_ns ?? media_ns)
+        let study_time = if holding { media_ns } else { terminal_ns }
+
+        // A final line that overlaps EOF counts as a pass even if its end is unreachable.
+        if !holding && !state.study.cancel_loop_past_end(terminal_ns)
+            && state.study.loop_mode.bounds() is .Some((_, end)) {
+            study_time = std.num.max(terminal_ns, end)
         }
-        match hold_until {
-            .Some(end_ns) => {
-                let runner_now: u64 = player_current_runner_ns(runner)
-                let fallback: u64 = std.u64.saturating_add(runner_now, PLAYER_DRAIN_RETRY_NS)
-                let deadline = bobine.playback.next_deadline_from_ns(
-                    state.clock,
-                    media_ns,
-                    end_ns,
-                    runner_now,
-                )
-                state.next_frame_deadline_ns = .Some(match deadline {
-                    .Some(value) => if value <= runner_now { fallback } else { value },
-                    .None => fallback,
-                })
-                return .Ok
-            }
-            .None => ()
+        player_study_step(mut state, study_time)
+        if state.pending_pause || state.pending_seek_abs_ns.is_some() {
+            state.transport.needs_repaint = true
+            return .Ok
+        }
+
+        if holding {
+            player_schedule_study(runner, mut state, media_ns)
+            let wall = player_current_runner_ns(runner)
+            let fallback = std.u64.saturating_add(wall, PLAYER_DRAIN_RETRY_NS)
+            let deadline = bobine.playback.next_deadline_from_ns(
+                state.clock, media_ns, state.last_shown_end_ns ?? media_ns, wall,
+            ) ?? fallback
+            let wake = if deadline <= wall { fallback } else { deadline }
+            state.next_frame_deadline_ns = .Some(std.num.min(state.next_frame_deadline_ns ?? std.u64.MAX, wake))
+            return .Ok
         }
         let gen: u64 = state.session.generation
         if bobine.playback.finish_drain(mut state.session, gen) {
+            state.study.on_playback_ended()
+            state.study_cue_end = .None
             state.reached_ended = true
             state.transport.needs_repaint = true
             state.transport.live_status = "Playback ended"
-            let terminal_ns: i64 = player_terminal_media_ns(state)
             let clk = state.clock
             let pause_result: Result<(), bobine.playback.ClockError> =
                 try bobine.playback.MediaClock.pause(mut clk, now_ns)
@@ -584,6 +601,14 @@ priv fn player_step(
         .ImageFailed => return .ImageFailed,
         .Seek { target_ns } => return .Seek { target_ns: target_ns },
         .Replace => return .Replace,
+    }
+
+    // A repeat or automatic pause must take effect in this same turn.
+    if state.pending_pause || state.pending_seek_abs_ns.is_some() {
+        let pause = state.pending_pause
+        let result = player_process_pending_actions(runner, mut state, bridge, cmd_ch, audio_pkt_q)
+        if pause { state.transport.live_status = "Paused at end of cue" }
+        if !(result is .Ok) { return result }
     }
 
     let should_pause_demux: bool = state.phase_paused

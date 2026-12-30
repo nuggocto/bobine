@@ -1,0 +1,222 @@
+namespace bobine.playback
+
+@derive(Copy)
+priv struct StudyModel {}
+
+priv struct StudyRun {
+    study: StudyState = StudyState {}
+    now: i64 = 0
+    delay_ms: i64 = 0
+    last_pause: Option<u64> = .None
+    passes_left: u32 = 0
+    fault: str = ""
+}
+
+@derive(Copy, Show)
+priv enum StudyAction {
+    Open
+    Close
+    Search
+    Select(u64)
+    Delay(i64)
+    Loop(Option<u32>)
+    ToggleAb
+    Seek(i64)
+    Advance(u64)
+    TogglePause
+}
+
+impl verify.Named<StudyAction> for StudyModel {
+    fn action_name(_model: Self, action: StudyAction) -> str {
+        std.text.show(action)
+    }
+}
+
+priv fn study_bounds(mode: StudyLoop) -> Option<(i64, i64)> {
+    match mode {
+        .Off => .None
+        .CueFinite { start_ns, end_ns, .. } => .Some((start_ns, end_ns))
+        .CueContinuous { start_ns, end_ns, .. } => .Some((start_ns, end_ns))
+        .AbRepeat { a_ns, b_ns } => .Some((a_ns, b_ns))
+    }
+}
+
+priv fn study_seek(mut run: StudyRun, target: i64) {
+    let before = run.study.loop_mode
+    run.now = target
+    run.last_pause = .None
+    run.study.on_user_seek(target)
+    if run.study.paused_cue_id.is_some() { run.fault = "seek retained auto-pause" }
+    if study_bounds(before) is .Some(bounds) {
+        let (start, end) = bounds
+        if target < start || target >= end {
+            if run.study.loop_mode != .Off { run.fault = "outside seek trapped" }
+        } else if run.study.loop_mode != before {
+            run.fault = "inside seek changed loop"
+        }
+    }
+}
+
+priv fn study_advance(mut run: StudyRun, primary_id: u64) {
+    let cues = study_cues()
+    let (_, end) = adjusted_cue_window(cues[primary_id - 1], run.delay_ms)
+    run.now += 500_000_000
+    if run.last_pause != .Some(primary_id) { run.last_pause = .None }
+    let before = run.study.loop_mode
+    let action = run.study.step(run.now, .Some((primary_id, end)))
+    match action {
+        .PauseAtCueEnd { cue_id } => {
+            if run.last_pause == .Some(cue_id) { run.fault = "paused twice before leaving cue" }
+            if !run.study.pause_at_cue_end || cue_id != primary_id || run.now < end {
+                run.fault = "unexpected automatic pause"
+            }
+            run.last_pause = .Some(cue_id)
+        }
+        .LoopSeek { target_ns } => {
+            if target_ns < 0 { run.fault = "negative loop seek" }
+            if before is .CueFinite { .. } {
+                if run.passes_left <= 1 {
+                    run.fault = "exceeded finite repeat count"
+                } else {
+                    run.passes_left -= 1
+                }
+            }
+            run.now = target_ns
+            run.last_pause = .None
+        }
+        .None => ()
+    }
+}
+
+// Complete a copy of every reachable finite loop, even if the next random action cancels it.
+priv fn study_finishes(run: StudyRun, start: i64, end: i64) -> bool {
+    let probe = run.study.clone()
+    for pass in 1u32..=run.passes_left {
+        let action = probe.step(end, .None)
+        if pass < run.passes_left {
+            if action != (.LoopSeek { target_ns: start }) { return false }
+        } else if action != .None || probe.loop_mode != .Off {
+            return false
+        }
+    }
+    probe.step(end, .None) == .None
+}
+
+impl verify.Model<StudyRun, StudyAction> for StudyModel {
+    fn init(_model: Self, mut out: Vec<StudyRun>) {
+        out.push(StudyRun {})
+    }
+
+    fn actions(_model: Self, run: StudyRun, mut out: Vec<StudyAction>) {
+        if run.study.panel_open {
+            out.push(.Close)
+            out.push(.Search)
+            out.push(.Select(1))
+            out.push(.Select(2))
+        } else {
+            out.push(.Open)
+        }
+        for delay in [std.i64.MIN, -1200i64, -300i64, 0i64, 450i64] {
+            out.push(.Delay(delay))
+        }
+        for count in [1u32, 2u32, 5u32] { out.push(.Loop(.Some(count))) }
+        out.push(.Loop(.None))
+        out.push(.ToggleAb)
+        out.push(.TogglePause)
+        out.push(.Advance(1))
+        out.push(.Advance(2))
+        out.push(.Seek(0))
+        out.push(.Seek(3_000_000_000))
+        if study_bounds(run.study.loop_mode) is .Some(bounds) {
+            let (start, end) = bounds
+            if start > 0 { out.push(.Seek(start - 1)) }
+            out.push(.Seek(start))
+            out.push(.Seek(end - 1))
+            out.push(.Seek(end))
+        }
+    }
+
+    fn step(_model: Self, run: StudyRun, action: StudyAction) -> Option<StudyRun> {
+        let next = run.clone()
+        match action {
+            .Open => next.study.open_panel()
+            .Close => {
+                let restore = next.study.close_panel()
+                next.last_pause = .None
+                if !restore || next.study.panel_open || next.study.study_speed_active
+                    || next.study.loop_mode != .Off || next.study.pause_at_cue_end
+                    || next.study.ab_point_a.is_some() || next.study.paused_cue_id.is_some() {
+                    next.fault = "close left study mode active"
+                }
+            }
+            .Search => {
+                next.study.query = if run.study.query.is_empty() { "quai" } else { "" }
+                let _ = study_filter_cues(mut next.study, "fr", study_cues())
+                if run.study.selected_cue_id.is_some() && run.study.selected_cue_id != next.study.selected_cue_id {
+                    next.fault = "search lost a matching selection"
+                }
+            }
+            .Select(id) => {
+                next.study.selected_track_key = "fr"
+                next.study.selected_cue_id = .Some(id)
+            }
+            .Delay(ms) => {
+                next.delay_ms = ms
+                next.study.on_delay_changed(study_cues(), ms, 250)
+            }
+            .Loop(count) => {
+                let cues = study_cues()
+                let id = run.study.selected_cue_id ?? 2u64
+                let (start, end) = adjusted_cue_window(cues[id - 1], run.delay_ms)
+                next.now = next.study.start_cue_loop(id, start, end, 250, count)
+                next.passes_left = count ?? 0u32
+                next.last_pause = .None
+                if start < 0 || end < start || next.now < 0 || next.now > start {
+                    next.fault = "invalid adjusted cue or replay target"
+                }
+                if end > start && count.is_some() && !(next.study.loop_mode is .CueFinite { .. }) {
+                    next.fault = "finite loop did not start"
+                }
+            }
+            .ToggleAb => {
+                let (_, seek) = next.study.toggle_ab_point(run.now, .Some(4_000_000_000))
+                if seek is .Some(target) {
+                    next.now = target
+                    next.last_pause = .None
+                }
+            }
+            .Seek(target) => study_seek(mut next, target)
+            .Advance(id) => study_advance(mut next, id)
+            .TogglePause => next.study.pause_at_cue_end = !run.study.pause_at_cue_end
+        }
+        .Some(next)
+    }
+
+    fn check(_model: Self, run: StudyRun, mut broken: Vec<verify.FailureId>) {
+        if !run.fault.is_empty() {
+            broken.push(verify.FailureId.invariant("study", .Custom(run.fault.clone())))
+        }
+        if study_bounds(run.study.loop_mode) is .Some(bounds) {
+            let (start, end) = bounds
+            if start < 0 || end <= start || run.now < 0 {
+                broken.push(verify.FailureId.invariant("loop", .Custom("invalid seek range")))
+            }
+        }
+        if run.study.loop_mode is .CueFinite { start_ns, end_ns, remaining, .. } {
+            if remaining != run.passes_left || !study_finishes(run, start_ns, end_ns) {
+                broken.push(verify.FailureId.invariant("repeat", .Custom("wrong number of passes")))
+            }
+        }
+    }
+}
+
+test "study state survives seeded searches, offset changes, loops, pauses and manual seeks" {
+    let spec = verify.spec<StudyModel, StudyRun, StudyAction>(StudyModel {})
+    spec.campaign(.{
+        name: "study_transitions"
+        seed: 20_261_230
+        trials: 512
+        max_steps: 96
+        shrink_replays: 256
+    })
+}

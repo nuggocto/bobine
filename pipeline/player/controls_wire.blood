@@ -106,22 +106,19 @@ priv fn player_modal_shortcut_mods_allowed(mods: ui.Mods) -> bool {
 priv fn player_register_modal_shortcuts(
     mut v: ui.View<PlayerMsg>,
     map: bobine.controls.ShortcutMap,
+    dialogue: bool = false,
 ) {
-    for i in 0..map.bindings.len() {
-        let binding = map.bindings[i]
-        let primary_mods = bobine.controls.physical_bits_to_host_mods(
-            binding.primary.mods,
-        )
-        if player_modal_shortcut_mods_allowed(primary_mods) {
-            player_register_chord_and_case(mut v, map, binding.primary, binding.command)
-        }
-        if binding.secondary is .Some(secondary) {
-            let secondary_mods = bobine.controls.physical_bits_to_host_mods(
-                secondary.mods,
-            )
-            if player_modal_shortcut_mods_allowed(secondary_mods) {
-                player_register_chord_and_case(mut v, map, secondary, binding.command)
+    for binding in map.bindings {
+        for chord in [Option.Some(binding.primary), binding.secondary] {
+            let .Some(key) = chord else { continue }
+            let mods = bobine.controls.physical_bits_to_host_mods(key.mods)
+            if dialogue && binding.command is .ReplayLine {
+                // Leave activation keys to the focused control and printable text to the field.
+                if player_mods_none(mods) && (key.key_code == ui.tokens.KEY_ENTER || key.key_code == 32) { continue }
+            } else if !player_modal_shortcut_mods_allowed(mods) {
+                continue
             }
+            player_register_chord_and_case(mut v, map, key, binding.command)
         }
     }
 }
@@ -205,8 +202,7 @@ priv fn player_execute_command(
                 })
             }
             if state.overlays.is_open(.Menu) {
-                state.shortcuts_panel_open = false
-                state.overlays.close(.Menu)
+                player_hide_shortcuts_panel(mut state)
             }
             state.overlays.open(.FileBrowser)
             state.browser_opened_in_batch = true
@@ -230,8 +226,7 @@ priv fn player_execute_command(
             state.query_blurred_in_batch = false
             let had_pending: bool = !state.pending_modal_ops.is_empty()
             if state.overlays.is_open(.Menu) {
-                state.shortcuts_panel_open = false
-                state.overlays.close(.Menu)
+                player_hide_shortcuts_panel(mut state)
             }
             if !had_pending {
                 state.palette.open_palette(state.shortcuts)
@@ -260,6 +255,12 @@ priv fn player_execute_command(
         | .SubtitleDelayEarlier | .SubtitleDelayLater | .SubtitleDelayReset => {
             player_queue_storage_edit(mut state, cmd)
         }
+        .OpenDialoguePanel | .ReplayLine | .PrevSubtitleCue | .NextSubtitleCue
+        | .LoopCueTwice | .ToggleLoopCue | .ToggleAbRepeat | .TogglePauseAtCueEnd
+        | .AddBookmark | .CopySubtitleLine => {
+            player_study_command(mut state, cmd)
+            if cmd is .OpenDialoguePanel { player_focus_top_overlay(mut state, mut cmds) }
+        }
         .CycleTheme => player_cycle_theme(mut state)
         .ToggleReducedMotion => player_toggle_reduced_motion(mut state)
         .Quit => {
@@ -268,7 +269,7 @@ priv fn player_execute_command(
             state.overlays.clear()
             state.palette_opened_in_batch = false
             state.browser_opened_in_batch = false
-            state.shortcuts_panel_open = false
+            player_hide_shortcuts_panel(mut state)
             state.file_browser.close()
             state.palette.close_palette()
             state.browser_query_focused = false
@@ -279,6 +280,7 @@ priv fn player_execute_command(
 }
 
 priv fn player_close_shortcut_capture(mut state: PlayerState) {
+    state.shortcuts_focused_rebind = .None
     state.shortcuts.cancel_capture()
     state.overlays.close(.ShortcutCapture)
     player_shortcuts_reclamp(mut state)
@@ -296,6 +298,7 @@ priv fn player_focus_top_overlay(
         .Some(.ShortcutCapture) => cmds.focus(player_shortcut_capture_id())
         .Some(.Palette) => cmds.focus(player_palette_query_id())
         .Some(.FileBrowser) => cmds.focus(player_browser_query_id())
+        .Some(.DialoguePanel) => cmds.focus(player_dialogue_query_id())
         .Some(.Menu) => cmds.focus(ui.Id.none())
         .None => {
             state.transport.suppress_space_repeat = true
@@ -320,13 +323,13 @@ priv fn player_handle_escape(mut state: PlayerState, mut cmds: ui.Cmds<PlayerMsg
     match state.overlays.dismiss_topmost(state.fullscreen) {
         .Dismissed { kind } => {
             match kind {
+                .DialoguePanel => player_close_dialogue(mut state)
                 .ShortcutCapture => player_close_shortcut_capture(mut state)
                 .Menu => {
                     if !(state.transport.active_menu is .None) {
                         player_close_transport_menu(mut state)
                     } else {
-                        state.shortcuts_panel_open = false
-                        state.shortcuts.cancel_capture()
+                        player_hide_shortcuts_panel(mut state)
                         state.pending_modal_ops.push(.ShortcutsDismiss)
                     }
                 }
@@ -394,6 +397,7 @@ priv fn player_reclamp_scroll_top(
 }
 
 priv fn player_reclamp_overlay_scrolls_on_resize(mut state: PlayerState) {
+    if state.study.panel_open { player_dialogue_sync_scroll(mut state) }
     let browser_visible: u64 = player_browser_visible_rows_for_state(state)
     state.browser_scroll_top = player_reclamp_scroll_top(
         state.browser_scroll_top,

@@ -4,6 +4,10 @@ namespace bobine.pipeline
 priv enum PlayerHandoffFocus {
     Default
     Overlays
+    DialogueClose
+    DialogueQuery
+    DialogueButton { index: u64 }
+    DialogueRow { pos: u64 }
     BrowserList
     BrowserUp
     BrowserHidden
@@ -17,10 +21,30 @@ priv enum PlayerHandoffFocus {
     PaletteRow { pos: u64 }
     PaletteNone
     ShortcutsList
-    ShortcutsNone
     ShortcutsReset
     ShortcutsClose
     ShortcutsRebind { index: u64 }
+}
+
+priv fn player_handoff_dialogue_step(
+    state: PlayerState,
+    focus: PlayerHandoffFocus,
+    forward: bool,
+) -> PlayerHandoffFocus {
+    let ring: Vec<PlayerHandoffFocus> = [.DialogueClose, .DialogueQuery]
+    let buttons = player_dialogue_buttons(state)
+    for index in 0..buttons.len() {
+        if buttons[index].2 { ring.push(.DialogueButton { index }) }
+    }
+    let (start, end) = player_dialogue_window(state)
+    for pos in start..end { ring.push(.DialogueRow { pos }) }
+
+    for i in 0..ring.len() {
+        if ring[i] != focus { continue }
+        if forward { return ring[(i + 1) % ring.len()] }
+        return ring[if i == 0 { ring.len() - 1 } else { i - 1 }]
+    }
+    if forward { ring[0] } else { ring[ring.len() - 1] }
 }
 
 priv fn player_handoff_browser_window(state: PlayerState) -> (u64, u64) {
@@ -135,17 +159,16 @@ priv fn player_handoff_effective_shortcuts_focus(
     match focus {
         .Overlays => .Overlays
         .ShortcutsList => .ShortcutsList
-        .ShortcutsNone => .ShortcutsNone
         .ShortcutsReset => .ShortcutsReset
         .ShortcutsClose => .ShortcutsClose
         .ShortcutsRebind { index } => {
             if index >= start && index < end {
                 .ShortcutsRebind { index: index }
             } else {
-                .ShortcutsNone
+                .Overlays
             }
         }
-        _ => .ShortcutsNone
+        _ => .Overlays
     }
 }
 
@@ -265,15 +288,6 @@ priv fn player_handoff_shortcuts_step(
 ) -> PlayerHandoffFocus {
     let rows: u64 = if end > start { end - start } else { 0u64 }
     let len: u64 = 4u64 + rows
-    if focus is .ShortcutsNone {
-        if forward {
-            return .Overlays
-        }
-        if end > start {
-            return .ShortcutsRebind { index: end - 1u64 }
-        }
-        return .ShortcutsList
-    }
     let idx: u64 = match focus {
         .Overlays => 0u64
         .ShortcutsReset => 1u64
@@ -488,7 +502,7 @@ priv fn player_handoff_shortcuts_rebind_id(
         .child("shortcuts-center")
         .child("shortcuts-dialog")
         .child("shortcuts-list")
-        .index(state.shortcuts_session_id * 32u64 + index)
+        .index(state.shortcuts_session_id * PLAYER_COMMAND_STRIDE + index)
         .child("shortcut-rebind")
 }
 
@@ -502,6 +516,14 @@ priv fn player_handoff_focus_target_id(
     }
     match focus {
         .Overlays => player_handoff_overlays_id()
+        .DialogueClose => player_dialogue_id().child("header").child("close")
+        .DialogueQuery => player_dialogue_query_id()
+        .DialogueButton { index } => {
+            let buttons = player_dialogue_buttons(state)
+            let row = index / player_dialogue_columns(player_dialogue_metrics(state))
+            player_dialogue_id().child("actions-$row").child(buttons[index].0)
+        }
+        .DialogueRow { pos } => player_dialogue_row_id(state, pos)
         .BrowserList => player_handoff_browser_list_id()
         .BrowserUp => player_handoff_browser_header_id(
             state.browser_session_id,
@@ -528,7 +550,7 @@ priv fn player_handoff_focus_target_id(
             state,
             index,
         )
-        .BrowserNone | .PaletteNone | .ShortcutsNone | .Default => ui.Id.none()
+        .BrowserNone | .PaletteNone | .Default => ui.Id.none()
     }
 }
 

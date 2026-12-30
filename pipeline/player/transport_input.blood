@@ -103,6 +103,45 @@ priv fn player_transport_idle_move(
     .Pass
 }
 
+priv fn player_study_shortcut(cmd: bobine.controls.CommandId) -> bool {
+    match cmd {
+        .OpenDialoguePanel | .ReplayLine | .LoopCueTwice | .ToggleLoopCue | .ToggleAbRepeat
+        | .TogglePauseAtCueEnd | .PrevSubtitleCue | .NextSubtitleCue | .AddBookmark | .CopySubtitleLine => true
+        _ => false
+    }
+}
+
+priv fn player_shortcut_suppresses_repeat(cmd: bobine.controls.CommandId) -> bool {
+    player_study_shortcut(cmd) || player_modal_command_changes_modal(cmd) || cmd is .OpenSubtitles
+}
+
+priv fn player_study_repeat(state: PlayerState, ev: ui.InputEvent, query: bool = false) -> ui.Reply<PlayerMsg> {
+    match ev.kind {
+        .Key { key, repeat: true } => {
+            if state.held_study_key != .Some(key) {
+                if query && !player_modal_shortcut_mods_allowed(ev.mods) { return .Pass }
+                let .Some(raw) = ui.KeyChord.from_key_in(key, ui.Mods {}) else { return .Pass }
+                let chord = ui.KeyChord {
+                    key_code: raw.key_code, mods: bobine.controls.host_mods_to_physical_bits(ev.mods)
+                }
+                let .Some(cmd) = state.shortcuts.find_command(chord) else { return .Pass }
+                if !player_shortcut_suppresses_repeat(cmd) { return .Pass }
+            }
+            return .Send(PlayerMsg.StudyKeyEcho { key: .Some(key) })
+        }
+        // Some hosts pair a repeated key with text in the same turn. Consume
+        // just that echo, never a later press from a text-only host.
+        .Text { text } => {
+            if state.study_key_echo is .Some(.Char { ch }) && text == std.text.from_scalar(ch) {
+                return .Send(PlayerMsg.StudyKeyEcho { key: .None })
+            }
+        }
+        .KeyUp { key } => return player_transport_keyup_gate_reply(state, key)
+        _ => ()
+    }
+    .Pass
+}
+
 priv fn player_transport_repeat_key_suppressed(
     state: PlayerState,
     key: ui.KeyIn,
@@ -156,7 +195,7 @@ priv fn player_transport_keyup_gate_reply(
         && key is ui.KeyIn.Enter
     let clears_escape: bool = state.transport.suppress_escape_repeat
         && key is ui.KeyIn.Escape
-    if clears_space || clears_enter || clears_escape {
+    if clears_space || clears_enter || clears_escape || state.held_study_key == .Some(key) {
         return .Send(PlayerMsg.TransportClearKeyRepeat { key: key })
     }
     .Pass

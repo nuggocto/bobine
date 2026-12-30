@@ -1,0 +1,219 @@
+namespace bobine.pipeline
+
+test "replaying a marked line ignores the preceding line during lead-in, then pauses normally" {
+    let wake = bobine.audio.FakeWakeState.new()
+    provide { ui.WindowHost, std.sys.HostTelemetry.Live, bobine.audio.AudioWake.Fake(move wake) } {
+        let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+        defer runner.close()
+        let state = player_transport_test_state(true)
+        state.subtitle_track_key = "sub:1"
+        subtitle_add(mut state.subtitles, bobine.subtitles.SubtitleTrackData {
+            key: "sub:1", format: .Ass, cues: [
+                bobine.subtitles.SubtitleCue { id: 1, start_ns: 200_000_000, end_ns: 1_000_000_000, plain_text: "A" },
+                bobine.subtitles.SubtitleCue { id: 2, start_ns: 1_100_000_000, end_ns: 2_500_000_000, plain_text: "B" },
+                bobine.subtitles.SubtitleCue { id: 3, start_ns: 2_500_000_000, end_ns: 3_000_000_000, plain_text: "C" },
+            ]
+        })
+        player_study_command(mut state, .OpenDialoguePanel)
+        player_dialogue_select(mut state, 1)
+        player_study_command(mut state, .TogglePauseAtCueEnd)
+        player_study_command(mut state, .AddBookmark)
+        let cmds = ui.Cmds.new<PlayerMsg>()
+        player_dialogue_action(mut state, .Filter, mut cmds)
+        player_dialogue_action(mut state, .Activate(1), mut cmds)
+        assert player_v10_process_pending(runner, mut state) == (.Seek { target_ns: 850_000_000 })
+        assert bobine.playback.complete_seek(mut state.session, state.session.generation, state.seek_target_ns)
+        for t in [850_000_000i64, 1_000_000_000, 1_100_000_000, 2_499_999_999] {
+            player_study_step(mut state, t)
+            assert !state.pending_pause
+        }
+        player_study_step(mut state, 2_500_000_000)
+        assert state.pending_pause && state.study.paused_cue_id == .Some(2u64)
+        state.pending_pause = false
+        player_study_step(mut state, 2_500_000_000)
+        assert !state.pending_pause
+        player_study_step(mut state, 3_000_000_000)
+        assert state.pending_pause && state.study.paused_cue_id == .Some(3u64)
+    }
+}
+
+test "automatic pause resolves the same active line as replay beyond twelve overlapping cues" {
+    let state = player_transport_test_state(true)
+    state.subtitle_track_key = "sub:1"
+    let cues: Vec<bobine.subtitles.SubtitleCue> = []
+    for id in 1u64..=14 {
+        cues.push(bobine.subtitles.SubtitleCue {
+            id, start_ns: std.num.min(id, 13u64).to_i64() * 1_000_000,
+            end_ns: if id == 13 { 100_000_000 } else if id == 14 { 90_000_000 } else { 200_000_000 },
+            plain_text: "Line $id"
+        })
+    }
+    subtitle_add(mut state.subtitles, bobine.subtitles.SubtitleTrackData { key: "sub:1", format: .Ass, cues })
+    player_study_command(mut state, .TogglePauseAtCueEnd)
+    player_study_step(mut state, 50_000_000)
+    player_study_step(mut state, 90_000_000)
+    assert !state.pending_pause
+    player_study_step(mut state, 100_000_000)
+    assert state.pending_pause && state.study.paused_cue_id == .Some(13u64)
+}
+
+priv fn dialogue_draining_state(now: i64, terminal: i64) -> PlayerState {
+    let state = dialogue_test_state()
+    state.video_eof = true
+    state.audio_eof = true
+    state.has_audio = false
+    state.audio_worker_stopped = true
+    state.last_shown_end_ns = .Some(terminal)
+    state.clock = player_make_media_clock(now, std.u64.MAX, 48_000, .MonotonicFallback)
+    state.clock.paused = false
+    assert bobine.playback.report_eof_input(mut state.session, state.session.generation)
+    state
+}
+
+test "holding the last frame keeps earlier wakes and fires pause and repeat boundaries" {
+    provide { ui.WindowHost } {
+        let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+        defer runner.close()
+        for pause in [true, false] {
+            let state = dialogue_draining_state(3_100_000_000, 5_000_000_000)
+            let edge: i64 = if pause { 4_000_000_000 } else { 3_800_000_000 }
+            if pause {
+                player_study_command(mut state, .TogglePauseAtCueEnd)
+            } else {
+                state.study.loop_mode = .AbRepeat { a_ns: 900_000_000, b_ns: edge }
+            }
+
+            state.next_frame_deadline_ns = .Some(123)
+            assert player_check_drain_end(runner, mut state, false) == .Ok
+            assert state.next_frame_deadline_ns == .Some(123u64)
+            state.next_frame_deadline_ns = .None
+            assert player_check_drain_end(runner, mut state, false) == .Ok
+            let latest = player_current_runner_ns(runner) + (edge - 3_100_000_000).to_u64()
+            assert (state.next_frame_deadline_ns ?? std.u64.MAX) <= latest
+            assert !state.pending_pause && state.pending_seek_abs_ns.is_none()
+            state.clock = player_make_media_clock(edge, std.u64.MAX, 48_000, .MonotonicFallback)
+            state.clock.paused = false
+            assert player_check_drain_end(runner, mut state, false) == .Ok
+            if pause {
+                assert state.pending_pause && state.study.paused_cue_id == .Some(4u64)
+            } else {
+                assert state.pending_seek_abs_ns == .Some(900_000_000i64)
+            }
+        }
+    }
+}
+
+test "final cue and A-B loops finish their passes before natural end or play-to-end quit" {
+    let wake = bobine.audio.FakeWakeState.new()
+    provide { ui.WindowHost, std.sys.HostTelemetry.Live, bobine.audio.AudioWake.Fake(move wake) } {
+        let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+        defer runner.close()
+        for end in [5_000_000_000i64, 5_300_000_000] {
+            for mode in [
+                bobine.playback.StudyLoop.CueFinite { cue_id: 4, cue_start_ns: 3_250_000_000, start_ns: 3_000_000_000, end_ns: end, remaining: 2 },
+                .CueContinuous { cue_id: 4, cue_start_ns: 3_250_000_000, start_ns: 3_000_000_000, end_ns: end },
+                .AbRepeat { a_ns: 3_000_000_000, b_ns: end },
+            ] {
+                let state = dialogue_draining_state(5_000_000_000, 5_000_000_000)
+                state.study.loop_mode = mode
+                for pass in 0..2 {
+                    assert player_check_drain_end(runner, mut state, true) == .Ok
+                    assert !state.quitting && !state.reached_ended
+                    assert player_v10_process_pending(runner, mut state) == (.Seek { target_ns: 3_000_000_000 })
+                    let gen = state.session.generation
+                    assert bobine.playback.complete_seek(mut state.session, gen, state.seek_target_ns)
+                    assert bobine.playback.report_eof_input(mut state.session, gen)
+                    if mode is .CueFinite {
+                        assert state.study.loop_mode is .CueFinite { remaining: 1, .. }
+                        assert player_check_drain_end(runner, mut state, false) == .Ok
+                        assert state.study.loop_mode is .Off && state.session.state is .Ended
+                        break
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "a delay moving the whole cue beyond duration cannot announce a loop" {
+    let state = dialogue_test_state()
+    state.duration_ns = .Some(1_000_000_000)
+    player_study_command(mut state, .OpenDialoguePanel)
+    for i in 0..12 { player_queue_storage_edit(mut state, .SubtitleDelayLater) }
+    for cmd in [bobine.controls.CommandId.LoopCueTwice, .ToggleLoopCue] {
+        player_study_command(mut state, cmd)
+        assert state.study.loop_mode is .Off && state.pending_seek_abs_ns.is_none()
+        assert state.transport.live_status.contains("past the end")
+    }
+}
+
+test "a replacement epoch restores study speed in the session and audio bridge" {
+    for studying in [false, true] {
+        let state = dialogue_test_state()
+        state.speed_milli = 750
+        let bridge = std.sync.Shared.new_mutex<PlayerShared>(PlayerShared { speed_milli: 750 })
+        defer std.sync.Shared.release_mutex<PlayerShared>(move bridge)
+        if studying { player_study_command(mut state, .OpenDialoguePanel) }
+        let film = player_controls_test_film(state.film_path)
+        let _ = player_begin_replaced_film(mut state, move film)
+        player_bridge_reset_epoch(bridge, false, state.speed_milli)
+        assert !state.study.panel_open
+        assert state.speed_milli == (if studying { 1000u32 } else { 750u32 })
+        assert player_bridge_snapshot(bridge).speed_milli == state.speed_milli
+    }
+}
+
+test "a delay can move a looping line past EOF even when its lead-in is playable" {
+    provide { ui.WindowHost } {
+        let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+        defer runner.close()
+        for known in [true, false] {
+            for cmd in [bobine.controls.CommandId.LoopCueTwice, .ToggleLoopCue] {
+                let state = dialogue_draining_state(1_000_000_000, 1_000_000_000)
+                state.duration_ns = if known { .Some(1_000_000_000) } else { .None }
+                player_study_command(mut state, .OpenDialoguePanel)
+                player_dialogue_select(mut state, 0)
+                player_study_command(mut state, cmd)
+                assert state.study.loop_mode != .Off
+                state.pending_seek_abs_ns = .None
+                for i in 0..6 { player_queue_storage_edit(mut state, .SubtitleDelayLater) }
+                assert state.study.loop_mode != .Off
+                player_queue_storage_edit(mut state, .SubtitleDelayLater)
+                if known {
+                    assert state.study.loop_mode == .Off && state.transport.live_status.contains("Loop off")
+                }
+                player_queue_storage_edit(mut state, .SubtitleDelayLater)
+                assert player_check_drain_end(runner, mut state, false) == .Ok
+                assert state.session.state is .Ended && state.pending_seek_abs_ns.is_none()
+                assert state.study.loop_mode == .Off && state.study.replay_end.is_none()
+            }
+        }
+    }
+}
+
+test "natural EOF and Play restart forget an unreachable replay edge but preserve Pause End" {
+    let wake = bobine.audio.FakeWakeState.new()
+    provide { ui.WindowHost, std.sys.HostTelemetry.Live, bobine.audio.AudioWake.Fake(move wake) } {
+        let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+        defer runner.close()
+        let state = dialogue_draining_state(3_500_000_000, 3_500_000_000)
+        state.duration_ns = .Some(3_500_000_000)
+        player_study_command(mut state, .TogglePauseAtCueEnd)
+        player_study_command(mut state, .ReplayLine)
+        assert player_v10_process_pending(runner, mut state) == (.Seek { target_ns: 2_750_000_000 })
+        let gen = state.session.generation
+        assert bobine.playback.complete_seek(mut state.session, gen, state.seek_target_ns)
+        assert bobine.playback.report_eof_input(mut state.session, gen)
+        assert state.study.replay_end == .Some((4u64, 4_000_000_000i64))
+        assert player_check_drain_end(runner, mut state, false) == .Ok
+        assert state.session.state is .Ended && state.study.replay_end.is_none()
+
+        player_toggle_pause_pending(mut state)
+        assert player_v10_process_pending(runner, mut state) == (.Seek { target_ns: 0 })
+        assert bobine.playback.complete_seek(mut state.session, state.session.generation, 0)
+        player_study_step(mut state, 2_000_000_000)
+        assert !state.pending_pause
+        player_study_step(mut state, 2_500_000_000)
+        assert state.pending_pause && state.study.paused_cue_id == .Some(2u64)
+    }
+}

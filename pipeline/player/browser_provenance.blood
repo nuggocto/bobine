@@ -109,6 +109,56 @@ priv fn player_modal_raw_key_allowed(key: ui.KeyIn, mods: ui.Mods) -> bool {
     true
 }
 
+priv fn player_modal_text_shortcut(
+    state: PlayerState,
+    text: str,
+    mods: ui.Mods,
+) -> Option<(ui.KeyIn, bobine.controls.CommandId)> {
+    if !player_modal_shortcut_mods_allowed(mods) || text.is_empty() { return .None }
+
+    let decoded = std.text.decode_char(text, 0)
+    if decoded.len != text.len() || decoded.c < 32 { return .None }
+    let chord = ui.KeyChord { key_code: decoded.c, mods: bobine.controls.host_mods_to_physical_bits(mods) }
+    let .Some(cmd) = state.shortcuts.find_command(chord) else { return .None }
+    let key: ui.KeyIn = if text == " " { .Space } else { .Char { ch: decoded.c } }
+    .Some((key, cmd))
+}
+
+// Linux delivers printable Alt chords as committed text. Leave unbound
+// characters to the editor, including layouts that report AltGr as Ctrl+Alt.
+priv fn player_query_shortcut_reply(state: PlayerState, ev: ui.InputEvent) -> ui.Reply<PlayerMsg> {
+    let mods = ev.mods
+    if !player_modal_shortcut_mods_allowed(mods) { return .Pass }
+    let text = match ev.kind {
+        .Text { text } => text.clone()
+        .Key { key: .Space, repeat: false } => " "
+        _ => return .Pass
+    }
+    let top = state.overlays.topmost()
+    if player_modal_text_shortcut(state, text, mods) is .Some((key, id)) {
+        if top is .Some(.FileBrowser) && player_has_pending_browser_activate(state) {
+            return .Send(PlayerMsg.BrowserRawKey { key, mods })
+        }
+        if top is .Some(.Palette) && player_has_pending_palette_activate(state) {
+            return .Send(PlayerMsg.PaletteRawKey { key, mods })
+        }
+        return .Send(PlayerMsg.ShortcutKey { id, key })
+    }
+
+    if mods.opt && ev.kind is .Text { .. } && !text.is_empty() {
+        if top is .Some(.DialoguePanel) {
+            return .Send(PlayerMsg.Dialogue {
+                session_id: state.dialogue_session_id
+                action: .Edit(ui.FieldChange {
+                    operation: .Type, selection: state.dialogue_query_field.selection, text, time_ns: ev.time_ns
+                })
+            })
+        }
+        return player_field_op_reply(top is .Some(.FileBrowser), .Type { text, mods, time_ns: ev.time_ns })
+    }
+    .Pass
+}
+
 /// Routes every field edit through the deferred queue so one active field owns text and selection.
 priv fn player_field_on_input(
     is_topmost: bool,

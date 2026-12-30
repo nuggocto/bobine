@@ -50,7 +50,7 @@ clears that setting.
 ## Preferences and private playback
 
 Bobine saves theme, motion and shortcut edits in
-`$XDG_CONFIG_HOME/bobine/prefs.toml` and series, language and delay choices in
+`$XDG_CONFIG_HOME/bobine/prefs.toml` and bookmarks, series, languages and delays in
 `$XDG_DATA_HOME/bobine/bobine.sqlite`. The defaults are `~/.config/bobine` and
 `~/.local/share/bobine`. Use `--config-dir DIR` to keep both files together.
 Use `--private` to ignore the saved profile and discard changes on exit.
@@ -83,6 +83,24 @@ Basic ASS styles and line breaks are supported. The menu and report flag
 skipped effects such as movement and karaoke. Bitmap PGS and VobSub tracks
 are listed without rendering or text search. See the [compatibility notes](COMPATIBILITY.md#subtitle-coverage).
 
+## Replay a line
+
+With the French track active in the ASS example, press `D` and type
+`quai`. Press `Enter` to hear the selected line or press `Tab` twice
+and `Enter` to play it twice. Each pass starts 250 ms before the line,
+or at the start of the film. Use `Up` and `Down` to choose another line.
+A second active track adds a translation preview.
+
+**Loop ∞** repeats until you turn it off or seek outside the line.
+**Pause End** pauses at the end of a primary cue. **Copy** copies plain
+text. **Bookmark** adds or removes a mark and **Bookmarks** filters the
+list. With no cue available, **Bookmark** saves the current time.
+
+Choose **A-B** at two different playback positions to repeat the interval.
+Choose it again to stop. A-B and time bookmarks work even without subtitle
+timings. Closing Dialogue with `Esc` or **Close** clears repeat and automatic
+pause, restores 1× speed and keeps fullscreen active.
+
 ## Playing a film
 
 The bottom transport bar shows play/pause, time, mute and volume, speed, audio track, overflow menu, and fullscreen. While playing, the bar hides after 3 seconds of pointer idle; move the pointer over the video or press `Tab` to bring it back. Drag the scrubber to preview a position and release to seek.
@@ -95,7 +113,9 @@ The Audio Tracks, Subtitles, Playback Speed and overflow menus open above the vi
 - `Left`/`Right` or `J`/`L`: seek back and forward 5 seconds
 - `Up`/`Down`: change volume
 - `M` toggles mute, `A` cycles audio tracks and `S` cycles primary subtitles
-- `[` and `]`: lower and raise playback speed
+- `D` opens Dialogue with search focused. `R` replays a line outside the search field
+- `[` and `]` jump to the previous and next subtitle cue
+- `Ctrl+[` and `Ctrl+]` lower and raise playback speed
 - `.`: step one frame while paused
 - `F`: toggle fullscreen
 - `Ctrl+O`: file browser; `Ctrl+K` or `Ctrl+P`: command palette

@@ -3,7 +3,7 @@
 Verified against Blood `0.0.26` (`refs/tags/v0.0.26`, commit
 `5e39bf1df33b6f948a10ad29dc8060682bf0233d`) in `pkg/ui`.
 
-Bobine declares the full UI contract today. Four Linux shell limitations in
+Bobine declares the full UI contract today. Five Linux shell limitations in
 Blood prevent parts of that contract from reaching the desktop. Headless
 verification still covers Bobine's side of each gap.
 
@@ -13,6 +13,14 @@ verification still covers Bobine's side of each gap.
 | OS file drag-and-drop not wired | `pkg/ui/linux/wayland_linux.c:415-420, 423-434, 675-685`; `pkg/ui/linux/x11_linux.c` | Dropping a film from a file manager does nothing | In-app file browser (`Ctrl+O` or bare startup) and `bobine -- film.mkv` |
 | No hidden OS pointer cursor | `pkg/ui/host/abi.blood:102-113` | The bottom bar hides, but the OS cursor stays visible in fullscreen | None in the shell; bar still auto-hides |
 | Shell-owned chords intercepted | `pkg/ui/linux/shell_linux.c:838-843` | Ctrl+Q, bare F11, and Ctrl+Super+F never reach app key dispatch | Reserved in `ShortcutMap.rebind`; capture cancels cleanly on `EV_QUIT` |
+| Printable key repeats | `pkg/ui/linux/shell_linux.c:825-856` and `pkg/ui/step.blood:2965-2969` | Holding a printable shortcut can trigger it repeatedly | Bobine accepts rapid text input and suppresses explicit key repeats |
+
+## Printable keys and repeat detection
+
+Blood `0.0.26` on Linux sends plain printable keys as `EV_TEXT` without
+a corresponding printable `EV_KEY_UP`. The conversion to `InputKind.Text`
+drops repeat metadata. Bobine cannot distinguish OS repeats from rapid
+typing on that path without dropping legitimate characters.
 
 ## AT-SPI screen-reader bridge disabled on Linux
 

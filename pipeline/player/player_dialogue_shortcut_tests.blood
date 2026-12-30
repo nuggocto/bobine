@@ -1,0 +1,245 @@
+namespace bobine.pipeline
+
+priv fn dialogue_bind(mut state: PlayerState, cmd: bobine.controls.CommandId, label: str) {
+    let .Some(chord) = bobine.controls.parse_chord(label) else { assert false; return }
+    assert state.shortcuts.rebind(cmd, chord, .ClearExisting) is .Bound
+}
+
+test "Linux Alt text opens dialogue from browser and palette before or after their first paint" {
+    provide { ui.WindowHost, bobine.browser.DirReader.Memory(player_v4_empty_tree()) } {
+        for opener in [111i32, 107] {
+            for separate in [false, true] {
+                let state = dialogue_test_state()
+                dialogue_bind(mut state, .OpenDialoguePanel, "Alt+D")
+                dialogue_bind(mut state, .ReplayLine, "Alt+R")
+                let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+                defer runner.close()
+                player_transport_test_open_runner(mut runner, mut state)
+                let host = runner.window_handle(.Main)
+
+                player_transport_test_key(host, opener, 1)
+                if separate { player_v10_settle(mut runner, mut state) }
+                player_transport_test_post(host, ui.engine.EV_TEXT, 4, 0, 'd')
+                player_v10_settle(mut runner, mut state)
+                assert state.overlays.topmost() is .Some(.DialoguePanel)
+                assert player_transport_test_focus(mut runner) == player_dialogue_query_id()
+
+                player_transport_test_post(host, ui.engine.EV_TEXT, 4, 0, 'r')
+                player_v10_settle(mut runner, mut state)
+                assert state.study.query.is_empty() && state.pending_seek_abs_ns == .Some(50_000_000i64)
+            }
+        }
+    }
+}
+
+test "unbound Alt and AltGr input remains searchable in every query" {
+    provide { ui.WindowHost, bobine.browser.DirReader.Memory(player_v4_empty_tree()) } {
+        for opener in [111i32, 107, 100] {
+            let state = dialogue_test_state()
+            let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+            defer runner.close()
+            player_transport_test_open_runner(mut runner, mut state)
+            let host = runner.window_handle(.Main)
+            player_transport_test_key(host, opener, if opener == 100 { 0u32 } else { 1u32 })
+            player_v10_settle(mut runner, mut state)
+
+            player_transport_test_post(host, ui.engine.EV_TEXT, 4, 0, 'x')
+            player_transport_test_post(host, ui.engine.EV_TEXT, 5, 0, '€')
+            player_transport_test_post(host, ui.engine.EV_TEXT, 12, 0, 'é')
+            player_v10_settle(mut runner, mut state)
+            let query = match opener {
+                111 => state.file_browser.query
+                107 => state.palette.query
+                _ => state.study.query
+            }
+            assert query == "x€é"
+        }
+    }
+}
+
+test "Alt Space replays the dialogue selection in the palette activation batch and on the next turn" {
+    provide { ui.WindowHost, bobine.browser.DirReader.Memory(player_v4_empty_tree()) } {
+        for separate in [false, true] {
+            let state = dialogue_test_state()
+            dialogue_bind(mut state, .ReplayLine, "Alt+Space")
+            let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+            defer runner.close()
+            player_transport_test_open_runner(mut runner, mut state)
+            let host = runner.window_handle(.Main)
+            player_transport_test_key(host, 107, 1)
+            player_v8_text(host, "dialogue")
+            player_v10_settle(mut runner, mut state)
+            assert state.palette.selected_command() == .Some(.OpenDialoguePanel)
+
+            player_transport_test_key(host, ui.engine.HOST_KEY_ENTER, 0)
+            if separate { player_v10_settle(mut runner, mut state) }
+            player_transport_test_key(host, ui.engine.HOST_KEY_SPACE, 4)
+            player_v10_settle(mut runner, mut state)
+            assert state.study.panel_open && state.study.query.is_empty()
+            assert state.pending_seek_abs_ns == .Some(50_000_000i64)
+        }
+    }
+}
+
+test "detached shortcut input preserves modified space and text when a query gains focus" {
+    for opener in [bobine.controls.CommandId.OpenFileBrowser, .OpenCommandPalette, .OpenDialoguePanel] {
+        for text_event in [false, true] {
+            let state = dialogue_test_state()
+            state.clock.last_media_ns = 1_100_000_000
+            dialogue_bind(mut state, .ReplayLine, if text_event { "Alt+R" } else { "Alt+Space" })
+            state.pending_modal_ops.push(.RunCommand { cmd: opener })
+            let mods = ui.Mods { opt: true }
+            if text_event {
+                state.pending_modal_ops.push(.ShortcutsNav { op: .Text { text: "r", mods } })
+            } else {
+                state.pending_modal_ops.push(.ShortcutsNav { op: .RawKey { key: .Space, mods } })
+            }
+            let _ = player_controls_drain_modal_ops(mut state, 1)
+            assert state.pending_seek_abs_ns == .Some(650_000_000i64)
+            assert state.study.query.is_empty() && state.file_browser.query.is_empty() && state.palette.query.is_empty()
+        }
+    }
+}
+
+test "held replay follows mouse focus through transport menus, shortcuts and capture until release" {
+    provide { ui.WindowHost, bobine.browser.DirReader.Memory(player_v4_empty_tree()) } {
+        for target in ["speed", "audio", "overflow", "theme", "subtitles", "shortcuts", "capture"] {
+            let state = dialogue_test_state()
+            player_overlay_test_resize(mut state, 960.0, 540.0)
+            state.clock.last_media_ns = 1_100_000_000
+            dialogue_bind(mut state, .ReplayLine, "Ctrl+R")
+            let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+            defer runner.close()
+            player_transport_test_open_runner(mut runner, mut state)
+            let host = runner.window_handle(.Main)
+            player_transport_test_key(host, 114, 1)
+            let _ = player_transport_test_turn(mut runner, mut state)
+            assert state.pending_seek_abs_ns == .Some(650_000_000i64)
+            state.pending_seek_abs_ns = .None
+
+            match target {
+                "speed" => player_transport_test_click_id(mut runner, mut state, player_transport_speed_btn_id())
+                "audio" => player_transport_test_click_id(mut runner, mut state, player_transport_audio_btn_id())
+                "overflow" => player_transport_test_click_id(mut runner, mut state, player_transport_overflow_btn_id())
+                "theme" => {
+                    player_transport_test_click_id(mut runner, mut state, player_transport_overflow_btn_id())
+                    let theme = player_menu_content_id().child("menu-theme-light")
+                    player_v10_focus_node(mut runner, mut state, theme)
+                }
+                "subtitles" => player_v4_open_modal_via_overflow(mut runner, mut state, "menu-subtitles")
+                _ => {
+                    player_v4_open_modal_via_overflow(mut runner, mut state, "menu-shortcuts")
+                    if target == "capture" {
+                        let rebind = player_handoff_shortcuts_rebind_id(state, 0)
+                        player_transport_test_click_id(mut runner, mut state, rebind)
+                    }
+                }
+            }
+            assert state.overlays.has_any() && state.held_study_key.is_some()
+            player_transport_test_key(host, 114, 1 | ui.engine.MOD_REPEAT)
+            player_v10_settle(mut runner, mut state)
+            assert state.pending_seek_abs_ns.is_none()
+            assert state.shortcuts.is_capturing() == (target == "capture")
+            state.transport.suppress_space_repeat = true
+            state.transport.suppress_enter_repeat = true
+            state.transport.suppress_escape_repeat = true
+            for key in [ui.engine.HOST_KEY_SPACE, ui.engine.HOST_KEY_ENTER, ui.engine.HOST_KEY_ESCAPE] {
+                player_transport_test_post(host, ui.engine.EV_KEY_UP, 0, key.to_i64(), 0)
+            }
+            player_v10_settle(mut runner, mut state)
+            assert !state.transport.suppress_space_repeat && !state.transport.suppress_enter_repeat
+            assert !state.transport.suppress_escape_repeat && state.held_study_key.is_some()
+
+            player_transport_test_post(host, ui.engine.EV_KEY_UP, 0, 114, 0)
+            player_v10_settle(mut runner, mut state)
+            assert state.held_study_key.is_none()
+            assert state.shortcuts.is_capturing() == (target == "capture")
+
+            if target != "capture" {
+                player_transport_test_key(host, 107, 1 | ui.engine.MOD_REPEAT)
+                player_v10_settle(mut runner, mut state)
+                assert !state.palette.open
+            }
+        }
+    }
+}
+
+test "unavailable dialogue commands leave trailing text with the startup browser or palette" {
+    for source in ["palette command", "browser shortcut", "palette shortcut", "queued command"] {
+        let state = player_controls_test_state()
+        state.has_film = false
+        dialogue_bind(mut state, .OpenDialoguePanel, "Ctrl+D")
+        let cmds = ui.Cmds.new<PlayerMsg>()
+        player_execute_command(mut state, .OpenFileBrowser, mut cmds)
+        let _ = player_controls_drain_modal_ops(mut state, 1)
+        let from_palette = source.starts_with("palette")
+        if from_palette { player_execute_command(mut state, .OpenCommandPalette, mut cmds) }
+
+        let key = ui.KeyIn.Char { ch: 'd' }
+        let mods = ui.Mods { cmd: true }
+        match source {
+            "palette command" => {
+                player_palette_field_op(mut state, .Type { text: "dialogue", time_ns: 2 })
+                state.pending_modal_ops.push(.Palette { op: .ActivateSelected })
+            }
+            "browser shortcut" => player_browser_raw_key(mut state, key, mods)
+            "palette shortcut" => player_palette_raw_key(mut state, key, mods)
+            _ => state.pending_modal_ops.push(.RunCommand { cmd: .OpenDialoguePanel })
+        }
+        let edit = PlayerFieldOp.Type { text: "x", time_ns: 3 }
+        if from_palette {
+            player_palette_field_op(mut state, move edit)
+        } else {
+            player_browser_field_op(mut state, move edit)
+        }
+        let result = player_controls_drain_modal_ops(mut state, 4)
+        if source == "palette command" { assert result.palette_cmd == .Some(.OpenDialoguePanel) }
+        assert !state.study.panel_open && state.study.query.is_empty()
+        if source == "palette shortcut" {
+            assert state.palette.open && state.palette.query == "x"
+        } else {
+            assert state.overlays.topmost() is .Some(.FileBrowser) && state.file_browser.query == "x"
+        }
+    }
+}
+
+test "scrolling a focused Rebind row away blocks repeats in the same mouse-opened Shortcuts batch" {
+    provide { ui.WindowHost, bobine.browser.DirReader.Memory(player_v4_empty_tree()) } {
+        for scroll in [ui.engine.HOST_KEY_PAGE_DOWN, ui.engine.HOST_KEY_END, 0i32] {
+            for code in [114i32, 107, 111, 44] {
+                let state = dialogue_test_state()
+                player_overlay_test_resize(mut state, 960.0, 540.0)
+                state.clock.last_media_ns = 1_100_000_000
+                dialogue_bind(mut state, .ReplayLine, "Ctrl+R")
+                let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+                defer runner.close()
+                player_transport_test_open_runner(mut runner, mut state)
+                let host = runner.window_handle(.Main)
+                player_v4_open_modal_via_overflow(mut runner, mut state, "menu-shortcuts")
+                let session = state.shortcuts_session_id
+
+                for _ in 0..4 { player_transport_test_key(host, ui.engine.HOST_KEY_TAB, 0) }
+                player_v10_settle(mut runner, mut state)
+                let first = player_handoff_shortcuts_rebind_id(state, 0)
+                assert player_transport_test_focus(mut runner) == first
+                assert state.held_study_key.is_none()
+
+                if scroll == 0 {
+                    let (x, y) = player_edge_button_center(mut runner, first)
+                    player_v52_host_wheel(host, x, y, 96.0)
+                } else {
+                    player_transport_test_key(host, scroll, 0)
+                }
+                player_transport_test_key(host, code, 1 | ui.engine.MOD_REPEAT)
+                assert player_transport_test_turn(mut runner, mut state)
+                assert state.shortcuts_scroll_top > 0
+                assert player_transport_test_focus(mut runner) == player_overlays_id()
+
+                player_v4_control_turn(mut runner, mut state)
+                assert state.pending_seek_abs_ns.is_none()
+                assert !state.palette.open && !state.file_browser.open
+                assert state.shortcuts_panel_open && state.shortcuts_session_id == session
+            }
+        }
+    }
+}

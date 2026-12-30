@@ -97,6 +97,7 @@ priv fn player_show_storage_warning(mut state: PlayerState, message: str) {
 
 priv struct PlayerFilmSettings {
     file: std.path.OsPath
+    bookmarks: Vec<bobine.storage.BookmarkRecord> = []
     delays: Vec<i64> = []
     languages: Option<bobine.storage.FileLanguageChoice> = .None
     warning: str = ""
@@ -110,6 +111,13 @@ priv fn player_read_film_settings(
 ) -> PlayerFilmSettings needs { std.os.Libc, std.sys.Fs } {
     let file = player_storage_key(path, false, store.is_private())
     let settings = PlayerFilmSettings { file: file.clone() }
+    settings.bookmarks = match move (try store.list_bookmarks(file.view_of())) {
+        .Ok(marks) => marks
+        .Err(_) => {
+            settings.warning = "Cannot read bookmarks. Check storage."
+            []
+        }
+    }
     for key in keys {
         let delay = match try store.get_track_delay(file.view_of(), key) {
             .Ok(saved) => saved
@@ -150,6 +158,7 @@ priv fn player_apply_film_settings(
     explicit_track: bool,
 ) -> PlayerFilm {
     state.storage_file = settings.file.clone()
+    state.bookmarks = settings.bookmarks.clone()
     state.pending_audio_fallback = false
     if settings.languages is .Some(langs) {
         state.subtitle_lang = langs.subtitle_lang.clone()
@@ -258,10 +267,17 @@ priv fn player_queue_storage_edit(mut state: PlayerState, cmd: bobine.controls.C
     }
     state.subtitle_delay_ms = delay
     for track in mut state.subtitles.tracks {
-        if track.data.key == state.subtitle_track_key { track.delay_ms = delay }
+        if track.data.key != state.subtitle_track_key { continue }
+        track.delay_ms = delay
+        state.study_cue_end = .None
+        state.study.on_delay_changed(track.index.cue_view(), delay, state.prefs.replay_lead_in_ms)
     }
     let sign = if delay > 0 { "+" } else { "" }
     state.transport.live_status = "Subtitle delay: $sign$delay ms"
+    let limit = player_transport_clamp_position_ns(std.i64.MAX, state.duration_ns)
+    if limit > 0 && !(state.study.loop_mode is .AbRepeat) && state.study.cancel_loop_past_end(limit) {
+        state.transport.live_status.push(" · Loop off, cue past the end of the film")
+    }
     state.storage_commands.push(.Delay {
         file: state.storage_file.clone()
         key: state.subtitle_track_key.clone()
