@@ -8,7 +8,7 @@ today.
 ## Toolchain and host setup
 
 Bobine pins Blood `0.0.26` in `package.blood` (`toolchain: "0.0.26"`), separate
-from Bobine's own package version (`0.0.1`).
+from Bobine's own package version (`0.0.2`).
 
 ### Linux x86_64 prerequisites
 
@@ -71,7 +71,8 @@ point.
   and bare startup directly into the file browser.
 - `packaging/linux/bobine.desktop`: Linux desktop entry with Matroska and MP4
   MIME types and `NoDisplay=false`.
-- `packaging/nix/package.nix` and `flake.nix`: offline Nix sandbox build.
+- `packaging/nix/package.nix`, `flake.nix`, and `flake.lock`: offline Nix
+  sandbox build.
 
 ### I/O, containers, and codecs
 
@@ -131,13 +132,12 @@ point.
 - `controls/palette.blood`: fuzzy `CommandPaletteState`, default action
   catalog, and `OverlayStack` Escape dismissal priority
   (`ShortcutCapture -> Menu -> Palette -> FileBrowser`).
-- `controls/themes.blood`: Blood-native + Suie cinema `ThemeSpec` for Dark
-  (`#101016` soot canvas, `#E8605B` Blood crimson, `#E0AE57` Blood warn UI
-  highlight, `#D9A653` reserved for Suie's star), Light (`#FFFFFF` canvas,
-  `#C52B30` crimson, `#7E4F04` antique gold), and WCAG-AAA High Contrast
-  (`#000000` canvas, `#FFD666` / `#FFE600` gold), wired to `ui.tokens`,
-  `ui.Theme`, `ui.Style` hover/pressed/focus states, and effective `ui.MotionPref`;
-  see decision `0013`.
+- `controls/themes.blood`: flat `ThemeSpec` for Dark (deep black `#050507`/
+  `#0C0C0F` with Blood crimson `#E8605B`), Light (`#FFFFFF`/`#F7F7F8` with
+  Blood crimson `#C52B30`), and WCAG-AAA High Contrast (`#000000` with
+  `#FFD666`/`#FFE600`), wired to `ui.tokens`, `ui.Theme`, `ui.Style`
+  hover/pressed/focus states, and `MotionSetting` (with `#D9A653` reserved
+  for Suie's star on the empty card); see decision `0013`.
 
 ### Film playback pipeline and UI (`pipeline/player/`)
 
