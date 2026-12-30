@@ -73,7 +73,7 @@ runtime rejection, non-UTF-8 paths, and an explicit library swap through
 `./bobine --decode-check` with `BOBINE_FFMPEG_LIB_DIR` forced to a nonexistent
 directory so the swap must serve both runtime probing and decoding.
 
-Pure Blood tests in `codec/decoder_tests.blood` cover the C ABI layouts,
+Pure Blood tests in `codec/{trim_color,h264_chroma,fake_decoder,ffmpeg}_tests.blood` cover the C ABI layouts,
 license and path validation, stereo trimming, fake decoders, and the negative
 `/usr/lib` rejection without any FFmpeg libraries present. Live tests decode
 `fixtures/reference-h264-aac.mkv` when a runtime is available; if

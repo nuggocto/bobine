@@ -29,7 +29,7 @@ files open cleanly. The descriptor length and identity come from that same
 `stat_fd`. Path bytes stay in `OsPath`; only `display_path()` converts them for
 display.
 
-The MKV reader in `demux/mkv.blood` is pull-based and streaming over
+The MKV reader under `demux/mkv/` is pull-based and streaming over
 `MediaReader`. It keeps a 64 KiB read-ahead buffer and repositions its `pos`
 cursor for indexed jumps, refilling the window at the new cursor; a failed or
 empty refill clears the buffer so stale target bytes cannot be read after a

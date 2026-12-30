@@ -3,11 +3,7 @@ namespace bobine.pipeline
 priv fn player_transport_effective_volume_pct(state: PlayerState) -> u8 {
     match state.pending_volume_pct {
         .Some(pct) => pct
-        .None => if state.volume.percent != state.volume_pct {
-            state.volume.percent
-        } else {
-            state.volume_pct
-        }
+        .None => state.volume.percent
     }
 }
 
@@ -72,7 +68,7 @@ priv fn player_transport_menu_only_blocking(state: PlayerState) -> bool {
         && !state.browser_opened_in_batch
 }
 
-priv fn player_dismiss_transport_menu_for_underlying(
+priv fn player_close_transport_menu_and_restore_focus(
     mut state: PlayerState,
     mut cmds: ui.Cmds<PlayerMsg>,
 ) {
@@ -102,11 +98,6 @@ priv fn player_update_pause_live_status(mut state: PlayerState) {
     } else {
         "Paused"
     }
-}
-
-priv fn player_update_volume_live_status(mut state: PlayerState) {
-    let pct: u8 = player_transport_effective_volume_pct(state)
-    state.transport.live_status = "Volume ${pct}%"
 }
 
 priv fn player_toggle_pause_pending(mut state: PlayerState) {
@@ -172,19 +163,20 @@ priv fn player_close_transport_menu(mut state: PlayerState) {
     }
 }
 
-priv fn player_queue_relative_seek(mut state: PlayerState, delta_ns: i64) {
+priv fn player_queue_absolute_seek(mut state: PlayerState, target_ns: i64) {
+    let clamped = player_transport_clamp_position_ns(target_ns, state.duration_ns)
     state.pending_step_forward_count = 0u64
+    state.pending_seek_abs_ns = .Some(clamped)
+    state.pending_seek_delta_ns = 0i64
+    state.pending_seek_deltas.clear()
+    state.transport.live_status = "Seek to ${player_format_time_ns(clamped)}"
+}
+
+priv fn player_queue_relative_seek(mut state: PlayerState, delta_ns: i64) {
     if state.pending_seek_abs_ns is .Some(abs_ns) {
-        let next_raw: i64 = std.i64.saturating_add(abs_ns, delta_ns)
-        let next: i64 = player_transport_clamp_position_ns(
-            next_raw,
-            state.duration_ns,
-        )
-        state.pending_seek_abs_ns = .Some(next)
-        state.pending_seek_delta_ns = 0i64
-        state.pending_seek_deltas.clear()
-        state.transport.live_status = "Seek to ${player_format_time_ns(next)}"
+        player_queue_absolute_seek(mut state, std.i64.saturating_add(abs_ns, delta_ns))
     } else {
+        state.pending_step_forward_count = 0u64
         state.pending_seek_delta_ns = std.i64.saturating_add(
             state.pending_seek_delta_ns,
             delta_ns,
@@ -356,7 +348,7 @@ priv fn player_handle_transport_msg(
         }
         .TransportAction { action } => {
             if player_transport_menu_only_blocking(state) {
-                player_dismiss_transport_menu_for_underlying(mut state, mut cmds)
+                player_close_transport_menu_and_restore_focus(mut state, mut cmds)
                 return
             }
             if player_transport_blocked_by_modal(state) {
@@ -386,7 +378,7 @@ priv fn player_handle_transport_msg(
                 return
             }
             if player_transport_menu_only_blocking(state) {
-                player_dismiss_transport_menu_for_underlying(mut state, mut cmds)
+                player_close_transport_menu_and_restore_focus(mut state, mut cmds)
                 return
             }
             if player_transport_blocked_by_modal(state) || !state.has_film {
@@ -432,11 +424,7 @@ priv fn player_handle_transport_msg(
             state.transport.scrubbing = false
             state.transport.scrub_preview_ns = .None
             if commit {
-                state.pending_step_forward_count = 0u64
-                state.pending_seek_abs_ns = .Some(target)
-                state.pending_seek_delta_ns = 0i64
-                state.pending_seek_deltas.clear()
-                state.transport.live_status = "Seek to ${player_format_time_ns(target)}"
+                player_queue_absolute_seek(mut state, target)
             }
         }
         .TransportScrubCancel => {
@@ -457,11 +445,7 @@ priv fn player_handle_transport_msg(
             let target: i64 = player_scrub_ratio_to_ns(ratio, state.duration_ns)
             state.transport.scrubbing = false
             state.transport.scrub_preview_ns = .None
-            state.pending_step_forward_count = 0u64
-            state.pending_seek_abs_ns = .Some(target)
-            state.pending_seek_delta_ns = 0i64
-            state.pending_seek_deltas.clear()
-            state.transport.live_status = "Seek to ${player_format_time_ns(target)}"
+            player_queue_absolute_seek(mut state, target)
         }
         .TransportSetVolume { percent } => {
             if player_transport_blocked_by_modal(state) {
@@ -471,7 +455,7 @@ priv fn player_handle_transport_msg(
         }
         .TransportVolumeDragStart { percent } => {
             if player_transport_menu_only_blocking(state) {
-                player_dismiss_transport_menu_for_underlying(mut state, mut cmds)
+                player_close_transport_menu_and_restore_focus(mut state, mut cmds)
                 return
             }
             if player_transport_blocked_by_modal(state) {
@@ -507,8 +491,7 @@ priv fn player_handle_transport_msg(
             let same_open: bool = player_transport_menu_only_blocking(state)
                 && state.transport.active_menu == menu
             if same_open {
-                player_close_transport_menu(mut state)
-                player_focus_top_overlay(mut state, mut cmds)
+                player_close_transport_menu_and_restore_focus(mut state, mut cmds)
                 return
             }
             if player_transport_blocked_by_modal(state) {
@@ -532,8 +515,7 @@ priv fn player_handle_transport_msg(
             cmds.focus(player_menu_first_item_id(menu, state))
         }
         .TransportCloseMenu => {
-            player_close_transport_menu(mut state)
-            player_focus_top_overlay(mut state, mut cmds)
+            player_close_transport_menu_and_restore_focus(mut state, mut cmds)
         }
         .TransportCloseMenuAt { x, y } => {
             if x >= 0.0f32 && y >= 0.0f32 {
@@ -541,8 +523,7 @@ priv fn player_handle_transport_msg(
                 state.transport.last_pointer_x = x
                 state.transport.last_pointer_y = y
             }
-            player_close_transport_menu(mut state)
-            player_focus_top_overlay(mut state, mut cmds)
+            player_close_transport_menu_and_restore_focus(mut state, mut cmds)
         }
         .TransportAudioMenuScroll { delta } => {
             if player_transport_menu_only_blocking(state)
@@ -564,20 +545,18 @@ priv fn player_handle_transport_msg(
                 return
             }
             let _ = player_switch_audio_track(mut state, track)
-            player_close_transport_menu(mut state)
             state.transport.live_status = match track {
                 .Some(number) => "Audio: Track ${number}"
                 .None => "Audio: Off"
             }
-            player_focus_top_overlay(mut state, mut cmds)
+            player_close_transport_menu_and_restore_focus(mut state, mut cmds)
         }
         .TransportSelectSpeed { rate_milli } => {
             if !state.has_film {
                 return
             }
             player_set_pending_speed(mut state, rate_milli)
-            player_close_transport_menu(mut state)
-            player_focus_top_overlay(mut state, mut cmds)
+            player_close_transport_menu_and_restore_focus(mut state, mut cmds)
         }
         .TransportSetTheme { theme } => {
             player_apply_theme_and_status(mut state, theme)
@@ -586,8 +565,7 @@ priv fn player_handle_transport_msg(
             player_toggle_reduced_motion(mut state)
         }
         .TransportOverflowCommand { id } => {
-            player_close_transport_menu(mut state)
-            player_focus_top_overlay(mut state, mut cmds)
+            player_close_transport_menu_and_restore_focus(mut state, mut cmds)
             player_execute_command(mut state, id, mut cmds)
         }
         _ => ()

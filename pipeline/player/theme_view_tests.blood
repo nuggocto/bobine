@@ -1,0 +1,98 @@
+namespace bobine.pipeline
+
+test "shortcut capture leaves Reset and Rebind readable on the dialog and rows" {
+    for kind in [bobine.controls.ThemeKind.Dark, .Light, .HighContrast] {
+        let state = player_transport_test_state(false)
+        state.theme = kind
+        state.shortcuts_panel_open = true
+        state.overlays.open(.Menu)
+        let cmds = ui.Cmds.new<PlayerMsg>()
+        player_shortcut_begin_capture(mut state, state.shortcuts.bindings[0].command, 0, mut cmds)
+
+        let scene = player_controls_scene_open(state)
+        assert scene.rect_of(player_shortcut_capture_id()) is .Some(_)
+        assert scene.rect_of(player_controls_shortcuts_header_action_id(state, "shortcuts-reset")) is .Some(_)
+        assert scene.rect_of(player_handoff_shortcuts_rebind_id(state, 0)) is .Some(_)
+
+        let findings: Vec<ui.LayoutFinding> = []
+        ui.lint_contrast(scene, ui.ContrastConfig {
+            theme: kind.tokens_theme()
+            min_text: if kind is .HighContrast { 7.0 } else { 4.5 }
+        }, mut findings)
+        assert findings.is_empty()
+    }
+}
+
+test "selected speed and theme labels fit the menu and keep clean radio names" {
+    for viewport in [
+        (320.0f32, 180.0f32), (540.0, 360.0), (640.0, 280.0),
+        (640.0, 360.0), (640.0, 440.0), (960.0, 540.0),
+    ] {
+        let state = player_transport_test_state(false)
+        state.vp_w = viewport.0
+        state.vp_h = viewport.1
+        state.theme = .HighContrast
+        state.overlays.open(.Menu)
+        let content = player_menu_content_id()
+        let theme_row = if player_menu_compact_rows(state) {
+            content.child("menu-theme-row")
+        } else {
+            content
+        }
+
+        for menu in [PlayerTransportMenu.Speed, .Overflow] {
+            state.transport.active_menu = menu
+            let scene = player_controls_scene_open(state)
+            let (id, label) = if menu is .Speed {
+                (player_transport_test_speed_item_id(state, 1000), "1.0x (Normal)")
+            } else {
+                (theme_row.child("menu-theme-hc"), "High Contrast")
+            }
+            let spoken = scene.a11y.speak(id)
+            assert spoken.contains(label) && spoken.contains("radio button, checked")
+            assert !spoken.contains("✓")
+
+            for finding in ui.lint_layout(scene, ui.LayoutLintConfig { overflow_tol_pt: 0.0 }) {
+                assert !(finding.rule is .ContentOverflow)
+                assert !(finding.rule is .AuditDefect { kind: .TextOverflow })
+            }
+        }
+    }
+}
+
+test "zero volume still paints a visible thumb at the start of the rail" {
+    let state = player_transport_test_state(false)
+    state.pending_volume_pct = .Some(0)
+    let scene = player_controls_scene_open(state)
+    let track = player_a11y_volume_id().child("transport-volume-track")
+    let rail = scene.rect_of(track) ?? ui.Rect.zero()
+    assert rail.w > 0.0 && rail.h > 0.0
+
+    let thumb = scene.slab.v.decl.find(track.child("transport-volume-thumb"))
+    let painted = false
+    for mark in scene.slab.v.decl.paints {
+        if thumb == .Some(mark.node) {
+            let at = mark.mark.at
+            painted = at.x == 0.0 && at.w > 0.0 && at.w <= rail.w
+                && at.h > rail.h && mark.mark.fill.a > 0.0
+        }
+    }
+    assert painted
+}
+
+test "system reduced motion removes both panel gradients unless explicitly overridden" {
+    let state = player_transport_test_state(false)
+    state.has_film = false
+    state.system_reduced_motion = true
+    let card = player_root_id().child("root").child("empty-canvas")
+
+    for setting in [bobine.controls.MotionSetting.System, .Full] {
+        state.motion = setting
+        let scene = player_controls_scene_open(state)
+        for id in [card, player_transport_bar_id()] {
+            let .Some(index) = scene.slab.v.decl.find(id) else { assert false; return }
+            let style = scene.slab.v.decl.style_of(index.to_u64())
+            assert style.gradient.is_some() == (setting is .Full)
+        }
+    }
+}

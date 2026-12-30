@@ -12,6 +12,44 @@ priv struct PlayerModalStepResult {
     focus_target_id: Option<ui.Id>
 }
 
+priv fn player_browser_op_may_activate(op: PlayerBrowserDeferredOp) -> bool {
+    op is .ActivateSelected || op is .ActivateEntry { .. } || player_browser_op_is_space(op)
+}
+
+priv fn player_palette_op_may_activate(op: PlayerPaletteDeferredOp) -> bool {
+    op is .ActivateSelected || player_palette_op_is_space(op)
+}
+
+priv fn player_modal_immediate_cancel(
+    ops: [PlayerModalOp],
+    next_idx: u64,
+    r: PlayerModalReplayState,
+    target: PlayerHandoffTarget,
+) -> bool {
+    for i in next_idx..ops.len() {
+        match ops[i] {
+            .ModalFocusButton { .. } => continue
+            .ModalEscape => return true
+            .ShortcutsNav { op } => return op is .Escape
+            .BrowserDismiss { cancels_pending, session_id } => {
+                return target is .Browser
+                    && cancels_pending
+                    && !r.palette_session_open
+                    && !r.shortcuts_session_open
+                    && (session_id == 0u64 || session_id == r.active_browser_session_id)
+            }
+            .PaletteDismiss { cancels_pending, session_id } => {
+                return target is .Palette
+                    && cancels_pending
+                    && !r.shortcuts_session_open
+                    && (session_id == 0u64 || session_id == r.active_palette_session_id)
+            }
+            _ => return false
+        }
+    }
+    false
+}
+
 priv fn player_step_modal_ops_core(
     mut state: PlayerState,
     probe_slot: std.sync.Shared<std.sync.Mutex<PlayerProbeSlot>>,
@@ -115,13 +153,12 @@ priv fn player_step_modal_ops_core(
                     r.reopened_browser = true
                     r.browser_closed_in_batch = false
                 }
-                state.browser_scroll_top = 0u64
-                state.browser_scroll_detached = false
-                let bfield: ui.TextField = r.browser_field.clone()
-                let bpost: bool = r.browser_post_nav
-                player_modal_browser_refresh(mut state, mut bfield, mut bpost, cfg)
-                r.browser_field = bfield
-                r.browser_post_nav = bpost
+                player_modal_browser_refresh(
+                    mut state,
+                    mut r.browser_field,
+                    mut r.browser_post_nav,
+                    cfg,
+                )
             }
             .BrowserDismiss { cancels_pending: _, session_id } => {
                 let dismiss_ok: bool = if session_id == 0u64 {
@@ -243,21 +280,8 @@ priv fn player_step_modal_ops_core(
                 if browser_pointer_click {
                     r.handoff_focus = .BrowserQuery
                 }
-                let browser_entry_activate: bool = match browser_op {
-                    .ActivateEntry { entry: _ } => true
-                    _ => false
-                }
-                let browser_probe_cancel: bool = if player_browser_op_is_activate(browser_op)
-                    || player_browser_op_is_space(browser_op)
-                    || browser_entry_activate {
-                    player_modal_immediate_browser_cancel(
-                        ops.view_of(),
-                        idx + 1u64,
-                        r,
-                    )
-                } else {
-                    false
-                }
+                let browser_probe_cancel = player_browser_op_may_activate(browser_op)
+                    && player_modal_immediate_cancel(ops.view_of(), idx + 1u64, r, .Browser)
                 player_modal_apply_browser_op(
                     mut state,
                     mut r,
@@ -283,16 +307,8 @@ priv fn player_step_modal_ops_core(
                         r.handoff_focus = .PaletteQuery
                     }
                 }
-                let palette_probe_cancel: bool = if player_palette_op_is_activate(palette_op)
-                    || player_palette_op_is_space(palette_op) {
-                    player_modal_immediate_palette_cancel(
-                        ops.view_of(),
-                        idx + 1u64,
-                        r,
-                    )
-                } else {
-                    false
-                }
+                let palette_probe_cancel = player_palette_op_may_activate(palette_op)
+                    && player_modal_immediate_cancel(ops.view_of(), idx + 1u64, r, .Palette)
                 player_modal_apply_palette_op_replay(
                     mut state,
                     mut r,
@@ -311,11 +327,7 @@ priv fn player_step_modal_ops_core(
                     && session_id == r.active_palette_session_id
                     && !(r.handoff_target is .Browser)
                     && !(r.handoff_target is .Shortcuts)
-                    && !player_modal_immediate_palette_cancel(
-                        ops.view_of(),
-                        idx + 1u64,
-                        r,
-                    ) {
+                    && !player_modal_immediate_cancel(ops.view_of(), idx + 1u64, r, .Palette) {
                     r.palette_cmd = .Some(cmd)
                     player_modal_activate_command(
                         mut state,
@@ -350,17 +362,8 @@ priv fn player_step_modal_ops_core(
                     } else if r.palette_session_open {
                         match player_shortcuts_nav_to_palette(move op) {
                             .Some(palette_op) => {
-                                let palette_probe_cancel: bool =
-                                    if player_palette_op_is_activate(palette_op)
-                                        || player_palette_op_is_space(palette_op) {
-                                    player_modal_immediate_palette_cancel(
-                                        ops.view_of(),
-                                        idx + 1u64,
-                                        r,
-                                    )
-                                } else {
-                                    false
-                                }
+                                let palette_probe_cancel = player_palette_op_may_activate(palette_op)
+                                    && player_modal_immediate_cancel(ops.view_of(), idx + 1u64, r, .Palette)
                                 player_modal_apply_palette_modal_op(
                                     mut state,
                                     mut r,
@@ -381,22 +384,8 @@ priv fn player_step_modal_ops_core(
                     } else if r.browser_session_open {
                         match player_shortcuts_nav_to_browser(move op) {
                             .Some(browser_op) => {
-                                let browser_entry_activate: bool = match browser_op {
-                                    .ActivateEntry { entry: _ } => true
-                                    _ => false
-                                }
-                                let browser_probe_cancel: bool =
-                                    if player_browser_op_is_activate(browser_op)
-                                        || player_browser_op_is_space(browser_op)
-                                        || browser_entry_activate {
-                                    player_modal_immediate_browser_cancel(
-                                        ops.view_of(),
-                                        idx + 1u64,
-                                        r,
-                                    )
-                                } else {
-                                    false
-                                }
+                                let browser_probe_cancel = player_browser_op_may_activate(browser_op)
+                                    && player_modal_immediate_cancel(ops.view_of(), idx + 1u64, r, .Browser)
                                 player_modal_apply_browser_modal_op(
                                     mut state,
                                     mut r,
@@ -539,11 +528,7 @@ priv fn player_step_modal_ops_core(
     state.palette_committed_open = state.palette.open
     state.shortcuts_committed_open = state.shortcuts_panel_open
     state.transport.suppress_space_repeat = r.suppress_space_repeat
-    if state.file_browser.open {
-        state.browser_query_field = r.browser_field.clone()
-        state.browser_committed_field = r.browser_field
-        state.browser_committed_query = state.file_browser.query.clone()
-    } else if state.pending_browser_open_path is .Some(_) {
+    if state.file_browser.open || state.pending_browser_open_path is .Some(_) {
         state.browser_query_field = r.browser_field.clone()
         state.browser_committed_field = r.browser_field
         state.browser_committed_query = state.file_browser.query.clone()

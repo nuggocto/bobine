@@ -17,18 +17,6 @@ priv fn player_browser_find_entry_pos(
     .None
 }
 
-priv fn player_browser_select_named_entry(
-    mut state: PlayerState,
-    name_bytes: [u8],
-) {
-    match player_browser_find_entry_pos(state, name_bytes) {
-        .Some(pos) => {
-            state.file_browser.selected = pos
-        }
-        .None => ()
-    }
-}
-
 priv fn player_browser_restore_entry_selection(
     mut state: PlayerState,
     name_bytes: [u8],
@@ -94,9 +82,7 @@ priv fn player_has_pending_browser_activate(state: PlayerState) -> bool {
         let op: PlayerModalOp = state.pending_modal_ops[i].clone()
         match move op {
             .Browser { op: browser_op } => {
-                if browser_op is .ActivateSelected
-                    || browser_op is .ActivateEntry { .. }
-                    || player_browser_op_is_space(browser_op) {
+                if player_browser_op_may_activate(browser_op) {
                     activate_ix = .Some(i)
                 } else if browser_op is .Refresh { session_id: _ } {
                     lifecycle_ix = .Some(i)
@@ -132,16 +118,8 @@ priv fn player_browser_field_changed(
     mut state: PlayerState,
     change: ui.FieldChange,
 ) {
-    let operation: ui.FieldOperation = change.operation
-    let selection: ui.doc.Selection = change.selection
-    let text: str = change.text.clone()
-    let time_ns: u64 = change.time_ns
-    let _ = state.browser_query_field.apply_change(change)
-    state.pending_modal_ops.push(.Browser {
-        op: .FieldOp {
-            op: .NativeChange { operation, selection, text, time_ns }
-        }
-    })
+    let op = player_apply_native_change(mut state.browser_query_field, change)
+    state.pending_modal_ops.push(.Browser { op: .FieldOp { op: op } })
 }
 
 priv fn player_browser_apply_activation_entry(
@@ -274,53 +252,13 @@ priv fn player_browser_execute_op(
             }
         }
         .FieldOp { op: field_op } => {
-            let before_query: str = active_field.value.clone()
-            match move field_op {
-                .Copy { key: _, mods: _ } => player_field_copy(active_field, clipboard),
-                .Cut { time_ns: _, key: _, mods: _ } => {
-                    player_field_cut(mut active_field, clipboard)
-                }
-                .PasteClipboard { time_ns: _, key: _, mods: _ } => {
-                    player_field_paste_clipboard(mut active_field, clipboard)
-                }
-                .PointerClick {
-                    local_x,
-                    extend,
-                    clicks,
-                    field_w,
-                    time_ns,
-                    was_focused,
-                } => {
-                    let at: u64 = click_at(
-                        mut active_field,
-                        local_x,
-                        field_w,
-                        was_focused,
-                    )
-                    player_apply_field_pointer_click(
-                        mut active_field,
-                        at,
-                        local_x,
-                        extend,
-                        clicks,
-                        time_ns,
-                    )
-                }
-                .PointerDrag { local_x, field_w } => {
-                    let at: u64 = click_at(
-                        mut active_field,
-                        local_x,
-                        field_w,
-                        true,
-                    )
-                    let anchor: u64 = active_field.selection.anchor
-                    active_field.select(anchor, at)
-                }
-                other => {
-                    player_apply_field_op_state(mut active_field, move other, post_nav_active)
-                }
-            }
-            if active_field.value != before_query {
+            if player_replay_field_op(
+                mut active_field,
+                move field_op,
+                post_nav_active,
+                clipboard,
+                click_at,
+            ) {
                 let next_query: str = active_field.value.clone()
                 state.file_browser.set_query(next_query.clone())
                 state.browser_committed_query = next_query
@@ -412,12 +350,7 @@ priv fn player_browser_execute_op(
     false
 }
 
-priv fn player_modal_browser_refresh(
-    mut state: PlayerState,
-    mut browser_field: ui.TextField,
-    mut browser_post_nav: bool,
-    cfg: PlayerConfig,
-) needs { bobine.browser.DirReader } {
+priv fn player_reset_browser_listing(mut state: PlayerState) {
     state.browser_scroll_top = 0u64
     state.browser_scroll_detached = false
     state.file_browser.entries.clear()
@@ -426,6 +359,15 @@ priv fn player_modal_browser_refresh(
     state.file_browser.query = ""
     state.file_browser.error_message = .None
     state.file_browser.truncated = false
+}
+
+priv fn player_modal_browser_refresh(
+    mut state: PlayerState,
+    mut browser_field: ui.TextField,
+    mut browser_post_nav: bool,
+    cfg: PlayerConfig,
+) needs { bobine.browser.DirReader } {
+    player_reset_browser_listing(mut state)
     let initial_dir: std.path.OsPath = player_browser_initial_dir_for_state(state, cfg)
     state.file_browser.current_dir = initial_dir.clone()
     state.file_browser.open_dir(initial_dir)
@@ -450,89 +392,7 @@ priv fn player_modal_handoff_open_browser(
     if !state.query_blurred_in_batch {
         state.browser_query_focused = true
     }
-    state.file_browser.entries.clear()
-    state.file_browser.filtered_indices.clear()
-    state.file_browser.selected = 0u64
-    state.file_browser.query = ""
     state.browser_query_field = ui.TextField {}
-    state.file_browser.error_message = .None
-    state.file_browser.truncated = false
-    state.browser_entered_directory = false
     player_modal_browser_refresh(mut state, mut browser_field, mut browser_post_nav, cfg)
     state.browser_entered_directory = false
-}
-
-priv fn player_modal_immediate_browser_cancel(
-    ops: [PlayerModalOp],
-    next_idx: u64,
-    r: PlayerModalReplayState,
-) -> bool {
-    let i: u64 = next_idx
-    while i < ops.len() {
-        match ops[i] {
-            .ModalFocusButton { .. } => i += 1u64
-            _ => break
-        }
-    }
-    if i >= ops.len() {
-        return false
-    }
-    match ops[i] {
-        .ModalEscape => true
-        .BrowserDismiss { cancels_pending, session_id } => {
-            cancels_pending
-                && !r.palette_session_open
-                && !r.shortcuts_session_open
-                && (session_id == 0u64
-                    || session_id == r.active_browser_session_id)
-        }
-        .ShortcutsNav { op } => op is .Escape
-        _ => false
-    }
-}
-
-priv fn player_modal_immediate_palette_cancel(
-    ops: [PlayerModalOp],
-    next_idx: u64,
-    r: PlayerModalReplayState,
-) -> bool {
-    let i: u64 = next_idx
-    while i < ops.len() {
-        match ops[i] {
-            .ModalFocusButton { .. } => i += 1u64
-            _ => break
-        }
-    }
-    if i >= ops.len() {
-        return false
-    }
-    match ops[i] {
-        .ModalEscape => true
-        .PaletteDismiss { cancels_pending, session_id } => {
-            cancels_pending
-                && !r.shortcuts_session_open
-                && (session_id == 0u64
-                    || session_id == r.active_palette_session_id)
-        }
-        .ShortcutsNav { op } => op is .Escape
-        _ => false
-    }
-}
-
-priv fn player_step_browser_ops(
-    mut state: PlayerState,
-    probe_slot: std.sync.Shared<std.sync.Mutex<PlayerProbeSlot>>,
-    probe_req_ch: std.sync.Channel<u8>,
-    runner_now_ns: u64,
-    cfg: PlayerConfig,
-) -> bool needs {
-    bobine.browser.DirReader,
-} {
-    player_step_modal_ops(
-        mut state,
-        probe_slot,
-        probe_req_ch,
-        runner_now_ns,
-        cfg,
-    ).changed
 }

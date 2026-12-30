@@ -23,80 +23,38 @@ priv fn player_poll_audio_pending(
                             let now_ns: u64 = std.perf.now_ns()
                             let want_pause: bool = state.session.intent is .Pause
                                 || state.session.state is .Seeking
-                            if want_pause {
-                                if player_queue_cmd(cmd_ch, .Pause { seq: seq }) {
-                                    state.audio_pending = .WaitPause {
-                                        seq: seq
-                                        sample_rate: config.sample_rate
-                                    }
-                                    state.audio_pending_deadline_ns = std.u64.saturating_add(
-                                        now_ns,
-                                        PLAYER_AUDIO_REPLY_TIMEOUT_NS,
-                                    )
-                                    state.audio_pending_retry_ns = .Some(std.u64.saturating_add(
-                                        player_current_runner_ns(runner),
-                                        PLAYER_TARGET_PICTURE_SLICE_NS,
-                                    ))
-                                } else {
-                                    state.audio_pending_retry_ns = .None
-                                    outcome = player_fail_audio_startup(
-                                        mut state,
-                                        bridge,
-                                        audio_pkt_q,
-                                        .AudioUnavailable,
-                                        now_ns,
-                                    )
-                                }
+                            let cmd: PlayerAudioCmd = if want_pause {
+                                .Pause { seq: seq }
                             } else {
-                                if player_queue_cmd(
-                                    cmd_ch,
-                                    .Start {
-                                        seq: seq
-                                        generation: state.session.generation
-                                    },
-                                ) {
-                                    state.audio_pending = .WaitStart {
-                                        seq: seq
-                                        sample_rate: config.sample_rate
-                                    }
-                                    state.audio_pending_deadline_ns = std.u64.saturating_add(
-                                        now_ns,
-                                        PLAYER_AUDIO_REPLY_TIMEOUT_NS,
-                                    )
-                                    state.audio_pending_retry_ns = .Some(std.u64.saturating_add(
-                                        player_current_runner_ns(runner),
-                                        PLAYER_TARGET_PICTURE_SLICE_NS,
-                                    ))
+                                .Start { seq: seq, generation: state.session.generation }
+                            }
+                            if player_queue_cmd(cmd_ch, cmd) {
+                                state.audio_pending = if want_pause {
+                                    .WaitPause { seq: seq, sample_rate: config.sample_rate }
                                 } else {
-                                    state.audio_pending_retry_ns = .None
-                                    outcome = player_fail_audio_startup(
-                                        mut state,
-                                        bridge,
-                                        audio_pkt_q,
-                                        .AudioUnavailable,
-                                        now_ns,
-                                    )
+                                    .WaitStart { seq: seq, sample_rate: config.sample_rate }
                                 }
+                                state.audio_pending_deadline_ns = std.u64.saturating_add(
+                                    now_ns,
+                                    PLAYER_AUDIO_REPLY_TIMEOUT_NS,
+                                )
+                                state.audio_pending_retry_ns = .Some(std.u64.saturating_add(
+                                    player_current_runner_ns(runner),
+                                    PLAYER_TARGET_PICTURE_SLICE_NS,
+                                ))
+                            } else {
+                                outcome = player_fail_audio_startup(
+                                    mut state,
+                                    bridge,
+                                    audio_pkt_q,
+                                    .AudioUnavailable,
+                                    now_ns,
+                                )
                             }
                             draining = false
                         }
-                        .OpenFailed { cause: _ } => {
+                        .OpenFailed { cause: _ } | .ResamplerFailed => {
                             let now_ns: u64 = std.perf.now_ns()
-                            state.audio_pending = .None
-                            state.audio_pending_retry_ns = .None
-                            outcome = player_fail_audio_startup(
-                                mut state,
-                                bridge,
-                                audio_pkt_q,
-                                .AudioUnavailable,
-                                now_ns,
-                            )
-                            draining = false
-                        }
-                        .ResamplerFailed => {
-                            let now_ns: u64 = std.perf.now_ns()
-                            state.audio_pending = .None
-                            state.audio_pending_retry_ns = .None
                             outcome = player_fail_audio_startup(
                                 mut state,
                                 bridge,
@@ -108,8 +66,6 @@ priv fn player_poll_audio_pending(
                         }
                         .DecoderFailed { err } => {
                             let now_ns: u64 = std.perf.now_ns()
-                            state.audio_pending = .None
-                            state.audio_pending_retry_ns = .None
                             outcome = player_fail_audio_startup(
                                 mut state,
                                 bridge,
@@ -125,8 +81,6 @@ priv fn player_poll_audio_pending(
                         let now_ns: u64 = std.perf.now_ns()
                         let snap = player_bridge_snapshot(bridge)
                         if snap.audio_done {
-                            state.audio_pending = .None
-                            state.audio_pending_retry_ns = .None
                             outcome = player_fail_audio_startup(
                                 mut state,
                                 bridge,
@@ -215,8 +169,6 @@ priv fn player_poll_audio_pending(
                     }
                     .Err(.Closed) => {
                         let now_ns: u64 = std.perf.now_ns()
-                        state.audio_pending = .None
-                        state.audio_pending_retry_ns = .None
                         outcome = player_fail_audio_startup(
                             mut state,
                             bridge,
@@ -334,8 +286,6 @@ priv fn player_poll_audio_pending(
                                     }
                                     _ => {
                                         let now_ns: u64 = std.perf.now_ns()
-                                        state.audio_pending = .None
-                                        state.audio_pending_retry_ns = .None
                                         outcome = player_fail_audio_startup(
                                             mut state,
                                             bridge,
@@ -359,19 +309,8 @@ priv fn player_poll_audio_pending(
                             && (snap.audio_waiting_for_packets || snap.audio_eof)
                         if natural_wait {
                             player_start_audio_gap_mode(runner, mut state, now_ns)
-                        } else if now_ns >= state.audio_pending_deadline_ns {
-                            state.audio_pending = .None
-                            state.audio_pending_retry_ns = .None
-                            outcome = player_fail_audio_startup(
-                                mut state,
-                                bridge,
-                                audio_pkt_q,
-                                .AudioUnavailable,
-                                now_ns,
-                            )
-                        } else if snap.audio_done && !snap.audio_eof {
-                            state.audio_pending = .None
-                            state.audio_pending_retry_ns = .None
+                        } else if now_ns >= state.audio_pending_deadline_ns
+                            || (snap.audio_done && !snap.audio_eof) {
                             outcome = player_fail_audio_startup(
                                 mut state,
                                 bridge,
@@ -389,8 +328,6 @@ priv fn player_poll_audio_pending(
                     }
                     .Err(.Closed) => {
                         let now_ns: u64 = std.perf.now_ns()
-                        state.audio_pending = .None
-                        state.audio_pending_retry_ns = .None
                         outcome = player_fail_audio_startup(
                             mut state,
                             bridge,

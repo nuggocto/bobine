@@ -22,7 +22,7 @@ blood build
 ./bobine --ffmpeg-lib-dir "$PWD/build/ffmpeg/lib" -- fixtures/reference-h264-aac.mp4
 ```
 
-Themes are `dark`, `light`, and `high-contrast`. `--headless` runs the player loop offscreen for tests and diagnostics.
+Themes are `dark` (soot, Blood crimson, and Suie gold), `light`, and WCAG-AAA `high-contrast`. `--headless` runs the player loop offscreen for tests and diagnostics.
 
 ## Playing a film
 

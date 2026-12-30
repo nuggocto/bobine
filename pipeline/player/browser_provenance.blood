@@ -387,8 +387,7 @@ priv fn player_field_stateless_scroll(
 
 /// Matches `FieldLine.shape`'s deterministic hostless grapheme fallback for windowless replays.
 priv fn player_field_hostless_hit_with_scroll(
-    value: str,
-    caret: u64,
+    mut field: ui.TextField,
     target: f32,
     field_w: f32,
     use_scroll: bool,
@@ -399,9 +398,9 @@ priv fn player_field_hostless_hit_with_scroll(
     xs.push(0.0f32)
     let at: u64 = 0u64
     let width: f32 = 0.0f32
-    while at < value.len() {
-        let next: u64 = value.next_grapheme(at)
-        let cells = std.text.grapheme_width(value[at..next])
+    while at < field.value.len() {
+        let next: u64 = field.value.next_grapheme(at)
+        let cells = std.text.grapheme_width(field.value[at..next])
         width += cells.to_f32() * 13.0f32 * 0.55f32
         boundaries.push(next)
         xs.push(width)
@@ -411,7 +410,7 @@ priv fn player_field_hostless_hit_with_scroll(
     if count <= 1u64 {
         return 0u64
     }
-    let clamped_caret: u64 = if caret > value.len() { value.len() } else { caret }
+    let clamped_caret = std.num.min(field.selection.caret, field.value.len())
     let caret_index: u64 = 0u64
     for i in 0..count {
         if boundaries[i] <= clamped_caret {
@@ -520,10 +519,39 @@ priv fn player_apply_field_edit(
     })
 }
 
+priv fn player_apply_native_change(mut field: ui.TextField, change: ui.FieldChange) -> PlayerFieldOp {
+    let op = PlayerFieldOp.NativeChange {
+        operation: change.operation
+        selection: change.selection
+        text: change.text.clone()
+        time_ns: change.time_ns
+    }
+    let _ = field.apply_change(change)
+    op
+}
+
+priv fn player_replay_field_op(
+    mut field: ui.TextField,
+    move op: PlayerFieldOp,
+    post_nav_active: bool,
+    clipboard: (move PlayerClipboardRequest) -> PlayerClipboardReply,
+    click_at: (mut ui.TextField, f32, f32, bool) -> u64,
+) -> bool {
+    let before_query = field.value.clone()
+    match move op {
+        .Copy { .. } => player_field_copy(field, clipboard)
+        .Cut { .. } => player_field_cut(mut field, clipboard)
+        .PasteClipboard { .. } => player_field_paste_clipboard(mut field, clipboard)
+        other => player_apply_field_op_state(mut field, move other, post_nav_active, click_at)
+    }
+    field.value != before_query
+}
+
 priv fn player_apply_field_op_state(
     mut f: ui.TextField,
     move op: PlayerFieldOp,
     post_nav_active: bool,
+    click_at: (mut ui.TextField, f32, f32, bool) -> u64,
 ) {
     match move op {
         .Type { text, time_ns, mods: _, repeat: _ } => {
@@ -616,23 +644,11 @@ priv fn player_apply_field_op_state(
             time_ns,
             was_focused,
         } => {
-            let at: u64 = player_field_hostless_hit_with_scroll(
-                f.value,
-                f.selection.caret,
-                local_x,
-                field_w,
-                was_focused,
-            )
+            let at: u64 = click_at(mut f, local_x, field_w, was_focused)
             player_apply_field_pointer_click(mut f, at, local_x, extend, clicks, time_ns)
         }
         .PointerDrag { local_x, field_w } => {
-            let at: u64 = player_field_hostless_hit_with_scroll(
-                f.value,
-                f.selection.caret,
-                local_x,
-                field_w,
-                true,
-            )
+            let at: u64 = click_at(mut f, local_x, field_w, true)
             let anchor: u64 = f.selection.anchor
             f.select(anchor, at)
         }
@@ -640,5 +656,5 @@ priv fn player_apply_field_op_state(
 }
 
 priv fn player_apply_field_op(mut f: ui.TextField, move op: PlayerFieldOp) {
-    player_apply_field_op_state(mut f, move op, false)
+    player_apply_field_op_state(mut f, move op, false, player_field_hostless_hit_with_scroll)
 }

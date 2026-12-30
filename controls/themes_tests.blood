@@ -1,38 +1,53 @@
 namespace bobine.controls
 
-priv fn th_test_aa(spec: ThemeSpec) {
-    let surfaces: [u32; 3] = [spec.bg_rgb, spec.surface_rgb, spec.surface_raised_rgb]
-    let inks: [u32; 5] = [
-        spec.text_rgb,
-        spec.muted_rgb,
-        spec.accent_rgb,
-        spec.focus_ring_rgb,
-        spec.danger_rgb,
-    ]
-    for s in 0..3u64 {
-        for i in 0..5u64 {
-            assert ui.tokens.meets_aa(inks[i], surfaces[s])
-        }
+priv fn th_check_pair(kind: ThemeKind, ink: u32, surface: u32) {
+    if kind is .HighContrast {
+        assert ui.tokens.meets_aaa(ink, surface)
+    } else {
+        assert ui.tokens.meets_aa(ink, surface)
     }
-    assert ui.tokens.meets_aa(spec.accent_text_rgb, spec.accent_rgb)
 }
 
-priv fn th_test_aaa(spec: ThemeSpec) {
-    let surfaces: [u32; 3] = [spec.bg_rgb, spec.surface_rgb, spec.surface_raised_rgb]
-    let inks: [u32; 6] = [
-        spec.text_rgb,
-        spec.muted_rgb,
-        spec.accent_rgb,
-        spec.border_rgb,
-        spec.focus_ring_rgb,
-        spec.danger_rgb,
+priv fn th_stroke_rgb(stroke: Option<ui.Color>) -> u32 {
+    let ink = stroke ?? ui.Color.clear()
+    assert ink.a == 1.0
+    let r = ui.linear_to_srgb_u8(ink.r).to_u32()
+    let g = ui.linear_to_srgb_u8(ink.g).to_u32()
+    let b = ui.linear_to_srgb_u8(ink.b).to_u32()
+    (r << 16u32) | (g << 8u32) | b
+}
+
+priv fn th_check_contrast(spec: ThemeSpec) {
+    let surfaces = [
+        spec.bg_rgb, spec.surface_rgb, spec.surface_raised_rgb,
+        spec.hover_rgb, spec.active_rgb, spec.card_rgb,
     ]
-    for s in 0..3u64 {
-        for i in 0..6u64 {
-            assert ui.tokens.meets_aaa(inks[i], surfaces[s])
+    let inks = [
+        spec.text_rgb, spec.muted_rgb, spec.subtle_rgb, spec.accent_rgb,
+        spec.highlight_rgb, spec.focus_ring_rgb, spec.danger_rgb,
+    ]
+    for surface in surfaces {
+        for ink in inks {
+            th_check_pair(spec.kind, ink, surface)
+        }
+        if spec.kind is .HighContrast {
+            th_check_pair(spec.kind, spec.border_rgb, surface)
         }
     }
-    assert ui.tokens.meets_aaa(spec.accent_text_rgb, spec.accent_rgb)
+
+    th_check_pair(spec.kind, spec.star_rgb, spec.bg_rgb)
+
+    let rail = th_stroke_rgb(spec.rail_style().border)
+    let minimum: f32 = if spec.kind is .HighContrast { 7.0 } else { 3.0 }
+    for surface in [spec.surface_rgb, spec.surface_raised_rgb] {
+        assert ui.tokens.contrast_ratio(rail, surface) >= minimum
+    }
+
+    let focus = th_stroke_rgb(spec.button_style(.Accent).pressed_border)
+    for fill in [spec.accent_rgb, spec.accent_hover_rgb, spec.accent_pressed_rgb] {
+        th_check_pair(spec.kind, focus, fill)
+        th_check_pair(spec.kind, spec.accent_text_rgb, fill)
+    }
 }
 
 test "ThemeKind cycles, labels, parses aliases, and maps tokens themes" {
@@ -81,12 +96,21 @@ test "Dark and Light themes meet WCAG AA and High Contrast meets WCAG AAA everyw
     assert hc.kind == .HighContrast
     assert hc.tokens_theme is .Dark
 
-    th_test_aa(dark)
-    th_test_aa(light)
-    th_test_aaa(hc)
+    th_check_contrast(dark)
+    th_check_contrast(light)
+    th_check_contrast(hc)
+}
 
-    assert ui.tokens.meets_aaa(hc.text_rgb, hc.bg_rgb)
-    assert ui.tokens.meets_aaa(hc.muted_rgb, hc.surface_raised_rgb)
-    assert ui.tokens.meets_aaa(hc.accent_rgb, hc.surface_raised_rgb)
-    assert ui.tokens.meets_aaa(hc.danger_rgb, hc.surface_raised_rgb)
+test "panel gradients require full motion and flatten in High Contrast" {
+    let system_reduced = MotionSetting.System.to_motion_pref(true)
+    for kind in [ThemeKind.Dark, .Light, .HighContrast] {
+        let spec = ThemeSpec.for_kind(kind)
+        for top in [spec.card_rgb, spec.surface_raised_rgb] {
+            for pref in [ui.MotionPref.Reduced, .Instant, system_reduced] {
+                assert spec.panel_gradient(pref, top).gradient is .None
+            }
+            let full = spec.panel_gradient(.Full, top)
+            assert full.gradient.is_some() == !(kind is .HighContrast)
+        }
+    }
 }

@@ -13,7 +13,8 @@ priv fn player_dialog_button(
     move msg: PlayerMsg,
 ) {
     let h: f32 = player_dialog_button_h(compact)
-    v.button_box(key, label, .Hug, .Fixed { pt: h }, style, move msg)
+    let focused = player_focus_style(mut v, key, style)
+    v.button_box(key, label, .Hug, .Fixed { pt: h }, focused, move msg)
     v.on_input { move ev =>
         player_modal_button_on_input(
             state,
@@ -84,54 +85,20 @@ priv fn player_draw_browser_modal(
     let scrim_style = v.style(ui.Style {
         overlay: false
         blocks_input: false
-        opacity: if ghost { 0.001 } else { 1.0 }
         bg: .Some(ui_theme.bg.with_alpha(0.72))
     })
-    let panel_style = v.style(spec.panel_style())
-    let surface_style = v.style(spec.surface_style())
-    let input_style = v.style(spec.input_style())
-    let compact_input_style = v.style(spec.input_style().with_pad_xy(6.0, 2.0))
-    let title_style = v.style(spec.text_style(false))
-    let muted_style = v.style(spec.text_style(true))
-    let button_style = v.style(spec.button_style(.Default))
-    let accent_button_style = v.style(spec.button_style(.Accent))
-    let compact_button_style = v.style(spec.button_style(.Default).with_pad_xy(6.0, 2.0))
-    let compact_accent_button_style = v.style(spec.button_style(.Accent).with_pad_xy(6.0, 2.0))
-    let row_normal_style = v.style(spec.row_style(.Normal))
-    let row_selected_style = v.style(spec.row_style(.Selected))
-    let selected_text_style = v.style(
-        spec.text_style(false).with_color(ui.Color.from_rgb(spec.accent_text_rgb, 1.0)),
-    )
-    let error_style = v.style(
-        ui.Style.plain()
-            .with_bg(ui.Color.from_rgb(spec.surface_raised_rgb, 1.0))
-            .with_color(ui.Color.from_rgb(spec.danger_rgb, 1.0))
-            .with_border(spec.border_w, ui.Color.from_rgb(spec.danger_rgb, 1.0))
-            .with_radius(spec.radius_sm),
-    )
-    let compact_error_style = v.style(
-        ui.Style.plain()
-            .with_bg(ui.Color.from_rgb(spec.surface_raised_rgb, 1.0))
-            .with_color(ui.Color.from_rgb(spec.danger_rgb, 1.0))
-            .with_border(spec.border_w, ui.Color.from_rgb(spec.danger_rgb, 1.0))
-            .with_radius(spec.radius_sm)
-            .with_pad_xy(4.0, 1.0),
-    )
-    let notice_style = v.style(
-        ui.Style.plain()
-            .with_bg(ui.Color.from_rgb(spec.surface_raised_rgb, 1.0))
-            .with_color(ui.Color.from_rgb(spec.text_rgb, 1.0))
-            .with_border(spec.border_w, ui.Color.from_rgb(spec.accent_rgb, 1.0))
-            .with_radius(spec.radius_sm),
-    )
-    let compact_notice_style = v.style(
-        ui.Style.plain()
-            .with_bg(ui.Color.from_rgb(spec.surface_raised_rgb, 1.0))
-            .with_color(ui.Color.from_rgb(spec.text_rgb, 1.0))
-            .with_border(spec.border_w, ui.Color.from_rgb(spec.accent_rgb, 1.0))
-            .with_radius(spec.radius_sm)
-            .with_pad_xy(4.0, 1.0),
-    )
+    let styles = player_dialog_styles(mut v, spec, compact)
+    let input = if compact { spec.input_style().with_pad_xy(6.0, 2.0) } else { spec.input_style() }
+    let input_style = v.style(input)
+    let error_style = v.style(spec.text_style(false)
+        .with_color(ui.Color.from_rgb(spec.danger_rgb, 1.0))
+        .with_pad_xy(6.0, 0.0))
+    let notice_style = v.style(spec.highlight_style().with_pad_xy(6.0, 0.0))
+    let hidden_style = if state.file_browser.show_hidden {
+        v.style(spec.button_style(.Active).with_pad_xy(if compact { 6.0 } else { 8.0 }, 2.0))
+    } else {
+        styles.button
+    }
 
     let has_error: bool = state.file_browser.error_message is .Some(_)
     let total: u64 = state.file_browser.filtered_indices.len()
@@ -160,8 +127,7 @@ priv fn player_draw_browser_modal(
     let content_w: f32 = metrics.dlg_w - metrics.pad * 2.0
     let list_inner_w: f32 = content_w - list_pad * 2.0
     let row_inner_w: f32 = list_inner_w - row_pad_x * 2.0
-    let open_pad_x: f32 = if compact { 12.0 } else { 16.0 }
-    let open_w: f32 = v.measure_text("Open", font) + open_pad_x + 2.0
+    let open_w = player_dialog_action_width(mut v, "Open", styles.button)
     let mark_w: f32 = v.measure_text("[FILE]", font)
     let name_budget_raw: f32 = row_inner_w - mark_w - open_w - row_gap * 2.0
     let name_budget: f32 = if name_budget_raw > 0.0 { name_budget_raw } else { 0.0 }
@@ -176,13 +142,21 @@ priv fn player_draw_browser_modal(
             pad: ui.Insets.xy(metrics.margin_x, metrics.margin_y)
         }, |mut v| {
             v.col("browser-dialog", ui.Box {
-                style: panel_style
+                style: styles.panel
                 w: .Fixed { pt: metrics.dlg_w }
                 h: .Fixed { pt: metrics.dlg_h }
                 gap: metrics.gap
                 pad: ui.Insets.all(metrics.pad)
             }, |mut v| {
                 v.describe_dialog()
+                let banner_y = metrics.pad + header_h + field_h + 2.0 * metrics.gap
+                if has_error {
+                    player_browser_banner(mut v, spec, metrics, banner_y, spec.danger_rgb)
+                }
+                if state.file_browser.truncated {
+                    let offset = if has_error { banner_h + metrics.gap } else { 0.0 }
+                    player_browser_banner(mut v, spec, metrics, banner_y + offset, spec.highlight_rgb)
+                }
                 v.key(ui.KeyIn.Escape, ui.Mods {}, .Escape)
                 player_register_modal_shortcuts(mut v, state.shortcuts)
 
@@ -192,19 +166,14 @@ priv fn player_draw_browser_modal(
                     gap: header_gap
                     align: .Center
                 }, |mut v| {
-                    v.text("browser-title", compact_title, title_style)
+                    v.text("browser-title", compact_title, styles.heading)
                     if !compact || metrics.dlg_w >= 360.0 {
                         let dir_text: str = player_header_dir_text(
                             state.file_browser.current_dir.display_safe(),
                             metrics.dlg_w,
                             compact,
                         )
-                        v.text("browser-dir", dir_text, muted_style)
-                    }
-                    let up_style: ui.StyleId = if compact {
-                        compact_button_style
-                    } else {
-                        button_style
+                        v.text_box("browser-dir", dir_text, .Fill, .Hug, styles.muted)
                     }
                     v.row_ix(state.browser_session_id, ui.Box {
                         w: .Hug
@@ -212,7 +181,7 @@ priv fn player_draw_browser_modal(
                         align: .Center
                     }, |mut v| {
                         player_dialog_button(
-                            state, mut v, "browser-up", "Up", up_style, compact,
+                            state, mut v, "browser-up", "Up", styles.button, compact,
                             .BrowserUp, state.browser_session_id,
                             PlayerModalButtonIdentity.None,
                             .BrowserParent { session_id: state.browser_session_id },
@@ -224,13 +193,13 @@ priv fn player_draw_browser_modal(
                         }
                         player_dialog_button(
                             state, mut v, "browser-hidden", hidden_label,
-                            up_style, compact, .BrowserHidden,
+                            hidden_style, compact, .BrowserHidden,
                             state.browser_session_id,
                             PlayerModalButtonIdentity.None,
                             .BrowserToggleHidden { session_id: state.browser_session_id },
                         )
                         player_dialog_button(
-                            state, mut v, "browser-close", "Close", up_style, compact,
+                            state, mut v, "browser-close", "Close", styles.button, compact,
                             .BrowserClose, state.browser_session_id,
                             PlayerModalButtonIdentity.None,
                             .BrowserClose { session_id: state.browser_session_id },
@@ -238,19 +207,15 @@ priv fn player_draw_browser_modal(
                     })
                 })
 
-                let active_input_style: ui.StyleId = if compact {
-                    compact_input_style
-                } else {
-                    input_style
-                }
                 let field_pad_left: f32 = if compact { 6.0 } else { 10.0 }
+                let field_style = player_focus_style(mut v, "browser-query", input_style)
                 v.text_field(
                     "browser-query",
                     "Filter files",
                     state.browser_query_field,
                     ui.FieldSpec {
                         h: .Fixed { pt: field_h }
-                        style: active_input_style
+                        style: field_style
                     },
                 ) { move change =>
                     PlayerMsg.BrowserFieldChanged { change: move change }
@@ -281,34 +246,24 @@ priv fn player_draw_browser_modal(
 
                 if state.file_browser.error_message is .Some(message) {
                     let fitted: str = player_fit_single_line(mut v, message, banner_text_w)
-                    let active_style: ui.StyleId = if compact {
-                        compact_error_style
-                    } else {
-                        error_style
-                    }
                     v.text_box(
                         "browser-error",
                         fitted,
                         .Fill,
                         .Fixed { pt: banner_h },
-                        active_style,
+                        error_style,
                     )
                 }
                 if state.file_browser.truncated {
                     let raw_label: str =
                         "Showing first ${state.file_browser.entries.len()} entries (directory truncated)"
                     let fitted: str = player_fit_single_line(mut v, raw_label, banner_text_w)
-                    let active_style: ui.StyleId = if compact {
-                        compact_notice_style
-                    } else {
-                        notice_style
-                    }
                     v.text_box(
                         "browser-truncated",
                         fitted,
                         .Fill,
                         .Fixed { pt: banner_h },
-                        active_style,
+                        notice_style,
                     )
                 }
                 if !compact && total > visible_rows {
@@ -317,12 +272,12 @@ priv fn player_draw_browser_modal(
                         range_label,
                         .Hug,
                         .Fixed { pt: player_dialog_range_h(metrics) },
-                        muted_style,
+                        styles.muted,
                     )
                 }
 
                 v.col("browser-list", ui.Box {
-                    style: surface_style
+                    style: styles.list
                     w: .Fill
                     h: .Fill
                     min_h: 28.0
@@ -333,14 +288,9 @@ priv fn player_draw_browser_modal(
                         let entry_index: u64 = state.file_browser.filtered_indices[pos]
                         let selected: bool = pos == state.file_browser.selected
                         let row_style: ui.StyleId = if selected {
-                            row_selected_style
+                            styles.selected
                         } else {
-                            row_normal_style
-                        }
-                        let name_style: ui.StyleId = if selected {
-                            selected_text_style
-                        } else {
-                            title_style
+                            styles.row
                         }
                         let marker: str = if state.file_browser.entries[entry_index].kind
                             is .Directory {
@@ -351,28 +301,16 @@ priv fn player_draw_browser_modal(
                             "[FILE]"
                         }
                         let mark_style: ui.StyleId = if selected {
-                            selected_text_style
+                            styles.highlight
                         } else {
-                            muted_style
+                            styles.muted
                         }
                         let fitted_name: str = player_fit_single_line(
                             mut v,
                             state.file_browser.entries[entry_index].display_name,
                             name_budget,
                         )
-                        let open_style: ui.StyleId = if selected {
-                            if compact {
-                                compact_accent_button_style
-                            } else {
-                                accent_button_style
-                            }
-                        } else {
-                            if compact {
-                                compact_button_style
-                            } else {
-                                button_style
-                            }
-                        }
+                        let open_style = if selected { styles.primary } else { styles.button }
                         let row_key: Vec<u8> = player_browser_row_key_bytes(
                             state.browser_session_id,
                             state.file_browser.current_dir,
@@ -387,7 +325,7 @@ priv fn player_draw_browser_modal(
                             pad: ui.Insets.xy(row_pad_x, row_pad_y)
                         }, |mut v| {
                             v.text("browser-mark", marker, mark_style)
-                            v.text("browser-name", fitted_name, name_style)
+                            v.text_box("browser-name", fitted_name, if compact { .Hug } else { .Fill }, .Hug, styles.text)
                             player_dialog_button(
                                 state, mut v, "browser-open", "Open", open_style,
                                 compact, .BrowserRow { pos: pos },
@@ -460,24 +398,11 @@ priv fn player_draw_palette_modal(
     let scrim_style = v.style(ui.Style {
         overlay: false
         blocks_input: false
-        opacity: if ghost { 0.001 } else { 1.0 }
         bg: .Some(ui_theme.bg.with_alpha(0.72))
     })
-    let panel_style = v.style(spec.panel_style())
-    let surface_style = v.style(spec.surface_style())
-    let input_style = v.style(spec.input_style())
-    let compact_input_style = v.style(spec.input_style().with_pad_xy(6.0, 2.0))
-    let title_style = v.style(spec.text_style(false))
-    let muted_style = v.style(spec.text_style(true))
-    let button_style = v.style(spec.button_style(.Default))
-    let accent_button_style = v.style(spec.button_style(.Accent))
-    let compact_button_style = v.style(spec.button_style(.Default).with_pad_xy(6.0, 2.0))
-    let compact_accent_button_style = v.style(spec.button_style(.Accent).with_pad_xy(6.0, 2.0))
-    let row_normal_style = v.style(spec.row_style(.Normal))
-    let row_selected_style = v.style(spec.row_style(.Selected))
-    let selected_text_style = v.style(
-        spec.text_style(false).with_color(ui.Color.from_rgb(spec.accent_text_rgb, 1.0)),
-    )
+    let styles = player_dialog_styles(mut v, spec, compact)
+    let input = if compact { spec.input_style().with_pad_xy(6.0, 2.0) } else { spec.input_style() }
+    let input_style = v.style(input)
 
     let total: u64 = state.palette.matches.len()
     let visible_rows: u64 = player_palette_visible_rows(metrics)
@@ -501,9 +426,8 @@ priv fn player_draw_palette_modal(
     let content_w: f32 = metrics.dlg_w - metrics.pad * 2.0
     let list_inner_w: f32 = content_w - list_pad * 2.0
     let row_inner_w: f32 = list_inner_w - row_pad_x * 2.0
-    let run_pad_x: f32 = if compact { 12.0 } else { 16.0 }
-    let run_w: f32 = v.measure_text("Run", font) + run_pad_x + 2.0
-    let meta_budget_raw: f32 = row_inner_w - run_w - row_gap * 3.0
+    let run_w = player_dialog_action_width(mut v, "Run", styles.button)
+    let meta_budget_raw: f32 = row_inner_w - run_w - row_gap * 3.0 - 12.0
     let meta_budget: f32 = if meta_budget_raw > 0.0 { meta_budget_raw } else { 0.0 }
 
     v.stack("palette-modal", ui.Box { style: scrim_style, w: .Fill, h: .Fill }, |mut v| {
@@ -515,7 +439,7 @@ priv fn player_draw_palette_modal(
             pad: ui.Insets.xy(metrics.margin_x, metrics.margin_y)
         }, |mut v| {
             v.col("palette-dialog", ui.Box {
-                style: panel_style
+                style: styles.panel
                 w: .Fixed { pt: metrics.dlg_w }
                 h: .Fixed { pt: metrics.dlg_h }
                 gap: metrics.gap
@@ -531,19 +455,14 @@ priv fn player_draw_palette_modal(
                     gap: header_gap
                     align: .Center
                 }, |mut v| {
-                    v.text("palette-title", compact_title, title_style)
-                    let close_style: ui.StyleId = if compact {
-                        compact_button_style
-                    } else {
-                        button_style
-                    }
+                    v.text_box("palette-title", compact_title, .Fill, .Hug, styles.heading)
                     v.row_ix(state.palette_session_id, ui.Box {
                         w: .Hug
                         gap: header_gap
                         align: .Center
                     }, |mut v| {
                         player_dialog_button(
-                            state, mut v, "palette-close", "Close", close_style,
+                            state, mut v, "palette-close", "Close", styles.button,
                             compact, .PaletteClose, state.palette_session_id,
                             PlayerModalButtonIdentity.None,
                             .PaletteClose { session_id: state.palette_session_id },
@@ -551,19 +470,15 @@ priv fn player_draw_palette_modal(
                     })
                 })
 
-                let active_input_style: ui.StyleId = if compact {
-                    compact_input_style
-                } else {
-                    input_style
-                }
                 let field_pad_left: f32 = if compact { 6.0 } else { 10.0 }
+                let field_style = player_focus_style(mut v, "palette-query", input_style)
                 v.text_field(
                     "palette-query",
                     "Search commands",
                     state.palette_query_field,
                     ui.FieldSpec {
                         h: .Fixed { pt: field_h }
-                        style: active_input_style
+                        style: field_style
                     },
                 ) { move change =>
                     PlayerMsg.PaletteFieldChanged { change: move change }
@@ -598,12 +513,12 @@ priv fn player_draw_palette_modal(
                         range_label,
                         .Hug,
                         .Fixed { pt: player_dialog_range_h(metrics) },
-                        muted_style,
+                        styles.muted,
                     )
                 }
 
                 v.col("palette-list", ui.Box {
-                    style: surface_style
+                    style: styles.list
                     w: .Fill
                     h: .Fill
                     min_h: 28.0
@@ -613,14 +528,9 @@ priv fn player_draw_palette_modal(
                     for pos in window_start..window_end {
                         let selected: bool = pos == state.palette.selected
                         let row_style: ui.StyleId = if selected {
-                            row_selected_style
+                            styles.selected
                         } else {
-                            row_normal_style
-                        }
-                        let title_text_style: ui.StyleId = if selected {
-                            selected_text_style
-                        } else {
-                            title_style
+                            styles.row
                         }
                         let title_cap: f32 = meta_budget * 0.45
                         let fitted_title: str = player_fit_single_line(
@@ -651,24 +561,7 @@ priv fn player_draw_palette_modal(
                             state.palette.matches[pos].shortcut_label,
                             key_cap,
                         )
-                        let pick_style: ui.StyleId = if selected {
-                            if compact {
-                                compact_accent_button_style
-                            } else {
-                                accent_button_style
-                            }
-                        } else {
-                            if compact {
-                                compact_button_style
-                            } else {
-                                button_style
-                            }
-                        }
-                        let meta_style: ui.StyleId = if selected {
-                            selected_text_style
-                        } else {
-                            muted_style
-                        }
+                        let pick_style = if selected { styles.primary } else { styles.button }
                         let row_key: u64 =
                             player_palette_row_key(state, state.palette.matches[pos].command)
                         v.row_ix(row_key, ui.Box {
@@ -679,9 +572,20 @@ priv fn player_draw_palette_modal(
                             align: .Center
                             pad: ui.Insets.xy(row_pad_x, row_pad_y)
                         }, |mut v| {
-                            v.text("palette-item-title", fitted_title, title_text_style)
-                            v.text("palette-item-category", fitted_category, meta_style)
-                            v.text("palette-item-key", fitted_key, meta_style)
+                            let offset = if compact {
+                                row_pad_x + title_used + category_used + row_gap * 2.0
+                            } else {
+                                0.0 - row_pad_x - row_gap - run_w
+                            }
+                            let key_w = player_keycap(
+                                mut v, spec, fitted_key, styles.keycap, offset, compact,
+                            )
+                            let title_w: ui.Sizing = if compact { .Hug } else { .Fill }
+                            v.text_box("palette-item-title", fitted_title, title_w, .Hug, styles.text)
+                            v.text("palette-item-category", fitted_category, styles.muted)
+                            v.text_box(
+                                "palette-item-key", fitted_key, .Fixed { pt: key_w }, .Hug, styles.keycap,
+                            )
                             player_dialog_button(
                                 state, mut v, "palette-pick", "Run", pick_style,
                                 compact, .PaletteRow { pos: pos },
@@ -710,7 +614,11 @@ priv fn player_draw_palette_modal(
     })
 }
 
-priv fn player_draw_overlays(state: PlayerState, mut v: ui.View<PlayerMsg>) {
+priv fn player_draw_overlays(
+    state: PlayerState,
+    spec: bobine.controls.ThemeSpec,
+    mut v: ui.View<PlayerMsg>,
+) {
     let top_overlay: Option<bobine.controls.OverlayKind> = state.overlays.topmost()
     let has_overlay: bool = state.overlays.has_any() && top_overlay is .Some(_)
     let batch_switch: bool = state.palette_opened_in_batch
@@ -733,7 +641,6 @@ priv fn player_draw_overlays(state: PlayerState, mut v: ui.View<PlayerMsg>) {
     let shortcuts_ghost: bool = state.shortcuts_committed_open
         && !shortcuts_topmost
         && batch_switch
-    let spec = bobine.controls.ThemeSpec.for_kind(state.theme)
     let ui_theme = spec.to_ui_theme()
     let overlays_layer: bool = has_overlay || !state.pending_modal_ops.is_empty()
     let barrier_style = v.style(ui.Style { overlay: overlays_layer, blocks_input: has_overlay && !batch_switch })
