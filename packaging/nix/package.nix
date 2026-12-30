@@ -319,7 +319,7 @@ let
 
     outputHashMode = "recursive";
     outputHashAlgo = "sha256";
-    outputHash = "sha256-uJG9fekyxz89dBl17t1Sn4w3a88NY/ZgohZiocMeO+4=";
+    outputHash = "sha256-ql/ES57V3jWxXuaCfAyILWJ3rXVNkYIESCYh14QGvcA=";
 
     dontConfigure = true;
     dontBuild = true;
@@ -333,7 +333,7 @@ let
       mkdir -p "$out"
       "${bloodToolchain}/blood" pkg fetch
       # Strip the 46 MiB bare git mirror; `blood --frozen pkg fetch` validates the
-      # 15 content-addressed package directories and receipt files offline.
+      # 17 content-addressed package directories and receipt files offline.
       rm -rf "$out/git"
     '';
   };
