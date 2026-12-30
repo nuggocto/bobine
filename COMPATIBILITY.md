@@ -5,7 +5,7 @@ against. A combination is claimed only when the fixture exists and the status
 below was earned by running it. Combinations that fail are kept in the table
 until they pass, or listed as unsupported with the reason.
 
-Verified with Blood `0.0.26` (`toolchain: "0.0.26"` in `package.blood`).
+Verified with Blood `0.0.28` (`toolchain: "0.0.28"` in `package.blood`).
 
 ## Status ladder
 
@@ -394,7 +394,7 @@ Headless `ui.app.Runner` tests in
 `pipeline/player/player_transport_v9_tests.blood`,
 `pipeline/player/player_transport_v10_tests.blood`,
 `pipeline/player/player_transport_v11_tests.blood`, and scene/a11y tests in
-`pipeline/player/player_a11y_tape_tests.blood` passed with Blood `0.0.26`:
+`pipeline/player/player_a11y_tape_tests.blood` passed with Blood `0.0.28`:
 
 | Area | Verified behavior |
 | --- | --- |
@@ -408,8 +408,16 @@ Headless `ui.app.Runner` tests in
 | Desktop entry | `packaging/linux/bobine.desktop` declares `NoDisplay=false`, `Exec=bobine -- %f`, and MKV/MP4 MIME types; `desktop-file-validate packaging/linux/bobine.desktop` exits 0. |
 | Accessibility and `ui.Tape` | `Scene.a11y` exposes "Seek position" and "Volume" labels, delivered textual values (`node.value_len > 0`, `speak` containing `"00:05 / 00:10"`, `"75%"`, or `"Muted, 75%"`), and slider range marks `(current, 0, max)` updating for playback position, scrub preview, and volume changes. Slider nodes keep the `Button` role while `decl.marks` retain `MARK_SLIDER`; unknown duration omits the range mark and exposes disabled text. The polite live region updates for mute, pause, theme, motion, and speed with `FakeShell.a11y_updates` increasing; scripted `.MuteAt`/`.SpeedAt`/`.SecondSpeedAt` announce the resolved live status; menu items expose radio/switch states and empty canvas exposes the "Bobine" heading. A `ui.Tape` keyboard run tabs and shift-tabs across controls, toggles Mute with `Space` without altering pause state, opens Overflow with `Enter`, toggles Reduced Motion, and closes with `Escape` with non-idle frame kinds. Tab walks skip inert containers, and clicks outside the menu panel rect close the menu while panel padding does not. Dark, Light, and High Contrast themes with system/reduced motion render with `OutlineText` at 960x540 and 320x180. |
 
+Headless input tests cover precise trackpad motion, extreme finite deltas,
+discrete wheel steps and scrolling across directory and panel changes.
+At 320×180, scrolling a focused subtitle track out of view leaves `Enter`
+on a visible track without changing the selected language. Browser and
+palette tests cover pastes ending in a combining accent and separate undo
+of a Japanese IME commit truncated at the 4,096-byte limit.
+
 Live Linux host limitations for AT-SPI announcements, OS drag-and-drop,
-hidden pointer cursor, and shell-owned chords are documented in
+hidden pointer cursor, shell-owned chords and printable key repeats are
+documented in
 [docs/linux-host-gaps.md](docs/linux-host-gaps.md).
 
 ## Profiles and custom themes
@@ -458,6 +466,8 @@ XWayland, PipeWire-ALSA) using the `--opt 3 --lto thin` `./bobine` binary:
 Input latency was not measured. The 320×180 pause run also reported an
 audio interruption on resume, so the benchmark remains incomplete.
 
+## Blood 0.0.28 test results
+
 With `BOBINE_FFMPEG_LIB_DIR=/tmp/bobine-ffmpeg-lgpl-prefix/lib`, both
 `blood test` and `BLOOD_THREADS=1 blood test` reported
-`listed=0 picked=1223 executed=1223 passed=1223 failed=0 skipped=0 refused=0`.
+`listed=0 picked=1237 executed=1237 passed=1237 failed=0 skipped=0 refused=0`.

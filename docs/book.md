@@ -1,20 +1,20 @@
 # Bobine engineering book
 
-Bobine is an offline desktop media player written in Blood `0.0.26`. The
+Bobine is an offline desktop media player written in Blood `0.0.28`. The
 product specification and acceptance criteria live in [PROJECT.md](../PROJECT.md).
 This book covers setup, architecture, and daily commands as the codebase stands
 today.
 
 ## Toolchain and host setup
 
-Bobine pins Blood `0.0.26` in `package.blood` (`toolchain: "0.0.26"`), separate
+Bobine pins Blood `0.0.28` in `package.blood` (`toolchain: "0.0.28"`), separate
 from Bobine's own package version (`0.0.2`).
 
 ### Linux x86_64 prerequisites
 
 Building and running the desktop window requires:
 
-- Blood `0.0.26` with its matching `std-store`
+- Blood `0.0.28` with its matching `std-store`
 - Clang 19+ (`23.1.7` on the reference host)
 - `wgpu-native` v29 in the host layout expected by `pkg/ui`:
   - `/usr/local/include/webgpu/webgpu.h`
@@ -36,8 +36,8 @@ cache in a fixed-output derivation, and compiles the default FFmpeg library
 path into the binary without adding FFmpeg `NEEDED` entries; see decision
 `0007`.
 
-Bobine targets Blood `0.0.26` (`refs/tags/v0.0.26`, commit
-`5e39bf1df33b6f948a10ad29dc8060682bf0233d`). Linux host limitations that keep
+Bobine targets Blood `0.0.28` (`refs/tags/v0.0.28`, commit
+`c3b7430d145ebedb7248e0b92a86780d14c8c211`). Linux host limitations that keep
 parts of the UI contract from reaching live desktop sessions are tracked in
 [docs/linux-host-gaps.md](linux-host-gaps.md).
 
@@ -61,7 +61,7 @@ point.
 
 ### Entry point, CLI, and desktop integration
 
-- `package.blood` / `package.lock`: manifest and pinned Blood `v0.0.26`
+- `package.blood` / `package.lock`: manifest and pinned Blood `v0.0.28`
   dependencies (`abi`, `audio`, `bsqlite`, `ffv1`, `fuzzy`, `toml`, `ui`, `ui.app`, `ui.doc`,
   `ui.tokens`) plus the ALSA C shim.
 - `main.blood` and `cli/{options,parse,decode_check,decode_check_video,pattern_check}.blood`:
@@ -160,6 +160,10 @@ errors. Check permissions and repair malformed TOML before retrying.
 `--private` skips both files, opens an in-memory database before probing the
 film and omits the path from reports. A private session can still read an
 explicit `--theme-file`.
+
+The storage worker seeds each persistent SQLite connection from the host
+through `std.sys.Random`. Private databases and tests use `Random.Fixed`,
+so opening the in-memory fallback does not depend on host entropy.
 
 `storage/prefs.blood` reads up to 256 KiB and uses TOML edits and
 `write_atomic_os` to preserve comments. Check syntax and unknown keys if
@@ -298,7 +302,10 @@ when its lead-in still fits. Restarting after natural end preserves the
 
 Press `S` to pick a primary track and `D` to open Dialogue. Search takes
 keyboard input and IME commits. The browser, palette and Dialogue search
-fields recognize bound Alt shortcuts, including Alt+Space, even in the
+fields accept up to 4,096 UTF-8 bytes each. Bobine folds line breaks before
+applying `ui.doc.LengthLimit` to the replacement. A paste or IME commit
+stops at the last whole grapheme that fits and remains one undo step.
+These fields recognize bound Alt shortcuts, including Alt+Space, even in the
 same input batch that opens a field. Unbound AltGr characters still type
 normally. Opening Dialogue closes the other panels and focuses search.
 Even before the first repaint, `Shift+Tab` goes to Close and `Tab` visits
@@ -323,10 +330,17 @@ cue steps and the first letter of a search such as `day`.
 
 Use `Up`, `Down`, `PageUp`, `PageDown`, `Home` or `End` to move the selection.
 After `Tab` focuses a row, navigation starts from that row. The wheel
-scrolls without changing the selection. Press `Enter` or click a row to
-replay. Outside the field, `R` replays a line. On the canvas, `[` and `]` jump
-between adjusted cue starts and `Ctrl+[` and `Ctrl+]` change speed. Saved
-bindings take precedence.
+scrolls without changing the selection. The browser, palette, shortcuts,
+Dialogue and both track menus accumulate precise trackpad motion in
+24-point steps. A discrete wheel event moves at least one row.
+Changing panels, changing directories or navigating a list with the keyboard
+clears any partial step. Wheel events after a command in the same input batch
+apply to the list that command opens. If scrolling hides the focused subtitle
+track, focus moves to the first visible track so `Enter` can select it.
+
+In Dialogue, press `Enter` or click a row to replay. Outside the field, `R`
+replays a line. On the canvas, `[` and `]` jump between adjusted cue starts and
+`Ctrl+[` and `Ctrl+]` change speed. Saved bindings take precedence.
 
 `pipeline/player/dialogue_view.blood` draws a window of results with
 adjusted timestamps, bookmark markers and overlapping secondary text.
@@ -455,11 +469,10 @@ Bobine declares semantic labels, roles, slider range marks and textual values,
 radio/switch states, headings, and a polite `transport-live` region verified
 without a display via `Scene.a11y`, `FakeShell`, `OutlineText`, and `ui.Tape`.
 
-Four Blood `0.0.26` Linux shell gaps still affect live desktop sessions: the
-AT-SPI screen-reader bridge is disabled, OS file drag-and-drop is not wired,
-`PointerCursor` has no hidden variant, and the shell intercepts `Ctrl+Q`, bare
-`F11`, and `Ctrl+Super+F`. See [docs/linux-host-gaps.md](linux-host-gaps.md)
-and decision `0012`.
+Blood `0.0.28` still disables the Linux AT-SPI bridge and lacks OS file
+drag-and-drop and a hidden pointer cursor. The shell intercepts `Ctrl+Q`,
+bare `F11` and `Ctrl+Super+F`. Printable text events lose repeat information.
+See [docs/linux-host-gaps.md](linux-host-gaps.md) and decision `0012`.
 
 ## Core design constraints
 

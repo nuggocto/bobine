@@ -102,10 +102,12 @@ priv fn bookmark_contract(mut store: BobineStore, file: [u8]) needs { std.sys.Fs
     assert (try store.add_bookmark(file, 1, "", "x".repeat(16_385))) is .Err(.Limit)
 }
 
-priv fn store_contract(mode: StoreMode) needs { std.sys.Fs } fails { StoreError } {
+priv fn store_contract(mode: StoreMode) needs { std.sys.Fs, std.sys.Random } fails { StoreError } {
     let store = BobineStore.open(mode)?
     defer BobineStore.close(move store)
     assert store.is_private() == (mode is .Private)
+    let random = store.db.query("SELECT length(randomblob(8))") catch { e => fail .Database(e) }
+    assert row_int(random, 0, 0)? == 8
     let file: [u8] = b"/tmp/dir\xff/show\xfe/ep1.mkv"
     series_contract(mut store, file)?
     delay_contract(mut store, file)?
@@ -113,7 +115,7 @@ priv fn store_contract(mode: StoreMode) needs { std.sys.Fs } fails { StoreError 
 }
 
 test "private store implements the full contract with all filesystem writes denied" {
-    provide { std.sys.Fs.Empty } {
+    provide { std.sys.Fs.Empty, std.sys.Random.Fixed } {
         store_contract(.Private)?
         let fresh = BobineStore.open(.Private)?
         defer BobineStore.close(move fresh)
@@ -123,7 +125,7 @@ test "private store implements the full contract with all filesystem writes deni
 }
 
 test "persistent store implements the same contract and reopens after a private session" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Fixed } {
         let temp = std.test.TempDir.with_prefix("bobine-store")?
         defer std.test.TempDir.close_quiet(move temp)
         let path = temp.join("bobine.sqlite")?
@@ -148,7 +150,7 @@ test "persistent store implements the same contract and reopens after a private 
 }
 
 test "a future schema version is refused without replacing the database" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Fixed } {
         let temp = std.test.TempDir.with_prefix("bobine-version")?
         defer std.test.TempDir.close_quiet(move temp)
         let path = temp.join("state.db")?
@@ -173,7 +175,7 @@ test "a future schema version is refused without replacing the database" {
 }
 
 test "series and bookmark limits reject new entries while allowing updates and removals" {
-    provide { std.sys.Fs.Empty } {
+    provide { std.sys.Fs.Empty, std.sys.Random.Fixed } {
         let store = BobineStore.open(.Private)?
         defer BobineStore.close(move store)
         for i in 0..1024 {
@@ -199,7 +201,7 @@ test "series and bookmark limits reject new entries while allowing updates and r
 }
 
 test "direct SQL cannot bypass playback record bounds on read" {
-    provide { std.sys.Fs.Empty } {
+    provide { std.sys.Fs.Empty, std.sys.Random.Fixed } {
         let store = BobineStore.open(.Private)?
         defer BobineStore.close(move store)
         let huge = bsqlite.OwnedVal.text("x".repeat(65_536))

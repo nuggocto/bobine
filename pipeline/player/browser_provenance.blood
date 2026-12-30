@@ -6,6 +6,7 @@ priv fn player_browser_field_focus_changed(mut state: PlayerState, focused: bool
 }
 
 priv fn player_clear_pointer_drags(mut state: PlayerState) {
+    state.wheel_remainder = .None
     state.browser_pointer_dragging = false
     state.palette_pointer_dragging = false
     state.transport.scrubbing = false
@@ -393,15 +394,10 @@ priv fn player_field_on_input(
                 }
             }
         }
-        ui.InputKind.Text { text } => {
-            if !mods.cmd && !mods.ctrl && !text.is_empty() {
-                player_field_op_reply(
-                    is_browser,
-                    .Type { text: text, time_ns: time_ns, mods: mods },
-                )
-            } else {
-                .Pass
-            }
+        // A pending activation can redirect a chord to the canvas. FieldChange
+        // drops modifiers, but distinguishes composed commits from typing.
+        ui.InputKind.Text { text } if pending_activate && mods.shift && !mods.cmd && !mods.ctrl => {
+            player_field_op_reply(is_browser, .Type { text, time_ns, mods })
         }
         _ => .Pass,
     }
@@ -546,12 +542,37 @@ priv fn player_field_paste_clipboard(
         .Read { text } => {
             if text is .Some(value) {
                 if !value.is_empty() {
-                    let _ = field.paste(value)
+                    player_apply_field_edit(mut field, .Paste, value, 0)
                 }
             }
         }
         _ => ()
     }
+}
+
+priv const PLAYER_QUERY_BYTES: u64 = 4096
+
+// Replay can target a different selection after navigation. Fit each edit against
+// the actual field, leaving the original operation available for that replay.
+priv fn player_apply_query_change(mut field: ui.TextField, change: ui.FieldChange) {
+    if change.basis is .Some(rev) && rev != field.rev { return }
+    if change.text.len() <= PLAYER_QUERY_BYTES.saturating_sub(field.value.len()) {
+        let _ = field.apply_change(change)
+        return
+    }
+
+    let clean = ui.field_single_line(change.text)
+    if change.selection != field.selection {
+        field.select(change.selection.anchor, change.selection.caret)
+    }
+    let limit = ui.doc.LengthLimit { unit: .Bytes, max: PLAYER_QUERY_BYTES }
+    let end = limit.fit_replace(field.value, field.selection, clean)
+    let _ = field.apply_change(ui.FieldChange {
+        operation: change.operation
+        selection: field.selection
+        text: clean[0..end].clone()
+        time_ns: change.time_ns
+    })
 }
 
 priv fn player_apply_field_edit(
@@ -560,7 +581,7 @@ priv fn player_apply_field_edit(
     text: str,
     time_ns: u64,
 ) {
-    let _ = f.apply_change(ui.FieldChange {
+    player_apply_query_change(mut f, ui.FieldChange {
         operation: operation
         selection: f.selection
         text: text.clone()
@@ -570,14 +591,16 @@ priv fn player_apply_field_edit(
 }
 
 priv fn player_apply_native_change(mut field: ui.TextField, change: ui.FieldChange) -> PlayerFieldOp {
-    let op = PlayerFieldOp.NativeChange {
-        operation: change.operation
-        selection: change.selection
-        text: change.text.clone()
-        time_ns: change.time_ns
-    }
-    let _ = field.apply_change(change)
-    op
+    // A handoff can expose another field with its own caret. Preserve an
+    // explicit replacement range, but replay ordinary input at that caret.
+    let at_caret = change.selection == field.selection
+    player_apply_query_change(mut field, change)
+    let text = change.text.clone()
+    let time_ns = change.time_ns
+    if at_caret && change.operation is .Type { return .Type { text, time_ns } }
+    if at_caret && change.operation is .Commit { return .Commit { text, time_ns } }
+
+    .NativeChange { operation: change.operation, selection: change.selection, text, time_ns }
 }
 
 priv fn player_replay_field_op(
@@ -657,7 +680,7 @@ priv fn player_apply_field_op_state(
                 } else {
                     selection
                 }
-                let _ = f.apply_change(ui.FieldChange {
+                player_apply_query_change(mut f, ui.FieldChange {
                     operation: operation
                     selection: next_selection
                     text: text

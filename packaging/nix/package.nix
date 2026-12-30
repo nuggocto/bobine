@@ -24,8 +24,8 @@
   bloodCpu ? "x86-64-v3",
 }:
 let
-  bloodVersion = "0.0.26";
-  bloodHash = "sha256-SNhVlUCDERKuNdVpnbmQ7sUXZWbu6OOsKVBf005iweY=";
+  bloodVersion = "0.0.28";
+  bloodHash = "sha256-ZyL0jsBAcBdZXAU5aCB3EyOFYHcQ8WV+N2aISmSDNls=";
 
   ffmpegVersion = "8.0.1";
   ffmpegHash = "sha256-Be4LAxGbRcC9tN9lS5aALpCeCnUvcuT+N5T0hyKeWkE=";
@@ -319,7 +319,7 @@ let
 
     outputHashMode = "recursive";
     outputHashAlgo = "sha256";
-    outputHash = "sha256-ql/ES57V3jWxXuaCfAyILWJ3rXVNkYIESCYh14QGvcA=";
+    outputHash = "sha256-dw1VoqU/cSNE5FFv+qCnitipb5HnNGT67dzzaHc0Zx0=";
 
     dontConfigure = true;
     dontBuild = true;
@@ -332,7 +332,7 @@ let
       export BLOOD_PKG_CACHE="$out"
       mkdir -p "$out"
       "${bloodToolchain}/blood" pkg fetch
-      # Strip the 46 MiB bare git mirror; `blood --frozen pkg fetch` validates the
+      # Strip the bare git mirror; `blood --frozen pkg fetch` validates the
       # 17 content-addressed package directories and receipt files offline.
       rm -rf "$out/git"
     '';

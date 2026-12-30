@@ -1,0 +1,128 @@
+namespace bobine.pipeline
+
+@derive(Copy, Eq)
+priv enum PlayerWheelTarget {
+    Browser(u64)
+    Palette(u64)
+    Shortcuts(u64)
+    Dialogue(u64)
+    Audio(u64)
+    Subtitles(u64)
+}
+
+@derive(Copy)
+priv struct PlayerWheel {
+    target: PlayerWheelTarget
+    dy: f32
+    time_ns: u64
+    precise: bool
+}
+
+// InputKind drops the host notch and page flags. Linux reports discrete
+// motion in points and identifies continuous motion with precise.
+priv fn player_wheel_reply(target: PlayerWheelTarget, ev: ui.InputEvent) -> ui.Reply<PlayerMsg> {
+    let .Wheel { dy, precise, .. } = ev.kind else { return .Pass }
+    if !std.f32.is_finite(dy) || dy == 0.0 { return .Pass }
+    .Send(.ListWheel(PlayerWheel { target, dy, precise, time_ns: ev.time_ns }))
+}
+
+priv fn player_wheel_delta(mut state: PlayerState, wheel: PlayerWheel) -> i64 {
+    // Limit the points before addition and integer conversion so even the
+    // largest finite event leaves only a fractional row for the next event.
+    let points = std.num.clamp(wheel.dy, -4096.0f32, 4096.0f32)
+    if wheel.precise && state.wheel_remainder is .Some(last)
+        && last.target == wheel.target && wheel.time_ns >= last.time_ns
+        && wheel.time_ns - last.time_ns < 500_000_000
+        && (last.dy > 0.0) == (wheel.dy > 0.0) {
+        points += last.dy
+    }
+
+    let delta = (points / 24.0).to_i64()
+    state.wheel_remainder = .None
+    if wheel.precise {
+        let remainder = points - delta.to_f32() * 24.0
+        if remainder != 0.0 {
+            state.wheel_remainder = .Some(PlayerWheel { dy: remainder, ..wheel })
+        }
+    } else if delta == 0 {
+        delta = if points > 0.0 { 1 } else { -1 }
+    }
+    delta
+}
+
+priv fn player_wheel_message(mut state: PlayerState, wheel: PlayerWheel) -> Option<PlayerMsg> {
+    let delta = player_wheel_delta(mut state, wheel)
+    if delta == 0 { return .None }
+
+    let msg: PlayerMsg = match wheel.target {
+        .Browser(_) => .BrowserScroll { delta }
+        .Palette(_) => .PaletteScroll { delta }
+        .Shortcuts(_) => .ShortcutsScroll { delta }
+        .Dialogue(session_id) => .Dialogue { session_id, action: .Scroll(delta) }
+        .Audio(_) => .TransportAudioMenuScroll { delta }
+        .Subtitles(_) => .TransportSubtitle(.Scroll(delta))
+    }
+    .Some(move msg)
+}
+
+priv fn player_wheel_scroll(mut state: PlayerState, wheel: PlayerWheel, mut cmds: ui.Cmds<PlayerMsg>) {
+    if !state.pending_modal_ops.is_empty() {
+        state.pending_modal_ops.push(.Wheel(wheel))
+    } else if player_wheel_message(mut state, wheel) is .Some(msg) {
+        player_handle_msg(mut state, move msg, mut cmds)
+    }
+}
+
+priv fn player_modal_scroll_browser(mut state: PlayerState, mut r: PlayerModalReplayState, delta: i64) {
+    player_browser_apply_scroll(mut state, delta)
+    let (start, end) = player_handoff_browser_window(state)
+    r.handoff_focus = player_handoff_effective_browser_focus(r.handoff_focus, start, end)
+    if r.handoff_focus is .BrowserNone { r.handoff_focus_explicit = true }
+}
+
+priv fn player_modal_scroll_palette(mut state: PlayerState, mut r: PlayerModalReplayState, delta: i64) {
+    player_palette_apply_scroll(mut state, delta)
+    let (start, end) = player_handoff_palette_window(state)
+    r.handoff_focus = player_handoff_effective_palette_focus(r.handoff_focus, start, end)
+    if r.handoff_focus is .PaletteNone { r.handoff_focus_explicit = true }
+}
+
+// Earlier operations can change the list under the pointer. The replay
+// sessions are authoritative until the batch publishes its new focus.
+priv fn player_modal_replay_wheel(
+    mut state: PlayerState,
+    mut r: PlayerModalReplayState,
+    wheel: PlayerWheel,
+) {
+    if state.shortcuts.is_capturing() || r.handoff_capture_active { return }
+
+    let target: PlayerWheelTarget = if state.transport.active_menu is .Subtitles {
+        .Subtitles(state.transport.menu_session_id)
+    } else if state.transport.active_menu is .AudioTracks {
+        .Audio(state.transport.menu_session_id)
+    } else if r.shortcuts_session_open {
+        .Shortcuts(r.active_shortcuts_session_id)
+    } else if r.palette_session_open {
+        .Palette(r.active_palette_session_id)
+    } else if r.browser_session_open {
+        .Browser(r.active_browser_session_id)
+    } else if state.study.panel_open {
+        .Dialogue(state.dialogue_session_id)
+    } else {
+        return
+    }
+
+    let .Some(msg) = player_wheel_message(mut state, PlayerWheel { target, ..wheel }) else { return }
+    match move msg {
+        .BrowserScroll { delta } => player_modal_scroll_browser(mut state, mut r, delta)
+        .PaletteScroll { delta } => player_modal_scroll_palette(mut state, mut r, delta)
+        .ShortcutsScroll { delta } => {
+            player_shortcuts_move_scroll(mut state, delta)
+            player_modal_reconcile_shortcuts_focus(state, mut r)
+        }
+        other => {
+            let cmds = ui.Cmds.new<PlayerMsg>()
+            player_handle_msg(mut state, move other, mut cmds)
+        }
+    }
+}
