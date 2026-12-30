@@ -1,0 +1,601 @@
+namespace bobine.browser
+
+pub const BROWSER_MAX_ENTRIES: u64 = 10_000u64
+pub const BROWSER_DIR_BUF_CAP: u64 = 16_384u64
+
+@derive(Copy, Eq, Show)
+pub enum EntryKind {
+    Directory
+    RegularFile
+    Other
+}
+
+@derive(Copy, Eq, Show)
+pub enum BrowserError {
+    InvalidPath
+    NotFound
+    PermissionDenied
+    NotADirectory
+    NotARegularFile
+    IoError
+}
+
+pub struct DirEntryRaw {
+    pub name_bytes: Vec<u8>
+    pub display_name: str
+    pub kind: EntryKind
+    pub size_bytes: u64
+    pub is_media: bool
+}
+
+pub struct DirPage {
+    pub dir: std.path.OsPath
+    pub entries: Vec<DirEntryRaw>
+    pub truncated: bool
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' {
+        b | 32u8
+    } else {
+        b
+    }
+}
+
+pub fn os_path_has_nul(bytes: [u8]) -> bool {
+    for b in bytes {
+        if b == 0u8 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn ends_with_ascii_ci(name: [u8], suffix: str) -> bool {
+    let suffix_len: u64 = suffix.len()
+    if name.len() < suffix_len {
+        return false
+    }
+    let start: u64 = name.len() - suffix_len
+    for i in 0..suffix_len {
+        let a: u8 = ascii_lower_byte(name[start + i])
+        let b: u8 = ascii_lower_byte(suffix.byte(i))
+        if a != b {
+            return false
+        }
+    }
+    true
+}
+
+/// Case-insensitive suffix check for the supported container extensions.
+pub fn os_path_is_media_name(name_bytes: [u8]) -> bool {
+    ends_with_ascii_ci(name_bytes, ".mkv")
+        || ends_with_ascii_ci(name_bytes, ".mp4")
+        || ends_with_ascii_ci(name_bytes, ".m4v")
+        || ends_with_ascii_ci(name_bytes, ".mov")
+}
+
+pub fn os_path_join_bytes(dir: std.path.OsPath, child_name: [u8]) -> std.path.OsPath {
+    let dir_bytes: [u8] = dir.view_of()
+    let out = std.bytes.Bytes.with_capacity(dir_bytes.len() + 1u64 + child_name.len())
+    if dir_bytes.len() == 0u64 {
+        out.push_bytes(child_name)
+    } else if dir_bytes[dir_bytes.len() - 1u64] == '/' {
+        out.push_bytes(dir_bytes)
+        out.push_bytes(child_name)
+    } else {
+        out.push_bytes(dir_bytes)
+        out.push_byte('/')
+        out.push_bytes(child_name)
+    }
+    std.path.OsPath.from_owned_bytes(move out)
+}
+
+priv fn os_path_abs_keep_parent_refs(raw: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(raw.len())
+    let i: u64 = 0u64
+    while i < raw.len() {
+        while i < raw.len() && raw[i] == '/' {
+            i += 1u64
+        }
+        if i >= raw.len() {
+            break
+        }
+        let start: u64 = i
+        while i < raw.len() && raw[i] != '/' {
+            i += 1u64
+        }
+        let seg: [u8] = raw[start..i]
+        if seg.len() == 1u64 && seg[0u64] == '.' {
+            continue
+        }
+        out.push_byte('/')
+        out.push_bytes(seg)
+    }
+    out
+}
+
+pub fn os_path_parent_bytes(dir: std.path.OsPath) -> Option<std.path.OsPath> {
+    let raw: [u8] = dir.view_of()
+    if raw.len() == 0u64 {
+        return .None
+    }
+    if raw[0u64] == '/' {
+        let kept: Vec<u8> = os_path_abs_keep_parent_refs(raw)
+        let view: [u8] = kept.view_of()
+        if view.len() <= 1u64 {
+            return .None
+        }
+        let idx: u64 = match std.bytes.rfind_byte(view, '/') {
+            .Some(v) => v
+            .None => return .None,
+        }
+        if idx == 0u64 {
+            return .Some(std.path.OsPath.from_str("/"))
+        }
+        return .Some(std.path.OsPath.from_bytes(view[0..idx]))
+    }
+    let end: u64 = raw.len()
+    while end > 1u64 && raw[end - 1u64] == '/' {
+        end -= 1u64
+    }
+    let idx: u64 = match std.bytes.rfind_byte(raw[0..end], '/') {
+        .Some(v) => v
+        .None => return .None,
+    }
+    if idx == 0u64 {
+        return .None
+    }
+    let parent_end: u64 = idx
+    while parent_end > 0u64 && raw[parent_end - 1u64] == '/' {
+        parent_end -= 1u64
+    }
+    if parent_end == 0u64 {
+        return .None
+    }
+    .Some(std.path.OsPath.from_bytes(raw[0..parent_end]))
+}
+
+pub fn browser_parent_dir(dir: std.path.OsPath) -> Option<std.path.OsPath> {
+    match os_path_parent_bytes(dir) {
+        .Some(parent) => return .Some(parent)
+        .None => ()
+    }
+    let raw: [u8] = dir.view_of()
+    let end: u64 = raw.len()
+    while end > 0u64 && raw[end - 1u64] == '/' {
+        end -= 1u64
+    }
+    if end == 0u64 || raw[0u64] == '/' {
+        return .None
+    }
+    let seg: [u8] = raw[0..end]
+    let is_dot: bool = seg.len() == 1u64 && seg[0u64] == '.'
+    let is_dotdot: bool = seg.len() == 2u64
+        && seg[0u64] == '.'
+        && seg[1u64] == '.'
+    if !is_dot && !is_dotdot {
+        return .Some(std.path.OsPath.from_str("."))
+    }
+    .None
+}
+
+pub service DirReader {
+    fn read_dir(dir: std.path.OsPath, max_entries: u64) -> DirPage fails { BrowserError }
+    fn check_open_file(path: std.path.OsPath) -> u64 fails { BrowserError }
+}
+
+priv fn copy_bytes(src: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(src.len())
+    out.push_bytes(src)
+    out
+}
+
+priv fn display_name_of(name_bytes: [u8]) -> str {
+    std.path.OsPath.from_bytes(name_bytes).display_safe()
+}
+
+priv fn path_parent_leaf(raw: [u8]) -> (Vec<u8>, Vec<u8>) {
+    match std.bytes.rfind_byte(raw, '/') {
+        .Some(idx) => {
+            let parent: Vec<u8> = if idx == 0u64 {
+                copy_bytes(b"/")
+            } else {
+                copy_bytes(raw[0..idx])
+            }
+            let leaf: Vec<u8> = copy_bytes(raw[idx + 1u64..raw.len()])
+            (parent, leaf)
+        }
+        .None => (copy_bytes(b"."), copy_bytes(raw)),
+    }
+}
+
+priv fn map_errno(err: std.os.Errno) -> BrowserError {
+    if err.code == std.os.ENOENT {
+        return .NotFound
+    }
+    if err.code == std.os.EACCES || err.code == std.os.EPERM {
+        return .PermissionDenied
+    }
+    if err.code == std.os.ENOTDIR {
+        return .NotADirectory
+    }
+    if err.code == std.os.EINVAL {
+        return .InvalidPath
+    }
+    .IoError
+}
+
+priv fn stat_at(dfd: std.os.DirFd, name: [u8]) -> Option<std.sys.CStat> needs { std.os.Libc } {
+    let result: Result<std.sys.CStat, std.os.Errno> = try dfd.fstatat_bytes(name, 0i32)
+    match result {
+        .Ok(st) => .Some(st),
+        .Err(_) => .None,
+    }
+}
+
+priv fn clamped_size(st: std.sys.CStat) -> u64 {
+    let size: i64 = std.sys.stat_size(st)
+    if size < 0i64 { 0u64 } else { size.to_u64() }
+}
+
+priv fn kind_of_mode(mode: u16) -> EntryKind {
+    let fmt: u16 = mode & 0xF000u16
+    if fmt == 0x4000u16 {
+        .Directory
+    } else if fmt == 0x8000u16 {
+        .RegularFile
+    } else {
+        .Other
+    }
+}
+
+priv fn classify_dirent(
+    dfd: std.os.DirFd,
+    name: [u8],
+    dtype: u8,
+) -> (EntryKind, u64) needs { std.os.Libc } {
+    if dtype == 4u8 {
+        return (.Directory, 0u64)
+    }
+    if dtype == 8u8 {
+        let size: u64 = match stat_at(dfd, name) {
+            .Some(st) => clamped_size(st),
+            .None => 0u64,
+        }
+        return (.RegularFile, size)
+    }
+    if dtype == 0u8 || dtype == 10u8 {
+        let st: std.sys.CStat = match stat_at(dfd, name) {
+            .Some(value) => value,
+            .None => return (.Other, 0u64),
+        }
+        let kind: EntryKind = kind_of_mode(std.sys.stat_mode(st))
+        let size: u64 = if kind is .RegularFile {
+            clamped_size(st)
+        } else {
+            0u64
+        }
+        return (kind, size)
+    }
+    (.Other, 0u64)
+}
+
+priv fn is_dot_dir_entry(name: [u8]) -> bool {
+    if name.len() == 1u64 {
+        return name[0u64] == '.'
+    }
+    name.len() == 2u64 && name[0u64] == '.' && name[1u64] == '.'
+}
+
+priv fn entry_limit(max_entries: u64) -> u64 {
+    if max_entries == 0u64 || max_entries > BROWSER_MAX_ENTRIES {
+        BROWSER_MAX_ENTRIES
+    } else {
+        max_entries
+    }
+}
+
+priv fn live_current_dir_bytes() -> Vec<u8> needs { std.os.Libc } fails { BrowserError } {
+    let proc_self = std.os.DirFd.open_dir("/proc/self") catch {
+        err => fail map_errno(err),
+    }
+    defer std.os.DirFd.close_quiet(move proc_self)
+
+    let cap: u64 = 256u64
+    while true {
+        let buf: Vec<u8> = Vec.filled(cap, 0u8)
+        let read: Result<u64, std.os.Errno> =
+            try std.os.readlinkat(proc_self, "cwd", mut buf.slice_mut(0u64, cap))
+        match read {
+            .Ok(n) => {
+                if n < cap {
+                    let out: Vec<u8> = Vec.with_capacity(n)
+                    out.push_bytes(buf.view_of()[0..n])
+                    return out
+                }
+            }
+            .Err(err) => fail map_errno(err),
+        }
+        if cap >= 65_536u64 {
+            fail .IoError
+        }
+        cap = if cap * 2u64 > 65_536u64 { 65_536u64 } else { cap * 2u64 }
+    }
+    Vec.new()
+}
+
+priv fn live_resolve_path(dir: std.path.OsPath) -> std.path.OsPath needs { std.os.Libc } fails {
+    BrowserError,
+} {
+    let raw: [u8] = dir.view_of()
+    if raw.len() == 0u64 || os_path_has_nul(raw) {
+        fail .InvalidPath
+    }
+    if raw[0u64] == '/' {
+        return std.path.OsPath.from_bytes(raw)
+    }
+    let cwd_result: Result<Vec<u8>, BrowserError> = try live_current_dir_bytes()
+    let cwd: Vec<u8> = match cwd_result {
+        .Ok(value) => value
+        .Err(_) => return std.path.OsPath.from_bytes(raw),
+    }
+    let cwd_path = std.path.OsPath.from_bytes(cwd.view_of())
+    os_path_join_bytes(cwd_path, raw)
+}
+
+priv fn live_fd_path(dfd: std.os.DirFd) -> Option<Vec<u8>> needs { std.os.Libc } {
+    let fd_dir = std.os.DirFd.open_dir("/proc/self/fd") catch {
+        std.os.Errno { .. } => return .None,
+    }
+    defer std.os.DirFd.close_quiet(move fd_dir)
+    let link_name: str = "${dfd.raw_fd()}"
+    let cap: u64 = 256u64
+    while true {
+        let buf: Vec<u8> = Vec.filled(cap, 0u8)
+        let n: u64 = std.os.readlinkat(
+            fd_dir,
+            link_name,
+            mut buf.slice_mut(0u64, cap),
+        ) catch {
+            std.os.Errno { .. } => return .None,
+        }
+        if n < cap {
+            let out: Vec<u8> = Vec.with_capacity(n)
+            out.push_bytes(buf.view_of()[0..n])
+            return .Some(out)
+        }
+        if cap >= 65_536u64 {
+            return .None
+        }
+        cap = if cap * 2u64 > 65_536u64 { 65_536u64 } else { cap * 2u64 }
+    }
+    .None
+}
+
+priv fn live_read_dir(
+    dir: std.path.OsPath,
+    max_entries: u64,
+) -> DirPage needs { std.os.Libc } fails { BrowserError } {
+    let raw: [u8] = dir.view_of()
+    if raw.len() == 0u64 || os_path_has_nul(raw) {
+        fail .InvalidPath
+    }
+    let dfd = std.os.DirFd.open_dir_bytes(raw) catch {
+        err => fail map_errno(err),
+    }
+    defer std.os.DirFd.close_quiet(move dfd)
+    let resolved: std.path.OsPath = match live_fd_path(dfd) {
+        .Some(bytes) => std.path.OsPath.from_bytes(bytes.view_of()),
+        .None => live_resolve_path(dir)?,
+    }
+
+    let cap: u64 = entry_limit(max_entries)
+    let entries: Vec<DirEntryRaw> = []
+    let cur = std.os.DirCursor.new()
+    let buf = std.bytes.Bytes.with_capacity(BROWSER_DIR_BUF_CAP)
+    let truncated: bool = false
+
+    while true {
+        let dirent_opt: Option<std.os.RawDirent> = cur.next(dfd, mut buf, BROWSER_DIR_BUF_CAP) catch {
+            err => fail map_errno(err),
+        }
+        let dirent: std.os.RawDirent = match dirent_opt {
+            .Some(value) => value,
+            .None => break,
+        }
+        let name_slice: [u8] = buf.view_of()[dirent.name_off..dirent.name_off + dirent.name_len]
+        if is_dot_dir_entry(name_slice) {
+            continue
+        }
+        if entries.len() >= cap {
+            truncated = true
+            break
+        }
+
+        let name_bytes: Vec<u8> = copy_bytes(name_slice)
+        let display_name: str = display_name_of(name_bytes.view_of())
+        let (kind, size_bytes) = classify_dirent(dfd, name_slice, dirent.dtype)
+        let is_media: bool = kind is .RegularFile && os_path_is_media_name(name_slice)
+        entries.push(DirEntryRaw {
+            name_bytes: name_bytes
+            display_name: display_name
+            kind: kind
+            size_bytes: size_bytes
+            is_media: is_media
+        })
+    }
+
+    DirPage {
+        dir: resolved.clone()
+        entries: entries
+        truncated: truncated
+    }
+}
+
+priv fn live_check_open_file(
+    path: std.path.OsPath,
+) -> u64 needs { std.os.Libc } fails { BrowserError } {
+    let raw: [u8] = path.view_of()
+    if raw.len() == 0u64 || os_path_has_nul(raw) {
+        fail .InvalidPath
+    }
+
+    let (parent, leaf) = path_parent_leaf(raw)
+    if leaf.is_empty() {
+        fail .NotARegularFile
+    }
+
+    let dfd = std.os.DirFd.open_dir_bytes(parent.view_of()) catch {
+        err => fail map_errno(err),
+    }
+    defer std.os.DirFd.close_quiet(move dfd)
+
+    let st = dfd.fstatat_bytes(leaf.view_of(), 0i32) catch {
+        err => fail map_errno(err),
+    }
+    let mode: u16 = std.sys.stat_mode(st)
+    if (mode & 0xF000u16) != 0x8000u16 {
+        fail .NotARegularFile
+    }
+    clamped_size(st)
+}
+
+pub layer DirReader.Live: DirReader needs { std.os.Libc } {
+    fn read_dir(dir: std.path.OsPath, max_entries: u64) -> DirPage fails { BrowserError } {
+        live_read_dir(dir, max_entries)?
+    }
+
+    fn check_open_file(path: std.path.OsPath) -> u64 fails { BrowserError } {
+        live_check_open_file(path)?
+    }
+}
+
+pub struct MemoryDirEntry {
+    pub name_bytes: Vec<u8>
+    pub kind: EntryKind
+    pub size_bytes: u64
+}
+
+pub struct MemoryDir {
+    pub path_bytes: Vec<u8>
+    pub entries: Vec<MemoryDirEntry>
+    pub error: Option<BrowserError> = .None
+}
+
+pub struct MemoryDirTree {
+    pub dirs: Vec<MemoryDir>
+}
+
+priv fn find_memory_dir(tree: MemoryDirTree, path_bytes: [u8]) -> Option<u64> {
+    for i in 0..tree.dirs.len() {
+        if std.bytes.eq(tree.dirs[i].path_bytes.view_of(), path_bytes) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn find_memory_entry(dir: MemoryDir, name: [u8]) -> Option<u64> {
+    for i in 0..dir.entries.len() {
+        if std.bytes.eq(dir.entries[i].name_bytes.view_of(), name) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn memory_read_dir(
+    tree: MemoryDirTree,
+    dir: std.path.OsPath,
+    max_entries: u64,
+) -> DirPage fails { BrowserError } {
+    let raw: [u8] = dir.view_of()
+    if raw.len() == 0u64 || os_path_has_nul(raw) {
+        fail .InvalidPath
+    }
+    let dir_index: u64 = match find_memory_dir(tree, raw) {
+        .Some(index) => index,
+        .None => fail .NotFound,
+    }
+    match tree.dirs[dir_index].error {
+        .Some(err) => fail err,
+        .None => ()
+    }
+
+    let cap: u64 = entry_limit(max_entries)
+    let entries: Vec<DirEntryRaw> = []
+
+    let truncated: bool = for i in 0..tree.dirs[dir_index].entries.len() {
+        let name_view: [u8] = tree.dirs[dir_index].entries[i].name_bytes.view_of()
+        if is_dot_dir_entry(name_view) {
+            continue
+        }
+        if entries.len() >= cap {
+            break true
+        }
+        let name_bytes: Vec<u8> = copy_bytes(name_view)
+        let display_name: str = display_name_of(name_bytes.view_of())
+        let kind: EntryKind = tree.dirs[dir_index].entries[i].kind
+        let size_bytes: u64 = tree.dirs[dir_index].entries[i].size_bytes
+        let is_media: bool = kind is .RegularFile && os_path_is_media_name(name_view)
+        entries.push(DirEntryRaw {
+            name_bytes: name_bytes
+            display_name: display_name
+            kind: kind
+            size_bytes: size_bytes
+            is_media: is_media
+        })
+    } else {
+        false
+    }
+
+    DirPage {
+        dir: dir.clone()
+        entries: entries
+        truncated: truncated
+    }
+}
+
+priv fn memory_check_open_file(
+    tree: MemoryDirTree,
+    path: std.path.OsPath,
+) -> u64 fails { BrowserError } {
+    let raw: [u8] = path.view_of()
+    if raw.len() == 0u64 || os_path_has_nul(raw) {
+        fail .InvalidPath
+    }
+    let (parent, leaf) = path_parent_leaf(raw)
+    if leaf.is_empty() {
+        fail .NotARegularFile
+    }
+
+    let dir_index: u64 = match find_memory_dir(tree, parent.view_of()) {
+        .Some(index) => index,
+        .None => {
+            if find_memory_dir(tree, raw) is .Some(_) {
+                fail .NotARegularFile
+            }
+            fail .NotFound
+        },
+    }
+    let entry_index: u64 = match find_memory_entry(tree.dirs[dir_index], leaf.view_of()) {
+        .Some(index) => index,
+        .None => fail .NotFound,
+    }
+    let entry = tree.dirs[dir_index].entries[entry_index]
+    if entry.kind is .RegularFile {
+        return entry.size_bytes
+    }
+    fail .NotARegularFile
+}
+
+pub layer DirReader.Memory(tree: MemoryDirTree): DirReader {
+    fn read_dir(dir: std.path.OsPath, max_entries: u64) -> DirPage fails { BrowserError } {
+        memory_read_dir(tree, dir, max_entries)?
+    }
+
+    fn check_open_file(path: std.path.OsPath) -> u64 fails { BrowserError } {
+        memory_check_open_file(tree, path)?
+    }
+}

@@ -1,0 +1,647 @@
+namespace bobine.pipeline
+
+priv fn player_browser_op_scroll_delta(
+    op: PlayerBrowserDeferredOp,
+) -> Option<i64> {
+    match op {
+        .Scroll { delta } => .Some(delta)
+        _ => .None
+    }
+}
+
+priv fn player_palette_op_scroll_delta(
+    op: PlayerPaletteDeferredOp,
+) -> Option<i64> {
+    match op {
+        .Scroll { delta } => .Some(delta)
+        _ => .None
+    }
+}
+
+priv fn player_modal_browser_entry_at(
+    state: PlayerState,
+    pos: u64,
+    session_id: u64,
+) -> Option<PlayerPendingBrowserEntry> {
+    if pos >= state.file_browser.filtered_indices.len() {
+        return .None
+    }
+    let entry_index: u64 = state.file_browser.filtered_indices[pos]
+    if entry_index >= state.file_browser.entries.len() {
+        return .None
+    }
+    let entry = state.file_browser.entries[entry_index]
+    .Some(PlayerPendingBrowserEntry {
+        dir: state.file_browser.current_dir.clone()
+        name_bytes: entry.name_bytes.clone()
+        kind: entry.kind
+        session_id: session_id
+    })
+}
+
+priv fn player_modal_activate_browser_button(
+    mut state: PlayerState,
+    mut r: PlayerModalReplayState,
+    focus: PlayerHandoffFocus,
+    probe_slot: std.sync.Shared<std.sync.Mutex<PlayerProbeSlot>>,
+    probe_req_ch: std.sync.Channel<u8>,
+    runner_now_ns: u64,
+    cfg: PlayerConfig,
+    clipboard: (move PlayerClipboardRequest) -> PlayerClipboardReply,
+    click_at: (mut ui.TextField, f32, f32, bool) -> u64,
+    probe_cancel: bool,
+) needs { bobine.browser.DirReader } {
+    match focus {
+        .BrowserClose => {
+            player_modal_close_browser_in_replay(mut state, mut r)
+        }
+        .BrowserHidden => {
+            state.file_browser.toggle_hidden()
+            state.browser_scroll_top = 0u64
+            state.browser_scroll_detached = false
+            r.handoff_focus = .BrowserHidden
+        }
+        .BrowserUp => {
+            state.browser_scroll_top = 0u64
+            state.browser_scroll_detached = false
+            let before_dir: std.path.OsPath =
+                state.file_browser.current_dir.clone()
+            let had_parent: bool =
+                bobine.browser.browser_parent_dir(
+                    state.file_browser.current_dir,
+                ) is .Some(_)
+            state.file_browser.go_parent()
+            if had_parent {
+                state.browser_committed_query =
+                    state.file_browser.query.clone()
+            }
+            let moved: bool = had_parent
+                && !std.bytes.eq(
+                    state.file_browser.current_dir.view_of(),
+                    before_dir.view_of(),
+                )
+            if moved {
+                r.browser_field = ui.TextField {}
+                r.browser_post_nav = true
+                state.browser_committed_query =
+                    state.file_browser.query.clone()
+            }
+            player_browser_sync_scroll(mut state)
+            r.handoff_focus = .BrowserUp
+        }
+        .BrowserRow { pos } => {
+            let session_id: u64 = r.active_browser_session_id
+            match player_modal_browser_entry_at(state, pos, session_id) {
+                .Some(entry) => {
+                    let field: ui.TextField = r.browser_field.clone()
+                    let post_nav: bool = r.browser_post_nav
+                    let closed: bool = player_browser_execute_op(
+                        mut state,
+                        .ActivateEntry { entry: entry },
+                        mut field,
+                        mut post_nav,
+                        session_id,
+                        probe_slot,
+                        probe_req_ch,
+                        runner_now_ns,
+                        cfg,
+                        clipboard,
+                        click_at,
+                        probe_cancel,
+                    )
+                    r.browser_field = field
+                    r.browser_post_nav = post_nav
+                    if closed {
+                        player_modal_close_browser_in_replay(mut state, mut r)
+                    } else {
+                        r.handoff_focus = .BrowserQuery
+                    }
+                }
+                .None => ()
+            }
+        }
+        _ => ()
+    }
+}
+
+priv fn player_modal_apply_browser_modal_op(
+    mut state: PlayerState,
+    mut r: PlayerModalReplayState,
+    move op: PlayerBrowserDeferredOp,
+    probe_slot: std.sync.Shared<std.sync.Mutex<PlayerProbeSlot>>,
+    probe_req_ch: std.sync.Channel<u8>,
+    runner_now_ns: u64,
+    cfg: PlayerConfig,
+    clipboard: (move PlayerClipboardRequest) -> PlayerClipboardReply,
+    click_at: (mut ui.TextField, f32, f32, bool) -> u64,
+    probe_cancel: bool,
+) needs { bobine.browser.DirReader } {
+    let (start, end) = player_handoff_browser_window(state)
+    let focus: PlayerHandoffFocus = player_handoff_effective_browser_focus(
+        r.handoff_focus,
+        start,
+        end,
+    )
+    r.handoff_focus = focus
+    if op is .ShiftTab {
+        r.handoff_focus = player_handoff_browser_step(
+            focus,
+            false,
+            start,
+            end,
+        )
+        r.handoff_focus_explicit = true
+        state.browser_query_focused = r.handoff_focus is .BrowserQuery
+        return
+    }
+    if op is .Tab {
+        r.handoff_focus = player_handoff_browser_step(
+            focus,
+            true,
+            start,
+            end,
+        )
+        r.handoff_focus_explicit = true
+        state.browser_query_focused = r.handoff_focus is .BrowserQuery
+        return
+    }
+    match op.clone() {
+        .RawKey { key, mods } => {
+            if player_modal_shortcut_mods_allowed(mods) {
+                player_modal_dispatch_canvas_key(
+                    mut state,
+                    mut r,
+                    key,
+                    mods,
+                    cfg,
+                )
+            }
+            return
+        }
+        _ => ()
+    }
+    let direct_browser_action: bool = match op.clone() {
+        .ActivateEntry { entry: _ }
+        | .ToggleHidden { session_id: _ }
+        | .Parent { session_id: _ }
+        | .Refresh { session_id: _ } => true,
+        _ => false,
+    }
+    if direct_browser_action {
+        let stale: bool = match op.clone() {
+            .ToggleHidden { session_id } => {
+                session_id != 0u64
+                    && session_id != r.active_browser_session_id
+            }
+            .Parent { session_id } => {
+                session_id != 0u64
+                    && session_id != r.active_browser_session_id
+            }
+            .ActivateEntry { entry } => {
+                (entry.session_id != 0u64
+                    && entry.session_id != r.active_browser_session_id)
+                    || !std.bytes.eq(
+                        entry.dir.view_of(),
+                        state.file_browser.current_dir.view_of(),
+                    )
+            }
+            _ => false,
+        }
+        if stale {
+            return
+        }
+        let target_focus: PlayerHandoffFocus = match op.clone() {
+            .ToggleHidden { session_id: _ } => .BrowserHidden
+            .Parent { session_id: _ } => .BrowserUp
+            .ActivateEntry { entry: _ }
+            | .Refresh { session_id: _ } => .BrowserQuery
+            _ => focus
+        }
+        let field: ui.TextField = r.browser_field.clone()
+        let post_nav: bool = r.browser_post_nav
+        let closed: bool = player_browser_execute_op(
+            mut state,
+            move op,
+            mut field,
+            mut post_nav,
+            r.active_browser_session_id,
+            probe_slot,
+            probe_req_ch,
+            runner_now_ns,
+            cfg,
+            clipboard,
+            click_at,
+            probe_cancel,
+        )
+        r.browser_field = field
+        r.browser_post_nav = post_nav
+        if closed {
+            player_modal_close_browser_in_replay(mut state, mut r)
+        } else {
+            r.handoff_focus = target_focus
+            r.handoff_focus_explicit = true
+        }
+        return
+    }
+    if focus is .BrowserQuery {
+        let field: ui.TextField = r.browser_field.clone()
+        let post_nav: bool = r.browser_post_nav
+        let closed: bool = player_browser_execute_op(
+            mut state,
+            move op,
+            mut field,
+            mut post_nav,
+            r.active_browser_session_id,
+            probe_slot,
+            probe_req_ch,
+            runner_now_ns,
+            cfg,
+            clipboard,
+            click_at,
+            probe_cancel,
+        )
+        r.browser_field = field
+        r.browser_post_nav = post_nav
+        if closed {
+            player_modal_close_browser_in_replay(mut state, mut r)
+        } else {
+            r.handoff_focus = .BrowserQuery
+        }
+        return
+    }
+    let is_space: bool = player_browser_op_is_space(op)
+    let is_activate: bool = player_browser_op_is_activate(op)
+    if is_space || is_activate {
+        r.handoff_focus_explicit = true
+        player_modal_activate_browser_button(
+            mut state,
+            mut r,
+            focus,
+            probe_slot,
+            probe_req_ch,
+            runner_now_ns,
+            cfg,
+            clipboard,
+            click_at,
+            probe_cancel,
+        )
+        return
+    }
+    if player_browser_op_scroll_delta(op) is .Some(delta) {
+        player_browser_apply_scroll(mut state, delta)
+        let (next_start, next_end) = player_handoff_browser_window(state)
+        r.handoff_focus = player_handoff_effective_browser_focus(
+            focus,
+            next_start,
+            next_end,
+        )
+        if r.handoff_focus is .BrowserNone {
+            r.handoff_focus_explicit = true
+        }
+        return
+    }
+    if player_browser_op_to_canvas_key(op) is .Some(pair) {
+        if player_modal_shortcut_mods_allowed(pair.1) {
+            player_modal_dispatch_canvas_key(
+                mut state,
+                mut r,
+                pair.0,
+                pair.1,
+                cfg,
+            )
+        }
+    }
+}
+
+priv fn player_modal_apply_browser_op(
+    mut state: PlayerState,
+    mut r: PlayerModalReplayState,
+    move op: PlayerBrowserDeferredOp,
+    probe_slot: std.sync.Shared<std.sync.Mutex<PlayerProbeSlot>>,
+    probe_req_ch: std.sync.Channel<u8>,
+    runner_now_ns: u64,
+    cfg: PlayerConfig,
+    clipboard: (move PlayerClipboardRequest) -> PlayerClipboardReply,
+    click_at: (mut ui.TextField, f32, f32, bool) -> u64,
+    probe_cancel: bool,
+) needs { bobine.browser.DirReader } {
+    if state.shortcuts.is_capturing() || r.handoff_capture_active {
+        match player_browser_op_to_palette(move op) {
+            .Some(palette_op) => {
+                player_modal_feed_shortcut_capture(
+                    mut state,
+                    mut r,
+                    move palette_op,
+                )
+            }
+            .None => ()
+        }
+        return
+    }
+    match r.handoff_target {
+        .Shortcuts => {
+            match player_browser_op_to_palette(move op) {
+                .Some(palette_op) => {
+                    player_modal_apply_shortcuts_op(
+                        mut state,
+                        mut r,
+                        move palette_op,
+                        cfg,
+                    )
+                }
+                .None => ()
+            }
+            return
+        }
+        .Palette => {
+            match player_browser_op_to_palette(move op) {
+                .Some(palette_op) => {
+                    player_modal_apply_palette_op_replay(
+                        mut state,
+                        mut r,
+                        move palette_op,
+                        probe_slot,
+                        probe_req_ch,
+                        runner_now_ns,
+                        cfg,
+                        clipboard,
+                        click_at,
+                        probe_cancel,
+                    )
+                }
+                .None => ()
+            }
+            return
+        }
+        .Canvas => {
+            if player_browser_op_to_canvas_key(move op) is .Some(pair) {
+                player_modal_dispatch_canvas_key(
+                    mut state,
+                    mut r,
+                    pair.0,
+                    pair.1,
+                    cfg,
+                )
+            }
+            return
+        }
+        .Browser | .None => ()
+    }
+    if r.browser_session_open {
+        player_modal_apply_browser_modal_op(
+            mut state,
+            mut r,
+            move op,
+            probe_slot,
+            probe_req_ch,
+            runner_now_ns,
+            cfg,
+            clipboard,
+            click_at,
+            probe_cancel,
+        )
+    }
+}
+
+priv fn player_modal_apply_palette_query_op(
+    mut state: PlayerState,
+    mut r: PlayerModalReplayState,
+    move op: PlayerPaletteDeferredOp,
+    probe_cancel: bool,
+    cfg: PlayerConfig,
+    clipboard: (move PlayerClipboardRequest) -> PlayerClipboardReply,
+    click_at: (mut ui.TextField, f32, f32, bool) -> u64,
+) needs { bobine.browser.DirReader } {
+    if op is .ActivateSelected && probe_cancel {
+        return
+    }
+    let field: ui.TextField = r.palette_field.clone()
+    let cmd_opt: Option<bobine.controls.CommandId> =
+        player_modal_apply_palette_op(
+            mut state,
+            move op,
+            mut field,
+            clipboard,
+            click_at,
+        )
+    r.palette_field = field
+    match cmd_opt {
+        .Some(cmd) => {
+            r.palette_cmd = .Some(cmd)
+            player_modal_activate_command(mut state, cmd, 0u64, mut r, cfg)
+        }
+        .None => {
+            r.handoff_focus = .PaletteQuery
+        }
+    }
+}
+
+priv fn player_modal_activate_palette_button(
+    mut state: PlayerState,
+    mut r: PlayerModalReplayState,
+    focus: PlayerHandoffFocus,
+    probe_cancel: bool,
+    cfg: PlayerConfig,
+) needs { bobine.browser.DirReader } {
+    match focus {
+        .PaletteClose => {
+            player_modal_close_palette_in_replay(mut state, mut r)
+        }
+        .PaletteRow { pos } => {
+            if probe_cancel || pos >= state.palette.matches.len() {
+                return
+            }
+            let cmd: bobine.controls.CommandId =
+                state.palette.matches[pos].command
+            r.palette_cmd = .Some(cmd)
+            player_modal_activate_command(mut state, cmd, 0u64, mut r, cfg)
+        }
+        _ => ()
+    }
+}
+
+priv fn player_modal_apply_palette_modal_op(
+    mut state: PlayerState,
+    mut r: PlayerModalReplayState,
+    move op: PlayerPaletteDeferredOp,
+    probe_cancel: bool,
+    cfg: PlayerConfig,
+    clipboard: (move PlayerClipboardRequest) -> PlayerClipboardReply,
+    click_at: (mut ui.TextField, f32, f32, bool) -> u64,
+) needs { bobine.browser.DirReader } {
+    let (start, end) = player_handoff_palette_window(state)
+    let focus: PlayerHandoffFocus = player_handoff_effective_palette_focus(
+        r.handoff_focus,
+        start,
+        end,
+    )
+    r.handoff_focus = focus
+    if op is .ShiftTab {
+        r.handoff_focus = player_handoff_palette_step(
+            focus,
+            false,
+            start,
+            end,
+        )
+        r.handoff_focus_explicit = true
+        state.palette_query_focused = r.handoff_focus is .PaletteQuery
+        return
+    }
+    if op is .Tab {
+        r.handoff_focus = player_handoff_palette_step(
+            focus,
+            true,
+            start,
+            end,
+        )
+        r.handoff_focus_explicit = true
+        state.palette_query_focused = r.handoff_focus is .PaletteQuery
+        return
+    }
+    match op.clone() {
+        .RawKey { key, mods } => {
+            if player_modal_shortcut_mods_allowed(mods) {
+                player_modal_dispatch_canvas_key(
+                    mut state,
+                    mut r,
+                    key,
+                    mods,
+                    cfg,
+                )
+            }
+            return
+        }
+        _ => ()
+    }
+    let is_space: bool = player_palette_op_is_space(op)
+    let is_activate: bool = player_palette_op_is_activate(op)
+    if focus is .PaletteQuery {
+        player_modal_apply_palette_query_op(
+            mut state,
+            mut r,
+            move op,
+            probe_cancel,
+            cfg,
+            clipboard,
+            click_at,
+        )
+        return
+    }
+    if is_space || is_activate {
+        r.handoff_focus_explicit = true
+        player_modal_activate_palette_button(
+            mut state,
+            mut r,
+            focus,
+            probe_cancel,
+            cfg,
+        )
+        return
+    }
+    if player_palette_op_scroll_delta(op) is .Some(delta) {
+        player_palette_apply_scroll(mut state, delta)
+        let (next_start, next_end) = player_handoff_palette_window(state)
+        r.handoff_focus = player_handoff_effective_palette_focus(
+            focus,
+            next_start,
+            next_end,
+        )
+        if r.handoff_focus is .PaletteNone {
+            r.handoff_focus_explicit = true
+        }
+        return
+    }
+    if player_palette_handoff_key(op) is .Some(pair) {
+        if player_modal_shortcut_mods_allowed(pair.1) {
+            player_modal_dispatch_canvas_key(
+                mut state,
+                mut r,
+                pair.0,
+                pair.1,
+                cfg,
+            )
+        }
+    }
+}
+
+priv fn player_modal_apply_palette_op_replay(
+    mut state: PlayerState,
+    mut r: PlayerModalReplayState,
+    move op: PlayerPaletteDeferredOp,
+    probe_slot: std.sync.Shared<std.sync.Mutex<PlayerProbeSlot>>,
+    probe_req_ch: std.sync.Channel<u8>,
+    runner_now_ns: u64,
+    cfg: PlayerConfig,
+    clipboard: (move PlayerClipboardRequest) -> PlayerClipboardReply,
+    click_at: (mut ui.TextField, f32, f32, bool) -> u64,
+    probe_cancel: bool,
+) needs { bobine.browser.DirReader } {
+    if state.shortcuts.is_capturing() || r.handoff_capture_active {
+        player_modal_feed_shortcut_capture(mut state, mut r, move op)
+        return
+    }
+    match r.handoff_target {
+        .Shortcuts => {
+            player_modal_apply_shortcuts_op(
+                mut state,
+                mut r,
+                move op,
+                cfg,
+            )
+            return
+        }
+        .Browser => {
+            if r.browser_session_open {
+                let pointer_click: bool = player_palette_op_is_pointer_click(op)
+                match player_palette_op_to_browser(move op) {
+                    .Some(browser_op) => {
+                        player_modal_apply_browser_modal_op(
+                            mut state,
+                            mut r,
+                            move browser_op,
+                            probe_slot,
+                            probe_req_ch,
+                            runner_now_ns,
+                            cfg,
+                            clipboard,
+                            click_at,
+                            probe_cancel,
+                        )
+                    }
+                    .None => ()
+                }
+                if pointer_click
+                    && r.browser_session_open
+                    && state.palette_pointer_dragging {
+                    state.browser_pointer_dragging = true
+                    state.palette_pointer_dragging = false
+                }
+            }
+            return
+        }
+        .Canvas => {
+            if player_palette_handoff_key(move op) is .Some(pair) {
+                player_modal_dispatch_canvas_key(
+                    mut state,
+                    mut r,
+                    pair.0,
+                    pair.1,
+                    cfg,
+                )
+            }
+            return
+        }
+        .Palette | .None => ()
+    }
+    if r.palette_session_open {
+        player_modal_apply_palette_modal_op(
+            mut state,
+            mut r,
+            move op,
+            probe_cancel,
+            cfg,
+            clipboard,
+            click_at,
+        )
+    }
+}

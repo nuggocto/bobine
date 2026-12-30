@@ -1,0 +1,163 @@
+namespace bobine.controls
+
+test "empty query lists the full catalog with live shortcut labels" {
+    let map = ShortcutMap.defaults()
+    let state = CommandPaletteState.new(map)
+    assert state.catalog.len() == 20u64
+    assert state.matches.len() == 20u64
+    assert state.selected == 0u64
+    assert state.matches[0].command == .TogglePause
+    assert state.matches[0].shortcut_label == "Space"
+    assert state.matches[0].score == 0i64
+
+    let step_ix: u64 = 5u64
+    assert state.catalog[step_ix].command == .StepFrame
+    assert state.catalog[step_ix].title == "Step Frame"
+    assert state.catalog[step_ix].category == "Playback"
+    assert state.matches[step_ix].command == .StepFrame
+    assert state.matches[step_ix].title == "Step Frame"
+    assert state.matches[step_ix].shortcut_label == "."
+    assert state.matches[step_ix].score == 0i64
+
+    state.open_palette(map)
+    assert state.open
+    assert state.query == ""
+    assert state.matches.len() == 20u64
+    assert state.selected_command() == .Some(.TogglePause)
+    state.close_palette()
+    assert !state.open
+}
+
+test "fuzzy query ranks title matches and filters non-matches" {
+    let map = ShortcutMap.defaults()
+    let state = CommandPaletteState.new(map)
+
+    state.set_query("step", map)
+    assert state.matches.len() > 0u64
+    assert state.matches[0].command == .StepFrame
+    assert state.matches[0].shortcut_label == "."
+    assert state.catalog[state.matches[0].entry_index].title == "Step Frame"
+
+    state.set_query("theme", map)
+    assert state.matches.len() > 0u64
+    assert state.matches[0].command == .CycleTheme
+    assert state.matches[0].shortcut_label == "Ctrl+Shift+T"
+
+    state.set_query("motion", map)
+    assert state.matches.len() > 0u64
+    assert state.matches[0].command == .ToggleReducedMotion
+
+    state.set_query("audio", map)
+    assert state.matches.len() > 0u64
+    assert state.matches[0].command == .NextAudioTrack
+
+    state.set_query("open", map)
+    assert state.matches.len() >= 2u64
+    assert state.matches[0].command == .OpenFileBrowser
+
+    state.set_query("zzqx", map)
+    assert state.matches.len() == 0u64
+    assert state.selected == 0u64
+    assert state.selected_command() is .None
+}
+
+test "refresh_bindings updates live shortcut labels without resetting selection" {
+    let map = ShortcutMap.defaults()
+    let state = CommandPaletteState.new(map)
+    state.set_query("step", map)
+    assert state.selected == 0u64
+    assert state.matches[0].command == .StepFrame
+    assert state.matches[0].shortcut_label == "."
+
+    let _ = map.rebind(.StepFrame, ui.KeyChord { key_code: 103u32, mods: 0u16 }, .ClearExisting)
+    state.refresh_bindings(map)
+    assert state.selected == 0u64
+    assert state.matches[0].command == .StepFrame
+    assert state.matches[0].shortcut_label == "G"
+
+    let _ = map.rebind(.TogglePause, ui.KeyChord { key_code: 120u32, mods: 0u16 }, .ClearExisting)
+    state.set_query("", map)
+    assert state.matches[0].command == .TogglePause
+    assert state.matches[0].shortcut_label == "X"
+}
+
+test "selection moves wrap and clamp around filtered results" {
+    let map = ShortcutMap.defaults()
+    let state = CommandPaletteState.new(map)
+    state.open_palette(map)
+
+    state.move_up()
+    assert state.selected == 19u64
+    state.move_down()
+    assert state.selected == 0u64
+    state.move_down()
+    assert state.selected == 1u64
+    assert state.selected_command() == .Some(.SeekBack)
+    state.move_end()
+    assert state.selected == 19u64
+    state.move_up()
+    assert state.selected == 18u64
+    state.move_home()
+    assert state.selected == 0u64
+
+    state.move_end()
+    state.set_query("theme", map)
+    assert state.matches.len() >= 1u64
+    assert state.selected < state.matches.len()
+    assert state.matches[0].command == .CycleTheme
+    assert state.selected_command() == .Some(.CycleTheme)
+
+    state.set_query("zzqx", map)
+    assert state.selected == 0u64
+    assert state.selected_command() is .None
+    state.move_down()
+    state.move_up()
+    assert state.selected == 0u64
+}
+
+test "filtering resets selection to the first match" {
+    let map = ShortcutMap.defaults()
+    let state = CommandPaletteState.new(map)
+    state.open_palette(map)
+    state.move_up()
+    assert state.selected == 19u64
+    assert state.selected_command() == .Some(.Quit)
+
+    state.set_query("p", map)
+    assert state.selected == 0u64
+    assert state.matches.len() > 0u64
+    assert state.selected_command() == .Some(.TogglePause)
+}
+
+test "overlay stack dismisses in strict priority order and then exits fullscreen" {
+    let stack = OverlayStack.new()
+    assert !stack.has_any()
+    assert stack.topmost() is .None
+    assert stack.dismiss_topmost(false) == EscapeOutcome.None
+
+    stack.open(.FileBrowser)
+    stack.open(.Palette)
+    stack.open(.Menu)
+    stack.open(.ShortcutCapture)
+    assert stack.has_any()
+    assert stack.topmost() == .Some(.ShortcutCapture)
+    assert stack.dismiss_topmost(true) == .Dismissed { kind: .ShortcutCapture }
+    assert stack.topmost() == .Some(.Menu)
+    assert stack.dismiss_topmost(true) == .Dismissed { kind: .Menu }
+    assert stack.topmost() == .Some(.Palette)
+    assert stack.dismiss_topmost(false) == .Dismissed { kind: .Palette }
+    assert stack.topmost() == .Some(.FileBrowser)
+    assert stack.dismiss_topmost(false) == .Dismissed { kind: .FileBrowser }
+    assert !stack.has_any()
+    assert stack.dismiss_topmost(false) == EscapeOutcome.None
+    assert stack.dismiss_topmost(true) == .ExitFullscreen
+
+    stack.open(.Palette)
+    assert stack.is_open(.Palette)
+    stack.close(.Palette)
+    assert !stack.is_open(.Palette)
+    stack.open(.Menu)
+    stack.open(.Palette)
+    stack.clear()
+    assert !stack.has_any()
+}

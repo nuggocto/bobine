@@ -1,0 +1,588 @@
+namespace bobine.pipeline
+
+priv fn player_browser_field_focus_changed(mut state: PlayerState, focused: bool) {
+    state.browser_query_focused = focused
+    state.query_blurred_in_batch = !focused
+}
+
+priv fn player_clear_pointer_drags(mut state: PlayerState) {
+    state.browser_pointer_dragging = false
+    state.palette_pointer_dragging = false
+}
+
+priv fn player_pointer_up_msg(is_browser: bool) -> PlayerMsg {
+    if is_browser {
+        PlayerMsg.BrowserPointerUp
+    } else {
+        PlayerMsg.PalettePointerUp
+    }
+}
+
+priv fn player_field_op_reply(
+    is_browser: bool,
+    move op: PlayerFieldOp,
+) -> ui.Reply<PlayerMsg> {
+    if is_browser {
+        .Send(PlayerMsg.BrowserFieldOp { op: move op })
+    } else {
+        .Send(PlayerMsg.PaletteFieldOp { op: move op })
+    }
+}
+
+priv fn player_modal_pending_has_deferred_op(state: PlayerState) -> bool {
+    !state.pending_modal_ops.is_empty()
+}
+
+priv fn player_mods_none(mods: ui.Mods) -> bool {
+    !mods.cmd && !mods.ctrl && !mods.opt && !mods.shift
+}
+
+priv fn player_key_is_plain_field_nav(key: ui.KeyIn) -> bool {
+    key is ui.KeyIn.Enter
+        || key is ui.KeyIn.Up
+        || key is ui.KeyIn.Down
+        || key is ui.KeyIn.Home
+        || key is ui.KeyIn.End
+        || key is ui.KeyIn.PageUp
+        || key is ui.KeyIn.PageDown
+}
+
+priv fn player_modal_raw_key_allowed(key: ui.KeyIn, mods: ui.Mods) -> bool {
+    let bare_escape: bool = key is ui.KeyIn.Escape
+        && !mods.shift
+        && !mods.cmd
+        && !mods.ctrl
+        && !mods.opt
+    let tab_chord: bool = key is ui.KeyIn.Tab
+        && !mods.cmd
+        && !mods.ctrl
+        && !mods.opt
+    if bare_escape || tab_chord {
+        return false
+    }
+    if player_mods_none(mods) && player_key_is_plain_field_nav(key) {
+        return false
+    }
+    match key {
+        ui.KeyIn.Char { ch: _ } => {
+            if !mods.cmd && !mods.ctrl && !mods.opt {
+                return false
+            }
+        }
+        _ => ()
+    }
+    true
+}
+
+/// Routes every field edit through the deferred queue so one active field owns text and selection.
+priv fn player_field_on_input(
+    is_topmost: bool,
+    pad_left: f32,
+    move ev: ui.InputEvent,
+    is_browser: bool,
+    is_dragging: bool,
+    is_focused: bool,
+    pending_activate: bool,
+    has_pending_modal_ops: bool,
+) -> ui.Reply<PlayerMsg> {
+    if !is_topmost {
+        return .Pass
+    }
+    let mods: ui.Mods = ev.mods
+    let time_ns: u64 = ev.time_ns
+    match ev.kind {
+        ui.InputKind.Focus => {
+            if is_browser {
+                .Send(PlayerMsg.BrowserFieldFocus { focused: true })
+            } else {
+                .Send(PlayerMsg.PaletteFieldFocus { focused: true })
+            }
+        }
+        ui.InputKind.Blur => {
+            if is_browser {
+                .Send(PlayerMsg.BrowserFieldFocus { focused: false })
+            } else {
+                .Send(PlayerMsg.PaletteFieldFocus { focused: false })
+            }
+        }
+        ui.InputKind.Down { button, clicks } => {
+            if button is .Left {
+                let local_x: f32 = ev.x - pad_left
+                let field_w: f32 = if ev.rect.w > pad_left * 2.0f32 {
+                    ev.rect.w - pad_left * 2.0f32
+                } else {
+                    0.0f32
+                }
+                return player_field_op_reply(is_browser, .PointerClick {
+                    local_x: local_x
+                    extend: mods.shift
+                    clicks: clicks
+                    field_w: field_w
+                    time_ns: time_ns
+                    was_focused: is_focused
+                })
+            }
+            .Pass
+        }
+        ui.InputKind.Move => {
+            if !is_dragging {
+                return .Pass
+            }
+            let local_x: f32 = ev.x - pad_left
+            let field_w: f32 = if ev.rect.w > pad_left * 2.0f32 {
+                ev.rect.w - pad_left * 2.0f32
+            } else {
+                0.0f32
+            }
+            player_field_op_reply(
+                is_browser,
+                .PointerDrag { local_x: local_x, field_w: field_w },
+            )
+        }
+        ui.InputKind.Up { button } => {
+            if is_dragging && button is .Left {
+                return .Send(player_pointer_up_msg(is_browser))
+            }
+            .Pass
+        }
+        ui.InputKind.Cancel => {
+            if is_dragging {
+                return .Send(player_pointer_up_msg(is_browser))
+            }
+            .Pass
+        }
+        ui.InputKind.Key { key, repeat: _ } => {
+            let edit: ui.EditKey = ui.edit_key(key, mods)
+            match edit {
+                .Move { unit, right, extend } => {
+                    player_field_op_reply(
+                        is_browser,
+                        .MoveCaret {
+                            right: right
+                            extend: extend
+                            unit: unit
+                            mods: mods
+                        },
+                    )
+                }
+                .Delete { unit, right } => {
+                    if unit is .Grapheme {
+                        if right {
+                            player_field_op_reply(
+                                is_browser,
+                                .ForwardDelete {
+                                    time_ns: time_ns
+                                    mods: mods
+                                },
+                            )
+                        } else {
+                            player_field_op_reply(
+                                is_browser,
+                                .Backspace {
+                                    time_ns: time_ns
+                                    mods: mods
+                                },
+                            )
+                        }
+                    } else {
+                        player_field_op_reply(
+                            is_browser,
+                            .DeleteUnit {
+                                right: right
+                                unit: unit
+                                time_ns: time_ns
+                                mods: mods
+                            },
+                        )
+                    }
+                }
+                .SelectAll => player_field_op_reply(
+                    is_browser,
+                    .SelectAll { key: key, mods: mods },
+                ),
+                .Undo => player_field_op_reply(
+                    is_browser,
+                    .Undo { time_ns: time_ns, key: key, mods: mods },
+                ),
+                .Redo => player_field_op_reply(
+                    is_browser,
+                    .Redo { time_ns: time_ns, key: key, mods: mods },
+                ),
+                .Copy => player_field_op_reply(
+                    is_browser,
+                    .Copy { key: key, mods: mods },
+                ),
+                .Cut => player_field_op_reply(
+                    is_browser,
+                    .Cut { time_ns: time_ns, key: key, mods: mods },
+                ),
+                .Paste => player_field_op_reply(
+                    is_browser,
+                    .PasteClipboard { time_ns: time_ns, key: key, mods: mods },
+                ),
+                .Pass => {
+                    if key is ui.KeyIn.Space && !mods.cmd && !mods.ctrl {
+                        player_field_op_reply(
+                            is_browser,
+                            .Type { text: " ", time_ns: time_ns, mods: mods },
+                        )
+                    } else if is_browser
+                        && has_pending_modal_ops
+                        && key is ui.KeyIn.Tab
+                        && !mods.cmd
+                        && !mods.ctrl
+                        && !mods.opt {
+                        if mods.shift {
+                            .Send(PlayerMsg.BrowserShiftTabHandoff)
+                        } else {
+                            .Send(PlayerMsg.BrowserTabHandoff)
+                        }
+                    } else if !is_browser
+                        && has_pending_modal_ops
+                        && key is ui.KeyIn.Tab
+                        && !mods.cmd
+                        && !mods.ctrl
+                        && !mods.opt {
+                        if mods.shift {
+                            .Send(PlayerMsg.PaletteShiftTabHandoff)
+                        } else {
+                            .Send(PlayerMsg.PaletteTabHandoff)
+                        }
+                    } else if key is ui.KeyIn.Char { ch }
+                        && !mods.cmd
+                        && !mods.ctrl
+                        && !mods.opt
+                        && ch >= 32u32 {
+                        player_field_op_reply(
+                            is_browser,
+                            .Type {
+                                text: std.text.from_scalar(ch)
+                                time_ns: time_ns
+                                mods: mods
+                            },
+                        )
+                    } else if is_browser
+                        && has_pending_modal_ops
+                        && (pending_activate
+                            || !player_modal_shortcut_mods_allowed(mods))
+                        && player_modal_raw_key_allowed(key, mods) {
+                        let raw = PlayerRawKey { key: key, mods: mods }
+                        .Send(PlayerMsg.BrowserRawKey {
+                            key: raw.key
+                            mods: raw.mods
+                        })
+                    } else if !is_browser
+                        && has_pending_modal_ops
+                        && (pending_activate
+                            || !player_modal_shortcut_mods_allowed(mods))
+                        && player_modal_raw_key_allowed(key, mods) {
+                        let raw = PlayerRawKey { key: key, mods: mods }
+                        .Send(PlayerMsg.PaletteRawKey {
+                            key: raw.key
+                            mods: raw.mods
+                        })
+                    } else {
+                        .Pass
+                    }
+                }
+            }
+        }
+        ui.InputKind.Text { text } => {
+            if !mods.cmd && !mods.ctrl && !text.is_empty() {
+                player_field_op_reply(
+                    is_browser,
+                    .Type { text: text, time_ns: time_ns, mods: mods },
+                )
+            } else {
+                .Pass
+            }
+        }
+        _ => .Pass,
+    }
+}
+
+priv fn player_field_stateless_scroll(
+    caret_x_raw: f32,
+    line_w: f32,
+    field_w: f32,
+) -> f32 {
+    let room: f32 = if field_w > 1.5f32 { field_w - 1.5f32 } else { 0.0f32 }
+    let margin_raw: f32 = room * 0.2f32
+    let margin: f32 = if margin_raw > 14.0f32 {
+        14.0f32
+    } else if margin_raw > 0.0f32 {
+        margin_raw
+    } else {
+        0.0f32
+    }
+    if line_w > room && room > 0.0f32 {
+        let want: f32 = caret_x_raw - room + margin
+        if want <= 0.0f32 {
+            0.0f32
+        } else if want > line_w - room {
+            line_w - room
+        } else {
+            want
+        }
+    } else {
+        0.0f32
+    }
+}
+
+/// Matches `FieldLine.shape`'s deterministic hostless grapheme fallback for windowless replays.
+priv fn player_field_hostless_hit_with_scroll(
+    value: str,
+    caret: u64,
+    target: f32,
+    field_w: f32,
+    use_scroll: bool,
+) -> u64 {
+    let boundaries: Vec<u64> = []
+    let xs: Vec<f32> = []
+    boundaries.push(0u64)
+    xs.push(0.0f32)
+    let at: u64 = 0u64
+    let width: f32 = 0.0f32
+    while at < value.len() {
+        let next: u64 = value.next_grapheme(at)
+        let cells = std.text.grapheme_width(value[at..next])
+        width += cells.to_f32() * 13.0f32 * 0.55f32
+        boundaries.push(next)
+        xs.push(width)
+        at = next
+    }
+    let count: u64 = xs.len()
+    if count <= 1u64 {
+        return 0u64
+    }
+    let clamped_caret: u64 = if caret > value.len() { value.len() } else { caret }
+    let caret_index: u64 = 0u64
+    for i in 0..count {
+        if boundaries[i] <= clamped_caret {
+            caret_index = i
+        }
+    }
+    let line_w: f32 = xs[count - 1u64]
+    let caret_x_raw: f32 = xs[caret_index]
+    let scroll: f32 = if use_scroll {
+        player_field_stateless_scroll(caret_x_raw, line_w, field_w)
+    } else {
+        0.0f32
+    }
+    let shifted: f32 = target + scroll
+    let lo: u64 = 0u64
+    let hi: u64 = count - 1u64
+    while lo < hi {
+        let mid: u64 = (lo + hi) / 2u64
+        if shifted < (xs[mid] + xs[mid + 1u64]) * 0.5f32 {
+            hi = mid
+        } else {
+            lo = mid + 1u64
+        }
+    }
+    boundaries[lo]
+}
+
+priv fn player_apply_field_pointer_click(
+    mut field: ui.TextField,
+    at: u64,
+    local_x: f32,
+    extend: bool,
+    clicks: u32,
+    time_ns: u64,
+) {
+    if clicks >= 3u32 {
+        field.select_all()
+    } else if clicks == 2u32 {
+        field.blur()
+        field.press(at, local_x, false, time_ns)
+        if field.pointer.clicks != 2u32 {
+            field.press(at, local_x, false, std.u64.saturating_add(time_ns, 1u64))
+        }
+    } else {
+        let anchor: u64 = if extend { field.selection.anchor } else { at }
+        field.select(anchor, at)
+    }
+}
+
+priv fn player_field_copy(
+    field: ui.TextField,
+    clipboard: (move PlayerClipboardRequest) -> PlayerClipboardReply,
+) {
+    if !field.selection.is_empty() {
+        let _ = clipboard(.Write { text: field.selected() })
+    }
+}
+
+priv fn player_field_cut(
+    mut field: ui.TextField,
+    clipboard: (move PlayerClipboardRequest) -> PlayerClipboardReply,
+) {
+    if field.selection.is_empty() {
+        return
+    }
+    let reply = clipboard(.Write { text: field.selected() })
+    match reply {
+        .Write { ok } => {
+            if ok {
+                let _ = field.cut()
+            }
+        }
+        _ => ()
+    }
+}
+
+priv fn player_field_paste_clipboard(
+    mut field: ui.TextField,
+    clipboard: (move PlayerClipboardRequest) -> PlayerClipboardReply,
+) {
+    let reply = clipboard(.Read)
+    match reply {
+        .Read { text } => {
+            if text is .Some(value) {
+                if !value.is_empty() {
+                    let _ = field.paste(value)
+                }
+            }
+        }
+        _ => ()
+    }
+}
+
+priv fn player_apply_field_edit(
+    mut f: ui.TextField,
+    operation: ui.FieldOperation,
+    text: str,
+    time_ns: u64,
+) {
+    let _ = f.apply_change(ui.FieldChange {
+        operation: operation
+        selection: f.selection
+        text: text.clone()
+        time_ns: time_ns
+        basis: .None
+    })
+}
+
+priv fn player_apply_field_op_state(
+    mut f: ui.TextField,
+    move op: PlayerFieldOp,
+    post_nav_active: bool,
+) {
+    match move op {
+        .Type { text, time_ns, mods: _ } => {
+            player_apply_field_edit(mut f, .Type, text, time_ns)
+        }
+        .Commit { text, time_ns } => {
+            player_apply_field_edit(mut f, .Commit, text, time_ns)
+        }
+        .Paste { text, time_ns } => {
+            player_apply_field_edit(mut f, .Paste, text, time_ns)
+        }
+        .PasteClipboard { time_ns: _, key: _, mods: _ }
+        | .Copy { key: _, mods: _ } => ()
+        .Backspace { time_ns, mods: _ } => {
+            player_apply_field_edit(mut f, .Backspace, "", time_ns)
+        }
+        .ForwardDelete { time_ns, mods: _ } => {
+            player_apply_field_edit(mut f, .ForwardDelete, "", time_ns)
+        }
+        .DeleteUnit { right, unit, time_ns, mods: _ } => {
+            if !f.selection.is_empty() {
+                player_apply_field_edit(
+                    mut f,
+                    if right { .ForwardDelete } else { .Backspace },
+                    "",
+                    time_ns,
+                )
+            } else {
+                let caret: u64 = f.selection.caret
+                let to: u64 = ui.edit_step(
+                    f.value,
+                    0u64,
+                    f.value.len(),
+                    caret,
+                    right,
+                    unit,
+                )
+                if to != caret {
+                    let _ = f.apply_change(ui.FieldChange {
+                        operation: if right { .ForwardDelete } else { .Backspace }
+                        selection: ui.doc.Selection { anchor: caret, caret: to }
+                        text: ""
+                        time_ns: time_ns
+                        basis: .None
+                    })
+                }
+            }
+        }
+        .NativeChange { operation, selection, text, time_ns } => {
+            if !(post_nav_active && operation is .Select) {
+                let next_selection: ui.doc.Selection = if post_nav_active {
+                    f.selection
+                } else {
+                    selection
+                }
+                let _ = f.apply_change(ui.FieldChange {
+                    operation: operation
+                    selection: next_selection
+                    text: text
+                    time_ns: time_ns
+                    basis: .None
+                })
+            }
+        }
+        .Cut { time_ns, key: _, mods: _ } => {
+            player_apply_field_edit(mut f, .Cut, "", time_ns)
+        }
+        .Undo { time_ns, key: _, mods: _ } => {
+            player_apply_field_edit(mut f, .Undo, "", time_ns)
+        }
+        .Redo { time_ns, key: _, mods: _ } => {
+            player_apply_field_edit(mut f, .Redo, "", time_ns)
+        }
+        .SelectAll { key: _, mods: _ } => f.select_all()
+        .MoveCaret { right, extend, unit, mods: _ } => {
+            let s = f.selection
+            let to: u64 = if !extend && unit is .Grapheme && !s.is_empty() {
+                if right { s.end() } else { s.start() }
+            } else {
+                ui.edit_step(f.value, 0u64, f.value.len(), s.caret, right, unit)
+            }
+            let anchor: u64 = if extend { s.anchor } else { to }
+            f.select(anchor, to)
+        }
+        .PointerClick {
+            local_x,
+            extend,
+            clicks,
+            field_w,
+            time_ns,
+            was_focused,
+        } => {
+            let at: u64 = player_field_hostless_hit_with_scroll(
+                f.value,
+                f.selection.caret,
+                local_x,
+                field_w,
+                was_focused,
+            )
+            player_apply_field_pointer_click(mut f, at, local_x, extend, clicks, time_ns)
+        }
+        .PointerDrag { local_x, field_w } => {
+            let at: u64 = player_field_hostless_hit_with_scroll(
+                f.value,
+                f.selection.caret,
+                local_x,
+                field_w,
+                true,
+            )
+            let anchor: u64 = f.selection.anchor
+            f.select(anchor, at)
+        }
+    }
+}
+
+priv fn player_apply_field_op(mut f: ui.TextField, move op: PlayerFieldOp) {
+    player_apply_field_op_state(mut f, move op, false)
+}

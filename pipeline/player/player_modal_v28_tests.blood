@@ -1,0 +1,317 @@
+namespace bobine.pipeline
+
+priv fn player_v28_cfg() -> PlayerConfig {
+    PlayerConfig {
+        path: std.path.OsPath.from_str("/dir/film.mkv")
+        headless: true
+    }
+}
+
+priv fn player_v28_next(
+    mut runner: ui.app.Runner<PlayerWinId, PlayerMsg>,
+    mut state: PlayerState,
+) needs { ui.WindowHost } {
+    assert runner.next(
+        mut state,
+        player_declare_shell,
+        player_regression_runner_draw,
+        player_handle_msg,
+    )
+}
+
+test "v28 stale browser row click cannot target reopened browser session" {
+    provide { ui.WindowHost } {
+        provide { bobine.browser.DirReader.Memory(player_browser_queue_tree()) } {
+            let state = player_browser_queue_state()
+            let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+            defer runner.close()
+            let cfg = player_v28_cfg()
+            player_review_open_dialog(mut runner, mut state, cfg, true)
+            let clip0_pos: u64 =
+                player_edge_browser_entry_pos(state, b"clip_0.mkv")
+            let open_id: ui.Id = player_controls_browser_row_id(state, clip0_pos)
+                .child("browser-open")
+            let (cx, cy) = player_edge_button_center(mut runner, open_id)
+            let host: u64 = runner.window_handle(.Main)
+
+            player_post_nav_host_text(host, 50i32)
+            player_post_nav_host_key(host, ui.engine.HOST_KEY_ENTER, 0u32)
+            player_post_nav_host_key(host, 111i32, 1u32)
+            player_post_nav_host_click(host, cx, cy)
+            let (_dialog, field, _pad) =
+                player_modal_query_field_rect(state.vp_w, state.vp_h, true)
+            player_post_nav_host_click(
+                host,
+                field.x + field.w * 0.5f32,
+                field.y + field.h * 0.5f32,
+            )
+            player_post_nav_host_text(host, 113i32)
+            player_v28_next(mut runner, mut state)
+            player_review_control_turn(mut runner, mut state, cfg)
+            assert state.file_browser.open
+            assert state.overlays.topmost() is .Some(.FileBrowser)
+            assert state.file_browser.query == "q"
+            assert state.browser_query_field.value == "q"
+            assert player_controls_test_path_eq(
+                state.pending_browser_open_path,
+                b"/dir/clip_2.mkv",
+            )
+            assert !player_controls_test_path_eq(
+                state.pending_browser_open_path,
+                b"/dir/clip_0.mkv",
+            )
+            assert state.probe_active
+        }
+    }
+}
+
+priv fn player_v28_blurred_click_copy(
+    is_browser: bool,
+) -> Option<str> needs { ui.WindowHost, bobine.browser.DirReader } {
+    let state = player_browser_queue_state()
+    let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+    defer runner.close()
+    let cfg = player_v28_cfg()
+    player_review_open_dialog(mut runner, mut state, cfg, is_browser)
+    let host: u64 = runner.window_handle(.Main)
+    player_review_type_sixty(host)
+    player_v28_next(mut runner, mut state)
+    player_review_control_turn(mut runner, mut state, cfg)
+    player_post_nav_repaint(mut runner, mut state)
+
+    player_post_nav_host_key(host, ui.engine.HOST_KEY_TAB, 0u32)
+    player_v28_next(mut runner, mut state)
+    player_review_control_turn(mut runner, mut state, cfg)
+    player_post_nav_repaint(mut runner, mut state)
+    if is_browser {
+        assert !state.browser_query_focused
+    } else {
+        assert !state.palette_query_focused
+    }
+
+    player_post_nav_host_click(host, 14.0f32, 45.0f32)
+    player_post_nav_host_key(host, 63275i32, 2u32)
+    player_post_nav_host_key(host, 99i32, 1u32)
+    player_v28_next(mut runner, mut state)
+    player_review_control_turn(mut runner, mut state, cfg)
+    state.clipboard_text.clone()
+}
+
+test "v28 blurred query click selects zero-scroll tail in browser and palette" {
+    provide { ui.WindowHost } {
+        provide { bobine.browser.DirReader.Memory(bobine.browser.MemoryDirTree { dirs: [] }) } {
+            let full: str =
+                "123456789012345678901234567890123456789012345678901234567890"
+            for is_browser in [true, false] {
+                let copied = player_v28_blurred_click_copy(is_browser)
+                let .Some(text) = copied else {
+                    assert false
+                    continue
+                }
+                assert text.len() != 41u64
+                assert text.len() >= 59u64
+                assert text.len() <= 60u64
+                assert full.ends_with(text)
+            }
+        }
+    }
+}
+
+test "v28 backdrop click during shortcut capture keeps capture focused" {
+    provide { ui.WindowHost } {
+        provide { bobine.browser.DirReader.Memory(bobine.browser.MemoryDirTree { dirs: [] }) } {
+            let state = player_browser_queue_state()
+            state.vp_w = 960.0f32
+            state.vp_h = 540.0f32
+            let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+            defer runner.close()
+            let cfg = player_v28_cfg()
+            player_provenance_open_runner(mut runner, mut state)
+            let host: u64 = runner.window_handle(.Main)
+            player_post_nav_host_key(host, 44i32, 1u32)
+            player_v28_next(mut runner, mut state)
+            player_review_control_turn(mut runner, mut state, cfg)
+            player_post_nav_repaint(mut runner, mut state)
+            let rebind0: ui.Id = player_controls_shortcuts_dialog_id()
+                .child("shortcuts-list")
+                .index(state.shortcuts_session_id * 32u64)
+                .child("shortcut-rebind")
+            let (rx, ry) = player_edge_button_center(mut runner, rebind0)
+            player_post_nav_host_click(host, rx, ry)
+            player_v28_next(mut runner, mut state)
+            player_review_control_turn(mut runner, mut state, cfg)
+            player_post_nav_repaint(mut runner, mut state)
+            assert state.shortcuts.is_capturing()
+
+            player_post_nav_host_click(host, 64.0f32, 50.0f32)
+            player_v28_next(mut runner, mut state)
+            player_review_control_turn(mut runner, mut state, cfg)
+            player_post_nav_repaint(mut runner, mut state)
+            assert state.shortcuts.is_capturing()
+            let .Some(slot_index) = runner.find_slot(.Main) else {
+                assert false
+                return
+            }
+            let leased = runner.take_slot(slot_index)
+            let .Some(slot) = move leased else {
+                assert false
+                return
+            }
+            assert slot.session.scene.focused() == player_shortcut_capture_id()
+            runner.restore_slot(slot_index, move slot)
+
+            player_post_nav_host_text(host, 114i32)
+            player_v28_next(mut runner, mut state)
+            player_review_control_turn(mut runner, mut state, cfg)
+            assert !state.shortcuts.is_capturing()
+            let .Some(binding) = state.shortcuts.binding_for(.TogglePause) else {
+                assert false
+                return
+            }
+            assert binding.primary.key_code == 'r'
+            assert binding.primary.mods == 0u16
+        }
+    }
+}
+
+test "v28 palette to browser drag transfers pointer ownership" {
+    provide { ui.WindowHost } {
+        let tree = player_handoff_tree_with_files([
+            "clip_0.mkv",
+            "clip_1.mkv",
+            "clip_2.mkv",
+        ])
+        provide { bobine.browser.DirReader.Memory(tree) } {
+            let state = player_browser_queue_state()
+            let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+            defer runner.close()
+            let cfg = player_v28_cfg()
+            player_edge_open_palette_with_query(mut runner, mut state, cfg, "file")
+            let host: u64 = runner.window_handle(.Main)
+            player_post_nav_host_key(host, ui.engine.HOST_KEY_ENTER, 0u32)
+            player_edge_type_text(host, "123456")
+            player_edge_host_pointer(host, ui.engine.EV_DOWN.to_u64(), 15.0f32, 45.0f32)
+            player_v28_next(mut runner, mut state)
+            player_review_control_turn(mut runner, mut state, cfg)
+            player_post_nav_repaint(mut runner, mut state)
+            assert state.file_browser.open
+            assert state.overlays.topmost() is .Some(.FileBrowser)
+            assert state.browser_pointer_dragging
+            assert !state.palette_pointer_dragging
+
+            player_edge_host_pointer(host, ui.engine.EV_MOVE.to_u64(), 280.0f32, 45.0f32)
+            player_edge_host_pointer(host, ui.engine.EV_UP.to_u64(), 280.0f32, 45.0f32)
+            player_post_nav_host_key(host, 99i32, 1u32)
+            player_v28_next(mut runner, mut state)
+            player_review_control_turn(mut runner, mut state, cfg)
+            assert player_post_nav_clipboard_copy_eq(state, "123456")
+        }
+    }
+}
+
+priv fn player_v28_fullscreen_run_escape(
+    initial_fullscreen: bool,
+) needs { ui.WindowHost, bobine.browser.DirReader } {
+    let state = player_browser_queue_state()
+    state.fullscreen = initial_fullscreen
+    let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+    defer runner.close()
+    let cfg = player_v28_cfg()
+    player_edge_open_palette_with_query(mut runner, mut state, cfg, "fullscreen")
+    let host: u64 = runner.window_handle(.Main)
+    let run_id: ui.Id = player_controls_palette_row_id(state, .ToggleFullscreen)
+        .child("palette-pick")
+    let (cx, cy) = player_edge_button_center(mut runner, run_id)
+    player_post_nav_host_click(host, cx, cy)
+    player_post_nav_host_key(host, ui.engine.HOST_KEY_ESCAPE, 0u32)
+    player_v28_next(mut runner, mut state)
+    player_review_control_turn(mut runner, mut state, cfg)
+    assert state.fullscreen == initial_fullscreen
+    assert !state.palette.open
+    assert !state.overlays.is_open(.Palette)
+    assert !state.quitting
+}
+
+test "v28 fullscreen run then escape cancels pending toggle from both states" {
+    provide { ui.WindowHost } {
+        provide { bobine.browser.DirReader.Memory(bobine.browser.MemoryDirTree { dirs: [] }) } {
+            player_v28_fullscreen_run_escape(false)
+            player_v28_fullscreen_run_escape(true)
+        }
+    }
+}
+
+priv fn player_v28_shortcuts_nav_selected(
+    key_code: i32,
+) -> u64 needs { ui.WindowHost, bobine.browser.DirReader } {
+    let state = player_browser_queue_state()
+    let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+    defer runner.close()
+    let cfg = player_v28_cfg()
+    player_provenance_open_runner(mut runner, mut state)
+    let host: u64 = runner.window_handle(.Main)
+    player_post_nav_host_key(host, 44i32, 1u32)
+    player_post_nav_host_key(host, key_code, 0u32)
+    player_v28_next(mut runner, mut state)
+    player_review_control_turn(mut runner, mut state, cfg)
+    assert state.shortcuts_panel_open
+    state.shortcuts_selected
+}
+
+test "v28 shortcuts open then navigation stays in one batch" {
+    provide { ui.WindowHost } {
+        provide { bobine.browser.DirReader.Memory(bobine.browser.MemoryDirTree { dirs: [] }) } {
+            assert player_v28_shortcuts_nav_selected(ui.engine.HOST_KEY_END) == 19u64
+            assert player_v28_shortcuts_nav_selected(ui.engine.HOST_KEY_DOWN) == 1u64
+        }
+    }
+}
+
+priv fn player_v28_track(number: u64) -> PlayerAudioTrackInfo {
+    PlayerAudioTrackInfo {
+        track_number: number
+        sample_rate: 48_000u32
+        channels: 2u16
+        codec_private: []
+    }
+}
+
+test "v28 relative speed volume and audio track commands compose in one batch" {
+    let state = player_browser_queue_state()
+    state.speed_milli = 1000u32
+    state.volume = bobine.audio.VolumeControl.new(100u8, false)
+    state.volume_pct = 100u8
+    let cmds = ui.Cmds.new<PlayerMsg>()
+
+    player_execute_command(mut state, .SpeedUp, mut cmds)
+    player_execute_command(mut state, .SpeedDown, mut cmds)
+    assert state.pending_speed_milli is .Some(rate) && rate == 1000u32
+
+    player_execute_command(mut state, .VolumeDown, mut cmds)
+    player_execute_command(mut state, .VolumeDown, mut cmds)
+    assert state.pending_volume_pct is .Some(pct) && pct == 90u8
+    let bridge = std.sync.Shared.new_mutex<PlayerShared>(PlayerShared {})
+    defer std.sync.Shared.release_mutex<PlayerShared>(move bridge)
+    player_apply_pending_volume(mut state, bridge)
+    assert state.volume.percent == 90u8
+    assert state.volume_pct == 90u8
+    assert state.pending_volume_pct is .None
+
+    state.available_audio_tracks.push(player_v28_track(1u64))
+    state.available_audio_tracks.push(player_v28_track(2u64))
+    state.available_audio_tracks.push(player_v28_track(3u64))
+    state.active_audio_track = .Some(1u64)
+    player_execute_command(mut state, .NextAudioTrack, mut cmds)
+    player_execute_command(mut state, .NextAudioTrack, mut cmds)
+    assert state.pending_next_audio_count == 2u32
+    player_resolve_pending_next_audio_track(mut state)
+    assert state.pending_audio_track is .Some(.Track { track_number: track })
+        && track == 3u64
+
+    for _step in 0..3u64 {
+        player_execute_command(mut state, .NextAudioTrack, mut cmds)
+    }
+    player_resolve_pending_next_audio_track(mut state)
+    assert state.pending_audio_track is .Some(.Track { track_number: wrapped })
+        && wrapped == 1u64
+}

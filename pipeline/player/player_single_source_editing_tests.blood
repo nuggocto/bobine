@@ -1,0 +1,315 @@
+namespace bobine.pipeline
+
+priv fn player_sse_query_value(state: PlayerState, is_browser: bool) -> str {
+    if is_browser {
+        state.browser_query_field.value.clone()
+    } else {
+        state.palette_query_field.value.clone()
+    }
+}
+
+priv fn player_sse_dialog_closed(state: PlayerState, is_browser: bool) -> bool {
+    if is_browser {
+        !state.file_browser.open && !state.overlays.is_open(.FileBrowser)
+    } else {
+        !state.palette.open && !state.overlays.is_open(.Palette)
+    }
+}
+
+priv fn player_sse_open_dialog(
+    mut runner: ui.app.Runner<PlayerWinId, PlayerMsg>,
+    mut state: PlayerState,
+    cfg: PlayerConfig,
+    is_browser: bool,
+) needs { ui.WindowHost, bobine.browser.DirReader } {
+    if is_browser {
+        player_replay_open_browser_ready(mut runner, mut state, cfg)
+    } else {
+        player_handoff_open_palette(mut runner, mut state)
+        player_replay_control_turn_clean(mut runner, mut state, cfg)
+        player_post_nav_repaint(mut runner, mut state)
+    }
+}
+
+priv fn player_sse_reopen_dialog(
+    mut runner: ui.app.Runner<PlayerWinId, PlayerMsg>,
+    mut state: PlayerState,
+    cfg: PlayerConfig,
+    is_browser: bool,
+) needs { ui.WindowHost, bobine.browser.DirReader } {
+    player_post_nav_repaint(mut runner, mut state)
+    let chord_key: ui.KeyIn = if is_browser {
+        .Char { ch: 'o' }
+    } else {
+        .Char { ch: 'k' }
+    }
+    player_provenance_runner_send(
+        mut runner,
+        mut state,
+        .Key { key: chord_key, mods: ui.Mods { cmd: true } },
+        true,
+    )
+    player_replay_control_turn_clean(mut runner, mut state, cfg)
+    player_post_nav_repaint(mut runner, mut state)
+}
+
+priv fn player_sse_shift_left_clipboard_case(
+    is_browser: bool,
+) needs { ui.WindowHost } {
+    let tree = player_handoff_tree_with_files([
+        "clip_0.mkv",
+        "clip_1.mkv",
+        "clip_12.mkv",
+    ])
+    provide { bobine.browser.DirReader.Memory(tree) } {
+        let state = player_browser_queue_state()
+        let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+        defer runner.close()
+        let cfg = PlayerConfig {
+            path: std.path.OsPath.from_str("/dir/film.mkv")
+            headless: true
+        }
+        player_sse_open_dialog(mut runner, mut state, cfg, is_browser)
+        player_provenance_runner_keys(
+            mut runner,
+            mut state,
+            [.Char { ch: '1' }, .Char { ch: '2' }],
+        )
+        player_replay_control_turn_clean(mut runner, mut state, cfg)
+        player_post_nav_repaint(mut runner, mut state)
+
+        player_handoff_chord(mut runner, mut state, .Left, ui.Mods { shift: true })
+        player_handoff_chord(
+            mut runner,
+            mut state,
+            .Char { ch: 'c' },
+            ui.Mods { cmd: true },
+        )
+        player_handoff_chord(
+            mut runner,
+            mut state,
+            .Char { ch: 'x' },
+            ui.Mods { cmd: true },
+        )
+        player_replay_control_turn_clean(mut runner, mut state, cfg)
+        player_post_nav_repaint(mut runner, mut state)
+        assert player_post_nav_clipboard_copy_eq(state, "2")
+        assert player_sse_query_value(state, is_browser) == "1"
+
+        state.clipboard_text = .Some("X")
+        player_handoff_chord(
+            mut runner,
+            mut state,
+            .Char { ch: 'v' },
+            ui.Mods { cmd: true },
+        )
+        player_replay_control_turn_clean(mut runner, mut state, cfg)
+        assert player_sse_query_value(state, is_browser) == "1X"
+    }
+}
+
+test "browser shift+left copy cut then pasted X keeps selection fresh" {
+    provide { ui.WindowHost } {
+        player_sse_shift_left_clipboard_case(true)
+    }
+}
+
+test "palette shift+left copy cut then pasted X keeps selection fresh" {
+    provide { ui.WindowHost } {
+        player_sse_shift_left_clipboard_case(false)
+    }
+}
+
+priv fn player_sse_ctrl_a_right_cut_case(
+    is_browser: bool,
+    separate_turns: bool,
+) needs { ui.WindowHost } {
+    let tree = player_handoff_tree_with_files([
+        "clip_0.mkv",
+        "clip_1.mkv",
+        "clip_12.mkv",
+    ])
+    provide { bobine.browser.DirReader.Memory(tree) } {
+        let state = player_browser_queue_state()
+        let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+        defer runner.close()
+        let cfg = PlayerConfig {
+            path: std.path.OsPath.from_str("/dir/film.mkv")
+            headless: true
+        }
+        player_sse_open_dialog(mut runner, mut state, cfg, is_browser)
+        player_provenance_runner_keys(
+            mut runner,
+            mut state,
+            [.Char { ch: '1' }, .Char { ch: '2' }],
+        )
+        player_replay_control_turn_clean(mut runner, mut state, cfg)
+        player_post_nav_repaint(mut runner, mut state)
+
+        player_handoff_chord(
+            mut runner,
+            mut state,
+            .Char { ch: 'a' },
+            ui.Mods { cmd: true },
+        )
+        if separate_turns {
+            player_replay_control_turn_clean(mut runner, mut state, cfg)
+            player_post_nav_repaint(mut runner, mut state)
+        }
+        player_provenance_runner_key(mut runner, mut state, .Right, ui.Mods {})
+        if separate_turns {
+            player_replay_control_turn_clean(mut runner, mut state, cfg)
+            player_post_nav_repaint(mut runner, mut state)
+        }
+        player_handoff_chord(
+            mut runner,
+            mut state,
+            .Char { ch: 'x' },
+            ui.Mods { cmd: true },
+        )
+        player_replay_control_turn_clean(mut runner, mut state, cfg)
+        player_post_nav_repaint(mut runner, mut state)
+
+        assert player_sse_query_value(state, is_browser) == "12"
+        assert state.clipboard_text is .None
+    }
+}
+
+test "browser ctrl+a right ctrl+x same turn keeps query" {
+    provide { ui.WindowHost } {
+        player_sse_ctrl_a_right_cut_case(true, false)
+    }
+}
+
+test "browser ctrl+a right ctrl+x separate turns keeps query" {
+    provide { ui.WindowHost } {
+        player_sse_ctrl_a_right_cut_case(true, true)
+    }
+}
+
+test "palette ctrl+a right ctrl+x same turn keeps query" {
+    provide { ui.WindowHost } {
+        player_sse_ctrl_a_right_cut_case(false, false)
+    }
+}
+
+test "palette ctrl+a right ctrl+x separate turns keeps query" {
+    provide { ui.WindowHost } {
+        player_sse_ctrl_a_right_cut_case(false, true)
+    }
+}
+
+priv fn player_sse_escape_preserves_copy_case(
+    is_browser: bool,
+) needs { ui.WindowHost } {
+    let tree = player_handoff_tree_with_files([
+        "clip_0.mkv",
+        "clip_1.mkv",
+        "clip_12.mkv",
+    ])
+    provide { bobine.browser.DirReader.Memory(tree) } {
+        let state = player_browser_queue_state()
+        let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+        defer runner.close()
+        runner.set_idle_wait_ms(0u64)
+        runner.wake_now()
+        let cfg = PlayerConfig {
+            path: std.path.OsPath.from_str("/dir/film.mkv")
+            headless: true
+        }
+        player_sse_open_dialog(mut runner, mut state, cfg, is_browser)
+        player_provenance_runner_keys(
+            mut runner,
+            mut state,
+            [.Char { ch: '1' }, .Char { ch: '2' }],
+        )
+        player_replay_control_turn_clean(mut runner, mut state, cfg)
+        player_post_nav_repaint(mut runner, mut state)
+
+        let host: u64 = runner.window_handle(.Main)
+        assert host != 0u64
+        player_post_nav_host_key(host, 97i32, 1u32)
+        player_post_nav_host_key(host, 99i32, 1u32)
+        player_post_nav_host_key(host, ui.engine.HOST_KEY_ESCAPE, 0u32)
+        assert runner.next(
+            mut state,
+            player_declare_shell,
+            player_regression_runner_draw,
+            player_handle_msg,
+        )
+        player_replay_control_turn_clean(mut runner, mut state, cfg)
+        assert player_sse_dialog_closed(state, is_browser)
+        assert player_post_nav_clipboard_copy_eq(state, "12")
+
+        player_sse_reopen_dialog(mut runner, mut state, cfg, is_browser)
+        player_handoff_chord(
+            mut runner,
+            mut state,
+            .Char { ch: 'v' },
+            ui.Mods { cmd: true },
+        )
+        player_replay_control_turn_clean(mut runner, mut state, cfg)
+        assert player_sse_query_value(state, is_browser) == "12"
+    }
+}
+
+test "browser escape keeps queued copy in same batch and pastes it" {
+    provide { ui.WindowHost } {
+        player_sse_escape_preserves_copy_case(true)
+    }
+}
+
+test "palette escape keeps queued copy in same batch and pastes it" {
+    provide { ui.WindowHost } {
+        player_sse_escape_preserves_copy_case(false)
+    }
+}
+
+test "browser painted palette batch click edit enter runs toggle pause" {
+    provide { ui.WindowHost } {
+        let tree = player_cross_repaint_browser_tree([
+            "clip_0.mkv",
+            "clip_1.mkv",
+            "clip_12.mkv",
+        ])
+        provide { bobine.browser.DirReader.Memory(tree) } {
+            let state = player_browser_queue_state()
+            let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+            defer runner.close()
+            runner.set_idle_wait_ms(0u64)
+            runner.wake_now()
+            let cfg = PlayerConfig {
+                path: std.path.OsPath.from_str("/dir/film.mkv")
+                headless: true
+            }
+            player_replay_open_browser_ready(mut runner, mut state, cfg)
+            assert state.file_browser.open
+            assert !state.browser_opened_in_batch
+            assert state.overlays.topmost() is .Some(.FileBrowser)
+
+            let host: u64 = runner.window_handle(.Main)
+            assert host != 0u64
+            player_post_nav_host_key(host, 107i32, 1u32)
+            player_post_nav_host_text(host, 113i32)
+            player_post_nav_host_text(host, 117i32)
+            player_post_nav_host_text(host, 105i32)
+            player_post_nav_host_text(host, 116i32)
+            player_post_nav_host_click(host, 9.0f32, 45.0f32)
+            player_post_nav_host_key(host, 63275i32, 2u32)
+            player_post_nav_host_key(host, 63272i32, 0u32)
+            player_post_nav_host_key(host, 13i32, 0u32)
+            assert runner.next(
+                mut state,
+                player_declare_shell,
+                player_regression_runner_draw,
+                player_handle_msg,
+            )
+            player_replay_control_turn_clean(mut runner, mut state, cfg)
+            assert state.pending_toggle_pause
+            assert !state.quitting
+            assert !state.palette.open
+            assert !state.probe_active
+            assert state.pending_browser_open_path is .None
+        }
+    }
+}

@@ -1,0 +1,420 @@
+namespace bobine.pipeline
+
+priv fn player_command_name(cmd: bobine.controls.CommandId) -> str {
+    match cmd {
+        .TogglePause => "Play / Pause"
+        .SeekBack => "Seek Back"
+        .SeekForward => "Seek Forward"
+        .SeekBackLong => "Seek Back Long"
+        .SeekForwardLong => "Seek Forward Long"
+        .StepFrame => "Step Frame"
+        .VolumeUp => "Volume Up"
+        .VolumeDown => "Volume Down"
+        .ToggleMute => "Mute / Unmute"
+        .ToggleFullscreen => "Toggle Fullscreen"
+        .SpeedUp => "Speed Up"
+        .SpeedDown => "Speed Down"
+        .SpeedReset => "Reset Speed"
+        .NextAudioTrack => "Next Audio Track"
+        .OpenFileBrowser => "Open File Browser"
+        .OpenCommandPalette => "Open Command Palette"
+        .OpenShortcuts => "Keyboard Shortcuts"
+        .CycleTheme => "Cycle Theme"
+        .ToggleReducedMotion => "Toggle Reduced Motion"
+        .Quit => "Quit Bobine"
+    }
+}
+
+priv fn player_register_pending_chord(
+    mut v: ui.View<PlayerMsg>,
+    chord: ui.KeyChord,
+) {
+    let norm = bobine.controls.normalize_chord(chord)
+    if norm.key_code == 0u32 {
+        return
+    }
+    let host_mods = bobine.controls.physical_bits_to_host_mods(norm.mods)
+    let has_command_mod: bool = host_mods.cmd || host_mods.ctrl || host_mods.opt
+    if !has_command_mod {
+        return
+    }
+    let converted = bobine.controls.chord_to_key_in_mods(norm)
+    if converted is .Some(pair) {
+        v.key(pair.0, pair.1, PlayerMsg.ShortcutCaptureKey {
+            key: pair.0
+            mods: pair.1
+        })
+        let is_letter: bool = norm.key_code >= 97u32 && norm.key_code <= 122u32
+        if is_letter && (norm.mods & ui.tokens.MOD_SHIFT.to_u16()) != 0u16 {
+            let upper_key = ui.KeyIn.Char { ch: norm.key_code - 32u32 }
+            v.key(upper_key, pair.1, PlayerMsg.ShortcutCaptureKey {
+                key: upper_key
+                mods: pair.1
+            })
+        }
+    }
+}
+
+priv fn player_register_pending_shortcuts(
+    mut v: ui.View<PlayerMsg>,
+    map: bobine.controls.ShortcutMap,
+) {
+    for i in 0..map.bindings.len() {
+        let binding = map.bindings[i]
+        player_register_pending_chord(mut v, binding.primary)
+        if binding.secondary is .Some(secondary) {
+            player_register_pending_chord(mut v, secondary)
+        }
+    }
+}
+
+priv fn player_shortcuts_pending_nav_key(key: ui.KeyIn) -> bool {
+    key is ui.KeyIn.Enter
+        || key is ui.KeyIn.Space
+        || key is ui.KeyIn.Up
+        || key is ui.KeyIn.Down
+        || key is ui.KeyIn.PageUp
+        || key is ui.KeyIn.PageDown
+        || key is ui.KeyIn.Home
+        || key is ui.KeyIn.End
+}
+
+priv fn player_shortcuts_wheel_reply(dy: f32) -> ui.Reply<PlayerMsg> {
+    let delta: i64 = player_wheel_scroll_delta(dy)
+    if delta == 0i64 {
+        .Pass
+    } else {
+        .Send(PlayerMsg.ShortcutsScroll { delta: delta })
+    }
+}
+
+priv fn player_shortcuts_action_button(
+    state: PlayerState,
+    mut v: ui.View<PlayerMsg>,
+    capturing: bool,
+    key: str,
+    label: str,
+    style: ui.StyleId,
+    compact: bool,
+    focus: PlayerHandoffFocus,
+    session_id: u64,
+    move msg: PlayerMsg,
+) {
+    if capturing {
+        let h: f32 = player_dialog_button_h(compact)
+        v.text_box(key, label, .Hug, .Fixed { pt: h }, style)
+    } else {
+        player_dialog_button(
+            state, mut v, key, label, style, compact, focus, session_id,
+            PlayerModalButtonIdentity.None, move msg,
+        )
+    }
+}
+
+priv fn player_draw_shortcuts_modal(
+    state: PlayerState,
+    spec: bobine.controls.ThemeSpec,
+    ui_theme: ui.Theme,
+    top_overlay: Option<bobine.controls.OverlayKind>,
+    ghost: bool,
+    mut v: ui.View<PlayerMsg>,
+) {
+    let shortcuts_topmost: bool = top_overlay is .Some(.Menu)
+        || top_overlay is .Some(.ShortcutCapture)
+    let active: bool = shortcuts_topmost && state.shortcuts_panel_open
+    if !active && !ghost {
+        return
+    }
+    if ghost {
+        player_draw_modal_ghost(
+            PlayerModalGhostKeys {
+                modal: "shortcuts-modal"
+                center: "shortcuts-center"
+                dialog: "shortcuts-dialog"
+                field: ""
+                list: "shortcuts-list"
+            },
+            state,
+            ui_theme,
+            mut v,
+        )
+        return
+    }
+    let metrics = player_dialog_metrics(state.vp_w, state.vp_h, 640.0, 520.0)
+    let compact: bool = metrics.compact
+    let header_gap: f32 = if compact { 4.0 } else { 8.0 }
+    let header_h: f32 = player_dialog_header_h(metrics)
+    let banner_h: f32 = player_dialog_banner_h(metrics)
+    let row_h: f32 = player_dialog_row_h(metrics)
+    let row_gap: f32 = player_dialog_row_gap(metrics)
+    let list_pad: f32 = player_dialog_list_pad(metrics)
+    let list_gap: f32 = player_dialog_list_gap(metrics)
+    let row_pad_x: f32 = if compact { 4.0 } else { 8.0 }
+    let row_pad_y: f32 = player_dialog_row_pad_y(compact)
+    let capturing: bool = state.shortcuts.is_capturing()
+        && top_overlay is .Some(.ShortcutCapture)
+
+    let scrim_style = v.style(ui.Style {
+        overlay: false
+        blocks_input: false
+        opacity: if ghost { 0.001 } else { 1.0 }
+        bg: .Some(ui_theme.bg.with_alpha(0.72))
+    })
+    let panel_style = v.style(spec.panel_style())
+    let surface_style = v.style(spec.surface_style())
+    let title_style = v.style(spec.text_style(false))
+    let muted_style = v.style(spec.text_style(true))
+    let button_base = if compact {
+        spec.button_style(.Default).with_pad_xy(6.0, 2.0)
+    } else {
+        spec.button_style(.Default)
+    }
+    let accent_button_base = if compact {
+        spec.button_style(.Accent).with_pad_xy(6.0, 2.0)
+    } else {
+        spec.button_style(.Accent)
+    }
+    let button_style = v.style(button_base)
+    let accent_button_style = v.style(accent_button_base)
+    let row_normal_style = v.style(spec.row_style(.Normal))
+    let row_selected_style = v.style(spec.row_style(.Selected))
+    let selected_text_style = v.style(
+        spec.text_style(false).with_color(ui.Color.from_rgb(spec.accent_text_rgb, 1.0)),
+    )
+    let capture_pad_x: f32 = if compact { 4.0 } else { 8.0 }
+    let capture_pad_y: f32 = if compact { 1.0 } else { 2.0 }
+    let capture_style = v.style(
+        ui.Style.plain()
+            .with_bg(ui.Color.from_rgb(spec.accent_rgb, 1.0))
+            .with_border(spec.focus_w, ui.Color.from_rgb(spec.focus_ring_rgb, 1.0))
+            .with_color(ui.Color.from_rgb(spec.accent_text_rgb, 1.0))
+            .with_radius(spec.radius_md)
+            .with_pad_xy(capture_pad_x, capture_pad_y),
+    )
+    let status_text: str = "${state.theme.label()} · Motion ${state.motion.label()}"
+
+    let total: u64 = state.shortcuts.bindings.len()
+    let visible_rows: u64 = player_shortcuts_visible_rows(metrics, capturing)
+    let window_start: u64 = player_modal_window_start(
+        state.shortcuts_scroll_top,
+        total,
+        visible_rows,
+    )
+    let window_end: u64 = if window_start + visible_rows > total {
+        total
+    } else {
+        window_start + visible_rows
+    }
+    let header_title: str = if total > 0u64 {
+        "Shortcuts ${window_start + 1u64}-${window_end}/${total}"
+    } else {
+        "Shortcuts"
+    }
+
+    let font = ui.Font.body()
+    let content_w: f32 = metrics.dlg_w - metrics.pad * 2.0
+    let list_inner_w: f32 = content_w - list_pad * 2.0
+    let row_inner_w: f32 = list_inner_w - row_pad_x * 2.0
+    let rebind_pad_x: f32 = if compact { 12.0 } else { 16.0 }
+    let rebind_w: f32 = v.measure_text("Rebind", font) + rebind_pad_x + 2.0
+    let row_text_budget_raw: f32 = row_inner_w - rebind_w - row_gap * 2.0
+    let row_text_budget: f32 = if row_text_budget_raw > 0.0 {
+        row_text_budget_raw
+    } else {
+        0.0
+    }
+
+    v.stack("shortcuts-modal", ui.Box { style: scrim_style, w: .Fill, h: .Fill }, |mut v| {
+        v.col("shortcuts-center", ui.Box {
+            w: .Fill
+            h: .Fill
+            align: .Center
+            justify: .Center
+            pad: ui.Insets.xy(metrics.margin_x, metrics.margin_y)
+        }, |mut v| {
+            v.col("shortcuts-dialog", ui.Box {
+                style: panel_style
+                w: .Fixed { pt: metrics.dlg_w }
+                h: .Fixed { pt: metrics.dlg_h }
+                gap: metrics.gap
+                pad: ui.Insets.all(metrics.pad)
+            }, |mut v| {
+                v.describe_dialog()
+                v.key(ui.KeyIn.Escape, ui.Mods {}, .Escape)
+                if !capturing {
+                    if state.pending_modal_ops.is_empty() {
+                        player_register_modal_shortcuts(mut v, state.shortcuts)
+                    } else {
+                        player_register_pending_shortcuts(mut v, state.shortcuts)
+                        v.key(ui.KeyIn.Tab, ui.Mods {}, .ShortcutsTabHandoff)
+                        v.key(
+                            ui.KeyIn.Tab,
+                            ui.Mods { shift: true },
+                            .ShortcutsShiftTabHandoff,
+                        )
+                        v.key(ui.KeyIn.Enter, ui.Mods {}, .ShortcutsActivate)
+                        v.key(ui.KeyIn.Space, ui.Mods {}, .ShortcutsSpace)
+                    }
+                    v.key(ui.KeyIn.Up, ui.Mods {}, .ShortcutsUp)
+                    v.key(ui.KeyIn.Down, ui.Mods {}, .ShortcutsDown)
+                    v.key(ui.KeyIn.PageUp, ui.Mods {}, .ShortcutsPageUp)
+                    v.key(ui.KeyIn.PageDown, ui.Mods {}, .ShortcutsPageDown)
+                    v.key(ui.KeyIn.Home, ui.Mods {}, .ShortcutsHome)
+                    v.key(ui.KeyIn.End, ui.Mods {}, .ShortcutsEnd)
+                }
+
+                v.row("shortcuts-header", ui.Box {
+                    w: .Fill
+                    h: .Fixed { pt: header_h }
+                    gap: header_gap
+                    align: .Center
+                }, |mut v| {
+                    v.text("shortcuts-title", header_title, title_style)
+                    if !compact {
+                        v.text("shortcuts-status", status_text, muted_style)
+                    }
+                    let reset_label: str = if compact { "Reset" } else { "Reset Defaults" }
+                    v.row_ix(state.shortcuts_session_id, ui.Box {
+                        w: .Hug
+                        gap: header_gap
+                        align: .Center
+                    }, |mut v| {
+                        player_shortcuts_action_button(
+                            state, mut v, capturing, "shortcuts-reset", reset_label,
+                            accent_button_style, compact, .ShortcutsReset,
+                            state.shortcuts_session_id,
+                            .ShortcutResetDefaults {
+                                session_id: state.shortcuts_session_id
+                            },
+                        )
+                        player_shortcuts_action_button(
+                            state, mut v, capturing, "shortcuts-close", "Close",
+                            button_style, compact, .ShortcutsClose,
+                            state.shortcuts_session_id,
+                            .ShortcutClose {
+                                session_id: state.shortcuts_session_id
+                            },
+                        )
+                    })
+                })
+
+                if capturing {
+                    v.button_box(
+                        "shortcut-capture",
+                        "Press a new key chord (Esc to cancel)",
+                        .Fill,
+                        .Fixed { pt: banner_h },
+                        capture_style,
+                        .ShortcutCancelCapture,
+                    )
+                    v.on_input { move ev =>
+                        let mods: ui.Mods = ev.mods
+                        match ev.kind {
+                            ui.InputKind.Key { key, repeat: _ } => {
+                                .Send(PlayerMsg.ShortcutCaptureKey { key: key, mods: mods })
+                            }
+                            ui.InputKind.Text { text } => {
+                                .Send(PlayerMsg.ShortcutCaptureText { text: text, mods: mods })
+                            }
+                            _ => .Pass,
+                        }
+                    }
+                }
+
+                let list_style = surface_style
+                v.col("shortcuts-list", ui.Box {
+                    style: list_style
+                    w: .Fill
+                    h: .Fill
+                    gap: list_gap
+                    pad: ui.Insets.all(list_pad)
+                }, |mut v| {
+                    for i in window_start..window_end {
+                        let binding = state.shortcuts.bindings[i]
+                        let selected: bool = i == state.shortcuts_selected
+                        let row_style: ui.StyleId = if selected {
+                            row_selected_style
+                        } else {
+                            row_normal_style
+                        }
+                        let action_style: ui.StyleId = if selected {
+                            selected_text_style
+                        } else {
+                            title_style
+                        }
+                        let key_style: ui.StyleId = if selected {
+                            selected_text_style
+                        } else {
+                            muted_style
+                        }
+                        let rebind_style: ui.StyleId = if selected {
+                            accent_button_style
+                        } else {
+                            button_style
+                        }
+                        let label: str = bobine.controls.format_chord(binding.primary)
+                        let key_cap: f32 = row_text_budget * 0.45
+                        let fitted_key: str = player_fit_single_line(mut v, label, key_cap)
+                        let key_used: f32 = v.measure_text(fitted_key, font)
+                        let action_cap_raw: f32 = row_text_budget - key_used
+                        let action_cap: f32 = if action_cap_raw > 0.0 {
+                            action_cap_raw
+                        } else {
+                            0.0
+                        }
+                        let fitted_action: str = player_fit_single_line(
+                            mut v,
+                            player_command_name(binding.command),
+                            action_cap,
+                        )
+                        v.row_ix(state.shortcuts_session_id * 32u64 + i, ui.Box {
+                            style: row_style
+                            w: .Fill
+                            h: .Fixed { pt: row_h }
+                            gap: row_gap
+                            align: .Center
+                            pad: ui.Insets.xy(row_pad_x, row_pad_y)
+                        }, |mut v| {
+                            v.text("shortcut-action", fitted_action, action_style)
+                            v.text("shortcut-key", fitted_key, key_style)
+                            player_shortcuts_action_button(
+                                state, mut v, capturing, "shortcut-rebind",
+                                "Rebind", rebind_style, compact,
+                                .ShortcutsRebind { index: i },
+                                state.shortcuts_session_id,
+                                .ShortcutBeginCapture {
+                                    cmd: binding.command
+                                    session_id: state.shortcuts_session_id
+                                },
+                            )
+                        })
+                    }
+                })
+
+                v.on_input { move ev =>
+                    if state.shortcuts.is_capturing() {
+                        match ev.kind {
+                            ui.InputKind.Down { button: _, clicks: _ } => {
+                                .Send(PlayerMsg.FocusTopOverlay)
+                            }
+                            ui.InputKind.Key { key, repeat: _ } => {
+                                .Send(PlayerMsg.ShortcutCaptureKey { key: key, mods: ev.mods })
+                            }
+                            ui.InputKind.Text { text } => {
+                                .Send(PlayerMsg.ShortcutCaptureText { text: text, mods: ev.mods })
+                            }
+                            _ => .Pass,
+                        }
+                    } else {
+                        match ev.kind {
+                            ui.InputKind.Wheel { dx: _, dy, precise: _ } => {
+                                player_shortcuts_wheel_reply(dy)
+                            }
+                            _ => player_root_on_input(state, move ev),
+                        }
+                    }
+                }
+            })
+        })
+    })
+}

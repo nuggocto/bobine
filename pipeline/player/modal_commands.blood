@@ -1,0 +1,774 @@
+namespace bobine.pipeline
+
+priv fn player_modal_after_command(
+    mut r: PlayerModalReplayState,
+    cmd: bobine.controls.CommandId,
+) {
+    if r.need_quit {
+        player_modal_clear_handoff(mut r)
+        return
+    }
+    match cmd {
+        .OpenFileBrowser => {
+            r.handoff_target = .Browser
+            r.handoff_focus = .BrowserQuery
+        }
+        .OpenCommandPalette => {
+            r.handoff_target = .Palette
+            r.handoff_focus = .PaletteQuery
+        }
+        .OpenShortcuts => {
+            r.handoff_target = .Shortcuts
+            r.handoff_focus = .ShortcutsNone
+        }
+        .Quit => {
+            player_modal_clear_handoff(mut r)
+        }
+        _ => ()
+    }
+}
+
+priv fn player_modal_dispatch_canvas_key(
+    mut state: PlayerState,
+    mut r: PlayerModalReplayState,
+    key: ui.KeyIn,
+    mods: ui.Mods,
+    cfg: PlayerConfig,
+) needs { bobine.browser.DirReader } {
+    match player_dispatch_canvas_key_with_case_fallback(
+        mut state.shortcuts,
+        key,
+        mods,
+    ) {
+        .Command { id: cmd } => {
+            player_modal_execute_command_in_loop(
+                mut state,
+                cmd,
+                0u64,
+                mut r,
+                cfg,
+            )
+            player_modal_after_command(mut r, cmd)
+        }
+        _ => ()
+    }
+}
+
+priv fn player_modal_execute_command_in_loop(
+    mut state: PlayerState,
+    cmd: bobine.controls.CommandId,
+    target_session_id: u64,
+    mut r: PlayerModalReplayState,
+    cfg: PlayerConfig,
+) needs { bobine.browser.DirReader } {
+    match cmd {
+        .OpenFileBrowser => {
+            if r.shortcuts_session_open {
+                r.shortcuts_session_open = false
+                state.shortcuts.cancel_capture()
+                state.overlays.close(.ShortcutCapture)
+                state.shortcuts_panel_open = false
+                state.overlays.close(.Menu)
+            }
+            if target_session_id != 0u64 {
+                r.active_browser_session_id = target_session_id
+                if r.next_browser_session_id <= target_session_id {
+                    r.next_browser_session_id = target_session_id + 1u64
+                }
+            } else {
+                r.active_browser_session_id = r.next_browser_session_id
+                r.next_browser_session_id += 1u64
+            }
+            player_modal_handoff_open_browser(
+                mut state,
+                mut r.browser_field,
+                mut r.browser_post_nav,
+                cfg,
+            )
+            r.browser_session_open = true
+            r.palette_session_open = false
+            r.handoff_target = .Browser
+            r.palette_field = ui.TextField {}
+            state.browser_query_focused = true
+            state.palette_query_focused = false
+            r.opened_browser_from_palette = true
+            r.handoff_focus = .BrowserQuery
+            r.handoff_focus_explicit = true
+            r.handoff_capture_active = false
+        }
+        .OpenCommandPalette => {
+            if r.shortcuts_session_open {
+                r.shortcuts_session_open = false
+                state.shortcuts.cancel_capture()
+                state.overlays.close(.ShortcutCapture)
+                state.shortcuts_panel_open = false
+                state.overlays.close(.Menu)
+            }
+            player_modal_bump_browser_session(mut r)
+            if target_session_id != 0u64 {
+                r.active_palette_session_id = target_session_id
+                if r.next_palette_session_id <= target_session_id {
+                    r.next_palette_session_id = target_session_id + 1u64
+                }
+            } else {
+                r.active_palette_session_id = r.next_palette_session_id
+                r.next_palette_session_id += 1u64
+            }
+            r.palette_session_open = true
+            r.handoff_target = .Palette
+            r.palette_field = ui.TextField {}
+            state.palette.open_palette(state.shortcuts)
+            state.overlays.open(.Palette)
+            state.palette_scroll_top = 0u64
+            state.palette_scroll_detached = false
+            state.palette_opened_in_batch = true
+            state.palette_query_focused = true
+            r.reopened_palette = true
+            r.handoff_focus = .PaletteQuery
+            r.handoff_focus_explicit = true
+            r.handoff_capture_active = false
+        }
+        .OpenShortcuts => {
+            player_modal_bump_browser_session(mut r)
+            player_modal_bump_palette_session(mut r)
+            if target_session_id != 0u64 {
+                r.active_shortcuts_session_id = target_session_id
+                if r.next_shortcuts_session_id <= target_session_id {
+                    r.next_shortcuts_session_id = target_session_id + 1u64
+                }
+            } else {
+                r.active_shortcuts_session_id = r.next_shortcuts_session_id
+                r.next_shortcuts_session_id += 1u64
+            }
+            r.shortcuts_session_open = true
+            state.shortcuts_panel_open = true
+            state.shortcuts_selected = 0u64
+            state.shortcuts_scroll_top = 0u64
+            state.shortcuts_scroll_detached = false
+            state.overlays.open(.Menu)
+            r.handoff_target = .Shortcuts
+            r.handoff_focus = .ShortcutsNone
+            r.handoff_capture_active = false
+        }
+        .TogglePause => {
+            if state.pending_pause {
+                state.pending_pause = false
+                state.pending_resume = true
+            } else if state.pending_resume {
+                state.pending_resume = false
+                state.pending_pause = true
+            } else {
+                state.pending_toggle_pause = !state.pending_toggle_pause
+            }
+        }
+        .SeekBack => {
+            state.pending_seek_delta_ns = std.i64.saturating_add(
+                state.pending_seek_delta_ns,
+                -5_000_000_000i64,
+            )
+        }
+        .SeekForward => {
+            state.pending_seek_delta_ns = std.i64.saturating_add(
+                state.pending_seek_delta_ns,
+                5_000_000_000i64,
+            )
+        }
+        .SeekBackLong => {
+            state.pending_seek_delta_ns = std.i64.saturating_add(
+                state.pending_seek_delta_ns,
+                -30_000_000_000i64,
+            )
+        }
+        .SeekForwardLong => {
+            state.pending_seek_delta_ns = std.i64.saturating_add(
+                state.pending_seek_delta_ns,
+                30_000_000_000i64,
+            )
+        }
+        .StepFrame => {
+            if state.session.state is .Playing {
+                state.pending_pause = true
+            }
+            state.pending_step_forward_count += 1u64
+        }
+        .VolumeUp => player_step_pending_volume(mut state, true)
+        .VolumeDown => player_step_pending_volume(mut state, false)
+        .ToggleMute => state.pending_mute_toggle = !state.pending_mute_toggle
+        .ToggleFullscreen => r.fs_active = !r.fs_active
+        .SpeedUp => player_queue_speed_step(mut state, true)
+        .SpeedDown => player_queue_speed_step(mut state, false)
+        .SpeedReset => {
+            state.pending_speed_milli = .Some(1000u32)
+        }
+        .NextAudioTrack => player_select_next_audio_track(mut state)
+        .CycleTheme => {
+            state.theme = state.theme.next()
+        }
+        .ToggleReducedMotion => {
+            state.motion = state.motion.toggle_reduced()
+        }
+        .Quit => {
+            state.overlays.clear()
+            state.palette_opened_in_batch = false
+            state.browser_opened_in_batch = false
+            state.shortcuts_panel_open = false
+            state.shortcuts.cancel_capture()
+            state.file_browser.close()
+            state.palette.close_palette()
+            r.browser_session_open = false
+            r.palette_session_open = false
+            r.shortcuts_session_open = false
+            r.palette_field = ui.TextField {}
+            state.browser_query_focused = false
+            state.palette_query_focused = false
+            player_modal_clear_handoff(mut r)
+            r.need_quit = true
+        }
+    }
+}
+
+priv fn player_modal_activate_command(
+    mut state: PlayerState,
+    cmd: bobine.controls.CommandId,
+    target_session_id: u64,
+    mut r: PlayerModalReplayState,
+    cfg: PlayerConfig,
+) needs { bobine.browser.DirReader } {
+    let keep_palette: bool = cmd is .OpenCommandPalette
+    if !keep_palette {
+        player_modal_close_palette_in_replay(mut state, mut r)
+    }
+    player_modal_execute_command_in_loop(
+        mut state,
+        cmd,
+        target_session_id,
+        mut r,
+        cfg,
+    )
+    if player_modal_command_changes_modal(cmd) || keep_palette {
+        player_modal_after_command(mut r, cmd)
+    } else {
+        player_modal_retarget_after_palette_close(mut r)
+    }
+}
+
+priv fn player_modal_apply_palette_op(
+    mut state: PlayerState,
+    move op: PlayerPaletteDeferredOp,
+    mut palette_field: ui.TextField,
+    clipboard: (move PlayerClipboardRequest) -> PlayerClipboardReply,
+    click_at: (mut ui.TextField, f32, f32, bool) -> u64,
+) -> Option<bobine.controls.CommandId> {
+    match move op {
+        .FieldOp { op: field_op } => {
+            let before_query: str = palette_field.value.clone()
+            match move field_op {
+                .Copy { key: _, mods: _ } => player_field_copy(palette_field, clipboard),
+                .Cut { time_ns: _, key: _, mods: _ } => {
+                    player_field_cut(mut palette_field, clipboard)
+                }
+                .PasteClipboard { time_ns: _, key: _, mods: _ } => {
+                    player_field_paste_clipboard(mut palette_field, clipboard)
+                }
+                .PointerClick {
+                    local_x,
+                    extend,
+                    clicks,
+                    field_w,
+                    time_ns,
+                    was_focused,
+                } => {
+                    let at: u64 = click_at(
+                        mut palette_field,
+                        local_x,
+                        field_w,
+                        was_focused,
+                    )
+                    player_apply_field_pointer_click(
+                        mut palette_field,
+                        at,
+                        local_x,
+                        extend,
+                        clicks,
+                        time_ns,
+                    )
+                }
+                .PointerDrag { local_x, field_w } => {
+                    let at: u64 = click_at(
+                        mut palette_field,
+                        local_x,
+                        field_w,
+                        true,
+                    )
+                    let anchor: u64 = palette_field.selection.anchor
+                    palette_field.select(anchor, at)
+                }
+                other => {
+                    player_apply_field_op_state(mut palette_field, move other, false)
+                }
+            }
+            if palette_field.value != before_query {
+                state.palette.set_query(
+                    palette_field.value,
+                    state.shortcuts,
+                )
+                state.palette_scroll_top = 0u64
+                state.palette_scroll_detached = false
+            }
+            .None
+        }
+        .MoveUp => {
+            state.palette.move_up()
+            state.palette_scroll_detached = false
+            player_palette_sync_scroll(mut state)
+            .None
+        }
+        .MoveDown => {
+            state.palette.move_down()
+            state.palette_scroll_detached = false
+            player_palette_sync_scroll(mut state)
+            .None
+        }
+        .MoveHome => {
+            state.palette.move_home()
+            state.palette_scroll_top = 0u64
+            state.palette_scroll_detached = false
+            .None
+        }
+        .MoveEnd => {
+            state.palette.move_end()
+            state.palette_scroll_detached = false
+            player_palette_sync_scroll(mut state)
+            .None
+        }
+        .PageUp => {
+            player_palette_move_page_up(mut state)
+            .None
+        }
+        .PageDown => {
+            player_palette_move_page_down(mut state)
+            .None
+        }
+        .Scroll { delta } => {
+            player_palette_apply_scroll(mut state, delta)
+            .None
+        }
+        .ActivateSelected => state.palette.selected_command(),
+        .RawKey { key: _, mods: _ } => .None,
+        .ShiftTab => .None,
+        .Tab => .None,
+    }
+}
+
+priv fn player_modal_feed_shortcut_capture(
+    mut state: PlayerState,
+    mut r: PlayerModalReplayState,
+    move op: PlayerPaletteDeferredOp,
+) {
+    match move op {
+        .FieldOp { op: field_op } => {
+            match move field_op {
+                .Type { text, time_ns: _, mods } => {
+                    if text == " " {
+                        player_shortcut_capture_key(
+                            mut state,
+                            ui.KeyIn.Space,
+                            mods,
+                        )
+                    } else if !text.is_empty() {
+                        player_shortcut_capture_text(mut state, text, mods)
+                    }
+                }
+                .NativeChange {
+                    operation: _,
+                    selection: _,
+                    text,
+                    time_ns: _,
+                } => {
+                    if !text.is_empty() {
+                        player_shortcut_capture_text(
+                            mut state,
+                            text,
+                            ui.Mods {},
+                        )
+                    }
+                }
+                other => {
+                    if player_field_op_to_canvas_key(move other) is .Some(pair) {
+                        player_shortcut_capture_key(mut state, pair.0, pair.1)
+                    }
+                }
+            }
+        }
+        .RawKey { key, mods } => player_shortcut_capture_key(mut state, key, mods),
+        .MoveUp => player_shortcut_capture_key(
+            mut state,
+            ui.KeyIn.Up,
+            ui.Mods {},
+        ),
+        .MoveDown => player_shortcut_capture_key(
+            mut state,
+            ui.KeyIn.Down,
+            ui.Mods {},
+        ),
+        .MoveHome => player_shortcut_capture_key(
+            mut state,
+            ui.KeyIn.Home,
+            ui.Mods {},
+        ),
+        .MoveEnd => player_shortcut_capture_key(
+            mut state,
+            ui.KeyIn.End,
+            ui.Mods {},
+        ),
+        .PageUp => player_shortcut_capture_key(
+            mut state,
+            ui.KeyIn.PageUp,
+            ui.Mods {},
+        ),
+        .PageDown => player_shortcut_capture_key(
+            mut state,
+            ui.KeyIn.PageDown,
+            ui.Mods {},
+        ),
+        .ActivateSelected => player_shortcut_capture_key(
+            mut state,
+            ui.KeyIn.Enter,
+            ui.Mods {},
+        ),
+        .ShiftTab => player_shortcut_capture_key(
+            mut state,
+            ui.KeyIn.Tab,
+            ui.Mods { shift: true },
+        ),
+        .Tab => player_shortcut_capture_key(
+            mut state,
+            ui.KeyIn.Tab,
+            ui.Mods {},
+        ),
+        .Scroll { delta: _ } => ()
+    }
+    if !state.shortcuts.is_capturing() {
+        r.handoff_capture_active = false
+        r.handoff_focus = .ShortcutsNone
+        r.handoff_focus_explicit = true
+    }
+}
+
+priv fn player_modal_feed_shortcuts_nav_capture(
+    mut state: PlayerState,
+    mut r: PlayerModalReplayState,
+    move op: PlayerShortcutsNavOp,
+) {
+    match move op {
+        .Up => player_shortcut_capture_key(mut state, ui.KeyIn.Up, ui.Mods {}),
+        .Down => player_shortcut_capture_key(mut state, ui.KeyIn.Down, ui.Mods {}),
+        .PageUp => player_shortcut_capture_key(mut state, ui.KeyIn.PageUp, ui.Mods {}),
+        .PageDown => player_shortcut_capture_key(
+            mut state,
+            ui.KeyIn.PageDown,
+            ui.Mods {},
+        ),
+        .Home => player_shortcut_capture_key(mut state, ui.KeyIn.Home, ui.Mods {}),
+        .End => player_shortcut_capture_key(mut state, ui.KeyIn.End, ui.Mods {}),
+        .Scroll { delta: _ } => ()
+        .Tab => player_modal_feed_shortcut_capture(mut state, mut r, .Tab),
+        .ShiftTab => player_modal_feed_shortcut_capture(
+            mut state,
+            mut r,
+            .ShiftTab,
+        ),
+        .Activate => player_modal_feed_shortcut_capture(
+            mut state,
+            mut r,
+            .ActivateSelected,
+        ),
+        .Space => player_shortcut_capture_key(mut state, ui.KeyIn.Space, ui.Mods {}),
+        .CancelCapture => player_shortcut_cancel_capture(mut state),
+        .BeginCapture { cmd: _, session_id: _ }
+        | .ResetDefaults { session_id: _ }
+        | .Close { session_id: _ } => ()
+        .RawKey { key, mods } => player_modal_feed_shortcut_capture(
+            mut state,
+            mut r,
+            .RawKey { key: key, mods: mods },
+        ),
+        .Text { text, mods } => player_modal_feed_shortcut_capture(
+            mut state,
+            mut r,
+            .FieldOp {
+                op: .Type { text: text, time_ns: 0u64, mods: mods }
+            },
+        ),
+        .Escape => {
+            state.shortcuts.cancel_capture()
+            state.overlays.close(.ShortcutCapture)
+            r.handoff_capture_active = false
+            r.shortcuts_session_open = true
+            state.shortcuts_panel_open = true
+            state.overlays.open(.Menu)
+            player_shortcuts_reclamp(mut state)
+        }
+    }
+    if !state.shortcuts.is_capturing() {
+        r.handoff_capture_active = false
+        r.handoff_focus = .ShortcutsNone
+        r.handoff_focus_explicit = true
+    }
+}
+
+priv fn player_modal_reconcile_shortcuts_focus(
+    state: PlayerState,
+    mut r: PlayerModalReplayState,
+) {
+    let (start, end) = player_handoff_shortcuts_window(state, state.shortcuts.is_capturing())
+    let next_focus = player_handoff_effective_shortcuts_focus(r.handoff_focus, start, end)
+    if next_focus != r.handoff_focus {
+        r.handoff_focus = next_focus
+        r.handoff_focus_explicit = true
+    }
+}
+
+priv fn player_modal_apply_shortcuts_nav_op(
+    mut state: PlayerState,
+    mut r: PlayerModalReplayState,
+    move op: PlayerShortcutsNavOp,
+    cfg: PlayerConfig,
+) needs { bobine.browser.DirReader } {
+    let is_nav: bool = op is .Up || op is .Down
+        || op is .PageUp || op is .PageDown
+        || op is .Home || op is .End || op is .Scroll { .. }
+    match move op {
+        .Up => player_shortcuts_move_up(mut state),
+        .Down => player_shortcuts_move_down(mut state),
+        .PageUp => player_shortcuts_move_page_up(mut state),
+        .PageDown => player_shortcuts_move_page_down(mut state),
+        .Home => player_shortcuts_move_home(mut state),
+        .End => player_shortcuts_move_end(mut state),
+        .Scroll { delta } => player_shortcuts_move_scroll(mut state, delta),
+        .Tab => {
+            let (start, end) = player_handoff_shortcuts_window(
+                state,
+                state.shortcuts.is_capturing(),
+            )
+            let focus: PlayerHandoffFocus = player_handoff_effective_shortcuts_focus(
+                r.handoff_focus,
+                start,
+                end,
+            )
+            r.handoff_focus = player_handoff_shortcuts_step(
+                focus,
+                true,
+                start,
+                end,
+            )
+            r.handoff_focus_explicit = true
+        }
+        .ShiftTab => {
+            let (start, end) = player_handoff_shortcuts_window(
+                state,
+                state.shortcuts.is_capturing(),
+            )
+            let focus: PlayerHandoffFocus = player_handoff_effective_shortcuts_focus(
+                r.handoff_focus,
+                start,
+                end,
+            )
+            r.handoff_focus = player_handoff_shortcuts_step(
+                focus,
+                false,
+                start,
+                end,
+            )
+            r.handoff_focus_explicit = true
+        }
+        .Activate | .Space => {
+            let (start, end) = player_handoff_shortcuts_window(
+                state,
+                state.shortcuts.is_capturing(),
+            )
+            let focus: PlayerHandoffFocus = player_handoff_effective_shortcuts_focus(
+                r.handoff_focus,
+                start,
+                end,
+            )
+            r.handoff_focus = focus
+            if player_handoff_focus_is_shortcuts_button(focus) {
+                r.handoff_focus_explicit = true
+                player_modal_activate_shortcuts_button(
+                    mut state,
+                    mut r,
+                    focus,
+                )
+            }
+        }
+        .CancelCapture => {
+            if state.shortcuts.is_capturing() {
+                player_shortcut_cancel_capture(mut state)
+            }
+            r.handoff_capture_active = false
+        }
+        .BeginCapture { cmd, session_id } => {
+            if (session_id == 0u64 || session_id == state.shortcuts_session_id)
+                && !state.shortcuts.is_capturing()
+                && player_shortcuts_panel_active(state) {
+                state.shortcuts.begin_capture(cmd)
+                state.overlays.open(.ShortcutCapture)
+                r.handoff_capture_active = true
+                player_shortcuts_reclamp(mut state)
+            }
+        }
+        .ResetDefaults { session_id } => {
+            player_shortcut_reset_defaults(mut state, session_id)
+        }
+        .Close { session_id } => {
+            if session_id == 0u64 || session_id == state.shortcuts_session_id {
+                player_modal_close_shortcuts_in_replay(mut state, mut r)
+            }
+        }
+        .RawKey { key, mods } => {
+            if player_modal_shortcut_mods_allowed(mods) {
+                player_modal_dispatch_canvas_key(
+                    mut state,
+                    mut r,
+                    key,
+                    mods,
+                    cfg,
+                )
+            }
+        }
+        .Text { text, mods } => {
+            if player_modal_shortcut_mods_allowed(mods) && !text.is_empty() {
+                if text == " " {
+                    player_modal_dispatch_canvas_key(
+                        mut state,
+                        mut r,
+                        ui.KeyIn.Space,
+                        mods,
+                        cfg,
+                    )
+                } else {
+                    let decoded = std.text.decode_char(text, 0u64)
+                    if decoded.c != 0u32 && decoded.len == text.len() {
+                        player_modal_dispatch_canvas_key(
+                            mut state,
+                            mut r,
+                            ui.KeyIn.Char { ch: decoded.c },
+                            mods,
+                            cfg,
+                        )
+                    }
+                }
+            }
+        }
+        .Escape => {
+            player_modal_close_shortcuts_in_replay(mut state, mut r)
+        }
+    }
+    if is_nav {
+        player_modal_reconcile_shortcuts_focus(state, mut r)
+    }
+}
+
+priv fn player_modal_activate_shortcuts_button(
+    mut state: PlayerState,
+    mut r: PlayerModalReplayState,
+    focus: PlayerHandoffFocus,
+) {
+    match focus {
+        .ShortcutsReset => {
+            player_shortcut_reset_defaults(mut state, state.shortcuts_session_id)
+        }
+        .ShortcutsClose => {
+            player_modal_close_shortcuts_in_replay(mut state, mut r)
+        }
+        .ShortcutsRebind { index } => {
+            if index < state.shortcuts.bindings.len() {
+                let cmd: bobine.controls.CommandId =
+                    state.shortcuts.bindings[index].command
+                state.shortcuts.begin_capture(cmd)
+                state.overlays.open(.ShortcutCapture)
+                r.handoff_capture_active = true
+                player_shortcuts_reclamp(mut state)
+            }
+        }
+        _ => ()
+    }
+}
+
+priv fn player_modal_apply_shortcuts_op(
+    mut state: PlayerState,
+    mut r: PlayerModalReplayState,
+    move op: PlayerPaletteDeferredOp,
+    cfg: PlayerConfig,
+) needs { bobine.browser.DirReader } {
+    if state.shortcuts.is_capturing() || r.handoff_capture_active {
+        player_modal_feed_shortcut_capture(mut state, mut r, move op)
+        return
+    }
+    let (start, end) = player_handoff_shortcuts_window(state, false)
+    let focus: PlayerHandoffFocus = player_handoff_effective_shortcuts_focus(
+        r.handoff_focus,
+        start,
+        end,
+    )
+    r.handoff_focus = focus
+    let activate_op: bool = player_palette_op_is_activate(op)
+        || player_palette_op_is_space(op)
+    let chord_opt: Option<(ui.KeyIn, ui.Mods)> = player_palette_handoff_key(
+        op.clone(),
+    )
+    let is_nav: bool = op is .MoveUp || op is .MoveDown
+        || op is .MoveHome || op is .MoveEnd
+        || op is .PageUp || op is .PageDown || op is .Scroll { .. }
+    match move op {
+        .MoveUp => player_shortcuts_move_up(mut state),
+        .MoveDown => player_shortcuts_move_down(mut state),
+        .MoveHome => player_shortcuts_move_home(mut state),
+        .MoveEnd => player_shortcuts_move_end(mut state),
+        .PageUp => player_shortcuts_move_page_up(mut state),
+        .PageDown => player_shortcuts_move_page_down(mut state),
+        .Scroll { delta } => player_shortcuts_move_scroll(mut state, delta),
+        .ShiftTab => {
+            r.handoff_focus = player_handoff_shortcuts_step(
+                focus,
+                false,
+                start,
+                end,
+            )
+            r.handoff_focus_explicit = true
+        }
+        .Tab => {
+            r.handoff_focus = player_handoff_shortcuts_step(
+                focus,
+                true,
+                start,
+                end,
+            )
+            r.handoff_focus_explicit = true
+        }
+        _ => {
+            if activate_op && player_handoff_focus_is_shortcuts_button(focus) {
+                r.handoff_focus_explicit = true
+                player_modal_activate_shortcuts_button(
+                    mut state,
+                    mut r,
+                    focus,
+                )
+            } else if chord_opt is .Some(pair) {
+                if player_modal_shortcut_mods_allowed(pair.1) {
+                    player_modal_dispatch_canvas_key(
+                        mut state,
+                        mut r,
+                        pair.0,
+                        pair.1,
+                        cfg,
+                    )
+                }
+            }
+        }
+    }
+    if is_nav {
+        player_modal_reconcile_shortcuts_focus(state, mut r)
+    }
+}

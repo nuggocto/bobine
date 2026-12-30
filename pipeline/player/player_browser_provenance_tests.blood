@@ -1,0 +1,316 @@
+namespace bobine.pipeline
+
+priv fn player_provenance_dir(
+    path: [u8],
+    move entries: Vec<bobine.browser.MemoryDirEntry>,
+) -> bobine.browser.MemoryDir {
+    let path_bytes: Vec<u8> = Vec.with_capacity(path.len())
+    path_bytes.push_bytes(path)
+    bobine.browser.MemoryDir {
+        path_bytes: path_bytes
+        entries: entries
+    }
+}
+
+priv fn player_provenance_tree_flat(
+    move sub_entries: Vec<bobine.browser.MemoryDirEntry>,
+) -> bobine.browser.MemoryDirTree {
+    let root_entries: Vec<bobine.browser.MemoryDirEntry> = []
+    root_entries.push(player_regression_entry("sub", .Directory, 0u64))
+    let dirs: Vec<bobine.browser.MemoryDir> = []
+    dirs.push(player_provenance_dir(b"/dir", move root_entries))
+    dirs.push(player_provenance_dir(b"/dir/sub", move sub_entries))
+    bobine.browser.MemoryDirTree { dirs: dirs }
+}
+
+priv fn player_provenance_runner_send(
+    mut runner: ui.app.Runner<PlayerWinId, PlayerMsg>,
+    mut state: PlayerState,
+    ev: ui.Input,
+    settle: bool,
+) {
+    let slot_index_opt = runner.find_slot(.Main)
+    let .Some(slot_index) = slot_index_opt else {
+        assert false
+        return
+    }
+    let leased = runner.take_slot(slot_index)
+    let .Some(slot) = move leased else {
+        assert false
+        return
+    }
+    slot.session.scene.input_with(
+        mut state,
+        ev,
+        player_controls_scene_draw,
+        player_controls_scene_on,
+    )
+    if settle {
+        player_controls_scene_settle(mut slot.session.scene, state)
+    }
+    runner.restore_slot(slot_index, move slot)
+}
+
+priv fn player_provenance_runner_key(
+    mut runner: ui.app.Runner<PlayerWinId, PlayerMsg>,
+    mut state: PlayerState,
+    key: ui.KeyIn,
+    mods: ui.Mods,
+) {
+    player_provenance_runner_send(
+        mut runner,
+        mut state,
+        .Key { key: key, mods: mods },
+        false,
+    )
+}
+
+priv fn player_provenance_open_runner(
+    mut runner: ui.app.Runner<PlayerWinId, PlayerMsg>,
+    mut state: PlayerState,
+) needs { ui.WindowHost } {
+    runner.set_idle_wait_ms(0u64)
+    runner.wake_now()
+    assert runner.next(
+        mut state,
+        player_declare_shell,
+        player_regression_runner_draw,
+        player_handle_msg,
+    )
+}
+
+priv fn player_provenance_open_browser_at_runner(
+    mut runner: ui.app.Runner<PlayerWinId, PlayerMsg>,
+    mut state: PlayerState,
+) {
+    player_provenance_runner_send(
+        mut runner,
+        mut state,
+        .Key { key: ui.KeyIn.Char { ch: 'o' }, mods: ui.Mods { cmd: true } },
+        true,
+    )
+}
+
+priv fn player_provenance_runner_keys(
+    mut runner: ui.app.Runner<PlayerWinId, PlayerMsg>,
+    mut state: PlayerState,
+    keys: [ui.KeyIn],
+) {
+    for key in keys {
+        player_provenance_runner_key(mut runner, mut state, key, ui.Mods {})
+    }
+}
+
+priv fn player_provenance_assert_opens(
+    mut runner: ui.app.Runner<PlayerWinId, PlayerMsg>,
+    mut state: PlayerState,
+    expected: [u8],
+    rejected: [u8],
+) needs { bobine.browser.DirReader, ui.WindowHost } {
+    let probe_slot = std.sync.Shared.new_mutex<PlayerProbeSlot>(PlayerProbeSlot {})
+    defer std.sync.Shared.release_mutex<PlayerProbeSlot>(move probe_slot)
+    let probe_req_ch = std.sync.Channel.new<u8>(1u64)
+    defer std.sync.Channel.release<u8>(move probe_req_ch)
+    let cfg = PlayerConfig { path: std.path.OsPath.from_str("/dir/film.mkv") }
+    assert !player_runner_control_turn(
+        mut runner,
+        mut state,
+        probe_slot,
+        probe_req_ch,
+        cfg,
+    )
+    assert player_controls_test_path_eq(state.pending_browser_open_path, expected)
+    assert !player_controls_test_path_eq(state.pending_browser_open_path, rejected)
+}
+
+test "runner batch cursor insert after navigation opens clip_12 not clip_21" {
+    provide { ui.WindowHost } {
+        let sub_entries: Vec<bobine.browser.MemoryDirEntry> = []
+        sub_entries.push(player_regression_entry("clip_0.mkv", .RegularFile, 1u64))
+        sub_entries.push(player_regression_entry("clip_12.mkv", .RegularFile, 1u64))
+        sub_entries.push(player_regression_entry("clip_21.mkv", .RegularFile, 1u64))
+        let tree = player_provenance_tree_flat(move sub_entries)
+        provide { bobine.browser.DirReader.Memory(tree) } {
+            let state = player_browser_queue_state()
+            let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+            defer runner.close()
+            player_provenance_open_runner(mut runner, mut state)
+            player_provenance_open_browser_at_runner(mut runner, mut state)
+            player_provenance_runner_keys(
+                mut runner,
+                mut state,
+                [
+                    .Char { ch: 's' },
+                    .Enter,
+                    .Char { ch: '2' },
+                    .Left,
+                    .Char { ch: '1' },
+                    .Enter,
+                ],
+            )
+            player_provenance_assert_opens(
+                mut runner,
+                mut state,
+                b"/dir/sub/clip_12.mkv",
+                b"/dir/sub/clip_21.mkv",
+            )
+        }
+    }
+}
+
+test "runner batch delete after navigation opens clip_2 not clip_1" {
+    provide { ui.WindowHost } {
+        let sub_entries: Vec<bobine.browser.MemoryDirEntry> = []
+        sub_entries.push(player_regression_entry("clip_1.mkv", .RegularFile, 1u64))
+        sub_entries.push(player_regression_entry("clip_2.mkv", .RegularFile, 1u64))
+        let tree = player_provenance_tree_flat(move sub_entries)
+        provide { bobine.browser.DirReader.Memory(tree) } {
+            let state = player_browser_queue_state()
+            let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+            defer runner.close()
+            player_provenance_open_runner(mut runner, mut state)
+            player_provenance_open_browser_at_runner(mut runner, mut state)
+            player_provenance_runner_keys(
+                mut runner,
+                mut state,
+                [
+                    .Char { ch: 's' },
+                    .Enter,
+                    .Char { ch: '1' },
+                    .Char { ch: '2' },
+                    .Left,
+                    .Backspace,
+                    .Enter,
+                ],
+            )
+            player_provenance_assert_opens(
+                mut runner,
+                mut state,
+                b"/dir/sub/clip_2.mkv",
+                b"/dir/sub/clip_1.mkv",
+            )
+        }
+    }
+}
+
+test "runner batch cursor insert before stale prefix opens clip_2" {
+    provide { ui.WindowHost } {
+        let sub_entries: Vec<bobine.browser.MemoryDirEntry> = []
+        sub_entries.push(player_regression_entry("clip_1.mkv", .RegularFile, 1u64))
+        sub_entries.push(player_regression_entry("clip_2.mkv", .RegularFile, 1u64))
+        let tree = player_provenance_tree_flat(move sub_entries)
+        provide { bobine.browser.DirReader.Memory(tree) } {
+            let state = player_browser_queue_state()
+            let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+            defer runner.close()
+            player_provenance_open_runner(mut runner, mut state)
+            player_provenance_open_browser_at_runner(mut runner, mut state)
+            player_provenance_runner_keys(
+                mut runner,
+                mut state,
+                [
+                    .Char { ch: 's' },
+                    .Enter,
+                    .Left,
+                    .Char { ch: '2' },
+                    .Enter,
+                ],
+            )
+            player_provenance_assert_opens(
+                mut runner,
+                mut state,
+                b"/dir/sub/clip_2.mkv",
+                b"/dir/sub/clip_1.mkv",
+            )
+        }
+    }
+}
+
+test "runner batch nested directory navigation opens deep clip_2" {
+    provide { ui.WindowHost } {
+        let deep_entries: Vec<bobine.browser.MemoryDirEntry> = []
+        deep_entries.push(player_regression_entry("clip_2.mkv", .RegularFile, 1u64))
+        deep_entries.push(player_regression_entry("sd2.mkv", .RegularFile, 1u64))
+        let sub_entries: Vec<bobine.browser.MemoryDirEntry> = []
+        sub_entries.push(player_regression_entry("deep", .Directory, 0u64))
+        let root_entries: Vec<bobine.browser.MemoryDirEntry> = []
+        root_entries.push(player_regression_entry("sub", .Directory, 0u64))
+        let dirs: Vec<bobine.browser.MemoryDir> = []
+        dirs.push(player_provenance_dir(b"/dir", move root_entries))
+        dirs.push(player_provenance_dir(b"/dir/sub", move sub_entries))
+        dirs.push(player_provenance_dir(b"/dir/sub/deep", move deep_entries))
+        let tree = bobine.browser.MemoryDirTree { dirs: dirs }
+        provide { bobine.browser.DirReader.Memory(tree) } {
+            let state = player_browser_queue_state()
+            let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+            defer runner.close()
+            player_provenance_open_runner(mut runner, mut state)
+            player_provenance_open_browser_at_runner(mut runner, mut state)
+            player_provenance_runner_keys(
+                mut runner,
+                mut state,
+                [
+                    .Char { ch: 's' },
+                    .Enter,
+                    .Char { ch: 'd' },
+                    .Enter,
+                    .Char { ch: '2' },
+                    .Enter,
+                ],
+            )
+            player_provenance_assert_opens(
+                mut runner,
+                mut state,
+                b"/dir/sub/deep/clip_2.mkv",
+                b"/dir/sub/deep/sd2.mkv",
+            )
+        }
+    }
+}
+
+test "runner batch backspace keeps post-navigation query scalars" {
+    provide { ui.WindowHost } {
+        let sub_entries: Vec<bobine.browser.MemoryDirEntry> = []
+        sub_entries.push(player_regression_entry("clip_2.mkv", .RegularFile, 1u64))
+        let tree = player_provenance_tree_flat(move sub_entries)
+        provide { bobine.browser.DirReader.Memory(tree) } {
+            let state = player_browser_queue_state()
+            let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+            defer runner.close()
+            player_provenance_open_runner(mut runner, mut state)
+            player_provenance_open_browser_at_runner(mut runner, mut state)
+            player_provenance_runner_keys(
+                mut runner,
+                mut state,
+                [
+                    .Char { ch: 's' },
+                    .Char { ch: 'u' },
+                    .Enter,
+                    .Backspace,
+                    .Char { ch: '2' },
+                ],
+            )
+            let probe_slot = std.sync.Shared.new_mutex<PlayerProbeSlot>(PlayerProbeSlot {})
+            defer std.sync.Shared.release_mutex<PlayerProbeSlot>(move probe_slot)
+            let probe_req_ch = std.sync.Channel.new<u8>(1u64)
+            defer std.sync.Channel.release<u8>(move probe_req_ch)
+            let cfg = PlayerConfig { path: std.path.OsPath.from_str("/dir/film.mkv") }
+            assert !player_runner_control_turn(
+                mut runner,
+                mut state,
+                probe_slot,
+                probe_req_ch,
+                cfg,
+            )
+            assert state.file_browser.open
+            assert state.file_browser.query == "2"
+            assert state.file_browser.filtered_indices.len() == 1u64
+            let selected = state.file_browser.selected_entry()
+            let .Some(entry) = selected else {
+                assert false
+                return
+            }
+            assert std.bytes.eq(entry.name_bytes.view_of(), b"clip_2.mkv")
+        }
+    }
+}

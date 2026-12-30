@@ -1,0 +1,729 @@
+namespace bobine.browser
+
+priv fn test_memory_entry(name: [u8], kind: EntryKind, size_bytes: u64) -> MemoryDirEntry {
+    let bytes: Vec<u8> = Vec.with_capacity(name.len())
+    bytes.push_bytes(name)
+    MemoryDirEntry {
+        name_bytes: bytes
+        kind: kind
+        size_bytes: size_bytes
+    }
+}
+
+priv fn test_memory_dir(path: [u8], move entries: Vec<MemoryDirEntry>) -> MemoryDir {
+    let path_bytes: Vec<u8> = Vec.with_capacity(path.len())
+    path_bytes.push_bytes(path)
+    MemoryDir {
+        path_bytes: path_bytes
+        entries: entries
+    }
+}
+
+priv fn test_memory_tree() -> MemoryDirTree {
+    let root_entries: Vec<MemoryDirEntry> = []
+    root_entries.push(test_memory_entry(b"ep10.mkv", .RegularFile, 10u64))
+    root_entries.push(test_memory_entry(b"ep2.mkv", .RegularFile, 2u64))
+    root_entries.push(test_memory_entry(b"Series", .Directory, 0u64))
+    root_entries.push(test_memory_entry(b".secret.mkv", .RegularFile, 3u64))
+    root_entries.push(test_memory_entry(b"pipe", .Other, 0u64))
+    root_entries.push(test_memory_entry(b"Space Film.MP4", .RegularFile, 5u64))
+    root_entries.push(test_memory_entry(b"-clip.mkv", .RegularFile, 4u64))
+    root_entries.push(test_memory_entry(b"clip_\xff\x80.mkv", .RegularFile, 7u64))
+    root_entries.push(test_memory_entry(b"Notes.txt", .RegularFile, 1u64))
+
+    let series_entries: Vec<MemoryDirEntry> = []
+    series_entries.push(test_memory_entry(b"Episode 10.mkv", .RegularFile, 100u64))
+    series_entries.push(test_memory_entry(b"Episode 2.mkv", .RegularFile, 20u64))
+
+    let dirs: Vec<MemoryDir> = []
+    dirs.push(test_memory_dir(b"/", move root_entries))
+    dirs.push(test_memory_dir(b"/Series", move series_entries))
+    MemoryDirTree { dirs: dirs }
+}
+
+priv fn test_find_entry(entries: Vec<DirEntryRaw>, name: [u8]) -> Option<u64> {
+    for i in 0..entries.len() {
+        if std.bytes.eq(entries[i].name_bytes.view_of(), name) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn test_state_has_name(state: FileBrowserState, name: [u8]) -> bool {
+    for pos in 0..state.filtered_indices.len() {
+        let entry_index: u64 = state.filtered_indices[pos]
+        if std.bytes.eq(state.entries[entry_index].name_bytes.view_of(), name) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn test_select_name(mut state: FileBrowserState, name: [u8]) -> bool {
+    for pos in 0..state.filtered_indices.len() {
+        let entry_index: u64 = state.filtered_indices[pos]
+        if std.bytes.eq(state.entries[entry_index].name_bytes.view_of(), name) {
+            state.selected = pos
+            return true
+        }
+    }
+    false
+}
+
+priv fn test_read_dir_error(
+    dir: std.path.OsPath,
+    max_entries: u64,
+) -> Option<BrowserError> needs { DirReader } {
+    let result: Result<DirPage, BrowserError> = try DirReader.read_dir(dir, max_entries)
+    match result {
+        .Ok(_) => .None,
+        .Err(err) => .Some(err),
+    }
+}
+
+priv fn test_check_file_error(path: std.path.OsPath) -> Option<BrowserError> needs { DirReader } {
+    let result: Result<u64, BrowserError> = try DirReader.check_open_file(path)
+    match result {
+        .Ok(_) => .None,
+        .Err(err) => .Some(err),
+    }
+}
+
+priv fn test_opt_path_equals(opt: Option<std.path.OsPath>, expected: [u8]) -> bool {
+    if opt is .Some(path) {
+        return std.bytes.eq(path.view_of(), expected)
+    }
+    false
+}
+
+priv fn test_activate_selected_entry(
+    mut state: FileBrowserState,
+) -> Option<std.path.OsPath> needs { DirReader } {
+    let entry_opt: Option<DirEntryRaw> = state.selected_entry()
+    let entry: DirEntryRaw = match entry_opt {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    let dir: std.path.OsPath = state.current_dir.clone()
+    state.activate_entry(dir, entry.name_bytes, entry.kind)
+}
+
+priv fn test_activate_path(
+    mut state: FileBrowserState,
+    name: [u8],
+) -> Option<std.path.OsPath> needs { DirReader } {
+    if !test_select_name(mut state, name) {
+        return .None
+    }
+    test_activate_selected_entry(mut state)
+}
+
+priv fn test_activate_and_open(
+    mut state: FileBrowserState,
+    name: [u8],
+) -> bool needs { DirReader, std.sys.Fs } {
+    if !test_select_name(mut state, name) {
+        return false
+    }
+    let activated: Option<std.path.OsPath> = test_activate_selected_entry(mut state)
+    if activated is .Some(path) {
+        let expected: std.path.OsPath = os_path_join_bytes(state.current_dir, name)
+        if !std.bytes.eq(path.view_of(), expected.view_of()) {
+            return false
+        }
+        let fd = std.sys.Fs.open_os(path, .ReadNonBlock) catch {
+            std.sys.IoError { .. } => return false,
+        }
+        std.sys.Fs.close_quiet(move fd)
+        return true
+    }
+    false
+}
+
+test "browser path byte helpers preserve raw names" {
+    assert !os_path_has_nul(b"plain.mkv")
+    assert os_path_has_nul(b"bad\x00name.mkv")
+    assert !os_path_has_nul(b"")
+
+    assert os_path_is_media_name(b"film.mkv")
+    assert os_path_is_media_name(b"film.MKV")
+    assert os_path_is_media_name(b"film.mp4")
+    assert os_path_is_media_name(b"film.m4v")
+    assert os_path_is_media_name(b"film.MOV")
+    assert !os_path_is_media_name(b"film.avi")
+    assert !os_path_is_media_name(b"mkv")
+    assert os_path_is_media_name(b"clip_\xff\x80.mkv")
+
+    let root = std.path.OsPath.from_str("/")
+    assert std.bytes.eq(os_path_join_bytes(root, b"child").view_of(), b"/child")
+
+    let nested = std.path.OsPath.from_str("/a/b")
+    assert std.bytes.eq(
+        os_path_join_bytes(nested, b"clip_\xff\x80.mkv").view_of(),
+        b"/a/b/clip_\xff\x80.mkv",
+    )
+    let trailing = std.path.OsPath.from_str("/a/b/")
+    assert std.bytes.eq(os_path_join_bytes(trailing, b"child").view_of(), b"/a/b/child")
+    let empty_dir = std.path.OsPath.from_str("")
+    assert std.bytes.eq(os_path_join_bytes(empty_dir, b"-clip.mkv").view_of(), b"-clip.mkv")
+    assert std.bytes.eq(
+        os_path_join_bytes(empty_dir, b"my film 01.mkv").view_of(),
+        b"my film 01.mkv",
+    )
+
+    assert os_path_parent_bytes(std.path.OsPath.from_str("/")) is .None
+    assert os_path_parent_bytes(std.path.OsPath.from_str("")) is .None
+    assert os_path_parent_bytes(std.path.OsPath.from_str("relative")) is .None
+    assert os_path_parent_bytes(std.path.OsPath.from_str("a/")) is .None
+    assert test_opt_path_equals(
+        os_path_parent_bytes(std.path.OsPath.from_str("/a")),
+        b"/",
+    )
+    assert test_opt_path_equals(
+        os_path_parent_bytes(std.path.OsPath.from_str("/a/b")),
+        b"/a",
+    )
+    assert test_opt_path_equals(
+        os_path_parent_bytes(std.path.OsPath.from_str("/a/b/")),
+        b"/a",
+    )
+    assert test_opt_path_equals(
+        os_path_parent_bytes(std.path.OsPath.from_bytes(b"/a/b/clip_\xff\x80.mkv")),
+        b"/a/b",
+    )
+
+    assert os_path_parent_bytes(std.path.OsPath.from_str("//")) is .None
+    assert test_opt_path_equals(
+        os_path_parent_bytes(std.path.OsPath.from_str("/a//b/")),
+        b"/a",
+    )
+    assert test_opt_path_equals(
+        os_path_parent_bytes(std.path.OsPath.from_str("///a/b")),
+        b"/a",
+    )
+
+    assert browser_parent_dir(std.path.OsPath.from_str("/")) is .None
+    assert browser_parent_dir(std.path.OsPath.from_str("")) is .None
+    assert browser_parent_dir(std.path.OsPath.from_str(".")) is .None
+    assert browser_parent_dir(std.path.OsPath.from_str("..")) is .None
+    assert test_opt_path_equals(
+        browser_parent_dir(std.path.OsPath.from_str("locked")),
+        b".",
+    )
+    assert test_opt_path_equals(
+        browser_parent_dir(std.path.OsPath.from_str("locked/")),
+        b".",
+    )
+    assert test_opt_path_equals(
+        browser_parent_dir(std.path.OsPath.from_str("/a")),
+        b"/",
+    )
+    assert test_opt_path_equals(
+        browser_parent_dir(std.path.OsPath.from_str("/a/b")),
+        b"/a",
+    )
+}
+
+test "browser natural compare orders episodes and breaks ties by raw bytes" {
+    assert compare_natural_ascii(b"ep2.mkv", b"ep10.mkv") is .Less
+    assert compare_natural_ascii(b"ep10.mkv", b"ep2.mkv") is .Greater
+    assert compare_natural_ascii(b"EP2.mkv", b"ep10.mkv") is .Less
+    assert compare_natural_ascii(b"ep2.mkv", b"ep2.mkv") is .Equal
+    assert compare_natural_ascii(b"ep02.mkv", b"ep2.mkv") is .Less
+    assert compare_natural_ascii(b"ep2.mkv", b"ep02.mkv") is .Greater
+    assert compare_natural_ascii(b"A", b"a") is .Less
+    assert compare_natural_ascii(b"a", b"A") is .Greater
+}
+
+test "browser memory reader lists bounds raw paths and errors" {
+    let tree = test_memory_tree()
+    let root = std.path.OsPath.from_str("/")
+    provide { DirReader.Memory(tree) } {
+        let page = DirReader.read_dir(root, 0u64)?
+        assert page.entries.len() == 9u64
+        assert !page.truncated
+        assert std.bytes.eq(page.dir.view_of(), b"/")
+
+        let bounded = DirReader.read_dir(root, 2u64)?
+        assert bounded.entries.len() == 2u64 && bounded.truncated
+        let exact = DirReader.read_dir(root, 9u64)?
+        assert exact.entries.len() == 9u64 && !exact.truncated
+
+        assert test_read_dir_error(root, 0u64) is .None
+        assert test_read_dir_error(std.path.OsPath.from_str(""), 0u64) == .Some(.InvalidPath)
+        assert test_read_dir_error(std.path.OsPath.from_bytes(b"/bad\x00dir"), 0u64)
+            == .Some(.InvalidPath)
+        assert test_read_dir_error(std.path.OsPath.from_str("/missing"), 0u64)
+            == .Some(.NotFound)
+
+        assert DirReader.check_open_file(std.path.OsPath.from_str("/ep2.mkv"))? == 2u64
+        assert DirReader.check_open_file(std.path.OsPath.from_str("/Space Film.MP4"))? == 5u64
+        assert DirReader.check_open_file(os_path_join_bytes(root, b"clip_\xff\x80.mkv"))? == 7u64
+        assert test_check_file_error(std.path.OsPath.from_str("/")) == .Some(.NotARegularFile)
+        assert test_check_file_error(std.path.OsPath.from_str("/Series")) == .Some(.NotARegularFile)
+        assert test_check_file_error(std.path.OsPath.from_str("/pipe")) == .Some(.NotARegularFile)
+        assert test_check_file_error(std.path.OsPath.from_str("/missing.mkv"))
+            == .Some(.NotFound)
+    }
+}
+
+test "browser state sorts naturally filters hidden entries and fuzzy ranks" {
+    let tree = test_memory_tree()
+    let root = std.path.OsPath.from_str("/")
+    provide { DirReader.Memory(tree) } {
+        let state = FileBrowserState.new(root)
+        assert !state.open
+        state.open_dir(root)
+        assert state.open
+        assert state.error_message is .None
+        assert state.entries.len() == 9u64
+        assert state.entries[0u64].kind is .Directory
+        assert std.bytes.eq(state.entries[0u64].name_bytes.view_of(), b"Series")
+        assert std.bytes.eq(state.entries[1u64].name_bytes.view_of(), b"-clip.mkv")
+        assert !state.entries[0u64].is_media
+        assert state.entries[1u64].is_media
+
+        let ep2_index: u64 = test_find_entry(state.entries, b"ep2.mkv") ?? 9999u64
+        let ep10_index: u64 = test_find_entry(state.entries, b"ep10.mkv") ?? 9999u64
+        assert ep2_index < ep10_index
+        assert state.filtered_indices.len() == 8u64
+        assert !test_state_has_name(state, b".secret.mkv")
+
+        state.toggle_hidden()
+        assert state.show_hidden
+        assert state.filtered_indices.len() == 9u64
+        assert test_state_has_name(state, b".secret.mkv")
+        state.toggle_hidden()
+        assert !state.show_hidden
+        assert !test_state_has_name(state, b".secret.mkv")
+
+        state.set_query(".secret")
+        assert state.filtered_indices.len() == 1u64
+        assert test_state_has_name(state, b".secret.mkv")
+
+        state.set_query("ep10")
+        assert state.filtered_indices.len() == 1u64
+        let selected = state.selected_entry()
+        let got_ep10: bool = if selected is .Some(entry) {
+            std.bytes.eq(entry.name_bytes.view_of(), b"ep10.mkv")
+        } else {
+            false
+        }
+        assert got_ep10
+
+        state.set_query("sflm")
+        assert test_state_has_name(state, b"Space Film.MP4")
+        let space_selected = state.selected_entry()
+        let got_space: bool = if space_selected is .Some(entry) {
+            entry.display_name.contains("Space")
+        } else {
+            false
+        }
+        assert got_space
+
+        state.set_query("no-such-entry")
+        assert state.filtered_indices.len() == 0u64
+        assert state.selected_entry() is .None
+        assert state.selected == 0u64
+
+        state.set_query("")
+        assert state.filtered_indices.len() == 8u64
+        state.move_end()
+        assert state.selected == 7u64
+        state.move_up()
+        assert state.selected == 6u64
+        state.move_home()
+        assert state.selected == 0u64
+        state.move_up()
+        assert state.selected == 0u64
+        state.move_down()
+        assert state.selected == 1u64
+
+        state.move_end()
+        assert state.selected == 7u64
+        state.set_query("ep")
+        assert state.selected == 0u64
+        assert state.filtered_indices.len() >= 1u64
+        state.set_query("")
+        state.move_end()
+        assert state.selected == 7u64
+        state.toggle_hidden()
+        assert state.show_hidden
+        assert state.selected == 0u64
+        state.toggle_hidden()
+        assert !state.show_hidden
+        assert state.selected == 0u64
+
+        state.open_dir(std.path.OsPath.from_str("/missing"))
+        assert state.open
+        assert state.error_message is .Some(_)
+        assert std.bytes.eq(state.current_dir.view_of(), b"/")
+        assert state.entries.len() == 9u64
+    }
+}
+
+test "browser state navigates activates raw paths and rejects others" {
+    let tree = test_memory_tree()
+    let root = std.path.OsPath.from_str("/")
+    provide { DirReader.Memory(tree) } {
+        let state = FileBrowserState.new(root)
+        state.open_dir(root)
+
+        assert test_select_name(mut state, b"Series")
+        let entered = test_activate_selected_entry(mut state)
+        assert entered is .None
+        assert std.bytes.eq(state.current_dir.view_of(), b"/Series")
+        assert state.entries.len() == 2u64
+        assert std.bytes.eq(state.entries[0u64].name_bytes.view_of(), b"Episode 2.mkv")
+        assert std.bytes.eq(state.entries[1u64].name_bytes.view_of(), b"Episode 10.mkv")
+
+        state.go_parent()
+        assert std.bytes.eq(state.current_dir.view_of(), b"/")
+        state.go_parent()
+        assert std.bytes.eq(state.current_dir.view_of(), b"/")
+
+        let raw_name: [u8] = b"clip_\xff\x80.mkv"
+        let raw_path = test_activate_path(mut state, raw_name)
+        assert test_opt_path_equals(raw_path, b"/clip_\xff\x80.mkv")
+        let dash_path = test_activate_path(mut state, b"-clip.mkv")
+        assert test_opt_path_equals(dash_path, b"/-clip.mkv")
+        let space_path = test_activate_path(mut state, b"Space Film.MP4")
+        assert test_opt_path_equals(space_path, b"/Space Film.MP4")
+
+        assert test_select_name(mut state, b"pipe")
+        let pipe_result = test_activate_selected_entry(mut state)
+        assert pipe_result is .None
+        assert state.error_message == .Some("Only regular local files can be opened")
+
+        state.close()
+        assert !state.open
+    }
+}
+
+@target(os: "linux")
+test "browser fallback path resolution preserves parent refs after symlink components" {
+    provide { std.os.Libc } {
+        let absolute = live_resolve_path(
+            std.path.OsPath.from_bytes(b"/a/alias/../target.mkv"),
+        )?
+        assert std.bytes.eq(absolute.view_of(), b"/a/alias/../target.mkv")
+
+        let relative = live_resolve_path(
+            std.path.OsPath.from_bytes(b"alias/../target.mkv"),
+        )?
+        assert relative.ends_with_bytes(b"/alias/../target.mkv")
+    }
+}
+
+@target(os: "linux")
+test "browser live reader lists raw bytes symlinks and opens exact paths" {
+    provide {
+        std.os.Libc,
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        DirReader.Live,
+    } {
+        let temp = std.test.TempDir.with_prefix("bobine-browser-live")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir_path: str = std.test.TempDir.path(temp)
+        let dir_os = std.path.OsPath.from_str(dir_path)
+
+        let raw_name: [u8] = b"clip_\xff\x80.mkv"
+        std.sys.Fs.write_os(os_path_join_bytes(dir_os, raw_name), std.bytes.of_str("rawfilm"))?
+        std.sys.Fs.write_os(
+            os_path_join_bytes(dir_os, b"space film.mp4"),
+            std.bytes.of_str("space"),
+        )?
+        std.sys.Fs.write_os(os_path_join_bytes(dir_os, b"-dash.mkv"), std.bytes.of_str("dash"))?
+        std.sys.Fs.write_os(
+            os_path_join_bytes(dir_os, b"--double.mp4"),
+            std.bytes.of_str("double"),
+        )?
+        std.sys.Fs.write_os(os_path_join_bytes(dir_os, b"target.mkv"), std.bytes.of_str("target"))?
+        let sub_path = os_path_join_bytes(dir_os, b"sub")
+        std.sys.Fs.create_dir_os(sub_path)?
+
+        let target_str: str = std.path.join(dir_path, "target.mkv")
+        let link_str: str = std.path.join(dir_path, "link.mkv")
+        std.sys.Fs.symlink(target_str, link_str)?
+        let missing_str: str = std.path.join(dir_path, "missing.mkv")
+        let broken_str: str = std.path.join(dir_path, "broken.mkv")
+        std.sys.Fs.symlink(missing_str, broken_str)?
+
+        let page = DirReader.read_dir(dir_os, 0u64)?
+        assert page.entries.len() == 8u64
+        assert !page.truncated
+
+        let raw_index: u64 = test_find_entry(page.entries, raw_name) ?? 9999u64
+        assert raw_index < page.entries.len()
+        assert page.entries[raw_index].kind is .RegularFile
+        assert page.entries[raw_index].size_bytes == 7u64
+        assert page.entries[raw_index].is_media
+        assert page.entries[raw_index].display_name.len() > 0u64
+
+        let space_index: u64 = test_find_entry(page.entries, b"space film.mp4") ?? 9999u64
+        assert space_index < page.entries.len()
+        assert page.entries[space_index].kind is .RegularFile
+        assert page.entries[space_index].size_bytes == 5u64
+        assert page.entries[space_index].is_media
+
+        let dash_index: u64 = test_find_entry(page.entries, b"-dash.mkv") ?? 9999u64
+        let double_index: u64 = test_find_entry(page.entries, b"--double.mp4") ?? 9999u64
+        assert dash_index < page.entries.len()
+        assert double_index < page.entries.len()
+        assert page.entries[dash_index].kind is .RegularFile
+        assert page.entries[double_index].kind is .RegularFile
+        assert page.entries[dash_index].is_media
+        assert page.entries[double_index].is_media
+
+        let sub_index: u64 = test_find_entry(page.entries, b"sub") ?? 9999u64
+        assert sub_index < page.entries.len()
+        assert page.entries[sub_index].kind is .Directory
+        assert !page.entries[sub_index].is_media
+
+        let link_index: u64 = test_find_entry(page.entries, b"link.mkv") ?? 9999u64
+        let broken_index: u64 = test_find_entry(page.entries, b"broken.mkv") ?? 9999u64
+        assert link_index < page.entries.len()
+        assert broken_index < page.entries.len()
+        assert page.entries[link_index].kind is .RegularFile
+        assert page.entries[link_index].size_bytes == 6u64
+        assert page.entries[link_index].is_media
+        assert page.entries[broken_index].kind is .Other
+        assert !page.entries[broken_index].is_media
+
+        let truncated_page = DirReader.read_dir(dir_os, 2u64)?
+        assert truncated_page.entries.len() == 2u64 && truncated_page.truncated
+
+        let raw_path = os_path_join_bytes(dir_os, raw_name)
+        assert DirReader.check_open_file(raw_path)? == 7u64
+        assert test_check_file_error(raw_path) is .None
+        assert test_check_file_error(sub_path) == .Some(.NotARegularFile)
+        assert test_check_file_error(os_path_join_bytes(dir_os, b"broken.mkv"))
+            == .Some(.NotFound)
+        assert test_check_file_error(os_path_join_bytes(dir_os, b"missing.mkv"))
+            == .Some(.NotFound)
+
+        let state = FileBrowserState.new(dir_os)
+        state.open_dir(dir_os)
+        assert state.open
+        assert state.error_message is .None
+        assert state.entries.len() == 8u64
+        assert test_activate_and_open(mut state, raw_name)
+        assert test_activate_and_open(mut state, b"space film.mp4")
+        assert test_activate_and_open(mut state, b"-dash.mkv")
+        assert test_activate_and_open(mut state, b"--double.mp4")
+    }
+}
+
+@target(os: "linux")
+test "browser live reader resolves relative symlink parent traversal through the kernel" {
+    provide {
+        std.os.Libc,
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        DirReader.Live,
+    } {
+        let temp = std.test.TempDir.with_prefix("bobine-browser-alias")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir_path: str = std.test.TempDir.path(temp)
+        let root_os = std.path.OsPath.from_str(dir_path)
+        let actual_os = os_path_join_bytes(root_os, b"actual")
+        std.sys.Fs.create_dir_os(actual_os)?
+        let sub_os = os_path_join_bytes(actual_os, b"subdir")
+        std.sys.Fs.create_dir_os(sub_os)?
+        let movie_os = os_path_join_bytes(actual_os, b"movie.mp4")
+        std.sys.Fs.write_os(movie_os, std.bytes.of_str("movie"))?
+        let link_path: str = std.path.join(dir_path, "alias")
+        let target_path: str = std.path.join(dir_path, "actual/subdir")
+        std.sys.Fs.symlink(target_path, link_path)?
+
+        let cwd_bytes = live_current_dir_bytes()?
+        let cwd: str = std.text.from_utf8_slice(cwd_bytes.view_of())?
+        let rel_root: str = std.path.relative(cwd, dir_path)
+        let rel_alias_parent: str = if rel_root.is_empty() || rel_root == "." {
+            "alias/.."
+        } else {
+            "${rel_root}/alias/.."
+        }
+        let page = DirReader.read_dir(std.path.OsPath.from_str(rel_alias_parent), 0u64)?
+        assert page.dir.ends_with_bytes(b"/actual")
+        let had_movie: bool = for i in 0..page.entries.len() {
+            if std.bytes.eq(page.entries[i].name_bytes.view_of(), b"movie.mp4") {
+                break true
+            }
+        } else {
+            false
+        }
+        assert had_movie
+    }
+}
+
+@target(os: "linux")
+test "browser live reader resolves absolute symlink parent traversal through the kernel" {
+    provide {
+        std.os.Libc,
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        DirReader.Live,
+    } {
+        let temp = std.test.TempDir.with_prefix("bobine-browser-abs-alias")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir_path: str = std.test.TempDir.path(temp)
+        let root_os = std.path.OsPath.from_str(dir_path)
+        let actual_os = os_path_join_bytes(root_os, b"actual")
+        std.sys.Fs.create_dir_os(actual_os)?
+        let sub_os = os_path_join_bytes(actual_os, b"subdir")
+        std.sys.Fs.create_dir_os(sub_os)?
+        let movie_os = os_path_join_bytes(actual_os, b"movie.mp4")
+        std.sys.Fs.write_os(movie_os, std.bytes.of_str("movie"))?
+        let link_path: str = std.path.join(dir_path, "alias")
+        let target_path: str = std.path.join(dir_path, "actual/subdir")
+        std.sys.Fs.symlink(target_path, link_path)?
+
+        let movie_path: str = std.path.join(dir_path, "alias/../movie.mp4")
+        let parent_opt = os_path_parent_bytes(std.path.OsPath.from_str(movie_path))
+        let expected_parent: str = std.path.join(dir_path, "alias/..")
+        let .Some(parent) = parent_opt else {
+            assert false
+            return
+        }
+        assert std.bytes.eq(parent.view_of(), std.path.OsPath.from_str(expected_parent).view_of())
+
+        let page = DirReader.read_dir(parent, 0u64)?
+        assert std.bytes.eq(page.dir.view_of(), actual_os.view_of())
+        let had_movie: bool = for i in 0..page.entries.len() {
+            if std.bytes.eq(page.entries[i].name_bytes.view_of(), b"movie.mp4") {
+                break true
+            }
+        } else {
+            false
+        }
+        assert had_movie
+    }
+}
+
+@target(os: "linux")
+test "browser live reader resolves relative paths and parent traversal climbs to root" {
+    provide {
+        std.os.Libc,
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        DirReader.Live,
+    } {
+        let state = FileBrowserState.new(std.path.OsPath.from_str("."))
+        state.open_dir(std.path.OsPath.from_str("fixtures"))
+        assert state.open
+        assert state.error_message is .None
+        assert state.current_dir.view_of().len() > 0u64
+        assert state.current_dir.view_of()[0u64] == '/'
+        assert state.current_dir.ends_with_bytes(b"/fixtures")
+        assert state.entries.len() > 0u64
+
+        state.go_parent()
+        assert state.error_message is .None
+        assert state.current_dir.view_of()[0u64] == '/'
+        assert !state.current_dir.ends_with_bytes(b"/fixtures")
+        let has_fixtures: bool = false
+        for i in 0..state.entries.len() {
+            if std.bytes.eq(state.entries[i].name_bytes.view_of(), b"fixtures") {
+                has_fixtures = true
+            }
+        }
+        assert has_fixtures
+
+        loop {
+            if os_path_parent_bytes(state.current_dir) is .None {
+                break
+            }
+            state.go_parent()
+            assert state.current_dir.view_of()[0u64] == '/'
+        }
+        assert std.bytes.eq(state.current_dir.view_of(), b"/")
+    }
+}
+
+test "browser parent climbs out of readable child beneath unreadable directory" {
+    let mixed_entries: Vec<MemoryDirEntry> = []
+    mixed_entries.push(test_memory_entry(b"a", .Directory, 0u64))
+    mixed_entries.push(test_memory_entry(b"top.mkv", .RegularFile, 1u64))
+    let b_entries: Vec<MemoryDirEntry> = []
+    b_entries.push(test_memory_entry(b"film.mkv", .RegularFile, 4u64))
+    let a_path: Vec<u8> = Vec.with_capacity(8u64)
+    a_path.push_bytes(b"/mixed/a")
+    let dirs: Vec<MemoryDir> = []
+    dirs.push(test_memory_dir(b"/mixed", move mixed_entries))
+    dirs.push(MemoryDir {
+        path_bytes: a_path
+        entries: []
+        error: .Some(.PermissionDenied)
+    })
+    dirs.push(test_memory_dir(b"/mixed/a/b", move b_entries))
+    provide { DirReader.Memory(MemoryDirTree { dirs: dirs }) } {
+        let start = std.path.OsPath.from_str("/mixed/a/b")
+        let state = FileBrowserState.new(start)
+        state.open_dir(start)
+        assert state.error_message is .None
+        assert test_state_has_name(state, b"film.mkv")
+        state.go_parent()
+        assert state.error_message is .Some(_)
+        assert std.bytes.eq(state.current_dir.view_of(), b"/mixed/a")
+        assert state.entries.len() == 0u64
+        assert state.filtered_indices.len() == 0u64
+        assert state.selected == 0u64
+        assert !state.truncated
+        assert state.query == ""
+        state.go_parent()
+        assert state.error_message is .None
+        assert std.bytes.eq(state.current_dir.view_of(), b"/mixed")
+        assert test_state_has_name(state, b"a")
+        assert test_state_has_name(state, b"top.mkv")
+    }
+}
+
+@target(os: "linux")
+test "browser live parent climbs out of readable child beneath execute-only directory" {
+    provide {
+        std.os.Libc,
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        DirReader.Live,
+    } {
+        let temp = std.test.TempDir.with_prefix("bobine-browser-exec-parent")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let root_path: str = std.test.TempDir.path(temp)
+        let root_os = std.path.OsPath.from_str(root_path)
+        let mixed_os = os_path_join_bytes(root_os, b"mixed")
+        let a_os = os_path_join_bytes(mixed_os, b"a")
+        let b_os = os_path_join_bytes(a_os, b"b")
+        std.sys.Fs.create_dir_os(mixed_os)?
+        std.sys.Fs.create_dir_os(a_os)?
+        std.sys.Fs.create_dir_os(b_os)?
+        std.sys.Fs.write_os(
+            os_path_join_bytes(b_os, b"film.mkv"),
+            std.bytes.of_str("film"),
+        )?
+        std.sys.Fs.write_os(
+            os_path_join_bytes(mixed_os, b"top.mkv"),
+            std.bytes.of_str("top"),
+        )?
+        let a_fd = std.os.DirFd.open_dir_bytes(a_os.view_of())?
+        defer std.os.DirFd.close_quiet(move a_fd)
+        defer std.os.fchmod(a_fd.raw_fd(), 448u32)?
+        std.os.fchmod(a_fd.raw_fd(), 73u32)?
+        let state = FileBrowserState.new(b_os)
+        state.open_dir(b_os)
+        assert state.error_message is .None
+        assert test_state_has_name(state, b"film.mkv")
+        state.go_parent()
+        assert state.error_message is .Some("Permission denied")
+        assert std.bytes.eq(state.current_dir.view_of(), a_os.view_of())
+        assert state.entries.len() == 0u64
+        assert state.filtered_indices.len() == 0u64
+        state.go_parent()
+        assert state.error_message is .None
+        assert std.bytes.eq(state.current_dir.view_of(), mixed_os.view_of())
+        assert test_state_has_name(state, b"a")
+        assert test_state_has_name(state, b"top.mkv")
+    }
+}

@@ -1,0 +1,457 @@
+namespace bobine.pipeline
+
+priv fn player_handle_msg(
+    mut state: PlayerState,
+    move msg: PlayerMsg,
+    mut cmds: ui.Cmds<PlayerMsg>,
+) {
+    match move msg {
+        .FrameTick => {
+            state.next_frame_deadline_ns = .None
+            state.paused_target_retry_ns = .None
+            state.audio_pending_retry_ns = .None
+        }
+        .ProbePoll => {
+            state.probe_poll_at_ns = .None
+        }
+        .PauseAt => {
+            state.pause_at_ns = .None
+            state.pending_toggle_pause = false
+            state.pending_resume = false
+            state.pending_pause = true
+            if state.scripted_pause_ms > 0u64 {
+                let pause_ns: u64 =
+                    std.u64.saturating_mul(state.scripted_pause_ms, 1_000_000u64)
+                state.resume_at_ns = .Some(std.u64.saturating_add(std.perf.now_ns(), pause_ns))
+            }
+        }
+        .ResumeAt => {
+            state.resume_at_ns = .None
+            state.pending_toggle_pause = false
+            state.pending_pause = false
+            state.pending_resume = true
+        }
+        .SeekAt => {
+            state.seek_at_ns = .None
+            match state.scripted_seek_target_ns {
+                .Some(target) => {
+                    state.pending_seek_abs_ns = .Some(target)
+                    state.pending_seek_delta_ns = 0i64
+                }
+                .None => {
+                    state.pending_seek_abs_ns = .None
+                    state.pending_seek_delta_ns = std.i64.saturating_add(
+                        state.pending_seek_delta_ns,
+                        state.scripted_seek_delta_ns,
+                    )
+                }
+            }
+        }
+        .SecondSeekAt => {
+            state.second_seek_at_ns = .None
+            match state.scripted_second_seek_target_ns {
+                .Some(target) => {
+                    state.pending_seek_abs_ns = .Some(target)
+                    state.pending_seek_delta_ns = 0i64
+                }
+                .None => {
+                    state.pending_seek_abs_ns = .None
+                    state.pending_seek_delta_ns = std.i64.saturating_add(
+                        state.pending_seek_delta_ns,
+                        state.scripted_second_seek_delta_ns,
+                    )
+                }
+            }
+        }
+        .OpenSecondAt => {
+            state.open_second_at_ns = .None
+            state.pending_open_second = true
+        }
+        .MuteAt => {
+            state.mute_at_ns = .None
+            state.pending_mute_toggle = true
+        }
+        .VolumeStepAt => {
+            state.volume_step_at_ns = .None
+            player_step_pending_volume(mut state, state.scripted_volume_step_up)
+        }
+        .SpeedAt => {
+            state.speed_at_ns = .None
+            state.pending_speed_milli = .Some(state.scripted_speed_milli)
+        }
+        .SecondSpeedAt => {
+            state.second_speed_at_ns = .None
+            state.pending_speed_milli = .Some(state.scripted_second_speed_milli)
+        }
+        .StepAt => {
+            state.step_at_ns = .None
+            let remaining_steps: u64 = state.scripted_step_count
+            state.scripted_step_count = 0u64
+            let step_i: u64 = 0u64
+            while step_i < remaining_steps {
+                if state.session.state is .Playing {
+                    state.pending_pause = true
+                }
+                state.pending_step_forward_count += 1u64
+                step_i += 1u64
+            }
+        }
+        .AudioTrackAt => {
+            state.audio_track_at_ns = .None
+            match state.scripted_audio_track_number {
+                .Some(number) => {
+                    state.pending_audio_track = .Some(.Track { track_number: number })
+                }
+                .None => {
+                    state.pending_audio_track = .Some(.Off)
+                }
+            }
+        }
+        .SecondAudioTrackAt => {
+            state.second_audio_track_at_ns = .None
+            match state.scripted_second_audio_track_number {
+                .Some(number) => {
+                    state.pending_audio_track = .Some(.Track { track_number: number })
+                }
+                .None => {
+                    state.pending_audio_track = .Some(.Off)
+                }
+            }
+        }
+        .DurationTimer => {
+            state.duration_at_ns = .None
+            state.exit_at_ns = .None
+            player_begin_close(mut state)
+            state.quitting = true
+            cmds.quit()
+        }
+        .ExitTimer => {
+            state.exit_at_ns = .None
+            state.duration_at_ns = .None
+            player_begin_close(mut state)
+            state.quitting = true
+            cmds.quit()
+        }
+        .TogglePause => {
+            if state.pending_pause {
+                state.pending_pause = false
+                state.pending_resume = true
+            } else if state.pending_resume {
+                state.pending_resume = false
+                state.pending_pause = true
+            } else {
+                state.pending_toggle_pause = !state.pending_toggle_pause
+            }
+        }
+        .SeekBack => {
+            state.pending_seek_delta_ns = std.i64.saturating_add(
+                state.pending_seek_delta_ns,
+                -5_000_000_000i64,
+            )
+        }
+        .SeekForward => {
+            state.pending_seek_delta_ns = std.i64.saturating_add(
+                state.pending_seek_delta_ns,
+                5_000_000_000i64,
+            )
+        }
+        .VolumeUp => player_step_pending_volume(mut state, true)
+        .VolumeDown => player_step_pending_volume(mut state, false)
+        .ToggleMute => {
+            state.pending_mute_toggle = !state.pending_mute_toggle
+        }
+        .SpeedUp => player_queue_speed_step(mut state, true)
+        .SpeedDown => player_queue_speed_step(mut state, false)
+        .NextAudioTrack => player_select_next_audio_track(mut state)
+        .StepFrame => {
+            if state.session.state is .Playing {
+                state.pending_pause = true
+            }
+            state.pending_step_forward_count += 1u64
+        }
+        .ToggleFullscreen => {
+            state.fullscreen = !state.fullscreen
+            cmds.fullscreen()
+        }
+        .Escape => player_handle_escape(mut state, mut cmds)
+        .Quit => {
+            player_begin_close(mut state)
+            state.quitting = true
+            cmds.quit()
+        }
+        .HostClose => {
+            if !state.pending_modal_ops.is_empty() {
+                state.pending_modal_ops.push(.HostClose)
+            } else if state.shortcuts.is_capturing() {
+                player_shortcut_cancel_capture(mut state)
+            } else {
+                player_begin_close(mut state)
+                state.quitting = true
+                cmds.quit()
+            }
+        }
+        .Changed { info } => {
+            state.vp_w = info.w
+            state.vp_h = info.h
+            state.scale = info.scale
+            player_reclamp_overlay_scrolls_on_resize(mut state)
+        }
+        .ShortcutCommand { id } => player_execute_command(mut state, id, mut cmds)
+        .BrowserFieldChanged { change } => player_browser_field_changed(mut state, change)
+        .BrowserFieldOp { op } => {
+            let topmost_browser: bool =
+                state.overlays.topmost() is .Some(.FileBrowser)
+            let pointer_click: bool = match op {
+                .PointerClick { .. } => true
+                _ => false
+            }
+            player_browser_field_op(mut state, move op)
+            if topmost_browser && pointer_click {
+                state.browser_pointer_dragging = true
+                state.browser_query_focused = true
+            }
+            if topmost_browser && (pointer_click || state.browser_opened_in_batch) {
+                cmds.focus(player_browser_query_id())
+            }
+        }
+        .BrowserRawKey { key, mods } => {
+            player_browser_raw_key(mut state, key, mods)
+        }
+        .BrowserShiftTabHandoff => {
+            let focus_now: bool = !player_modal_pending_has_deferred_op(state)
+            state.query_blurred_in_batch = true
+            state.browser_query_focused = false
+            if state.overlays.topmost() is .Some(.FileBrowser) {
+                state.pending_modal_ops.push(.Browser { op: .ShiftTab })
+                if focus_now {
+                    let (start, end) = player_handoff_browser_window(state)
+                    let focus = player_handoff_browser_step(
+                        .BrowserQuery,
+                        false,
+                        start,
+                        end,
+                    )
+                    cmds.focus(player_handoff_focus_target_id(state, focus))
+                }
+            }
+        }
+        .BrowserTabHandoff => {
+            let focus_now: bool = !player_modal_pending_has_deferred_op(state)
+            state.query_blurred_in_batch = true
+            state.browser_query_focused = false
+            if state.overlays.topmost() is .Some(.FileBrowser) {
+                state.pending_modal_ops.push(.Browser { op: .Tab })
+                if focus_now {
+                    let (start, end) = player_handoff_browser_window(state)
+                    let focus = player_handoff_browser_step(
+                        .BrowserQuery,
+                        true,
+                        start,
+                        end,
+                    )
+                    cmds.focus(player_handoff_focus_target_id(state, focus))
+                }
+            }
+        }
+        .BrowserFieldFocus { focused } => player_browser_field_focus_changed(mut state, focused)
+        .BrowserUp => player_browser_up(mut state)
+        .BrowserDown => player_browser_down(mut state)
+        .BrowserPageUp => player_browser_page_up(mut state)
+        .BrowserPageDown => player_browser_page_down(mut state)
+        .BrowserHome => player_browser_home(mut state)
+        .BrowserEnd => player_browser_end(mut state)
+        .BrowserParent { session_id } => player_browser_parent(mut state, session_id)
+        .BrowserToggleHidden { session_id } => {
+            player_browser_toggle_hidden(mut state, session_id)
+        }
+        .BrowserActivate => player_browser_activate(mut state)
+        .BrowserSelectAndActivate { dir, name_bytes, kind, session_id } => {
+            player_browser_select_and_activate(
+                mut state,
+                dir,
+                name_bytes,
+                kind,
+                session_id,
+                mut cmds,
+            )
+        }
+        .BrowserClose { session_id } => {
+            player_browser_close(mut state, session_id, mut cmds)
+        }
+        .BrowserPointerUp => {
+            state.browser_pointer_dragging = false
+            if state.file_browser.open
+                && state.overlays.topmost() is .Some(.FileBrowser) {
+                cmds.focus(player_browser_query_id())
+            }
+        }
+        .BrowserRestoreFocus => {
+            let browser_topmost: bool =
+                state.overlays.topmost() is .Some(.FileBrowser)
+            if state.file_browser.open && browser_topmost {
+                cmds.focus(player_browser_query_id())
+            }
+        }
+        .BrowserFocusClose => {
+            let browser_topmost: bool =
+                state.overlays.topmost() is .Some(.FileBrowser)
+            if state.file_browser.open && browser_topmost {
+                cmds.focus(player_browser_close_id(state.browser_session_id))
+            }
+        }
+        .FocusTopOverlay => player_focus_top_overlay(state, mut cmds)
+        .BrowserScroll { delta } => player_browser_scroll(mut state, delta)
+        .PaletteFieldChanged { change } => player_palette_field_changed(mut state, change)
+        .PaletteFieldOp { op } => {
+            let topmost_palette: bool = state.overlays.topmost() is .Some(.Palette)
+            let pointer_click: bool = match op {
+                .PointerClick { .. } => true
+                _ => false
+            }
+            player_palette_field_op(mut state, move op)
+            if topmost_palette && pointer_click {
+                state.palette_pointer_dragging = true
+                state.palette_query_focused = true
+            }
+            if topmost_palette && (pointer_click || state.palette_opened_in_batch) {
+                cmds.focus(player_palette_query_id())
+            }
+        }
+        .PaletteRawKey { key, mods } => {
+            player_palette_raw_key(mut state, key, mods)
+        }
+        .PaletteShiftTabHandoff => {
+            let focus_now: bool = !player_modal_pending_has_deferred_op(state)
+            state.query_blurred_in_batch = true
+            state.palette_query_focused = false
+            if state.overlays.topmost() is .Some(.Palette) {
+                state.pending_modal_ops.push(.Palette { op: .ShiftTab })
+                if focus_now {
+                    let (start, end) = player_handoff_palette_window(state)
+                    let focus = player_handoff_palette_step(
+                        .PaletteQuery,
+                        false,
+                        start,
+                        end,
+                    )
+                    cmds.focus(player_handoff_focus_target_id(state, focus))
+                }
+            }
+        }
+        .PaletteTabHandoff => {
+            let focus_now: bool = !player_modal_pending_has_deferred_op(state)
+            state.query_blurred_in_batch = true
+            state.palette_query_focused = false
+            if state.overlays.topmost() is .Some(.Palette) {
+                state.pending_modal_ops.push(.Palette { op: .Tab })
+                if focus_now {
+                    let (start, end) = player_handoff_palette_window(state)
+                    let focus = player_handoff_palette_step(
+                        .PaletteQuery,
+                        true,
+                        start,
+                        end,
+                    )
+                    cmds.focus(player_handoff_focus_target_id(state, focus))
+                }
+            }
+        }
+        .PaletteFieldFocus { focused } => player_palette_field_focus_changed(mut state, focused)
+        .PaletteUp => player_palette_up(mut state)
+        .PaletteDown => player_palette_down(mut state)
+        .PaletteHome => player_palette_home(mut state)
+        .PaletteEnd => player_palette_end(mut state)
+        .PalettePageUp => player_palette_page_up(mut state)
+        .PalettePageDown => player_palette_page_down(mut state)
+        .PaletteActivate => player_palette_activate(mut state)
+        .PaletteSelectAndActivate { cmd, session_id } => {
+            player_palette_select_and_activate(
+                mut state,
+                cmd,
+                session_id,
+                mut cmds,
+            )
+        }
+        .PaletteRunCommand { cmd } => {
+            player_focus_top_overlay(state, mut cmds)
+            player_execute_command(mut state, cmd, mut cmds)
+        }
+        .PaletteClose { session_id } => {
+            player_palette_close(mut state, session_id, mut cmds)
+        }
+        .PaletteFocusClose => {
+            if state.palette.open
+                && state.overlays.topmost() is .Some(.Palette) {
+                cmds.focus(player_palette_close_id(state.palette_session_id))
+            }
+        }
+        .PalettePointerUp => {
+            state.palette_pointer_dragging = false
+            if state.palette.open && state.overlays.topmost() is .Some(.Palette) {
+                cmds.focus(player_palette_query_id())
+            }
+        }
+        .PaletteScroll { delta } => player_palette_scroll(mut state, delta)
+        .ShortcutsUp => player_shortcuts_up(mut state)
+        .ShortcutsDown => player_shortcuts_down(mut state)
+        .ShortcutsPageUp => player_shortcuts_page_up(mut state)
+        .ShortcutsPageDown => player_shortcuts_page_down(mut state)
+        .ShortcutsHome => player_shortcuts_home(mut state)
+        .ShortcutsEnd => player_shortcuts_end(mut state)
+        .ShortcutsScroll { delta } => player_shortcuts_scroll(mut state, delta)
+        .ShortcutsTabHandoff => {
+            if player_shortcuts_panel_active(state)
+                && !state.pending_modal_ops.is_empty() {
+                state.pending_modal_ops.push(.ShortcutsNav { op: .Tab })
+            }
+        }
+        .ShortcutsShiftTabHandoff => {
+            if player_shortcuts_panel_active(state)
+                && !state.pending_modal_ops.is_empty() {
+                state.pending_modal_ops.push(.ShortcutsNav { op: .ShiftTab })
+            }
+        }
+        .ShortcutsActivate => {
+            if player_shortcuts_panel_active(state)
+                && !state.pending_modal_ops.is_empty() {
+                state.pending_modal_ops.push(.ShortcutsNav { op: .Activate })
+            }
+        }
+        .ShortcutsSpace => {
+            if player_shortcuts_panel_active(state)
+                && !state.pending_modal_ops.is_empty() {
+                state.pending_modal_ops.push(.ShortcutsNav { op: .Space })
+            }
+        }
+        .ShortcutBeginCapture { cmd, session_id } => {
+            player_shortcut_begin_capture(mut state, cmd, session_id, mut cmds)
+        }
+        .ShortcutCaptureKey { key, mods } => player_shortcut_capture_key(mut state, key, mods)
+        .ShortcutCaptureText { text, mods } => player_shortcut_capture_text(mut state, text, mods)
+        .ShortcutCancelCapture => player_shortcut_cancel_capture(mut state)
+        .ShortcutResetDefaults { session_id } => {
+            player_shortcut_reset_defaults(mut state, session_id)
+        }
+        .ShortcutClose { session_id } => {
+            player_shortcut_close(mut state, session_id, mut cmds)
+        }
+        .ShortcutsFocusClose => {
+            if state.shortcuts_panel_open
+                && state.overlays.topmost() is .Some(.Menu) {
+                cmds.focus(player_shortcuts_close_id(state.shortcuts_session_id))
+            }
+        }
+        .ModalButtonFocus { focus, session_id, identity } => {
+            if !state.pending_modal_ops.is_empty() {
+                state.pending_modal_ops.push(.ModalFocusButton {
+                    focus: focus
+                    session_id: session_id
+                    identity: identity
+                })
+            }
+        }
+        .FocusNode { id } => {
+            cmds.focus(id)
+        }
+    }
+}

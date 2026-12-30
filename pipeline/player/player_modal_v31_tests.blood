@@ -1,0 +1,374 @@
+namespace bobine.pipeline
+
+priv fn player_v31_cfg() -> PlayerConfig {
+    PlayerConfig {
+        path: std.path.OsPath.from_str("/dir/film.mkv")
+        headless: true
+    }
+}
+
+priv fn player_v31_next(
+    mut runner: ui.app.Runner<PlayerWinId, PlayerMsg>,
+    mut state: PlayerState,
+) needs { ui.WindowHost } {
+    assert runner.next(
+        mut state,
+        player_declare_shell,
+        player_regression_runner_draw,
+        player_handle_msg,
+    )
+}
+
+priv fn player_v31_focused_id(
+    mut runner: ui.app.Runner<PlayerWinId, PlayerMsg>,
+) -> ui.Id {
+    let slot_index_opt = runner.find_slot(.Main)
+    let .Some(slot_index) = slot_index_opt else {
+        assert false
+        return ui.Id.none()
+    }
+    let leased = runner.take_slot(slot_index)
+    let .Some(slot) = move leased else {
+        assert false
+        return ui.Id.none()
+    }
+    let focused: ui.Id = slot.session.scene.focused()
+    runner.restore_slot(slot_index, move slot)
+    focused
+}
+
+priv fn player_v31_host_text_mods(
+    host: u64,
+    code: i32,
+    mods: u32,
+) needs { ui.WindowHost } {
+    assert ui.WindowHost.post_event(
+        host,
+        ui.engine.EV_TEXT.to_u64(),
+        mods.to_u64(),
+        0i64,
+        code.to_i64(),
+    ) == 1u64
+}
+
+test "v31 palette handoff alt+q does not quit" {
+    provide { ui.WindowHost } {
+        provide { bobine.browser.DirReader.Memory(bobine.browser.MemoryDirTree { dirs: [] }) } {
+            let state = player_browser_queue_state()
+            let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+            defer runner.close()
+            let cfg = player_v31_cfg()
+            player_edge_open_palette_with_query(mut runner, mut state, cfg, "mute")
+            let host: u64 = runner.window_handle(.Main)
+            player_post_nav_host_key(host, ui.engine.HOST_KEY_ENTER, 0u32)
+            player_v31_host_text_mods(host, 113i32, 4u32)
+            player_v31_next(mut runner, mut state)
+            player_review_control_turn(mut runner, mut state, cfg)
+            assert !state.quitting
+            assert state.pending_mute_toggle
+        }
+    }
+}
+
+test "v31 palette handoff shift+q fires rebound theme cycle" {
+    provide { ui.WindowHost } {
+        provide { bobine.browser.DirReader.Memory(bobine.browser.MemoryDirTree { dirs: [] }) } {
+            let state = player_browser_queue_state()
+            let chord: ui.KeyChord = ui.KeyChord {
+                key_code: 113u32
+                mods: ui.tokens.MOD_SHIFT.to_u16()
+            }
+            assert state.shortcuts.rebind(.CycleTheme, chord, .ClearExisting) is .Bound
+            let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+            defer runner.close()
+            let cfg = player_v31_cfg()
+            player_edge_open_palette_with_query(mut runner, mut state, cfg, "mute")
+            let host: u64 = runner.window_handle(.Main)
+            player_post_nav_host_key(host, ui.engine.HOST_KEY_ENTER, 0u32)
+            player_v31_host_text_mods(host, 81i32, 2u32)
+            player_v31_next(mut runner, mut state)
+            player_review_control_turn(mut runner, mut state, cfg)
+            assert !state.quitting
+            assert state.theme is .Light
+            assert state.pending_mute_toggle
+        }
+    }
+}
+
+test "v31 palette handoff shift+right seeks forward long" {
+    provide { ui.WindowHost } {
+        provide { bobine.browser.DirReader.Memory(bobine.browser.MemoryDirTree { dirs: [] }) } {
+            let state = player_browser_queue_state()
+            let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+            defer runner.close()
+            let cfg = player_v31_cfg()
+            player_edge_open_palette_with_query(mut runner, mut state, cfg, "mute")
+            let host: u64 = runner.window_handle(.Main)
+            player_post_nav_host_key(host, ui.engine.HOST_KEY_ENTER, 0u32)
+            player_post_nav_host_key(host, ui.engine.HOST_KEY_RIGHT, 2u32)
+            player_v31_next(mut runner, mut state)
+            player_review_control_turn(mut runner, mut state, cfg)
+            assert !state.quitting
+            assert state.pending_seek_delta_ns == 30_000_000_000i64
+        }
+    }
+}
+
+test "v31 mute enter ctrl+o shift+tab enter closes browser" {
+    provide { ui.WindowHost } {
+        provide { bobine.browser.DirReader.Memory(bobine.browser.MemoryDirTree { dirs: [] }) } {
+            let state = player_browser_queue_state()
+            let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+            defer runner.close()
+            let cfg = player_v31_cfg()
+            player_edge_open_palette_with_query(mut runner, mut state, cfg, "mute")
+            let host: u64 = runner.window_handle(.Main)
+            player_post_nav_host_key(host, ui.engine.HOST_KEY_ENTER, 0u32)
+            player_post_nav_host_key(host, 111i32, 1u32)
+            player_post_nav_host_key(host, ui.engine.HOST_KEY_TAB, 2u32)
+            player_v31_next(mut runner, mut state)
+            player_review_control_turn(mut runner, mut state, cfg)
+            player_post_nav_repaint(mut runner, mut state)
+            assert state.file_browser.open
+            assert !state.browser_query_focused
+            assert player_v31_focused_id(mut runner)
+                == player_controls_browser_header_action_id(state, "browser-close")
+            player_post_nav_host_key(host, ui.engine.HOST_KEY_ENTER, 0u32)
+            player_v31_next(mut runner, mut state)
+            player_review_control_turn(mut runner, mut state, cfg)
+            assert !state.file_browser.open
+            assert state.pending_browser_open_path is .None
+            assert !state.probe_active
+            assert state.pending_mute_toggle
+        }
+    }
+}
+
+test "v31 mute enter ctrl+k shift+tab enter closes palette" {
+    provide { ui.WindowHost } {
+        provide { bobine.browser.DirReader.Memory(bobine.browser.MemoryDirTree { dirs: [] }) } {
+            let state = player_browser_queue_state()
+            let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+            defer runner.close()
+            let cfg = player_v31_cfg()
+            player_edge_open_palette_with_query(mut runner, mut state, cfg, "mute")
+            let host: u64 = runner.window_handle(.Main)
+            player_post_nav_host_key(host, ui.engine.HOST_KEY_ENTER, 0u32)
+            player_post_nav_host_key(host, 107i32, 1u32)
+            player_post_nav_host_key(host, ui.engine.HOST_KEY_TAB, 2u32)
+            player_v31_next(mut runner, mut state)
+            player_review_control_turn(mut runner, mut state, cfg)
+            player_post_nav_repaint(mut runner, mut state)
+            assert state.palette.open
+            assert !state.palette_query_focused
+            assert player_v31_focused_id(mut runner)
+                == player_controls_palette_header_action_id(state, "palette-close")
+            player_post_nav_host_key(host, ui.engine.HOST_KEY_ENTER, 0u32)
+            player_v31_next(mut runner, mut state)
+            player_review_control_turn(mut runner, mut state, cfg)
+            assert !state.palette.open
+            assert !state.pending_toggle_pause
+            assert state.pending_mute_toggle
+        }
+    }
+}
+
+priv fn player_v31_shortcuts_open(
+    mut runner: ui.app.Runner<PlayerWinId, PlayerMsg>,
+    mut state: PlayerState,
+) needs { ui.WindowHost } {
+    player_provenance_open_runner(mut runner, mut state)
+    let host: u64 = runner.window_handle(.Main)
+    player_post_nav_host_key(host, 44i32, 1u32)
+}
+
+test "v31 shortcuts stale rebind release cannot rebind across session" {
+    provide { ui.WindowHost } {
+        provide { bobine.browser.DirReader.Memory(bobine.browser.MemoryDirTree { dirs: [] }) } {
+            let state = player_browser_queue_state()
+            let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+            defer runner.close()
+            let cfg = player_v31_cfg()
+            player_v31_shortcuts_open(mut runner, mut state)
+            player_v31_next(mut runner, mut state)
+            player_review_control_turn(mut runner, mut state, cfg)
+            player_post_nav_repaint(mut runner, mut state)
+            assert state.shortcuts_panel_open
+            let host: u64 = runner.window_handle(.Main)
+            let rebind_id: ui.Id = player_controls_shortcuts_dialog_id()
+                .child("shortcuts-list")
+                .index(state.shortcuts_session_id * 32u64)
+                .child("shortcut-rebind")
+            let (rx, ry) = player_edge_button_center(mut runner, rebind_id)
+            player_edge_host_pointer(host, ui.engine.EV_DOWN.to_u64(), rx, ry)
+            player_post_nav_host_key(host, 44i32, 1u32)
+            player_v31_next(mut runner, mut state)
+            player_review_control_turn(mut runner, mut state, cfg)
+            player_post_nav_repaint(mut runner, mut state)
+            player_edge_host_pointer(host, ui.engine.EV_UP.to_u64(), rx, ry)
+            player_post_nav_host_text(host, 109i32)
+            player_v31_next(mut runner, mut state)
+            player_review_control_turn(mut runner, mut state, cfg)
+            assert !state.shortcuts.is_capturing()
+            let .Some(pause) = state.shortcuts.binding_for(.TogglePause) else {
+                assert false
+                return
+            }
+            assert pause.primary.key_code == 32u32
+            let .Some(mute) = state.shortcuts.binding_for(.ToggleMute) else {
+                assert false
+                return
+            }
+            assert mute.primary.key_code == 109u32
+        }
+    }
+}
+
+test "v31 already open browser ctrl+o shift+tab keeps close focus" {
+    provide { ui.WindowHost } {
+        provide { bobine.browser.DirReader.Memory(bobine.browser.MemoryDirTree { dirs: [] }) } {
+            let state = player_browser_queue_state()
+            let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+            defer runner.close()
+            let cfg = player_v31_cfg()
+            player_review_open_dialog(mut runner, mut state, cfg, true)
+            assert state.file_browser.open
+            let old_session: u64 = state.browser_session_id
+            let host: u64 = runner.window_handle(.Main)
+            player_post_nav_host_key(host, 111i32, 1u32)
+            player_post_nav_host_key(host, ui.engine.HOST_KEY_TAB, 2u32)
+            player_v31_next(mut runner, mut state)
+            player_review_control_turn(mut runner, mut state, cfg)
+            player_post_nav_repaint(mut runner, mut state)
+            assert state.browser_session_id > old_session
+            assert !state.browser_query_focused
+            assert player_v31_focused_id(mut runner)
+                == player_controls_browser_header_action_id(state, "browser-close")
+            player_post_nav_host_key(host, ui.engine.HOST_KEY_ENTER, 0u32)
+            player_v31_next(mut runner, mut state)
+            player_review_control_turn(mut runner, mut state, cfg)
+            assert !state.file_browser.open
+            assert state.pending_browser_open_path is .None
+            assert !state.probe_active
+        }
+    }
+}
+
+test "v31 same batch header release with ctrl+o spares replacement browser" {
+    provide { ui.WindowHost } {
+        provide { bobine.browser.DirReader.Memory(bobine.browser.MemoryDirTree { dirs: [] }) } {
+            let state = player_browser_queue_state()
+            let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+            defer runner.close()
+            let cfg = player_v31_cfg()
+            player_review_open_dialog(mut runner, mut state, cfg, true)
+            let host: u64 = runner.window_handle(.Main)
+            let old_session: u64 = state.browser_session_id
+            let hidden_id: ui.Id =
+                player_controls_browser_header_action_id(state, "browser-hidden")
+            let (hx, hy) = player_edge_button_center(mut runner, hidden_id)
+            player_edge_host_pointer(host, ui.engine.EV_DOWN.to_u64(), hx, hy)
+            player_post_nav_host_key(host, 111i32, 1u32)
+            player_edge_host_pointer(host, ui.engine.EV_UP.to_u64(), hx, hy)
+            player_v31_next(mut runner, mut state)
+            player_review_control_turn(mut runner, mut state, cfg)
+            player_post_nav_repaint(mut runner, mut state)
+            assert state.browser_session_id > old_session
+            assert state.file_browser.open
+            assert !state.file_browser.show_hidden
+            assert state.overlays.topmost() is .Some(.FileBrowser)
+
+            let before_close: u64 = state.browser_session_id
+            let close_id: ui.Id =
+                player_controls_browser_header_action_id(state, "browser-close")
+            let (cx, cy) = player_edge_button_center(mut runner, close_id)
+            player_edge_host_pointer(host, ui.engine.EV_DOWN.to_u64(), cx, cy)
+            player_post_nav_host_key(host, 111i32, 1u32)
+            player_edge_host_pointer(host, ui.engine.EV_UP.to_u64(), cx, cy)
+            player_v31_next(mut runner, mut state)
+            player_review_control_turn(mut runner, mut state, cfg)
+            player_post_nav_repaint(mut runner, mut state)
+            assert state.browser_session_id > before_close
+            assert state.file_browser.open
+            assert state.overlays.topmost() is .Some(.FileBrowser)
+        }
+    }
+}
+
+test "v31 same batch reset release with ctrl+comma preserves custom binding" {
+    provide { ui.WindowHost } {
+        provide { bobine.browser.DirReader.Memory(bobine.browser.MemoryDirTree { dirs: [] }) } {
+            let state = player_browser_queue_state()
+            let custom: ui.KeyChord = ui.KeyChord { key_code: 103u32, mods: 0u16 }
+            assert state.shortcuts.rebind(.ToggleMute, custom, .ClearExisting) is .Bound
+            let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+            defer runner.close()
+            let cfg = player_v31_cfg()
+            player_v31_shortcuts_open(mut runner, mut state)
+            player_v31_next(mut runner, mut state)
+            player_review_control_turn(mut runner, mut state, cfg)
+            player_post_nav_repaint(mut runner, mut state)
+            let host: u64 = runner.window_handle(.Main)
+            let old_session: u64 = state.shortcuts_session_id
+            let reset_id: ui.Id =
+                player_controls_shortcuts_header_action_id(state, "shortcuts-reset")
+            let (sx, sy) = player_edge_button_center(mut runner, reset_id)
+            player_edge_host_pointer(host, ui.engine.EV_DOWN.to_u64(), sx, sy)
+            player_post_nav_host_key(host, 44i32, 1u32)
+            player_edge_host_pointer(host, ui.engine.EV_UP.to_u64(), sx, sy)
+            player_v31_next(mut runner, mut state)
+            player_review_control_turn(mut runner, mut state, cfg)
+            player_post_nav_repaint(mut runner, mut state)
+            assert state.shortcuts_session_id > old_session
+            let .Some(mute) = state.shortcuts.binding_for(.ToggleMute) else {
+                assert false
+                return
+            }
+            assert mute.primary.key_code == 103u32
+        }
+    }
+}
+
+priv fn player_v31_page_probe(
+    repaint_between: bool,
+) -> bool needs { ui.WindowHost, bobine.browser.DirReader } {
+    let state = player_browser_queue_state()
+    let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+    defer runner.close()
+    let cfg = player_v31_cfg()
+    player_edge_open_palette_with_query(mut runner, mut state, cfg, "file")
+    let host: u64 = runner.window_handle(.Main)
+    player_post_nav_host_key(host, ui.engine.HOST_KEY_ENTER, 0u32)
+    if repaint_between {
+        player_v31_next(mut runner, mut state)
+        player_review_control_turn(mut runner, mut state, cfg)
+        player_post_nav_repaint(mut runner, mut state)
+        assert state.file_browser.open
+    }
+    player_post_nav_host_key(host, ui.engine.HOST_KEY_PAGE_DOWN, 0u32)
+    player_post_nav_host_key(host, ui.engine.HOST_KEY_ENTER, 0u32)
+    player_v31_next(mut runner, mut state)
+    player_review_control_turn(mut runner, mut state, cfg)
+    assert state.probe_active
+    assert player_controls_test_path_eq(
+        state.pending_browser_open_path,
+        b"/dir/clip_4.mkv",
+    )
+    !player_controls_test_path_eq(
+        state.pending_browser_open_path,
+        b"/dir/clip_3.mkv",
+    )
+}
+
+test "v31 browser page down matches direct and palette handoff" {
+    provide { ui.WindowHost } {
+        provide {
+            bobine.browser.DirReader.Memory(
+                player_regression_tree_with_entries(b"/dir", 20u64),
+            ),
+        } {
+            assert player_v31_page_probe(false)
+            assert player_v31_page_probe(true)
+        }
+    }
+}

@@ -1,0 +1,609 @@
+namespace bobine.pipeline
+
+priv fn player_v48_cfg() -> PlayerConfig {
+    PlayerConfig {
+        path: std.path.OsPath.from_str("/dir/film.mkv")
+        headless: true
+    }
+}
+
+priv fn player_v48_next(
+    mut runner: ui.app.Runner<PlayerWinId, PlayerMsg>,
+    mut state: PlayerState,
+) needs { ui.WindowHost } {
+    assert runner.next(
+        mut state,
+        player_declare_shell,
+        player_regression_runner_draw,
+        player_handle_msg,
+    )
+}
+
+priv fn player_v48_step(
+    mut runner: ui.app.Runner<PlayerWinId, PlayerMsg>,
+    mut state: PlayerState,
+    cfg: PlayerConfig,
+) needs { ui.WindowHost, bobine.browser.DirReader } {
+    player_v48_next(mut runner, mut state)
+    player_review_control_turn(mut runner, mut state, cfg)
+    player_post_nav_repaint(mut runner, mut state)
+}
+
+priv fn player_v48_key(
+    mut runner: ui.app.Runner<PlayerWinId, PlayerMsg>,
+    mut state: PlayerState,
+    cfg: PlayerConfig,
+    host: u64,
+    code: i32,
+    mods: u32,
+    separated: bool,
+) needs { ui.WindowHost, bobine.browser.DirReader } {
+    player_post_nav_host_key(host, code, mods)
+    if separated {
+        player_v48_step(mut runner, mut state, cfg)
+    }
+}
+
+priv fn player_v48_text(
+    mut runner: ui.app.Runner<PlayerWinId, PlayerMsg>,
+    mut state: PlayerState,
+    cfg: PlayerConfig,
+    host: u64,
+    code: i32,
+    separated: bool,
+) needs { ui.WindowHost, bobine.browser.DirReader } {
+    player_post_nav_host_text(host, code)
+    if separated {
+        player_v48_step(mut runner, mut state, cfg)
+    }
+}
+
+priv fn player_v48_pointer(
+    mut runner: ui.app.Runner<PlayerWinId, PlayerMsg>,
+    mut state: PlayerState,
+    cfg: PlayerConfig,
+    host: u64,
+    kind: u64,
+    x: f32,
+    y: f32,
+    separated: bool,
+) needs { ui.WindowHost, bobine.browser.DirReader } {
+    player_edge_host_pointer(host, kind, x, y)
+    if separated {
+        player_v48_step(mut runner, mut state, cfg)
+    }
+}
+
+priv fn player_v48_header_center(
+    mut runner: ui.app.Runner<PlayerWinId, PlayerMsg>,
+    state: PlayerState,
+    name: str,
+    palette: bool,
+) -> (f32, f32) needs { ui.WindowHost } {
+    let id: ui.Id = if palette {
+        player_controls_palette_header_action_id(state, name)
+    } else {
+        player_controls_browser_header_action_id(state, name)
+    }
+    player_edge_button_center(mut runner, id)
+}
+
+priv fn player_v48_wheel_msg(
+    mut runner: ui.app.Runner<PlayerWinId, PlayerMsg>,
+    mut state: PlayerState,
+    palette: bool,
+    rows: i64,
+) needs { ui.WindowHost } {
+    let msg: PlayerMsg = if palette {
+        PlayerMsg.PaletteScroll { delta: rows }
+    } else {
+        PlayerMsg.BrowserScroll { delta: rows }
+    }
+    assert runner.send(mut state, .Main, move msg, player_handle_msg)
+}
+
+priv fn player_v48_browser_covered_close(separated: bool)
+    needs { ui.WindowHost, bobine.browser.DirReader } {
+    let state = player_browser_queue_state()
+    let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+    defer runner.close()
+    let cfg = player_v48_cfg()
+    player_review_open_dialog(mut runner, mut state, cfg, true)
+    let host: u64 = runner.window_handle(.Main)
+    let (cx, cy) = player_v48_header_center(mut runner, state, "browser-close", false)
+    player_v48_key(mut runner, mut state, cfg, host, ui.engine.HOST_KEY_ENTER, 0u32, separated)
+    player_v48_pointer(mut runner, mut state, cfg, host, ui.engine.EV_DOWN.to_u64(), cx, cy, separated)
+    player_v48_key(mut runner, mut state, cfg, host, 107i32, 1u32, separated)
+    player_v48_key(mut runner, mut state, cfg, host, ui.engine.HOST_KEY_ESCAPE, 0u32, separated)
+    player_v48_pointer(mut runner, mut state, cfg, host, ui.engine.EV_UP.to_u64(), cx, cy, separated)
+    player_v48_text(mut runner, mut state, cfg, host, 113i32, separated)
+    if !separated {
+        player_v48_step(mut runner, mut state, cfg)
+    }
+    assert !state.quitting
+    assert state.file_browser.open
+    assert state.overlays.topmost() is .Some(.FileBrowser)
+    assert !state.palette.open
+    assert state.file_browser.query == "q"
+}
+
+test "v48 browser covered stale close keeps query batched" {
+    provide { ui.WindowHost } {
+        provide { bobine.browser.DirReader.Memory(player_v30_tree()) } {
+            player_v48_browser_covered_close(false)
+        }
+    }
+}
+
+test "v48 browser covered stale close keeps query separated" {
+    provide { ui.WindowHost } {
+        provide { bobine.browser.DirReader.Memory(player_v30_tree()) } {
+            player_v48_browser_covered_close(true)
+        }
+    }
+}
+
+priv fn player_v48_palette_covered_close(separated: bool)
+    needs { ui.WindowHost, bobine.browser.DirReader } {
+    let state = player_browser_queue_state()
+    let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+    defer runner.close()
+    let cfg = player_v48_cfg()
+    player_review_open_dialog(mut runner, mut state, cfg, false)
+    let host: u64 = runner.window_handle(.Main)
+    player_edge_type_text(host, "zzzz")
+    player_v48_step(mut runner, mut state, cfg)
+    assert state.palette.query == "zzzz"
+    let (cx, cy) = player_v48_header_center(mut runner, state, "palette-close", true)
+    player_v48_key(mut runner, mut state, cfg, host, ui.engine.HOST_KEY_ENTER, 0u32, separated)
+    player_v48_pointer(mut runner, mut state, cfg, host, ui.engine.EV_DOWN.to_u64(), cx, cy, separated)
+    player_v48_key(mut runner, mut state, cfg, host, 44i32, 1u32, separated)
+    player_v48_key(mut runner, mut state, cfg, host, ui.engine.HOST_KEY_ESCAPE, 0u32, separated)
+    player_v48_pointer(mut runner, mut state, cfg, host, ui.engine.EV_UP.to_u64(), cx, cy, separated)
+    player_v48_text(mut runner, mut state, cfg, host, 113i32, separated)
+    if !separated {
+        player_v48_step(mut runner, mut state, cfg)
+    }
+    assert !state.quitting
+    assert !state.shortcuts_panel_open
+    assert state.palette.open
+    assert state.overlays.topmost() is .Some(.Palette)
+    assert state.palette.query == "zzzzq"
+    assert state.palette_query_field.value == "zzzzq"
+}
+
+test "v48 palette covered stale close keeps query batched" {
+    provide { ui.WindowHost } {
+        provide { bobine.browser.DirReader.Memory(player_v30_tree()) } {
+            player_v48_palette_covered_close(false)
+        }
+    }
+}
+
+test "v48 palette covered stale close keeps query separated" {
+    provide { ui.WindowHost } {
+        provide { bobine.browser.DirReader.Memory(player_v30_tree()) } {
+            player_v48_palette_covered_close(true)
+        }
+    }
+}
+
+priv fn player_v48_browser_stale_probe(separated: bool)
+    needs { ui.WindowHost, bobine.browser.DirReader } {
+    let state = player_browser_queue_state()
+    let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+    defer runner.close()
+    let cfg = player_v48_cfg()
+    player_review_open_dialog(mut runner, mut state, cfg, true)
+    let host: u64 = runner.window_handle(.Main)
+    let (cx, cy) = player_v48_header_center(mut runner, state, "browser-close", false)
+    player_v48_key(mut runner, mut state, cfg, host, ui.engine.HOST_KEY_ENTER, 0u32, separated)
+    player_v48_pointer(mut runner, mut state, cfg, host, ui.engine.EV_DOWN.to_u64(), cx, cy, separated)
+    player_v48_key(mut runner, mut state, cfg, host, 107i32, 1u32, separated)
+    player_v48_key(mut runner, mut state, cfg, host, ui.engine.HOST_KEY_ESCAPE, 0u32, separated)
+    player_v48_pointer(mut runner, mut state, cfg, host, ui.engine.EV_UP.to_u64(), cx, cy, separated)
+    player_v48_text(mut runner, mut state, cfg, host, 49i32, separated)
+    player_v48_key(mut runner, mut state, cfg, host, ui.engine.HOST_KEY_ENTER, 0u32, separated)
+    if !separated {
+        player_v48_step(mut runner, mut state, cfg)
+    }
+    assert state.probe_active
+    assert player_controls_test_path_eq(
+        state.pending_browser_open_path,
+        b"/dir/sub/clip_1.mkv",
+    )
+    assert !player_controls_test_path_eq(
+        state.pending_browser_open_path,
+        b"/dir/sub/clip_0.mkv",
+    )
+}
+
+test "v48 browser stale release keeps replacement probe batched" {
+    provide { ui.WindowHost } {
+        provide { bobine.browser.DirReader.Memory(player_v30_tree()) } {
+            player_v48_browser_stale_probe(false)
+        }
+    }
+}
+
+test "v48 browser stale release keeps replacement probe separated" {
+    provide { ui.WindowHost } {
+        provide { bobine.browser.DirReader.Memory(player_v30_tree()) } {
+            player_v48_browser_stale_probe(true)
+        }
+    }
+}
+
+priv fn player_v48_palette_stale_mute(separated: bool)
+    needs { ui.WindowHost, bobine.browser.DirReader } {
+    let state = player_browser_queue_state()
+    let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+    defer runner.close()
+    let cfg = player_v48_cfg()
+    player_review_open_dialog(mut runner, mut state, cfg, false)
+    let host: u64 = runner.window_handle(.Main)
+    player_edge_type_text(host, "mute")
+    player_v48_step(mut runner, mut state, cfg)
+    assert state.palette.query == "mute"
+    let (cx, cy) = player_v48_header_center(mut runner, state, "palette-close", true)
+    player_v48_pointer(mut runner, mut state, cfg, host, ui.engine.EV_DOWN.to_u64(), cx, cy, separated)
+    player_v48_key(mut runner, mut state, cfg, host, 44i32, 1u32, separated)
+    player_v48_key(mut runner, mut state, cfg, host, ui.engine.HOST_KEY_ESCAPE, 0u32, separated)
+    player_v48_pointer(mut runner, mut state, cfg, host, ui.engine.EV_UP.to_u64(), cx, cy, separated)
+    player_v48_key(mut runner, mut state, cfg, host, ui.engine.HOST_KEY_ENTER, 0u32, separated)
+    if !separated {
+        player_v48_step(mut runner, mut state, cfg)
+    }
+    assert !state.quitting
+    assert state.pending_mute_toggle
+    assert !state.pending_toggle_pause
+}
+
+test "v48 palette stale release keeps replacement mute batched" {
+    provide { ui.WindowHost } {
+        provide { bobine.browser.DirReader.Memory(player_v30_tree()) } {
+            player_v48_palette_stale_mute(false)
+        }
+    }
+}
+
+test "v48 palette stale release keeps replacement mute separated" {
+    provide { ui.WindowHost } {
+        provide { bobine.browser.DirReader.Memory(player_v30_tree()) } {
+            player_v48_palette_stale_mute(true)
+        }
+    }
+}
+
+priv fn player_v48_replay_stale_browser()
+    needs { ui.WindowHost, bobine.browser.DirReader } {
+    let state = player_browser_queue_state()
+    let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+    defer runner.close()
+    let cfg = player_v48_cfg()
+    player_review_open_dialog(mut runner, mut state, cfg, true)
+    let old: u64 = state.browser_session_id
+    let .Some(old_entry) = player_pending_browser_entry_from_selected(
+        state,
+        old,
+    ) else {
+        assert false
+        return
+    }
+    state.pending_modal_ops.push(.PaletteOpen { session_id: 77u64 })
+    state.pending_modal_ops.push(.ModalEscape)
+    state.pending_modal_ops.push(.Browser { op: .ToggleHidden { session_id: old } })
+    state.pending_modal_ops.push(.Browser { op: .Parent { session_id: old } })
+    state.pending_modal_ops.push(.Browser {
+        op: .ActivateEntry { entry: old_entry }
+    })
+    state.pending_modal_ops.push(.BrowserDismiss {
+        cancels_pending: true
+        session_id: old
+    })
+    let probe_slot = std.sync.Shared.new_mutex<PlayerProbeSlot>(PlayerProbeSlot {})
+    defer std.sync.Shared.release_mutex<PlayerProbeSlot>(move probe_slot)
+    let probe_req_ch = std.sync.Channel.new<u8>(1u64)
+    defer std.sync.Channel.release<u8>(move probe_req_ch)
+    assert player_step_browser_ops(
+        mut state,
+        probe_slot,
+        probe_req_ch,
+        10u64,
+        cfg,
+    )
+    assert state.file_browser.open
+    assert state.browser_session_id != old
+    assert std.bytes.eq(state.file_browser.current_dir.view_of(), b"/dir")
+    assert !state.file_browser.show_hidden
+    assert !state.probe_active
+    assert state.pending_browser_open_path is .None
+    state.pending_modal_ops.push(.Browser { op: .ActivateSelected })
+    state.pending_modal_ops.push(.BrowserDismiss {
+        cancels_pending: true
+        session_id: old
+    })
+    let slot2 = std.sync.Shared.new_mutex<PlayerProbeSlot>(PlayerProbeSlot {})
+    defer std.sync.Shared.release_mutex<PlayerProbeSlot>(move slot2)
+    let ch2 = std.sync.Channel.new<u8>(1u64)
+    defer std.sync.Channel.release<u8>(move ch2)
+    assert player_step_browser_ops(mut state, slot2, ch2, 20u64, cfg)
+    assert state.file_browser.open
+    assert std.bytes.eq(state.file_browser.current_dir.view_of(), b"/dir/sub")
+    assert !state.probe_active
+}
+
+test "v48 stale browser actions and immediate cancel rejected after coverage" {
+    provide { ui.WindowHost } {
+        provide { bobine.browser.DirReader.Memory(player_v30_tree()) } {
+            player_v48_replay_stale_browser()
+        }
+    }
+}
+
+priv fn player_v48_replay_stale_palette()
+    needs { ui.WindowHost, bobine.browser.DirReader } {
+    let state = player_browser_queue_state()
+    let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+    defer runner.close()
+    let cfg = player_v48_cfg()
+    player_review_open_dialog(mut runner, mut state, cfg, false)
+    let old: u64 = state.palette_session_id
+    state.pending_modal_ops.push(.ShortcutsOpen { session_id: 88u64 })
+    state.pending_modal_ops.push(.ModalEscape)
+    state.pending_modal_ops.push(.PaletteActivateCommand {
+        cmd: .ToggleMute
+        session_id: old
+        target_session_id: 0u64
+    })
+    state.pending_modal_ops.push(.PaletteDismiss {
+        cancels_pending: true
+        session_id: old
+    })
+    let probe_slot = std.sync.Shared.new_mutex<PlayerProbeSlot>(PlayerProbeSlot {})
+    defer std.sync.Shared.release_mutex<PlayerProbeSlot>(move probe_slot)
+    let probe_req_ch = std.sync.Channel.new<u8>(1u64)
+    defer std.sync.Channel.release<u8>(move probe_req_ch)
+    assert player_step_browser_ops(
+        mut state,
+        probe_slot,
+        probe_req_ch,
+        10u64,
+        cfg,
+    )
+    assert state.palette.open
+    assert state.overlays.topmost() is .Some(.Palette)
+    assert state.palette_session_id != old
+    assert !state.pending_mute_toggle
+    assert !state.pending_toggle_pause
+    state.pending_modal_ops.push(.Palette { op: .ActivateSelected })
+    state.pending_modal_ops.push(.PaletteDismiss {
+        cancels_pending: true
+        session_id: old
+    })
+    let slot2 = std.sync.Shared.new_mutex<PlayerProbeSlot>(PlayerProbeSlot {})
+    defer std.sync.Shared.release_mutex<PlayerProbeSlot>(move slot2)
+    let ch2 = std.sync.Channel.new<u8>(1u64)
+    defer std.sync.Channel.release<u8>(move ch2)
+    assert player_step_browser_ops(mut state, slot2, ch2, 20u64, cfg)
+    assert state.pending_toggle_pause
+    assert !state.pending_mute_toggle
+    assert !state.palette.open
+}
+
+test "v48 stale palette actions and immediate cancel rejected after coverage" {
+    provide { ui.WindowHost } {
+        provide { bobine.browser.DirReader.Memory(player_v30_tree()) } {
+            player_v48_replay_stale_palette()
+        }
+    }
+}
+
+priv fn player_v48_browser_close_enter_probes(separated: bool)
+    needs { ui.WindowHost, bobine.browser.DirReader } {
+    let state = player_browser_queue_state()
+    let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+    defer runner.close()
+    let cfg = player_v48_cfg()
+    player_review_open_dialog(mut runner, mut state, cfg, true)
+    let host: u64 = runner.window_handle(.Main)
+    let (cx, cy) = player_v48_header_center(mut runner, state, "browser-close", false)
+    player_v48_key(mut runner, mut state, cfg, host, ui.engine.HOST_KEY_ENTER, 0u32, separated)
+    player_v48_pointer(mut runner, mut state, cfg, host, ui.engine.EV_DOWN.to_u64(), cx, cy, separated)
+    player_v48_key(mut runner, mut state, cfg, host, ui.engine.HOST_KEY_ENTER, 0u32, separated)
+    player_v48_pointer(
+        mut runner,
+        mut state,
+        cfg,
+        host,
+        ui.engine.EV_UP.to_u64(),
+        8.0f32,
+        172.0f32,
+        separated,
+    )
+    if !separated {
+        player_v48_step(mut runner, mut state, cfg)
+    }
+    assert !state.file_browser.open
+    assert state.overlays.topmost() is .None
+    assert state.pending_browser_open_path is .None
+    assert !state.probe_active
+}
+
+test "v48 browser close enter with pressed button closes without probing batched" {
+    provide { ui.WindowHost } {
+        provide { bobine.browser.DirReader.Memory(player_v30_tree()) } {
+            player_v48_browser_close_enter_probes(false)
+        }
+    }
+}
+
+test "v48 browser close enter with pressed button closes without probing separated" {
+    provide { ui.WindowHost } {
+        provide { bobine.browser.DirReader.Memory(player_v30_tree()) } {
+            player_v48_browser_close_enter_probes(true)
+        }
+    }
+}
+
+priv fn player_v48_pressed_close_typing(separated: bool, palette: bool)
+    needs { ui.WindowHost, bobine.browser.DirReader } {
+    let state = player_browser_queue_state()
+    let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+    defer runner.close()
+    let cfg = player_v48_cfg()
+    player_review_open_dialog(mut runner, mut state, cfg, !palette)
+    let host: u64 = runner.window_handle(.Main)
+    player_edge_type_text(host, "a")
+    player_v48_step(mut runner, mut state, cfg)
+    let (cx, cy) = player_v48_header_center(
+        mut runner,
+        state,
+        if palette { "palette-close" } else { "browser-close" },
+        palette,
+    )
+    player_v48_key(mut runner, mut state, cfg, host, 97i32, 1u32, separated)
+    player_v48_pointer(mut runner, mut state, cfg, host, ui.engine.EV_DOWN.to_u64(), cx, cy, separated)
+    player_v48_text(mut runner, mut state, cfg, host, 120i32, separated)
+    player_v48_pointer(
+        mut runner,
+        mut state,
+        cfg,
+        host,
+        ui.engine.EV_UP.to_u64(),
+        8.0f32,
+        172.0f32,
+        separated,
+    )
+    if !separated {
+        player_v48_step(mut runner, mut state, cfg)
+    }
+    if palette {
+        assert state.palette.open
+        assert state.palette.query == "a"
+        assert state.palette_query_field.value == "a"
+    } else {
+        assert state.file_browser.open
+        assert state.file_browser.query == "a"
+        assert state.browser_query_field.value == "a"
+    }
+}
+
+test "v48 browser pressed close ignores typing batched" {
+    provide { ui.WindowHost } {
+        provide { bobine.browser.DirReader.Memory(player_v30_tree()) } {
+            player_v48_pressed_close_typing(false, false)
+        }
+    }
+}
+
+test "v48 browser pressed close ignores typing separated" {
+    provide { ui.WindowHost } {
+        provide { bobine.browser.DirReader.Memory(player_v30_tree()) } {
+            player_v48_pressed_close_typing(true, false)
+        }
+    }
+}
+
+test "v48 palette pressed close ignores typing batched" {
+    provide { ui.WindowHost } {
+        provide { bobine.browser.DirReader.Memory(player_v30_tree()) } {
+            player_v48_pressed_close_typing(false, true)
+        }
+    }
+}
+
+test "v48 palette pressed close ignores typing separated" {
+    provide { ui.WindowHost } {
+        provide { bobine.browser.DirReader.Memory(player_v30_tree()) } {
+            player_v48_pressed_close_typing(true, true)
+        }
+    }
+}
+
+priv fn player_v48_focus_scrolled_out(separated: bool, palette: bool, extra: bool)
+    needs { ui.WindowHost, bobine.browser.DirReader } {
+    let state = player_browser_queue_state()
+    let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+    defer runner.close()
+    let cfg = player_v48_cfg()
+    player_review_open_dialog(mut runner, mut state, cfg, !palette)
+    let host: u64 = runner.window_handle(.Main)
+    player_v48_key(mut runner, mut state, cfg, host, 97i32, 1u32, separated)
+    player_v48_key(mut runner, mut state, cfg, host, ui.engine.HOST_KEY_TAB, 0u32, separated)
+    player_v48_key(mut runner, mut state, cfg, host, ui.engine.HOST_KEY_TAB, 0u32, separated)
+    if separated {
+        player_v48_wheel_msg(mut runner, mut state, palette, 4i64)
+        player_v48_step(mut runner, mut state, cfg)
+    } else {
+        player_v48_next(mut runner, mut state)
+        player_v48_wheel_msg(mut runner, mut state, palette, 4i64)
+    }
+    if extra {
+        player_post_nav_host_text(host, 120i32)
+        player_post_nav_host_key(host, ui.engine.HOST_KEY_SPACE, 0u32)
+    }
+    player_post_nav_host_key(host, ui.engine.HOST_KEY_ENTER, 0u32)
+    player_v48_step(mut runner, mut state, cfg)
+    if palette {
+        assert state.palette.open
+        assert state.overlays.topmost() is .Some(.Palette)
+        assert state.palette.query == ""
+        assert !state.pending_toggle_pause
+        assert !state.pending_mute_toggle
+    } else {
+        assert state.file_browser.open
+        assert state.overlays.topmost() is .Some(.FileBrowser)
+        assert state.file_browser.query == ""
+        assert !state.probe_active
+        assert state.pending_browser_open_path is .None
+    }
+}
+
+test "v48 browser row scrolled out of view ignores enter batched" {
+    provide { ui.WindowHost } {
+        provide { bobine.browser.DirReader.Memory(player_regression_tree_with_entries(b"/dir", 10u64)) } {
+            player_v48_focus_scrolled_out(false, false, false)
+        }
+    }
+}
+
+test "v48 browser row scrolled out of view ignores enter separated" {
+    provide { ui.WindowHost } {
+        provide { bobine.browser.DirReader.Memory(player_regression_tree_with_entries(b"/dir", 10u64)) } {
+            player_v48_focus_scrolled_out(true, false, false)
+        }
+    }
+}
+
+test "v48 browser none ignores text space and enter batched" {
+    provide { ui.WindowHost } {
+        provide { bobine.browser.DirReader.Memory(player_regression_tree_with_entries(b"/dir", 10u64)) } {
+            player_v48_focus_scrolled_out(false, false, true)
+        }
+    }
+}
+
+test "v48 palette row scrolled out of view ignores enter batched" {
+    provide { ui.WindowHost } {
+        provide { bobine.browser.DirReader.Memory(player_v30_tree()) } {
+            player_v48_focus_scrolled_out(false, true, false)
+        }
+    }
+}
+
+test "v48 palette row scrolled out of view ignores enter separated" {
+    provide { ui.WindowHost } {
+        provide { bobine.browser.DirReader.Memory(player_v30_tree()) } {
+            player_v48_focus_scrolled_out(true, true, false)
+        }
+    }
+}
+
+test "v48 palette none ignores text space and enter batched" {
+    provide { ui.WindowHost } {
+        provide { bobine.browser.DirReader.Memory(player_v30_tree()) } {
+            player_v48_focus_scrolled_out(false, true, true)
+        }
+    }
+}

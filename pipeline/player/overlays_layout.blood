@@ -1,0 +1,323 @@
+/// Responsive dialog geometry, row windowing, scrolling, and single-line text fitting for overlays.
+namespace bobine.pipeline
+
+@derive(Copy)
+priv struct PlayerDialogMetrics {
+    dlg_w: f32
+    dlg_h: f32
+    margin_x: f32
+    margin_y: f32
+    pad: f32
+    gap: f32
+    compact: bool
+}
+
+priv fn player_dialog_metrics(
+    vp_w: f32,
+    vp_h: f32,
+    max_w: f32,
+    max_h: f32,
+) -> PlayerDialogMetrics {
+    let vw: f32 = ui.nonneg_f32(vp_w)
+    let vh: f32 = ui.nonneg_f32(vp_h)
+    let compact: bool = vh < 380.0 || vw < 560.0
+    let margin_x: f32 = if compact { 4.0 } else { 24.0 }
+    let margin_y: f32 = if compact { 4.0 } else { 24.0 }
+    let min_w: f32 = if vw < 200.0 { vw } else { 200.0 }
+    let cap_w: f32 = if max_w < vw { max_w } else { vw }
+    let min_h: f32 = if vh < 120.0 { vh } else { 120.0 }
+    let cap_h: f32 = if max_h < vh { max_h } else { vh }
+    let dlg_w: f32 = (vw - margin_x * 2.0).clamp(min_w, cap_w)
+    let dlg_h: f32 = (vh - margin_y * 2.0).clamp(min_h, cap_h)
+    let pad: f32 = if compact { 4.0 } else { 16.0 }
+    let gap: f32 = if compact { 3.0 } else { 10.0 }
+    PlayerDialogMetrics {
+        dlg_w: dlg_w
+        dlg_h: dlg_h
+        margin_x: margin_x
+        margin_y: margin_y
+        pad: pad
+        gap: gap
+        compact: compact
+    }
+}
+
+priv fn player_dialog_header_h(metrics: PlayerDialogMetrics) -> f32 {
+    if metrics.compact { 22.0 } else { 36.0 }
+}
+
+priv fn player_dialog_field_h(metrics: PlayerDialogMetrics) -> f32 {
+    if metrics.compact { 24.0 } else { 40.0 }
+}
+
+priv fn player_modal_query_field_rect(
+    vp_w: f32,
+    vp_h: f32,
+    is_browser: bool,
+) -> (ui.Rect, ui.Rect, f32) {
+    let max_w: f32 = if is_browser { 660.0 } else { 600.0 }
+    let max_h: f32 = if is_browser { 520.0 } else { 500.0 }
+    let metrics = player_dialog_metrics(vp_w, vp_h, max_w, max_h)
+    let vw: f32 = ui.nonneg_f32(vp_w)
+    let vh: f32 = ui.nonneg_f32(vp_h)
+    let dialog = ui.Rect.new(
+        (vw - metrics.dlg_w) * 0.5,
+        (vh - metrics.dlg_h) * 0.5,
+        metrics.dlg_w,
+        metrics.dlg_h,
+    )
+    let pad_left: f32 = if metrics.compact { 6.0 } else { 10.0 }
+    let field = ui.Rect.new(
+        dialog.x + metrics.pad,
+        dialog.y + metrics.pad + player_dialog_header_h(metrics) + metrics.gap,
+        metrics.dlg_w - metrics.pad * 2.0,
+        player_dialog_field_h(metrics),
+    )
+    (dialog, field, pad_left)
+}
+
+priv fn player_dialog_banner_h(metrics: PlayerDialogMetrics) -> f32 {
+    if metrics.compact { 18.0 } else { 24.0 }
+}
+
+priv fn player_dialog_range_h(metrics: PlayerDialogMetrics) -> f32 {
+    if metrics.compact { 0.0 } else { 22.0 }
+}
+
+priv fn player_dialog_row_h(metrics: PlayerDialogMetrics) -> f32 {
+    if metrics.compact { 24.0 } else { 30.0 }
+}
+
+priv fn player_dialog_row_gap(metrics: PlayerDialogMetrics) -> f32 {
+    if metrics.compact { 4.0 } else { 8.0 }
+}
+
+priv fn player_dialog_list_pad(metrics: PlayerDialogMetrics) -> f32 {
+    if metrics.compact { 2.0 } else { 8.0 }
+}
+
+priv fn player_dialog_list_gap(metrics: PlayerDialogMetrics) -> f32 {
+    if metrics.compact { 2.0 } else { 4.0 }
+}
+
+priv fn player_dialog_button_h(compact: bool) -> f32 {
+    if compact { 20.0 } else { 24.0 }
+}
+
+priv fn player_dialog_row_pad_y(compact: bool) -> f32 {
+    if compact { 1.0 } else { 2.0 }
+}
+
+priv fn player_modal_visible_rows(
+    metrics: PlayerDialogMetrics,
+    banner_count: u64,
+    inline_range: bool,
+) -> u64 {
+    let header_h: f32 = player_dialog_header_h(metrics)
+    let field_h: f32 = player_dialog_field_h(metrics)
+    let banner_h: f32 = player_dialog_banner_h(metrics)
+    let range_h: f32 = if inline_range { 0.0 } else { player_dialog_range_h(metrics) }
+    let extra_children: u64 = banner_count + if inline_range { 0u64 } else { 1u64 }
+    let child_count: u64 = 3u64 + extra_children
+    let reserved: f32 = header_h
+        + field_h
+        + range_h
+        + banner_h * banner_count.to_f32()
+        + metrics.gap * (child_count - 1u64).to_f32()
+    let list_h: f32 = metrics.dlg_h - metrics.pad * 2.0 - reserved
+    let inner_h: f32 = list_h - player_dialog_list_pad(metrics) * 2.0
+    let row_h: f32 = player_dialog_row_h(metrics)
+    if inner_h < row_h {
+        return 1u64
+    }
+    let stride: f32 = row_h + player_dialog_list_gap(metrics)
+    let rows: u64 = (inner_h / stride).to_u64()
+    if rows < 1u64 { 1u64 } else { rows }
+}
+
+priv fn player_browser_visible_rows(
+    metrics: PlayerDialogMetrics,
+    has_error: bool,
+    truncated: bool,
+) -> u64 {
+    let banner_count: u64 = (if has_error { 1u64 } else { 0u64 })
+        + (if truncated { 1u64 } else { 0u64 })
+    player_modal_visible_rows(metrics, banner_count, metrics.compact)
+}
+
+priv fn player_palette_visible_rows(metrics: PlayerDialogMetrics) -> u64 {
+    player_modal_visible_rows(metrics, 0u64, metrics.compact)
+}
+
+priv fn player_shortcuts_visible_rows(
+    metrics: PlayerDialogMetrics,
+    capturing: bool,
+) -> u64 {
+    let header_h: f32 = player_dialog_header_h(metrics)
+    let banner_h: f32 = if capturing { player_dialog_banner_h(metrics) } else { 0.0 }
+    let child_count: u64 = if capturing { 3u64 } else { 2u64 }
+    let reserved: f32 = header_h
+        + banner_h
+        + metrics.gap * (child_count - 1u64).to_f32()
+    let list_h: f32 = metrics.dlg_h - metrics.pad * 2.0 - reserved
+    let list_pad: f32 = player_dialog_list_pad(metrics)
+    let inner_h: f32 = list_h - list_pad * 2.0
+    let row_h: f32 = player_dialog_row_h(metrics)
+    let list_gap: f32 = player_dialog_list_gap(metrics)
+    if inner_h < row_h {
+        return 1u64
+    }
+    let rows: u64 = ((inner_h + list_gap) / (row_h + list_gap)).to_u64()
+    if rows < 1u64 { 1u64 } else { rows }
+}
+
+priv fn player_modal_window_start(scroll_top: u64, total: u64, visible: u64) -> u64 {
+    let visible_want: u64 = if visible == 0u64 {
+        1u64
+    } else if visible > total {
+        total
+    } else {
+        visible
+    }
+    let max_start: u64 = total.saturating_sub(visible_want)
+    if scroll_top > max_start { max_start } else { scroll_top }
+}
+
+priv fn player_clamp_scroll_for_selection(
+    scroll_top: u64,
+    selected: u64,
+    total: u64,
+    visible_rows: u64,
+) -> u64 {
+    let visible: u64 = if visible_rows == 0u64 { 1u64 } else { visible_rows }
+    let max_start: u64 = total.saturating_sub(visible)
+    let top: u64 = if scroll_top > max_start { max_start } else { scroll_top }
+    if selected < top {
+        return selected
+    }
+    if selected >= top + visible {
+        let want: u64 = selected + 1u64 - visible
+        return if want > max_start { max_start } else { want }
+    }
+    top
+}
+
+priv fn player_scroll_by_delta(
+    scroll_top: u64,
+    delta: i64,
+    total: u64,
+    visible_rows: u64,
+) -> u64 {
+    let visible: u64 = if visible_rows == 0u64 { 1u64 } else { visible_rows }
+    let max_start: u64 = total.saturating_sub(visible)
+    if delta > 0i64 {
+        let next: u64 = std.u64.saturating_add(scroll_top, delta.to_u64())
+        if next > max_start { max_start } else { next }
+    } else if delta < 0i64 {
+        let step: u64 = std.i64.unsigned_abs(delta)
+        if step >= scroll_top { 0u64 } else { scroll_top - step }
+    } else if scroll_top > max_start {
+        max_start
+    } else {
+        scroll_top
+    }
+}
+
+priv fn player_wheel_scroll_delta(dy: f32) -> i64 {
+    if dy > 0.0f32 {
+        let mag: i64 = (dy / 24.0f32).to_i64()
+        if mag < 1i64 { 1i64 } else { mag }
+    } else if dy < 0.0f32 {
+        let mag: i64 = ((0.0f32 - dy) / 24.0f32).to_i64()
+        if mag < 1i64 { -1i64 } else { 0i64 - mag }
+    } else {
+        0i64
+    }
+}
+
+priv fn player_fit_single_line(
+    mut v: ui.View<PlayerMsg>,
+    text: str,
+    max_w: f32,
+) -> str {
+    if text.is_empty() || !(max_w > 0.0) {
+        return ""
+    }
+    let font = ui.Font.body()
+    if v.measure_text(text, font) <= max_w {
+        return text.clone()
+    }
+    let ellipsis_w: f32 = v.measure_text("...", font)
+    if ellipsis_w >= max_w {
+        return ""
+    }
+    let best: u64 = 0u64
+    let i: u64 = 0u64
+    while i < text.len() {
+        let j: u64 = i + 1u64
+        while j < text.len() && (text.byte(j) & 0xC0u8) == 0x80u8 {
+            j += 1u64
+        }
+        let prefix: str = text[0..j]
+        if v.measure_text(prefix, font) + ellipsis_w <= max_w {
+            best = j
+            i = j
+        } else {
+            break
+        }
+    }
+    let prefix: str = text[0..best]
+    "${prefix}..."
+}
+
+priv fn player_header_dir_text(
+    path: str,
+    dlg_w: f32,
+    inline_range: bool,
+) -> str {
+    let reserve: f32 = if inline_range { 300.0 } else { 232.0 }
+    let room: f32 = dlg_w - reserve
+    let raw_chars: u64 = if room <= 0.0 { 0u64 } else { (room / 7.0).to_u64() }
+    let min_chars: u64 = if inline_range { 4u64 } else { 10u64 }
+    let max_chars: u64 = if raw_chars < min_chars {
+        min_chars
+    } else if raw_chars > 42u64 {
+        42u64
+    } else {
+        raw_chars
+    }
+    if path.len() <= max_chars {
+        return path.clone()
+    }
+    let budget: u64 = max_chars - 3u64
+    let start: u64 = path.len() - budget
+    let resolved_start: u64 = if start > 0u64 {
+        let scan_at: u64 = start
+        let slash_at: u64 = slash_after(path, scan_at)
+        let candidate: u64 = if slash_at < path.len() && slash_at + 1u64 < path.len() {
+            slash_at + 1u64
+        } else {
+            start
+        }
+        let good: u64 = candidate
+        while good < path.len() && !path.is_char_boundary(good) {
+            good += 1u64
+        }
+        good
+    } else {
+        start
+    }
+    let out: str = "..."
+    if resolved_start < path.len() {
+        out.push(path[resolved_start..path.len()])
+    }
+    out
+}
+
+priv fn slash_after(path: str, from: u64) -> u64 {
+    let i: u64 = from
+    while i < path.len() && path.byte(i) != '/' {
+        i += 1u64
+    }
+    i
+}

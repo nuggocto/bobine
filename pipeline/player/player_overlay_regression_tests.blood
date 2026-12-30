@@ -1,0 +1,502 @@
+namespace bobine.pipeline
+
+priv fn player_regression_entry(
+    name: str,
+    kind: bobine.browser.EntryKind,
+    size_bytes: u64,
+) -> bobine.browser.MemoryDirEntry {
+    let bytes: Vec<u8> = Vec.with_capacity(name.len())
+    bytes.push_str(name)
+    bobine.browser.MemoryDirEntry {
+        name_bytes: bytes
+        kind: kind
+        size_bytes: size_bytes
+    }
+}
+
+priv fn player_regression_tree_with_entries(
+    dir_bytes: [u8],
+    count: u64,
+) -> bobine.browser.MemoryDirTree {
+    let entries: Vec<bobine.browser.MemoryDirEntry> = []
+    for i in 0..count {
+        let name: str = "clip_${i}.mkv"
+        entries.push(player_regression_entry(name, .RegularFile, 1u64))
+    }
+    let dir_path: Vec<u8> = Vec.with_capacity(dir_bytes.len())
+    dir_path.push_bytes(dir_bytes)
+    let dirs: Vec<bobine.browser.MemoryDir> = []
+    dirs.push(bobine.browser.MemoryDir {
+        path_bytes: dir_path
+        entries: entries
+    })
+    bobine.browser.MemoryDirTree { dirs: dirs }
+}
+
+priv fn player_regression_browser_state(count: u64) -> PlayerState {
+    let state = player_controls_test_state()
+    state.vp_w = 320.0f32
+    state.vp_h = 180.0f32
+    state.file_browser.current_dir = std.path.OsPath.from_str("/dir")
+    state.file_browser.open = true
+    state.browser_committed_open = true
+    state.overlays.open(.FileBrowser)
+    player_overlay_test_add_entries(mut state, count)
+    state
+}
+
+priv fn player_regression_runner_draw(
+    id: PlayerWinId,
+    state: PlayerState,
+    mut v: ui.View<PlayerMsg>,
+) {
+    player_draw_window(id, state, mut v)
+}
+
+test "same-batch enter then movement activates the captured browser entry" {
+    let tree = player_regression_tree_with_entries(b"/dir", 26u64)
+    let state = player_regression_browser_state(26u64)
+    state.file_browser.selected = 25u64
+    state.browser_scroll_top = player_clamp_scroll_for_selection(
+        0u64,
+        25u64,
+        26u64,
+        player_browser_visible_rows_for_state(state),
+    )
+    let scene = player_controls_scene_open(state)
+    scene.input_with(
+        mut state,
+        .Focus { id: player_browser_query_id() },
+        player_controls_scene_draw,
+        player_controls_scene_on,
+    )
+    player_controls_scene_settle(mut scene, state)
+    assert scene.focused() == player_browser_query_id()
+
+    scene.input_with(
+        mut state,
+        .Key { key: ui.KeyIn.Enter, mods: ui.Mods {} },
+        player_controls_scene_draw,
+        player_controls_scene_on,
+    )
+    assert state.pending_modal_ops.len() == 1u64
+    scene.input_with(
+        mut state,
+        .Key { key: ui.KeyIn.Up, mods: ui.Mods {} },
+        player_controls_scene_draw,
+        player_controls_scene_on,
+    )
+    assert state.pending_modal_ops.len() == 2u64
+
+    let probe_slot = std.sync.Shared.new_mutex<PlayerProbeSlot>(PlayerProbeSlot {})
+    defer std.sync.Shared.release_mutex<PlayerProbeSlot>(move probe_slot)
+    let probe_req_ch = std.sync.Channel.new<u8>(1u64)
+    defer std.sync.Channel.release<u8>(move probe_req_ch)
+    let cfg = PlayerConfig { path: std.path.OsPath.from_str("/dir/clip_0.mkv") }
+    provide { bobine.browser.DirReader.Memory(tree) } {
+        player_step_browser_ops(mut state, probe_slot, probe_req_ch, 10u64, cfg)
+    }
+    assert player_controls_test_path_eq(
+        state.pending_browser_open_path,
+        b"/dir/clip_25.mkv",
+    )
+    assert state.probe_active
+    assert !state.file_browser.open
+    assert !state.overlays.is_open(.FileBrowser)
+}
+
+test "same-batch enter then escape cancels browser activation" {
+    let tree = player_regression_tree_with_entries(b"/dir", 26u64)
+    let state = player_regression_browser_state(26u64)
+    state.file_browser.selected = 25u64
+    let scene = player_controls_scene_open(state)
+    scene.input_with(
+        mut state,
+        .Focus { id: player_browser_query_id() },
+        player_controls_scene_draw,
+        player_controls_scene_on,
+    )
+    player_controls_scene_settle(mut scene, state)
+
+    scene.input_with(
+        mut state,
+        .Key { key: ui.KeyIn.Enter, mods: ui.Mods {} },
+        player_controls_scene_draw,
+        player_controls_scene_on,
+    )
+    assert state.pending_modal_ops.len() == 1u64
+    scene.input_with(
+        mut state,
+        .Key { key: ui.KeyIn.Escape, mods: ui.Mods {} },
+        player_controls_scene_draw,
+        player_controls_scene_on,
+    )
+    assert state.pending_modal_ops.len() == 2u64
+
+    let probe_slot = std.sync.Shared.new_mutex<PlayerProbeSlot>(PlayerProbeSlot {})
+    defer std.sync.Shared.release_mutex<PlayerProbeSlot>(move probe_slot)
+    let probe_req_ch = std.sync.Channel.new<u8>(1u64)
+    defer std.sync.Channel.release<u8>(move probe_req_ch)
+    let cfg = PlayerConfig { path: std.path.OsPath.from_str("/dir/clip_0.mkv") }
+    provide { bobine.browser.DirReader.Memory(tree) } {
+        player_step_browser_ops(mut state, probe_slot, probe_req_ch, 20u64, cfg)
+    }
+    assert !state.file_browser.open
+    assert !state.overlays.is_open(.FileBrowser)
+    assert !state.probe_active
+    assert !state.probe_launched
+    assert state.pending_browser_open_path is .None
+}
+
+test "reconciles browser scroll when activation keeps the browser open" {
+    let tree = player_regression_tree_with_entries(b"/dir", 26u64)
+    let dir_state = player_regression_browser_state(26u64)
+    let dir_name: str = "dir_25"
+    let dir_bytes: Vec<u8> = Vec.with_capacity(dir_name.len())
+    dir_bytes.push_bytes(dir_name)
+    dir_state.file_browser.entries[25u64].name_bytes = dir_bytes
+    dir_state.file_browser.entries[25u64].display_name = dir_name
+    dir_state.file_browser.entries[25u64].kind = .Directory
+    dir_state.file_browser.entries[25u64].is_media = false
+    player_browser_end(mut dir_state)
+    assert dir_state.file_browser.selected == 25u64
+    assert dir_state.browser_scroll_top > 0u64
+    let child_entries: Vec<bobine.browser.MemoryDirEntry> = []
+    child_entries.push(player_regression_entry("inside.mkv", .RegularFile, 1u64))
+    let child_path: Vec<u8> = Vec.with_capacity(9u64)
+    child_path.push_bytes(b"/dir/dir_25")
+    let dirs: Vec<bobine.browser.MemoryDir> = []
+    dirs.push(bobine.browser.MemoryDir {
+        path_bytes: child_path
+        entries: child_entries
+    })
+    let child_tree = bobine.browser.MemoryDirTree { dirs: dirs }
+
+    let probe_slot = std.sync.Shared.new_mutex<PlayerProbeSlot>(PlayerProbeSlot {})
+    defer std.sync.Shared.release_mutex<PlayerProbeSlot>(move probe_slot)
+    let probe_req_ch = std.sync.Channel.new<u8>(1u64)
+    defer std.sync.Channel.release<u8>(move probe_req_ch)
+    let cfg = PlayerConfig { path: std.path.OsPath.from_str("/dir/clip_0.mkv") }
+    provide { bobine.browser.DirReader.Memory(child_tree) } {
+        player_overlay_test_arm_browser_entry(mut dir_state, 25u64)
+        player_step_browser_ops(mut dir_state, probe_slot, probe_req_ch, 10u64, cfg)
+    }
+    assert dir_state.file_browser.open
+    assert std.bytes.eq(
+        dir_state.file_browser.current_dir.view_of(),
+        b"/dir/dir_25",
+    )
+    assert dir_state.file_browser.selected == 0u64
+    assert dir_state.browser_scroll_top == 0u64
+    assert !dir_state.browser_scroll_detached
+    let dir_scene = player_controls_scene_open(dir_state)
+    assert dir_scene.rect_of(player_controls_browser_row_id(dir_state, 0u64)) is .Some(_)
+
+    let other_state = player_regression_browser_state(26u64)
+    other_state.file_browser.entries[25u64].kind = .Other
+    other_state.file_browser.entries[25u64].is_media = false
+    player_browser_end(mut other_state)
+    assert other_state.file_browser.selected == 25u64
+    assert other_state.browser_scroll_top == 22u64
+    provide { bobine.browser.DirReader.Memory(tree) } {
+        player_overlay_test_arm_browser_entry(mut other_state, 25u64)
+        player_step_browser_ops(mut other_state, probe_slot, probe_req_ch, 20u64, cfg)
+    }
+    assert other_state.file_browser.open
+    assert other_state.file_browser.error_message is .Some(_)
+    assert other_state.file_browser.selected == 25u64
+    assert other_state.browser_scroll_top == 23u64
+    assert !other_state.browser_scroll_detached
+    let other_scene = player_controls_scene_open(other_state)
+    let .Some(other_list) = other_scene.rect_of(
+        player_controls_browser_id("browser-list"),
+    ) else {
+        assert false
+        return
+    }
+    let .Some(other_row) =
+        other_scene.rect_of(player_controls_browser_row_id(other_state, 25u64)) else {
+        assert false
+        return
+    }
+    assert player_controls_within(other_row, other_list)
+}
+
+test "failed interactive probe restores focus to reopened browser search field" {
+    provide { ui.WindowHost } {
+        let tree = player_regression_tree_with_entries(b"/dir", 0u64)
+        provide { bobine.browser.DirReader.Memory(tree) } {
+            let state = player_controls_test_state()
+            state.vp_w = 320.0f32
+            state.vp_h = 180.0f32
+            state.file_browser.current_dir = std.path.OsPath.from_str("/dir")
+            player_overlay_test_add_entries(mut state, 26u64)
+            state.file_browser.open = true
+            state.overlays.open(.FileBrowser)
+            player_browser_end(mut state)
+            assert state.file_browser.selected == 25u64
+            state.file_browser.close()
+            state.overlays.close(.FileBrowser)
+
+            let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+            defer runner.close()
+            runner.set_idle_wait_ms(0u64)
+            runner.wake_now()
+            let drawn_browser_open = true
+            assert runner.next(
+                mut state,
+                player_declare_shell,
+                { id, s, mut v => {
+                    drawn_browser_open = s.file_browser.open
+                    player_draw_window(id, s, mut v)
+                } },
+                player_handle_msg,
+            )
+            assert !drawn_browser_open
+
+            let probe_slot = std.sync.Shared.new_mutex<PlayerProbeSlot>(PlayerProbeSlot {})
+            defer std.sync.Shared.release_mutex<PlayerProbeSlot>(move probe_slot)
+            let probe_req_ch = std.sync.Channel.new<u8>(1u64)
+            defer std.sync.Channel.release<u8>(move probe_req_ch)
+            let cfg = PlayerConfig {
+                path: std.path.OsPath.from_str("/dir/clip_0.mkv")
+            }
+            let missing_path = std.path.OsPath.from_str("/dir/clip_25.mkv")
+            assert player_launch_probe_request(
+                mut state,
+                probe_slot,
+                probe_req_ch,
+                missing_path,
+                true,
+                200u64,
+            )
+            let failed_id: u64 = state.probe_open_id
+            std.sync.Shared.with_mutex<PlayerProbeSlot, ()>(
+                probe_slot,
+                |mut slot: PlayerProbeSlot| {
+                    slot.pending_request = .None
+                    slot.result = .Some(PlayerProbeOutcome {
+                        open_id: failed_id
+                        path: missing_path.clone()
+                        interactive: true
+                        result: .Err(.InvalidConfig)
+                    })
+                },
+            )
+            assert !player_runner_control_turn(
+                mut runner,
+                mut state,
+                probe_slot,
+                probe_req_ch,
+                cfg,
+            )
+            assert state.file_browser.open
+            assert state.file_browser.error_message is .Some(_)
+            assert state.file_browser.selected == 25u64
+
+            assert runner.next(
+                mut state,
+                player_declare_shell,
+                player_regression_runner_draw,
+                player_handle_msg,
+            )
+            let slot_index_opt = runner.find_slot(.Main)
+            let .Some(slot_index) = slot_index_opt else {
+                assert false
+                return
+            }
+            let leased = runner.take_slot(slot_index)
+            let .Some(slot) = move leased else {
+                assert false
+                return
+            }
+            assert slot.session.scene.focused() == player_browser_query_id()
+            slot.session.scene.input_with(
+                mut state,
+                .Key { key: ui.KeyIn.Up, mods: ui.Mods {} },
+                player_controls_scene_draw,
+                player_controls_scene_on,
+            )
+            assert state.file_browser.selected == 24u64
+            runner.restore_slot(slot_index, move slot)
+        }
+    }
+}
+
+test "no-op wheel at palette bottom keeps selection visible after resize" {
+    let state = player_controls_test_state()
+    state.vp_w = 960.0f32
+    state.vp_h = 540.0f32
+    state.overlays.open(.Palette)
+    state.palette.open_palette(state.shortcuts)
+    let scene = player_controls_scene_open(state)
+    ui.dispatch_with(
+        mut scene,
+        mut state,
+        PlayerMsg.PaletteEnd,
+        player_controls_scene_draw,
+        player_controls_scene_on,
+    )
+    player_controls_scene_settle(mut scene, state)
+    let last: u64 = state.palette.matches.len() - 1u64
+    assert state.palette.selected == last
+    assert state.palette.selected_command() == .Some(.Quit)
+    let bottom_top: u64 = state.palette_scroll_top
+    assert bottom_top > 0u64
+    let .Some(list) = scene.rect_of(player_controls_palette_id("palette-list")) else {
+        assert false
+        return
+    }
+    scene.input_with(
+        mut state,
+        .Wheel { x: list.x + 4.0, y: list.y + 4.0, dy: 96.0 },
+        player_controls_scene_draw,
+        player_controls_scene_on,
+    )
+    assert state.palette_scroll_top == bottom_top
+    assert !state.palette_scroll_detached
+
+    ui.dispatch_with(
+        mut scene,
+        mut state,
+        PlayerMsg.Changed {
+            info: ui.WindowInfo {
+                w: 320.0f32
+                h: 180.0f32
+                scale: 1.0f32
+                focused: true
+            }
+        },
+        player_controls_scene_draw,
+        player_controls_scene_on,
+    )
+    scene.input_with(
+        mut state,
+        .Resize { width: 320.0f32, height: 180.0f32 },
+        player_controls_scene_draw,
+        player_controls_scene_on,
+    )
+    player_controls_scene_settle(mut scene, state)
+    assert !state.palette_scroll_detached
+    let .Some(compact_list) = scene.rect_of(player_controls_palette_id("palette-list")) else {
+        assert false
+        return
+    }
+    let .Some(quit_row) = scene.rect_of(
+        player_controls_palette_row_id(state, state.palette.matches[last].command),
+    ) else {
+        assert false
+        return
+    }
+    assert player_controls_within(quit_row, compact_list)
+}
+
+test "modal dialog routes plain text to search and command chords to shortcuts" {
+    let state = player_controls_test_state()
+    let scene = player_controls_scene_open(state)
+    ui.dispatch_with(
+        mut scene,
+        mut state,
+        PlayerMsg.ShortcutCommand { id: .OpenFileBrowser },
+        player_controls_scene_draw,
+        player_controls_scene_on,
+    )
+    player_controls_scene_settle(mut scene, state)
+    assert scene.focused() == player_browser_query_id()
+
+    scene.input_with(
+        mut state,
+        .Key { key: ui.KeyIn.Char { ch: 'q' }, mods: ui.Mods {} },
+        player_controls_scene_draw,
+        player_controls_scene_on,
+    )
+    player_controls_scene_settle(mut scene, state)
+    assert state.browser_query_field.value == "q"
+    assert !state.quitting
+    assert state.file_browser.open
+
+    scene.input_with(
+        mut state,
+        .Key { key: ui.KeyIn.Char { ch: 'k' }, mods: ui.Mods { cmd: true } },
+        player_controls_scene_draw,
+        player_controls_scene_on,
+    )
+    player_controls_scene_settle(mut scene, state)
+    assert state.palette.open
+    assert state.overlays.is_open(.Palette)
+    assert !state.quitting
+    assert scene.focused() == player_palette_query_id()
+
+    scene.input_with(
+        mut state,
+        .Key {
+            key: ui.KeyIn.Char { ch: 'T' }
+            mods: ui.Mods { cmd: true, shift: true }
+        },
+        player_controls_scene_draw,
+        player_controls_scene_on,
+    )
+    player_controls_scene_settle(mut scene, state)
+    player_controls_drain_modal_ops(mut state, 1u64)
+    assert state.theme is .Light
+
+    scene.input_with(
+        mut state,
+        .Key { key: ui.KeyIn.Escape, mods: ui.Mods {} },
+        player_controls_scene_draw,
+        player_controls_scene_on,
+    )
+    assert !state.palette.open
+    assert !state.overlays.is_open(.Palette)
+    assert state.file_browser.open
+    assert state.overlays.is_open(.FileBrowser)
+    player_controls_scene_settle(mut scene, state)
+
+    scene.input_with(
+        mut state,
+        .Key { key: ui.KeyIn.Char { ch: ',' }, mods: ui.Mods { cmd: true } },
+        player_controls_scene_draw,
+        player_controls_scene_on,
+    )
+    player_controls_scene_settle(mut scene, state)
+    assert state.shortcuts_panel_open
+    assert state.overlays.is_open(.Menu)
+    assert state.file_browser.open
+    assert state.overlays.is_open(.FileBrowser)
+
+    scene.input_with(
+        mut state,
+        .Key {
+            key: ui.KeyIn.Char { ch: 'T' }
+            mods: ui.Mods { cmd: true, shift: true }
+        },
+        player_controls_scene_draw,
+        player_controls_scene_on,
+    )
+    player_controls_scene_settle(mut scene, state)
+    player_controls_drain_modal_ops(mut state, 1u64)
+    assert state.theme is .HighContrast
+
+    scene.input_with(
+        mut state,
+        .Key { key: ui.KeyIn.Escape, mods: ui.Mods {} },
+        player_controls_scene_draw,
+        player_controls_scene_on,
+    )
+    assert !state.shortcuts_panel_open
+    assert !state.overlays.is_open(.Menu)
+    assert state.file_browser.open
+    assert state.overlays.is_open(.FileBrowser)
+    player_controls_scene_settle(mut scene, state)
+    player_controls_drain_modal_ops(mut state, 2u64)
+
+    scene.input_with(
+        mut state,
+        .Key { key: ui.KeyIn.Escape, mods: ui.Mods {} },
+        player_controls_scene_draw,
+        player_controls_scene_on,
+    )
+    assert !state.file_browser.open
+    assert !state.overlays.has_any()
+    assert !state.quitting
+}

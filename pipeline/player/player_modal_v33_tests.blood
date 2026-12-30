@@ -1,0 +1,387 @@
+namespace bobine.pipeline
+
+priv fn player_v33_cfg() -> PlayerConfig {
+    PlayerConfig {
+        path: std.path.OsPath.from_str("/dir/film.mkv")
+        headless: true
+    }
+}
+
+priv fn player_v33_next(
+    mut runner: ui.app.Runner<PlayerWinId, PlayerMsg>,
+    mut state: PlayerState,
+) needs { ui.WindowHost } {
+    assert runner.next(
+        mut state,
+        player_declare_shell,
+        player_regression_runner_draw,
+        player_handle_msg,
+    )
+}
+
+priv fn player_v33_focused_id(
+    mut runner: ui.app.Runner<PlayerWinId, PlayerMsg>,
+) -> ui.Id {
+    let slot_index_opt = runner.find_slot(.Main)
+    let .Some(slot_index) = slot_index_opt else {
+        assert false
+        return ui.Id.none()
+    }
+    let leased = runner.take_slot(slot_index)
+    let .Some(slot) = move leased else {
+        assert false
+        return ui.Id.none()
+    }
+    let focused: ui.Id = slot.session.scene.focused()
+    runner.restore_slot(slot_index, move slot)
+    focused
+}
+
+priv fn player_v33_selected_is(state: PlayerState, name: [u8]) -> bool {
+    match state.file_browser.selected_entry() {
+        .Some(entry) => std.bytes.eq(entry.name_bytes.view_of(), name)
+        .None => false
+    }
+}
+
+test "v33 delayed probe failure keeps clip_8 visible at 960x540" {
+    provide { ui.WindowHost } {
+        provide {
+            bobine.browser.DirReader.Memory(
+                player_regression_tree_with_entries(b"/dir", 9u64),
+            )
+        } {
+            let state = player_browser_queue_state()
+            state.vp_w = 960.0f32
+            state.vp_h = 540.0f32
+            let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+            defer runner.close()
+            let cfg = player_v33_cfg()
+            let probe_slot = std.sync.Shared.new_mutex<PlayerProbeSlot>(PlayerProbeSlot {})
+            defer std.sync.Shared.release_mutex<PlayerProbeSlot>(move probe_slot)
+            let probe_req_ch = std.sync.Channel.new<u8>(1u64)
+            defer std.sync.Channel.release<u8>(move probe_req_ch)
+
+            player_review_open_dialog(mut runner, mut state, cfg, true)
+            assert state.file_browser.filtered_indices.len() == 9u64
+            assert player_browser_visible_rows_for_state(state) == 9u64
+            let host: u64 = runner.window_handle(.Main)
+            for _ in 0..8u64 {
+                player_post_nav_host_key(host, ui.engine.HOST_KEY_DOWN, 0u32)
+            }
+            player_v33_next(mut runner, mut state)
+            assert !player_runner_control_turn(
+                mut runner,
+                mut state,
+                probe_slot,
+                probe_req_ch,
+                cfg,
+            )
+            player_post_nav_repaint(mut runner, mut state)
+            assert state.file_browser.selected == 8u64
+            assert player_v33_selected_is(state, b"clip_8.mkv")
+            assert state.browser_scroll_top == 0u64
+            assert !state.browser_scroll_detached
+
+            player_post_nav_host_key(host, ui.engine.HOST_KEY_ENTER, 0u32)
+            player_v33_next(mut runner, mut state)
+            assert !player_runner_control_turn(
+                mut runner,
+                mut state,
+                probe_slot,
+                probe_req_ch,
+                cfg,
+            )
+            assert state.probe_active
+            assert player_controls_test_path_eq(
+                state.pending_browser_open_path,
+                b"/dir/clip_8.mkv",
+            )
+            let failed_open_id: u64 = state.probe_open_id
+
+            player_post_nav_host_key(host, 111i32, 1u32)
+            player_v33_next(mut runner, mut state)
+            assert !player_runner_control_turn(
+                mut runner,
+                mut state,
+                probe_slot,
+                probe_req_ch,
+                cfg,
+            )
+            player_post_nav_repaint(mut runner, mut state)
+            assert state.file_browser.open
+            assert state.file_browser.selected == 0u64
+
+            for _ in 0..8u64 {
+                player_post_nav_host_key(host, ui.engine.HOST_KEY_DOWN, 0u32)
+            }
+            player_v33_next(mut runner, mut state)
+            assert !player_runner_control_turn(
+                mut runner,
+                mut state,
+                probe_slot,
+                probe_req_ch,
+                cfg,
+            )
+            player_post_nav_repaint(mut runner, mut state)
+            assert state.file_browser.selected == 8u64
+            assert player_v33_selected_is(state, b"clip_8.mkv")
+            assert state.browser_scroll_top == 0u64
+            assert player_browser_visible_rows_for_state(state) == 9u64
+
+            std.sync.Shared.with_mutex<PlayerProbeSlot, ()>(
+                probe_slot,
+                |mut slot: PlayerProbeSlot| {
+                    slot.pending_request = .None
+                    slot.result = .Some(PlayerProbeOutcome {
+                        open_id: failed_open_id
+                        path: std.path.OsPath.from_str("/dir/clip_8.mkv")
+                        interactive: true
+                        result: .Err(.InvalidConfig)
+                    })
+                },
+            )
+            assert !player_runner_control_turn(
+                mut runner,
+                mut state,
+                probe_slot,
+                probe_req_ch,
+                cfg,
+            )
+            assert state.file_browser.open
+            assert state.file_browser.error_message is .Some(_)
+            assert player_browser_visible_rows_for_state(state) == 8u64
+            assert state.file_browser.selected == 8u64
+            assert state.browser_scroll_top == 1u64
+            let window_start: u64 = player_modal_window_start(
+                state.browser_scroll_top,
+                9u64,
+                8u64,
+            )
+            assert window_start == 1u64
+            assert state.file_browser.selected >= window_start
+            assert state.file_browser.selected < window_start + 8u64
+            player_post_nav_repaint(mut runner, mut state)
+            assert player_v33_focused_id(mut runner) == player_browser_query_id()
+        }
+    }
+}
+
+test "v33 delayed probe failure preserves detached scroll" {
+    let state = player_browser_queue_state()
+    state.vp_w = 960.0f32
+    state.vp_h = 540.0f32
+    state.overlays.open(.FileBrowser)
+    state.file_browser.open = true
+    state.browser_committed_open = true
+    state.file_browser.current_dir = std.path.OsPath.from_str("/dir")
+    player_overlay_test_add_entries(mut state, 9u64)
+    state.file_browser.selected = 8u64
+    state.browser_scroll_detached = true
+    state.browser_scroll_top = 0u64
+    let outcome = PlayerProbeOutcome {
+        open_id: state.probe_open_id
+        path: std.path.OsPath.from_str("/dir/clip_8.mkv")
+        interactive: true
+        result: .Err(.InvalidConfig)
+    }
+    assert !player_apply_probe_outcome(mut state, move outcome)
+    assert state.file_browser.error_message is .Some(_)
+    assert state.browser_scroll_detached
+    assert state.browser_scroll_top == 0u64
+
+    state.file_browser.error_message = .None
+    state.browser_scroll_top = 99u64
+    let clamped = PlayerProbeOutcome {
+        open_id: state.probe_open_id
+        path: std.path.OsPath.from_str("/dir/clip_8.mkv")
+        interactive: true
+        result: .Err(.InvalidConfig)
+    }
+    assert !player_apply_probe_outcome(mut state, move clamped)
+    assert state.browser_scroll_top == 1u64
+}
+
+priv fn player_v33_assert_shift_tab_enter_closes(
+    mut runner: ui.app.Runner<PlayerWinId, PlayerMsg>,
+    mut state: PlayerState,
+    cfg: PlayerConfig,
+) needs { ui.WindowHost, bobine.browser.DirReader } {
+    player_v33_next(mut runner, mut state)
+    player_review_control_turn(mut runner, mut state, cfg)
+    player_post_nav_repaint(mut runner, mut state)
+    assert state.file_browser.open
+    assert state.overlays.topmost() is .Some(.FileBrowser)
+    assert !state.browser_query_focused
+    assert player_v33_focused_id(mut runner)
+        == player_controls_browser_header_action_id(state, "browser-close")
+    let host: u64 = runner.window_handle(.Main)
+    player_post_nav_host_key(host, ui.engine.HOST_KEY_ENTER, 0u32)
+    player_v33_next(mut runner, mut state)
+    player_review_control_turn(mut runner, mut state, cfg)
+    assert !state.file_browser.open
+    assert state.pending_browser_open_path is .None
+    assert !state.probe_active
+}
+
+test "v33 file enter shift+tab enter closes browser" {
+    provide { ui.WindowHost } {
+        provide {
+            bobine.browser.DirReader.Memory(
+                player_regression_tree_with_entries(b"/dir", 3u64),
+            )
+        } {
+            let state = player_browser_queue_state()
+            let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+            defer runner.close()
+            let cfg = player_v33_cfg()
+            player_edge_open_palette_with_query(mut runner, mut state, cfg, "file")
+            let host: u64 = runner.window_handle(.Main)
+            player_post_nav_host_key(host, ui.engine.HOST_KEY_ENTER, 0u32)
+            player_post_nav_host_key(host, ui.engine.HOST_KEY_TAB, 2u32)
+            player_v33_assert_shift_tab_enter_closes(mut runner, mut state, cfg)
+        }
+    }
+}
+
+test "v33 click open file run shift+tab enter closes browser" {
+    provide { ui.WindowHost } {
+        provide {
+            bobine.browser.DirReader.Memory(
+                player_regression_tree_with_entries(b"/dir", 3u64),
+            )
+        } {
+            let state = player_browser_queue_state()
+            let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+            defer runner.close()
+            let cfg = player_v33_cfg()
+            player_edge_open_palette_with_query(mut runner, mut state, cfg, "file")
+            let host: u64 = runner.window_handle(.Main)
+            let open_id: ui.Id = player_controls_palette_row_id(
+                state,
+                .OpenFileBrowser,
+            ).child("palette-pick")
+            let (cx, cy) = player_edge_button_center(mut runner, open_id)
+            player_post_nav_host_click(host, cx, cy)
+            player_v33_next(mut runner, mut state)
+            assert state.palette.open
+            assert !state.file_browser.open
+            player_review_control_turn(mut runner, mut state, cfg)
+            player_post_nav_repaint(mut runner, mut state)
+            assert state.file_browser.open
+            let opened_session: u64 = state.browser_session_id
+            assert opened_session != 0u64
+            assert state.browser_next_session_id == opened_session + 1u64
+            player_post_nav_host_key(host, ui.engine.HOST_KEY_TAB, 2u32)
+            player_v33_next(mut runner, mut state)
+            player_review_control_turn(mut runner, mut state, cfg)
+            player_post_nav_repaint(mut runner, mut state)
+            assert state.browser_session_id == opened_session
+            assert state.file_browser.open
+            assert state.overlays.topmost() is .Some(.FileBrowser)
+            assert !state.browser_query_focused
+            assert player_v33_focused_id(mut runner)
+                == player_controls_browser_header_action_id(state, "browser-close")
+            player_post_nav_host_key(host, ui.engine.HOST_KEY_ENTER, 0u32)
+            player_v33_next(mut runner, mut state)
+            player_review_control_turn(mut runner, mut state, cfg)
+            assert !state.file_browser.open
+            assert state.pending_browser_open_path is .None
+            assert !state.probe_active
+        }
+    }
+}
+
+test "v33 shortcuts handoff executes open file browser rebound to ctrl+v" {
+    provide { ui.WindowHost } {
+        provide {
+            bobine.browser.DirReader.Memory(
+                player_regression_tree_with_entries(b"/dir", 3u64),
+            )
+        } {
+            let state = player_browser_queue_state()
+            let chord = ui.KeyChord {
+                key_code: 118u32
+                mods: ui.tokens.MOD_CTRL.to_u16()
+            }
+            assert state.shortcuts.rebind(.OpenFileBrowser, chord, .ClearExisting) is .Bound
+            let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+            defer runner.close()
+            let cfg = player_v33_cfg()
+            player_edge_open_palette_with_query(mut runner, mut state, cfg, "shortcuts")
+            let host: u64 = runner.window_handle(.Main)
+            player_post_nav_host_key(host, ui.engine.HOST_KEY_ENTER, 0u32)
+            player_post_nav_host_key(host, 118i32, 1u32)
+            player_v33_next(mut runner, mut state)
+            player_review_control_turn(mut runner, mut state, cfg)
+            assert state.file_browser.open
+            assert state.overlays.topmost() is .Some(.FileBrowser)
+            assert !state.shortcuts_panel_open
+            assert !state.palette.open
+        }
+    }
+}
+
+test "v33 shortcuts handoff executes cycle theme rebound to ctrl+v" {
+    provide { ui.WindowHost } {
+        provide { bobine.browser.DirReader.Memory(bobine.browser.MemoryDirTree { dirs: [] }) } {
+            let state = player_browser_queue_state()
+            let chord = ui.KeyChord {
+                key_code: 118u32
+                mods: ui.tokens.MOD_CTRL.to_u16()
+            }
+            assert state.shortcuts.rebind(.CycleTheme, chord, .ClearExisting) is .Bound
+            let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+            defer runner.close()
+            let cfg = player_v33_cfg()
+            player_edge_open_palette_with_query(mut runner, mut state, cfg, "shortcuts")
+            let host: u64 = runner.window_handle(.Main)
+            player_post_nav_host_key(host, ui.engine.HOST_KEY_ENTER, 0u32)
+            player_post_nav_host_key(host, 118i32, 1u32)
+            player_v33_next(mut runner, mut state)
+            player_review_control_turn(mut runner, mut state, cfg)
+            assert state.theme is .Light
+            assert state.shortcuts_panel_open
+            assert state.overlays.topmost() is .Some(.Menu)
+            assert !state.palette.open
+        }
+    }
+}
+
+test "v33 shift+escape rebind survives palette canvas handoff" {
+    provide { ui.WindowHost } {
+        provide { bobine.browser.DirReader.Memory(bobine.browser.MemoryDirTree { dirs: [] }) } {
+            let state = player_browser_queue_state()
+            let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+            defer runner.close()
+            let cfg = player_v33_cfg()
+            player_v32_open_shortcuts(mut runner, mut state, cfg)
+            let index: u64 = player_command_row_key(.CycleTheme)
+            player_v32_select_shortcut_row(mut runner, mut state, cfg, index)
+            player_v32_rebind_selected(
+                mut runner,
+                mut state,
+                cfg,
+                ui.engine.HOST_KEY_ESCAPE,
+                2u32,
+                false,
+            )
+            let .Some(binding) = state.shortcuts.binding_for(.CycleTheme) else {
+                assert false
+                return
+            }
+            assert binding.primary.key_code == ui.tokens.KEY_ESCAPE
+            assert binding.primary.mods == ui.tokens.MOD_SHIFT.to_u16()
+            player_v32_close_shortcuts(mut runner, mut state, cfg)
+
+            player_edge_open_palette_with_query(mut runner, mut state, cfg, "mute")
+            let host: u64 = runner.window_handle(.Main)
+            player_post_nav_host_key(host, ui.engine.HOST_KEY_ENTER, 0u32)
+            player_post_nav_host_key(host, ui.engine.HOST_KEY_ESCAPE, 2u32)
+            player_v33_next(mut runner, mut state)
+            player_review_control_turn(mut runner, mut state, cfg)
+            assert state.theme is .Light
+            assert state.pending_mute_toggle
+        }
+    }
+}

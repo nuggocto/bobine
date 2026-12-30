@@ -1,0 +1,369 @@
+/// Fuzzy command palette state, default action catalog, and Escape overlay dismissal priority.
+namespace bobine.controls
+
+@derive(Eq, Show)
+pub struct PaletteEntry {
+    pub command: CommandId
+    pub title: str
+    pub category: str
+    pub aliases: str
+}
+
+pub struct PaletteMatch {
+    pub entry_index: u64
+    pub command: CommandId
+    pub title: str
+    pub category: str
+    pub shortcut_label: str
+    pub score: i64
+}
+
+pub fn default_palette_catalog() -> Vec<PaletteEntry> {
+    let out: Vec<PaletteEntry> = []
+    out.push(PaletteEntry {
+        command: .TogglePause,
+        title: "Play / Pause",
+        category: "Playback",
+        aliases: "space play pause resume toggle"
+    })
+    out.push(PaletteEntry {
+        command: .SeekBack,
+        title: "Seek Back",
+        category: "Playback",
+        aliases: "backward rewind previous left"
+    })
+    out.push(PaletteEntry {
+        command: .SeekForward,
+        title: "Seek Forward",
+        category: "Playback",
+        aliases: "forward ahead next right"
+    })
+    out.push(PaletteEntry {
+        command: .SeekBackLong,
+        title: "Seek Back Long",
+        category: "Playback",
+        aliases: "jump backward far left shift"
+    })
+    out.push(PaletteEntry {
+        command: .SeekForwardLong,
+        title: "Seek Forward Long",
+        category: "Playback",
+        aliases: "jump forward far right shift"
+    })
+    out.push(PaletteEntry {
+        command: .StepFrame,
+        title: "Step Frame",
+        category: "Playback",
+        aliases: "frame step next picture advance"
+    })
+    out.push(PaletteEntry {
+        command: .VolumeUp,
+        title: "Volume Up",
+        category: "Audio",
+        aliases: "louder sound increase up"
+    })
+    out.push(PaletteEntry {
+        command: .VolumeDown,
+        title: "Volume Down",
+        category: "Audio",
+        aliases: "quieter sound decrease down"
+    })
+    out.push(PaletteEntry {
+        command: .ToggleMute,
+        title: "Mute / Unmute",
+        category: "Audio",
+        aliases: "mute sound silence toggle"
+    })
+    out.push(PaletteEntry {
+        command: .ToggleFullscreen,
+        title: "Toggle Fullscreen",
+        category: "View",
+        aliases: "fullscreen window cinema f"
+    })
+    out.push(PaletteEntry {
+        command: .SpeedUp,
+        title: "Speed Up",
+        category: "Speed",
+        aliases: "faster playback rate increase"
+    })
+    out.push(PaletteEntry {
+        command: .SpeedDown,
+        title: "Speed Down",
+        category: "Speed",
+        aliases: "slower playback rate decrease"
+    })
+    out.push(PaletteEntry {
+        command: .SpeedReset,
+        title: "Reset Speed",
+        category: "Speed",
+        aliases: "normal speed 1x reset backspace"
+    })
+    out.push(PaletteEntry {
+        command: .NextAudioTrack,
+        title: "Next Audio Track",
+        category: "Audio",
+        aliases: "audio language track switch"
+    })
+    out.push(PaletteEntry {
+        command: .OpenFileBrowser,
+        title: "Open File Browser",
+        category: "File",
+        aliases: "open browse folder file directory"
+    })
+    out.push(PaletteEntry {
+        command: .OpenCommandPalette,
+        title: "Open Command Palette",
+        category: "View",
+        aliases: "command palette search actions commands"
+    })
+    out.push(PaletteEntry {
+        command: .OpenShortcuts,
+        title: "Keyboard Shortcuts",
+        category: "Preferences",
+        aliases: "keybindings hotkeys shortcuts keys bindings"
+    })
+    out.push(PaletteEntry {
+        command: .CycleTheme,
+        title: "Cycle Theme",
+        category: "Preferences",
+        aliases: "high contrast dark light appearance theme"
+    })
+    out.push(PaletteEntry {
+        command: .ToggleReducedMotion,
+        title: "Toggle Reduced Motion",
+        category: "Preferences",
+        aliases: "reduce motion animation accessibility"
+    })
+    out.push(PaletteEntry {
+        command: .Quit,
+        title: "Quit Bobine",
+        category: "File",
+        aliases: "quit exit close application leave"
+    })
+    out
+}
+
+pub struct CommandPaletteState {
+    pub open: bool = false
+    pub query: str = ""
+    pub catalog: Vec<PaletteEntry>
+    pub matches: Vec<PaletteMatch>
+    pub selected: u64 = 0u64
+}
+
+priv fn pal_recompute(mut state: CommandPaletteState, map: ShortcutMap) {
+    let q: str = state.query.trim().clone()
+    let out: Vec<PaletteMatch> = []
+    if q.is_empty() {
+        for i in 0..state.catalog.len() {
+            let cmd: CommandId = state.catalog[i].command
+            out.push(PaletteMatch {
+                entry_index: i,
+                command: cmd,
+                title: state.catalog[i].title.clone(),
+                category: state.catalog[i].category.clone(),
+                shortcut_label: map.primary_label(cmd),
+                score: 0i64
+            })
+        }
+    } else {
+        let matcher = fuzzy.Matcher.new(fuzzy.CaseMode.Smart)
+        for i in 0..state.catalog.len() {
+            let cmd: CommandId = state.catalog[i].command
+            let title: str = state.catalog[i].title.clone()
+            let category: str = state.catalog[i].category.clone()
+            let aliases: str = state.catalog[i].aliases.clone()
+            let hay: str = "${title} ${category} ${aliases}"
+            if matcher.score_only(q, hay) is .Some(base_score) {
+                let score: i64 = if matcher.score_only(q, title) is .Some(title_score) {
+                    let weighted: i64 = title_score * 2i64
+                    if weighted > base_score { weighted } else { base_score }
+                } else {
+                    base_score
+                }
+                out.push(PaletteMatch {
+                    entry_index: i,
+                    command: cmd,
+                    title: title,
+                    category: category,
+                    shortcut_label: map.primary_label(cmd),
+                    score: score
+                })
+            }
+        }
+        out.sort_by { a, b => {
+            if a.score != b.score {
+                b.score.cmp(a.score)
+            } else {
+                a.entry_index.cmp(b.entry_index)
+            }
+        } }
+    }
+    state.matches = out
+}
+
+pub fn CommandPaletteState.new(map: ShortcutMap) -> CommandPaletteState {
+    let state = CommandPaletteState {
+        open: false,
+        query: "",
+        catalog: default_palette_catalog(),
+        matches: [],
+        selected: 0u64
+    }
+    pal_recompute(mut state, map)
+    state
+}
+
+pub fn CommandPaletteState.open_palette(mut state: CommandPaletteState, map: ShortcutMap) {
+    state.open = true
+    state.query = ""
+    state.selected = 0u64
+    pal_recompute(mut state, map)
+}
+
+pub fn CommandPaletteState.close_palette(mut state: CommandPaletteState) {
+    state.open = false
+}
+
+pub fn CommandPaletteState.set_query(
+    mut state: CommandPaletteState,
+    query: str,
+    map: ShortcutMap,
+) {
+    state.query = query.clone()
+    state.selected = 0u64
+    pal_recompute(mut state, map)
+}
+
+pub fn CommandPaletteState.refresh_bindings(mut state: CommandPaletteState, map: ShortcutMap) {
+    for m in mut state.matches {
+        m.shortcut_label = map.primary_label(m.command)
+    }
+}
+
+pub fn CommandPaletteState.move_up(mut state: CommandPaletteState) {
+    let n: u64 = state.matches.len()
+    if n == 0u64 {
+        state.selected = 0u64
+        return
+    }
+    if state.selected == 0u64 || state.selected >= n {
+        state.selected = n - 1u64
+    } else {
+        state.selected -= 1u64
+    }
+}
+
+pub fn CommandPaletteState.move_down(mut state: CommandPaletteState) {
+    let n: u64 = state.matches.len()
+    if n == 0u64 {
+        state.selected = 0u64
+        return
+    }
+    if state.selected >= n - 1u64 {
+        state.selected = 0u64
+    } else {
+        state.selected += 1u64
+    }
+}
+
+pub fn CommandPaletteState.move_home(mut state: CommandPaletteState) {
+    state.selected = 0u64
+}
+
+pub fn CommandPaletteState.move_end(mut state: CommandPaletteState) {
+    let n: u64 = state.matches.len()
+    state.selected = if n == 0u64 { 0u64 } else { n - 1u64 }
+}
+
+pub fn CommandPaletteState.selected_command(state: CommandPaletteState) -> Option<CommandId> {
+    let n: u64 = state.matches.len()
+    if n == 0u64 || state.selected >= n {
+        return .None
+    }
+    .Some(state.matches[state.selected].command)
+}
+
+@derive(Copy, Eq, Show)
+pub enum OverlayKind {
+    ShortcutCapture
+    Menu
+    Palette
+    FileBrowser
+}
+
+@derive(Copy, Eq, Show)
+pub enum EscapeOutcome {
+    Dismissed { kind: OverlayKind }
+    ExitFullscreen
+    None
+}
+
+@derive(Copy, Eq, Show)
+pub struct OverlayStack {
+    pub shortcut_capture: bool = false
+    pub menu: bool = false
+    pub palette: bool = false
+    pub file_browser: bool = false
+}
+
+pub fn OverlayStack.new() -> OverlayStack {
+    OverlayStack {}
+}
+
+pub fn OverlayStack.open(mut s: OverlayStack, kind: OverlayKind) {
+    match kind {
+        .ShortcutCapture => s.shortcut_capture = true,
+        .Menu => s.menu = true,
+        .Palette => s.palette = true,
+        .FileBrowser => s.file_browser = true,
+    }
+}
+
+pub fn OverlayStack.close(mut s: OverlayStack, kind: OverlayKind) {
+    match kind {
+        .ShortcutCapture => s.shortcut_capture = false,
+        .Menu => s.menu = false,
+        .Palette => s.palette = false,
+        .FileBrowser => s.file_browser = false,
+    }
+}
+
+pub fn OverlayStack.is_open(s: OverlayStack, kind: OverlayKind) -> bool {
+    match kind {
+        .ShortcutCapture => s.shortcut_capture,
+        .Menu => s.menu,
+        .Palette => s.palette,
+        .FileBrowser => s.file_browser,
+    }
+}
+
+pub fn OverlayStack.has_any(s: OverlayStack) -> bool {
+    s.shortcut_capture || s.menu || s.palette || s.file_browser
+}
+
+pub fn OverlayStack.clear(mut s: OverlayStack) {
+    s.shortcut_capture = false
+    s.menu = false
+    s.palette = false
+    s.file_browser = false
+}
+
+pub fn OverlayStack.topmost(s: OverlayStack) -> Option<OverlayKind> {
+    if s.shortcut_capture { return .Some(.ShortcutCapture) }
+    if s.menu { return .Some(.Menu) }
+    if s.palette { return .Some(.Palette) }
+    if s.file_browser { return .Some(.FileBrowser) }
+    .None
+}
+
+pub fn OverlayStack.dismiss_topmost(mut s: OverlayStack, fullscreen: bool) -> EscapeOutcome {
+    if s.topmost() is .Some(kind) {
+        s.close(kind)
+        return .Dismissed { kind: kind }
+    }
+    if fullscreen {
+        return .ExitFullscreen
+    }
+    EscapeOutcome.None
+}

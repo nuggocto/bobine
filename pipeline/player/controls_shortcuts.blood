@@ -1,0 +1,317 @@
+namespace bobine.pipeline
+
+priv fn player_shortcuts_panel_active(state: PlayerState) -> bool {
+    state.shortcuts_panel_open && state.overlays.topmost() is .Some(.Menu)
+}
+
+priv fn player_shortcuts_capturing(state: PlayerState) -> bool {
+    state.shortcuts.is_capturing()
+        && state.overlays.topmost() is .Some(.ShortcutCapture)
+}
+
+priv fn player_shortcuts_visible_rows_for_state(state: PlayerState) -> u64 {
+    let metrics = player_dialog_metrics(state.vp_w, state.vp_h, 640.0, 520.0)
+    player_shortcuts_visible_rows(metrics, player_shortcuts_capturing(state))
+}
+
+priv fn player_shortcuts_sync_scroll(mut state: PlayerState) {
+    let total: u64 = state.shortcuts.bindings.len()
+    state.shortcuts_scroll_top = player_clamp_scroll_for_selection(
+        state.shortcuts_scroll_top,
+        state.shortcuts_selected,
+        total,
+        player_shortcuts_visible_rows_for_state(state),
+    )
+}
+
+priv fn player_shortcuts_reclamp(mut state: PlayerState) {
+    let total: u64 = state.shortcuts.bindings.len()
+    state.shortcuts_scroll_top = player_reclamp_scroll_top(
+        state.shortcuts_scroll_top,
+        state.shortcuts_selected,
+        total,
+        player_shortcuts_visible_rows_for_state(state),
+        state.shortcuts_scroll_detached,
+    )
+}
+
+priv fn player_shortcuts_move_scroll(mut state: PlayerState, delta: i64) {
+    let total: u64 = state.shortcuts.bindings.len()
+    let old_top: u64 = state.shortcuts_scroll_top
+    let next_top: u64 = player_scroll_by_delta(
+        old_top,
+        delta,
+        total,
+        player_shortcuts_visible_rows_for_state(state),
+    )
+    if next_top != old_top {
+        state.shortcuts_scroll_detached = true
+        state.shortcuts_scroll_top = next_top
+    }
+}
+
+priv fn player_shortcuts_scroll(mut state: PlayerState, delta: i64) {
+    if !player_shortcuts_panel_active(state) {
+        return
+    }
+    if !state.pending_modal_ops.is_empty() {
+        state.pending_modal_ops.push(.ShortcutsNav { op: .Scroll { delta: delta } })
+        return
+    }
+    player_shortcuts_move_scroll(mut state, delta)
+}
+
+priv fn player_shortcuts_move_up(mut state: PlayerState) {
+    if state.shortcuts_selected > 0u64 {
+        state.shortcuts_selected -= 1u64
+    }
+    state.shortcuts_scroll_detached = false
+    player_shortcuts_sync_scroll(mut state)
+}
+
+priv fn player_shortcuts_up(mut state: PlayerState) {
+    if !player_shortcuts_panel_active(state) {
+        return
+    }
+    if !state.pending_modal_ops.is_empty() {
+        state.pending_modal_ops.push(.ShortcutsNav { op: .Up })
+        return
+    }
+    player_shortcuts_move_up(mut state)
+}
+
+priv fn player_shortcuts_move_down(mut state: PlayerState) {
+    let total: u64 = state.shortcuts.bindings.len()
+    if total > 0u64 && state.shortcuts_selected < total - 1u64 {
+        state.shortcuts_selected += 1u64
+    }
+    state.shortcuts_scroll_detached = false
+    player_shortcuts_sync_scroll(mut state)
+}
+
+priv fn player_shortcuts_down(mut state: PlayerState) {
+    if !player_shortcuts_panel_active(state) {
+        return
+    }
+    if !state.pending_modal_ops.is_empty() {
+        state.pending_modal_ops.push(.ShortcutsNav { op: .Down })
+        return
+    }
+    player_shortcuts_move_down(mut state)
+}
+
+priv fn player_shortcuts_move_page_up(mut state: PlayerState) {
+    let step: u64 = player_shortcuts_visible_rows_for_state(state)
+    let amount: u64 = if step == 0u64 { 1u64 } else { step }
+    if amount >= state.shortcuts_selected {
+        state.shortcuts_selected = 0u64
+    } else {
+        state.shortcuts_selected -= amount
+    }
+    state.shortcuts_scroll_detached = false
+    player_shortcuts_sync_scroll(mut state)
+}
+
+priv fn player_shortcuts_page_up(mut state: PlayerState) {
+    if !player_shortcuts_panel_active(state) {
+        return
+    }
+    if !state.pending_modal_ops.is_empty() {
+        state.pending_modal_ops.push(.ShortcutsNav { op: .PageUp })
+        return
+    }
+    player_shortcuts_move_page_up(mut state)
+}
+
+priv fn player_shortcuts_move_page_down(mut state: PlayerState) {
+    let total: u64 = state.shortcuts.bindings.len()
+    let step: u64 = player_shortcuts_visible_rows_for_state(state)
+    let amount: u64 = if step == 0u64 { 1u64 } else { step }
+    if total == 0u64 {
+        state.shortcuts_selected = 0u64
+    } else {
+        let max_index: u64 = total - 1u64
+        let next: u64 = std.u64.saturating_add(state.shortcuts_selected, amount)
+        state.shortcuts_selected = if next > max_index { max_index } else { next }
+    }
+    state.shortcuts_scroll_detached = false
+    player_shortcuts_sync_scroll(mut state)
+}
+
+priv fn player_shortcuts_page_down(mut state: PlayerState) {
+    if !player_shortcuts_panel_active(state) {
+        return
+    }
+    if !state.pending_modal_ops.is_empty() {
+        state.pending_modal_ops.push(.ShortcutsNav { op: .PageDown })
+        return
+    }
+    player_shortcuts_move_page_down(mut state)
+}
+
+priv fn player_shortcuts_move_home(mut state: PlayerState) {
+    state.shortcuts_selected = 0u64
+    state.shortcuts_scroll_detached = false
+    player_shortcuts_sync_scroll(mut state)
+}
+
+priv fn player_shortcuts_home(mut state: PlayerState) {
+    if !player_shortcuts_panel_active(state) {
+        return
+    }
+    if !state.pending_modal_ops.is_empty() {
+        state.pending_modal_ops.push(.ShortcutsNav { op: .Home })
+        return
+    }
+    player_shortcuts_move_home(mut state)
+}
+
+priv fn player_shortcuts_move_end(mut state: PlayerState) {
+    let total: u64 = state.shortcuts.bindings.len()
+    state.shortcuts_selected = if total == 0u64 { 0u64 } else { total - 1u64 }
+    state.shortcuts_scroll_detached = false
+    player_shortcuts_sync_scroll(mut state)
+}
+
+priv fn player_shortcuts_end(mut state: PlayerState) {
+    if !player_shortcuts_panel_active(state) {
+        return
+    }
+    if !state.pending_modal_ops.is_empty() {
+        state.pending_modal_ops.push(.ShortcutsNav { op: .End })
+        return
+    }
+    player_shortcuts_move_end(mut state)
+}
+
+priv fn player_shortcut_capture_id() -> ui.Id {
+    ui.Id.root()
+        .child("player-root")
+        .child("overlays")
+        .child("shortcuts-modal")
+        .child("shortcuts-center")
+        .child("shortcuts-dialog")
+        .child("shortcut-capture")
+}
+
+priv fn player_shortcut_begin_capture(
+    mut state: PlayerState,
+    cmd: bobine.controls.CommandId,
+    session_id: u64,
+    mut cmds: ui.Cmds<PlayerMsg>,
+) {
+    if session_id != 0u64 && session_id != state.shortcuts_session_id {
+        return
+    }
+    if state.shortcuts.is_capturing() || !player_shortcuts_panel_active(state) {
+        return
+    }
+    if !state.pending_modal_ops.is_empty() {
+        state.pending_modal_ops.push(.ShortcutsNav {
+            op: .BeginCapture { cmd: cmd, session_id: session_id }
+        })
+        return
+    }
+    state.shortcuts.begin_capture(cmd)
+    state.overlays.open(.ShortcutCapture)
+    player_shortcuts_reclamp(mut state)
+    cmds.focus(player_shortcut_capture_id())
+}
+
+priv fn player_shortcut_capture_key(mut state: PlayerState, key: ui.KeyIn, mods: ui.Mods) {
+    if !state.pending_modal_ops.is_empty() {
+        state.pending_modal_ops.push(.ShortcutsNav {
+            op: .RawKey { key: key, mods: mods }
+        })
+        return
+    }
+    match state.shortcuts.dispatch_key(key, mods, .Canvas) {
+        .Captured { target: _, outcome: _ } => {
+            state.overlays.close(.ShortcutCapture)
+            state.palette.refresh_bindings(state.shortcuts)
+            player_shortcuts_reclamp(mut state)
+        }
+        .CaptureCancelled => {
+            state.overlays.close(.ShortcutCapture)
+            player_shortcuts_reclamp(mut state)
+        }
+        _ => ()
+    }
+}
+
+priv fn player_shortcut_capture_text(mut state: PlayerState, text: str, mods: ui.Mods) {
+    if text.is_empty() {
+        return
+    }
+    if !state.pending_modal_ops.is_empty() {
+        state.pending_modal_ops.push(.ShortcutsNav {
+            op: .Text { text: text.clone(), mods: mods }
+        })
+        return
+    }
+    let decoded = std.text.decode_char(text, 0u64)
+    if decoded.c == 0u32 {
+        return
+    }
+    player_shortcut_capture_key(mut state, ui.KeyIn.Char { ch: decoded.c }, mods)
+}
+
+priv fn player_shortcut_cancel_capture(mut state: PlayerState) {
+    if !state.pending_modal_ops.is_empty() {
+        state.pending_modal_ops.push(.ShortcutsNav { op: .CancelCapture })
+        return
+    }
+    player_close_shortcut_capture(mut state)
+    player_shortcuts_reclamp(mut state)
+}
+
+priv fn player_shortcut_reset_defaults(mut state: PlayerState, session_id: u64) {
+    if session_id != 0u64 && session_id != state.shortcuts_session_id {
+        return
+    }
+    if state.shortcuts.is_capturing() || !player_shortcuts_panel_active(state) {
+        return
+    }
+    if !state.pending_modal_ops.is_empty() {
+        state.pending_modal_ops.push(.ShortcutsNav {
+            op: .ResetDefaults { session_id: session_id }
+        })
+        return
+    }
+    state.shortcuts.reset_defaults()
+    state.overlays.close(.ShortcutCapture)
+    state.palette.refresh_bindings(state.shortcuts)
+    let total: u64 = state.shortcuts.bindings.len()
+    if total > 0u64 && state.shortcuts_selected >= total {
+        state.shortcuts_selected = total - 1u64
+    } else if total == 0u64 {
+        state.shortcuts_selected = 0u64
+    }
+    player_shortcuts_sync_scroll(mut state)
+}
+
+priv fn player_shortcut_close(
+    mut state: PlayerState,
+    session_id: u64,
+    mut cmds: ui.Cmds<PlayerMsg>,
+) {
+    if session_id != 0u64 && session_id != state.shortcuts_session_id {
+        return
+    }
+    if state.shortcuts.is_capturing() || !player_shortcuts_panel_active(state) {
+        return
+    }
+    if !state.pending_modal_ops.is_empty() {
+        state.pending_modal_ops.push(.ShortcutsNav {
+            op: .Close { session_id: session_id }
+        })
+        return
+    }
+    player_clear_pointer_drags(mut state)
+    state.shortcuts.cancel_capture()
+    state.shortcuts_panel_open = false
+    state.overlays.close(.ShortcutCapture)
+    state.overlays.close(.Menu)
+    state.pending_modal_ops.push(.ShortcutsDismiss)
+    player_focus_top_overlay(state, mut cmds)
+}

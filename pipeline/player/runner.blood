@@ -14,6 +14,7 @@ priv fn player_epoch(
     mut state: PlayerState,
     bridge: std.sync.Shared<std.sync.Mutex<PlayerShared>>,
     probe_slot: std.sync.Shared<std.sync.Mutex<PlayerProbeSlot>>,
+    probe_req_ch: std.sync.Channel<u8>,
     film: PlayerFilm,
     cfg: PlayerConfig,
     target_ns: i64,
@@ -25,6 +26,7 @@ priv fn player_epoch(
     bobine.audio.AudioOutput,
     std.sys.Fs,
     bobine.codec.FfmpegRaw,
+    bobine.browser.DirReader,
     std.tasks.Tasks,
     std.sys.HostTelemetry,
 } {
@@ -264,6 +266,7 @@ priv fn player_epoch(
             mut state,
             bridge,
             probe_slot,
+            probe_req_ch,
             cmd_ch,
             reply_ch,
             pic_q,
@@ -299,9 +302,82 @@ priv fn player_epoch(
     outcome
 }
 
-priv struct PlayerProbeSlot {
-    requested: bool = false
-    result: Option<Result<PlayerFilm, PlayerError>> = .None
+priv fn player_probe_step(
+    mut runner: ui.app.Runner<PlayerWinId, PlayerMsg>,
+    mut state: PlayerState,
+    probe_slot: std.sync.Shared<std.sync.Mutex<PlayerProbeSlot>>,
+) -> bool needs { ui.WindowHost } {
+    if !state.probe_active {
+        return false
+    }
+    let empty_outcome: Option<PlayerProbeOutcome> = .None
+    let probe_outcome_opt: Option<PlayerProbeOutcome> =
+        std.sync.Shared.with_mutex<PlayerProbeSlot, Option<PlayerProbeOutcome>>(
+            probe_slot,
+            |mut slot: PlayerProbeSlot| -> Option<PlayerProbeOutcome> {
+                std.mem.replace(mut slot.result, empty_outcome)
+            },
+        )
+    let keep_polling: bool = true
+    match move probe_outcome_opt {
+        .Some(probe_outcome) => {
+            if player_probe_outcome_matches(state, probe_outcome.open_id) {
+                keep_polling = false
+                let already_open: bool = state.file_browser.open
+                    && state.overlays.is_open(.FileBrowser)
+                let restore_focus: bool = probe_outcome.interactive
+                    && probe_outcome.result.is_err()
+                    && !already_open
+                if player_apply_probe_outcome(mut state, move probe_outcome) {
+                    return true
+                }
+                if restore_focus {
+                    let _ = runner.send(
+                        mut state,
+                        .Main,
+                        .BrowserRestoreFocus,
+                        player_handle_msg,
+                    )
+                }
+                runner.invalidate(.Main)
+            }
+        }
+        .None => ()
+    }
+    if keep_polling {
+        state.probe_poll_at_ns = .Some(std.u64.saturating_add(
+            player_current_runner_ns(runner),
+            PLAYER_PROBE_POLL_NS,
+        ))
+    }
+    false
+}
+
+priv fn player_runner_control_turn(
+    mut runner: ui.app.Runner<PlayerWinId, PlayerMsg>,
+    mut state: PlayerState,
+    probe_slot: std.sync.Shared<std.sync.Mutex<PlayerProbeSlot>>,
+    probe_req_ch: std.sync.Channel<u8>,
+    cfg: PlayerConfig,
+) -> bool needs { bobine.browser.DirReader, ui.WindowHost } {
+    if player_runner_step_modal_ops(
+        mut runner,
+        mut state,
+        probe_slot,
+        probe_req_ch,
+        cfg,
+    ) {
+        runner.invalidate(.Main)
+    }
+    let replacing: bool = player_probe_step(mut runner, mut state, probe_slot)
+    let had_batch_modal: bool = state.palette_opened_in_batch || state.browser_opened_in_batch
+    state.palette_opened_in_batch = false
+    state.browser_opened_in_batch = false
+    if had_batch_modal {
+        runner.invalidate(.Main)
+    }
+    state.query_blurred_in_batch = false
+    replacing
 }
 
 priv fn player_event_loop(
@@ -309,6 +385,7 @@ priv fn player_event_loop(
     mut state: PlayerState,
     bridge: std.sync.Shared<std.sync.Mutex<PlayerShared>>,
     probe_slot: std.sync.Shared<std.sync.Mutex<PlayerProbeSlot>>,
+    probe_req_ch: std.sync.Channel<u8>,
     cmd_ch: std.sync.Channel<PlayerAudioCmd>,
     reply_ch: std.sync.Channel<PlayerAudioReply>,
     pic_q: BoundedQueue<PlayerPictureItem>,
@@ -319,6 +396,7 @@ priv fn player_event_loop(
     ui.WindowHost,
     bobine.audio.AudioWake,
     bobine.codec.FfmpegRaw,
+    bobine.browser.DirReader,
     std.tasks.Tasks,
     std.sys.HostTelemetry,
 } {
@@ -345,78 +423,26 @@ priv fn player_event_loop(
         }
         if state.pending_open_second {
             state.pending_open_second = false
-            match cfg.second_path {
-                .Some(second_path) => {
-                    let _ = second_path
-                    if !state.probe_launched {
-                        let open_id: u64 = bobine.playback.begin_open(mut state.session)
-                        if open_id != 0u64 {
-                            state.probe_launched = true
-                            state.probe_active = true
-                            state.probe_open_id = open_id
-                            std.sync.Shared.with_mutex<PlayerProbeSlot, ()>(
-                                probe_slot,
-                                |mut slot: PlayerProbeSlot| {
-                                    slot.requested = true
-                                },
-                            )
-                            state.probe_poll_at_ns = .Some(std.u64.saturating_add(
-                                player_current_runner_ns(runner),
-                                PLAYER_PROBE_POLL_NS,
-                            ))
-                        }
-                    }
-                }
-                .None => ()
+            if cfg.second_path is .Some(second_path) && !state.probe_launched {
+                let _ = player_launch_probe_request(
+                    mut state,
+                    probe_slot,
+                    probe_req_ch,
+                    second_path,
+                    false,
+                    player_current_runner_ns(runner),
+                )
             }
         }
-        if state.probe_active {
-            let empty_probe: Option<Result<PlayerFilm, PlayerError>> = .None
-            let probe_result_opt: Option<Result<PlayerFilm, PlayerError>> =
-                std.sync.Shared.with_mutex<PlayerProbeSlot, Option<Result<PlayerFilm, PlayerError>>>(
-                    probe_slot,
-                    |mut slot: PlayerProbeSlot| -> Option<Result<PlayerFilm, PlayerError>> {
-                        std.mem.replace(mut slot.result, empty_probe)
-                    },
-                )
-            match move probe_result_opt {
-                .Some(probe_result) => {
-                    state.probe_active = false
-                    state.probe_poll_at_ns = .None
-                    match probe_result {
-                        .Ok(new_film) => {
-                            if bobine.playback.probe_succeeded(
-                                mut state.session,
-                                state.probe_open_id,
-                                0i64,
-                            ) {
-                                state.second_open_succeeded = true
-                                state.pending_film = .Some(new_film)
-                                outcome = .Replace
-                                break
-                            }
-                            let _ = bobine.playback.probe_failed(
-                                mut state.session,
-                                state.probe_open_id,
-                            )
-                            state.second_open_failed = true
-                        }
-                        .Err(_err) => {
-                            let _ = bobine.playback.probe_failed(
-                                mut state.session,
-                                state.probe_open_id,
-                            )
-                            state.second_open_failed = true
-                        }
-                    }
-                }
-                .None => {
-                    state.probe_poll_at_ns = .Some(std.u64.saturating_add(
-                        player_current_runner_ns(runner),
-                        PLAYER_PROBE_POLL_NS,
-                    ))
-                }
-            }
+        if player_runner_control_turn(
+            mut runner,
+            mut state,
+            probe_slot,
+            probe_req_ch,
+            cfg,
+        ) {
+            outcome = .Replace
+            break
         }
         let step = player_step(
             mut runner,
@@ -478,6 +504,7 @@ priv fn player_run_ui(
     std.sys.HostTelemetry,
     bobine.audio.AudioOutput,
     bobine.audio.AudioWake,
+    bobine.browser.DirReader,
 } {
     let session = bobine.playback.PlaybackSession.new()
     let open_id: u64 = bobine.playback.begin_open(mut session)
@@ -504,10 +531,20 @@ priv fn player_run_ui(
         ui.app.Runner.open<PlayerWinId, PlayerMsg>()
     }
     let initial_volume = bobine.audio.VolumeControl.new(cfg.initial_volume, cfg.initial_mute)
+    let browser_dir = player_browser_initial_dir(initial_film.path)
     let state = PlayerState {
         session: session
         clock: clock
         open_id: open_id
+        film_path: initial_film.path.clone()
+        theme: cfg.initial_theme
+        motion: if cfg.initial_reduced_motion { .Reduced } else { .System }
+        shortcuts: bobine.controls.ShortcutMap.defaults()
+        palette: bobine.controls.CommandPaletteState.new(
+            bobine.controls.ShortcutMap.defaults(),
+        )
+        overlays: bobine.controls.OverlayStack.new()
+        file_browser: bobine.browser.FileBrowserState.new(browser_dir)
         display_path: initial_film.display_path.clone()
         img_w: initial_film.width
         img_h: initial_film.height
@@ -528,6 +565,7 @@ priv fn player_run_ui(
         vp_h: initial_film.height.to_f32()
         scale: 1.0f32
         volume: initial_volume
+        volume_pct: initial_volume.percent
         last_cpu_ns: baseline.proc_cpu_ns
         last_wall_ns: baseline_wall
     }
@@ -543,46 +581,12 @@ priv fn player_run_ui(
     let loop_error: Option<PlayerError> = .None
     let loop_outcome: PlayerLoopOutcome = .Quit
     let probe_slot = std.sync.Shared.new_mutex<PlayerProbeSlot>(PlayerProbeSlot {})
+    let probe_req_ch = std.sync.Channel.new<u8>(1u64)
 
     scope {
-        let probe_task: Option<std.tasks.Task<(), std.tasks.NoError>> =
-            if cfg.second_path is .Some(_) {
-                .Some(fork {
-                    let slot_share = probe_slot.share()
-                    let requested_run: bool = false
-                    while !requested_run && !std.tasks.scope_cancelled() {
-                        let requested: bool =
-                            std.sync.Shared.with_mutex<PlayerProbeSlot, bool>(
-                                slot_share,
-                                |mut slot: PlayerProbeSlot| -> bool { slot.requested },
-                            )
-                        if requested {
-                            requested_run = true
-                        } else {
-                            player_sleep_ns(PLAYER_PROBE_POLL_NS)
-                        }
-                    }
-                    if requested_run {
-                        let probe_result: Result<PlayerFilm, PlayerError> =
-                            match cfg.second_path {
-                                .Some(path) => player_probe_film(
-                                    path.clone(),
-                                    cfg.ffmpeg_lib_dir.clone(),
-                                )
-                                .None => .Err(.InvalidConfig)
-                            }
-                        std.sync.Shared.with_mutex<PlayerProbeSlot, ()>(
-                            slot_share,
-                            |mut slot: PlayerProbeSlot| {
-                                slot.result = .Some(probe_result)
-                            },
-                        )
-                    }
-                    std.sync.Shared.release_mutex<PlayerProbeSlot>(move slot_share)
-                })
-            } else {
-                .None
-            }
+        let probe_task: Option<std.tasks.Task<(), std.tasks.NoError>> = .Some(fork {
+            player_probe_worker(probe_slot, probe_req_ch, cfg.ffmpeg_lib_dir.clone())
+        })
 
         while !done && loop_error is .None {
             loop_outcome = player_epoch(
@@ -590,6 +594,7 @@ priv fn player_run_ui(
                 mut state,
                 bridge,
                 probe_slot,
+                probe_req_ch,
                 film,
                 cfg,
                 pending_target,
@@ -642,8 +647,10 @@ priv fn player_run_ui(
             }
         }
 
+        std.sync.Channel.close(probe_req_ch)
         player_cancel_task(move probe_task)
     }
+    std.sync.Channel.release<u8>(move probe_req_ch)
     std.sync.Shared.release_mutex<PlayerProbeSlot>(move probe_slot)
 
     if state.playback_end_ns == 0u64 {
@@ -679,6 +686,7 @@ priv fn player_run(cfg: PlayerConfig) -> Result<PlayerReport, PlayerError> needs
     std.sys.HostTelemetry,
     bobine.audio.AudioOutput,
     bobine.audio.AudioWake,
+    bobine.browser.DirReader,
 } {
     if cfg.initial_speed_milli < bobine.resample.MIN_SPEED_MILLI
         || cfg.initial_speed_milli > bobine.resample.MAX_SPEED_MILLI {
@@ -706,6 +714,7 @@ pub fn run_player_alsa(cfg: PlayerConfig) -> Result<PlayerReport, PlayerError> n
     bobine.codec.FfmpegRaw,
     std.tasks.Tasks,
     std.sys.HostTelemetry,
+    bobine.browser.DirReader,
 } {
     let wake_state = bobine.audio.AlsaWakeState.new()
     let wake_output = wake_state.share()
@@ -733,6 +742,10 @@ pub fn run_player_fake_headless(cfg: PlayerConfig) -> Result<PlayerReport, Playe
         bobine.audio.FakeAudio.set_realtime_pacing(true)
         let headless_cfg = cfg
         headless_cfg.headless = true
-        player_run(headless_cfg)
+        provide {
+            bobine.browser.DirReader.Memory(bobine.browser.MemoryDirTree { dirs: [] }),
+        } {
+            player_run(headless_cfg)
+        }
     }
 }

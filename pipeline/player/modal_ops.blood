@@ -1,0 +1,563 @@
+namespace bobine.pipeline
+
+@derive(Copy)
+priv struct PlayerModalStepResult {
+    changed: bool
+    opened_browser_from_palette: bool
+    reopened_browser: bool
+    reopened_palette: bool
+    palette_cmd: Option<bobine.controls.CommandId>
+    need_toggle_fullscreen: bool
+    need_quit: bool
+    focus_target_id: Option<ui.Id>
+}
+
+priv fn player_step_modal_ops_core(
+    mut state: PlayerState,
+    probe_slot: std.sync.Shared<std.sync.Mutex<PlayerProbeSlot>>,
+    probe_req_ch: std.sync.Channel<u8>,
+    runner_now_ns: u64,
+    cfg: PlayerConfig,
+    clipboard: (move PlayerClipboardRequest) -> PlayerClipboardReply,
+    click_at: (mut ui.TextField, f32, f32, bool) -> u64,
+) -> PlayerModalStepResult needs { bobine.browser.DirReader } {
+    state.browser_entered_directory = false
+    if state.pending_modal_ops.is_empty() {
+        player_browser_sync_query_field(mut state)
+        state.browser_committed_field = state.browser_query_field.clone()
+        state.browser_committed_query = state.file_browser.query.clone()
+        state.browser_committed_open = state.file_browser.open
+        state.palette_committed_field = state.palette_query_field.clone()
+        state.palette_committed_query = state.palette_query_field.value.clone()
+        state.palette_committed_open = state.palette.open
+        state.shortcuts_committed_open = state.shortcuts_panel_open
+        return PlayerModalStepResult {
+            changed: false
+            opened_browser_from_palette: false
+            reopened_browser: false
+            reopened_palette: false
+            palette_cmd: .None
+            need_toggle_fullscreen: false
+            need_quit: false
+            focus_target_id: .None
+        }
+    }
+    let ops: Vec<PlayerModalOp> = std.mem.replace(mut state.pending_modal_ops, [])
+    if state.browser_committed_open {
+        state.file_browser.query = state.browser_committed_query.clone()
+    }
+    if state.palette_committed_open {
+        state.palette.query = state.palette_committed_query.clone()
+    }
+    let r: PlayerModalReplayState = PlayerModalReplayState {
+        browser_field: state.browser_committed_field.clone()
+        browser_post_nav: false
+        browser_session_open: state.browser_committed_open
+        active_browser_session_id: state.browser_committed_session_id
+        next_browser_session_id: state.browser_next_session_id
+        palette_field: state.palette_committed_field.clone()
+        palette_session_open: state.palette_committed_open
+        active_palette_session_id: state.palette_committed_session_id
+        next_palette_session_id: state.palette_next_session_id
+        shortcuts_session_open: state.shortcuts_committed_open
+        active_shortcuts_session_id: state.shortcuts_committed_session_id
+        next_shortcuts_session_id: state.shortcuts_next_session_id
+        fs_active: state.fullscreen
+    }
+    state.file_browser.open = r.browser_session_open
+    state.palette.open = r.palette_session_open
+    state.shortcuts_panel_open = r.shortcuts_session_open
+    let idx: u64 = 0u64
+    while idx < ops.len() && !r.need_quit {
+        let lifecycle_handled: bool = true
+        match ops[idx].clone() {
+            .Browser { op: .Refresh { session_id } } => {
+                player_modal_clear_handoff(mut r)
+                if r.palette_session_open {
+                    r.palette_closed_in_batch = true
+                    r.palette_session_open = false
+                    r.palette_field = ui.TextField {}
+                    state.palette.close_palette()
+                    state.overlays.close(.Palette)
+                    state.palette_opened_in_batch = false
+                    state.palette_query_focused = false
+                }
+                if r.shortcuts_session_open {
+                    r.shortcuts_session_open = false
+                    state.shortcuts.cancel_capture()
+                    state.overlays.close(.ShortcutCapture)
+                    state.shortcuts_panel_open = false
+                    state.overlays.close(.Menu)
+                }
+                if session_id != 0u64 {
+                    r.active_browser_session_id = session_id
+                    if r.next_browser_session_id <= session_id {
+                        r.next_browser_session_id = session_id + 1u64
+                    }
+                } else {
+                    r.active_browser_session_id = r.next_browser_session_id
+                    r.next_browser_session_id += 1u64
+                }
+                r.browser_session_open = true
+                state.file_browser.open = true
+                state.overlays.open(.FileBrowser)
+                r.handoff_focus = .BrowserQuery
+                r.handoff_focus_explicit = true
+                state.browser_query_focused = true
+                if r.browser_closed_in_batch {
+                    r.reopened_browser = true
+                    r.browser_closed_in_batch = false
+                }
+                state.browser_scroll_top = 0u64
+                state.browser_scroll_detached = false
+                let bfield: ui.TextField = r.browser_field.clone()
+                let bpost: bool = r.browser_post_nav
+                player_modal_browser_refresh(mut state, mut bfield, mut bpost, cfg)
+                r.browser_field = bfield
+                r.browser_post_nav = bpost
+            }
+            .BrowserDismiss { cancels_pending: _, session_id } => {
+                let dismiss_ok: bool = if session_id == 0u64 {
+                    r.browser_session_open
+                } else {
+                    r.browser_session_open
+                        && !r.palette_session_open
+                        && !r.shortcuts_session_open
+                        && session_id == r.active_browser_session_id
+                }
+                if dismiss_ok {
+                    player_modal_close_browser_in_replay(mut state, mut r)
+                    r.browser_field = ui.TextField {}
+                    r.browser_post_nav = false
+                }
+            }
+            .PaletteOpen { session_id } => {
+                player_modal_clear_handoff(mut r)
+                if r.shortcuts_session_open {
+                    r.shortcuts_session_open = false
+                    state.shortcuts.cancel_capture()
+                    state.overlays.close(.ShortcutCapture)
+                    state.shortcuts_panel_open = false
+                    state.overlays.close(.Menu)
+                }
+                player_modal_bump_browser_session(mut r)
+                if session_id != 0u64 {
+                    r.active_palette_session_id = session_id
+                    if r.next_palette_session_id <= session_id {
+                        r.next_palette_session_id = session_id + 1u64
+                    }
+                } else {
+                    r.active_palette_session_id = r.next_palette_session_id
+                    r.next_palette_session_id += 1u64
+                }
+                r.palette_session_open = true
+                if r.palette_closed_in_batch {
+                    r.reopened_palette = true
+                    r.palette_closed_in_batch = false
+                    if !state.query_blurred_in_batch {
+                        state.palette_query_focused = true
+                    }
+                }
+                r.palette_field = ui.TextField {}
+                state.palette.open_palette(state.shortcuts)
+                state.overlays.open(.Palette)
+                state.palette_scroll_top = 0u64
+                state.palette_scroll_detached = false
+                state.palette_opened_in_batch = true
+                r.handoff_target = .Palette
+                r.handoff_focus = .PaletteQuery
+                r.handoff_focus_explicit = true
+                state.palette_query_focused = true
+            }
+            .PaletteDismiss { cancels_pending: _, session_id } => {
+                let dismiss_ok: bool = if session_id == 0u64 {
+                    r.palette_session_open
+                } else {
+                    r.palette_session_open
+                        && !r.shortcuts_session_open
+                        && session_id == r.active_palette_session_id
+                }
+                if dismiss_ok {
+                    player_modal_close_palette_in_replay(mut state, mut r)
+                    if r.handoff_focus is .BrowserQuery {
+                        r.handoff_focus_explicit = true
+                        state.browser_query_focused = true
+                    }
+                }
+            }
+            .ShortcutsOpen { session_id } => {
+                player_modal_clear_handoff(mut r)
+                r.handoff_focus = .ShortcutsNone
+                player_modal_bump_browser_session(mut r)
+                player_modal_bump_palette_session(mut r)
+                if session_id != 0u64 {
+                    r.active_shortcuts_session_id = session_id
+                    if r.next_shortcuts_session_id <= session_id {
+                        r.next_shortcuts_session_id = session_id + 1u64
+                    }
+                } else {
+                    r.active_shortcuts_session_id = r.next_shortcuts_session_id
+                    r.next_shortcuts_session_id += 1u64
+                }
+                r.shortcuts_session_open = true
+                state.shortcuts_panel_open = true
+                state.shortcuts_selected = 0u64
+                state.shortcuts_scroll_top = 0u64
+                state.shortcuts_scroll_detached = false
+                state.overlays.open(.Menu)
+            }
+            .ShortcutsDismiss => {
+                r.handoff_capture_active = false
+                player_modal_close_shortcuts_in_replay(mut state, mut r)
+            }
+            _ => {
+                lifecycle_handled = false
+            }
+        }
+        if lifecycle_handled {
+            idx += 1u64
+            continue
+        }
+        let op: PlayerModalOp = ops[idx].clone()
+        match move op {
+            .Browser { op: browser_op } => {
+                let browser_pointer_click: bool =
+                    player_browser_op_is_pointer_click(browser_op)
+                if browser_pointer_click {
+                    r.handoff_focus = .BrowserQuery
+                }
+                let browser_entry_activate: bool = match browser_op {
+                    .ActivateEntry { entry: _ } => true
+                    _ => false
+                }
+                let browser_probe_cancel: bool = if player_browser_op_is_activate(browser_op)
+                    || player_browser_op_is_space(browser_op)
+                    || browser_entry_activate {
+                    player_modal_immediate_browser_cancel(
+                        ops.view_of(),
+                        idx + 1u64,
+                        r,
+                    )
+                } else {
+                    false
+                }
+                player_modal_apply_browser_op(
+                    mut state,
+                    mut r,
+                    move browser_op,
+                    probe_slot,
+                    probe_req_ch,
+                    runner_now_ns,
+                    cfg,
+                    clipboard,
+                    click_at,
+                    browser_probe_cancel,
+                )
+            }
+            .Palette { op: palette_op } => {
+                let palette_pointer_click: bool =
+                    player_palette_op_is_pointer_click(palette_op)
+                if palette_pointer_click {
+                    if r.handoff_target is .Browser {
+                        r.handoff_focus = .BrowserQuery
+                    } else if r.handoff_target is .Shortcuts {
+                        r.handoff_focus = .ShortcutsNone
+                    } else {
+                        r.handoff_focus = .PaletteQuery
+                    }
+                }
+                let palette_probe_cancel: bool = if player_palette_op_is_activate(palette_op)
+                    || player_palette_op_is_space(palette_op) {
+                    player_modal_immediate_palette_cancel(
+                        ops.view_of(),
+                        idx + 1u64,
+                        r,
+                    )
+                } else {
+                    false
+                }
+                player_modal_apply_palette_op_replay(
+                    mut state,
+                    mut r,
+                    move palette_op,
+                    probe_slot,
+                    probe_req_ch,
+                    runner_now_ns,
+                    cfg,
+                    clipboard,
+                    click_at,
+                    palette_probe_cancel,
+                )
+            }
+            .PaletteActivateCommand { cmd, session_id, target_session_id } => {
+                if r.palette_session_open
+                    && session_id == r.active_palette_session_id
+                    && !(r.handoff_target is .Browser)
+                    && !(r.handoff_target is .Shortcuts)
+                    && !player_modal_immediate_palette_cancel(
+                        ops.view_of(),
+                        idx + 1u64,
+                        r,
+                    ) {
+                    r.palette_cmd = .Some(cmd)
+                    player_modal_activate_command(
+                        mut state,
+                        cmd,
+                        target_session_id,
+                        mut r,
+                        cfg,
+                    )
+                }
+            }
+            .ShortcutsNav { op } => {
+                if r.shortcuts_session_open {
+                    if state.shortcuts.is_capturing() || r.handoff_capture_active {
+                        player_modal_feed_shortcuts_nav_capture(
+                            mut state,
+                            mut r,
+                            move op,
+                        )
+                    } else {
+                        player_modal_apply_shortcuts_nav_op(
+                            mut state,
+                            mut r,
+                            move op,
+                            cfg,
+                        )
+                    }
+                } else if r.handoff_target is .Palette
+                    || (r.palette_session_open
+                        && !(r.handoff_target is .Browser)) {
+                    if op is .Escape {
+                        player_modal_close_palette_in_replay(mut state, mut r)
+                    } else if r.palette_session_open {
+                        match player_shortcuts_nav_to_palette(move op) {
+                            .Some(palette_op) => {
+                                let palette_probe_cancel: bool =
+                                    if player_palette_op_is_activate(palette_op)
+                                        || player_palette_op_is_space(palette_op) {
+                                    player_modal_immediate_palette_cancel(
+                                        ops.view_of(),
+                                        idx + 1u64,
+                                        r,
+                                    )
+                                } else {
+                                    false
+                                }
+                                player_modal_apply_palette_modal_op(
+                                    mut state,
+                                    mut r,
+                                    move palette_op,
+                                    palette_probe_cancel,
+                                    cfg,
+                                    clipboard,
+                                    click_at,
+                                )
+                            }
+                            .None => ()
+                        }
+                    }
+                } else if r.handoff_target is .Browser
+                    || r.browser_session_open {
+                    if op is .Escape {
+                        player_modal_close_browser_in_replay(mut state, mut r)
+                    } else if r.browser_session_open {
+                        match player_shortcuts_nav_to_browser(move op) {
+                            .Some(browser_op) => {
+                                let browser_entry_activate: bool = match browser_op {
+                                    .ActivateEntry { entry: _ } => true
+                                    _ => false
+                                }
+                                let browser_probe_cancel: bool =
+                                    if player_browser_op_is_activate(browser_op)
+                                        || player_browser_op_is_space(browser_op)
+                                        || browser_entry_activate {
+                                    player_modal_immediate_browser_cancel(
+                                        ops.view_of(),
+                                        idx + 1u64,
+                                        r,
+                                    )
+                                } else {
+                                    false
+                                }
+                                player_modal_apply_browser_modal_op(
+                                    mut state,
+                                    mut r,
+                                    move browser_op,
+                                    probe_slot,
+                                    probe_req_ch,
+                                    runner_now_ns,
+                                    cfg,
+                                    clipboard,
+                                    click_at,
+                                    browser_probe_cancel,
+                                )
+                            }
+                            .None => ()
+                        }
+                    }
+                } else if r.handoff_target is .Canvas {
+                    if op is .Escape {
+                        if r.fs_active {
+                            r.fs_active = false
+                        }
+                    } else if player_shortcuts_nav_to_canvas_key(move op) is .Some(pair) {
+                        player_modal_dispatch_canvas_key(
+                            mut state,
+                            mut r,
+                            pair.0,
+                            pair.1,
+                            cfg,
+                        )
+                    }
+                }
+            }
+            .ExitFullscreen => r.fs_active = false
+            .ModalFocusButton { focus, session_id, identity } => {
+                player_modal_apply_button_focus(
+                    mut state,
+                    mut r,
+                    focus,
+                    session_id,
+                    identity,
+                )
+            }
+            .RunCommand { cmd } => {
+                let modal_cmd: bool = player_modal_command_changes_modal(cmd)
+                player_modal_execute_command_in_loop(
+                    mut state,
+                    cmd,
+                    0u64,
+                    mut r,
+                    cfg,
+                )
+                if modal_cmd {
+                    player_modal_after_command(mut r, cmd)
+                }
+            }
+            .HostClose => {
+                if state.shortcuts.is_capturing() || r.handoff_capture_active {
+                    state.shortcuts.cancel_capture()
+                    state.overlays.close(.ShortcutCapture)
+                    r.handoff_capture_active = false
+                    r.handoff_focus = .ShortcutsNone
+                    r.handoff_focus_explicit = true
+                    player_shortcuts_reclamp(mut state)
+                } else {
+                    r.need_quit = true
+                }
+            }
+            .ModalEscape => {
+                if state.shortcuts.is_capturing() || r.handoff_capture_active {
+                    state.shortcuts.cancel_capture()
+                    state.overlays.close(.ShortcutCapture)
+                    r.handoff_capture_active = false
+                    r.handoff_focus = .ShortcutsNone
+                    r.handoff_focus_explicit = true
+                    player_shortcuts_reclamp(mut state)
+                } else if r.shortcuts_session_open {
+                    player_modal_close_shortcuts_in_replay(mut state, mut r)
+                } else if r.palette_session_open {
+                    player_modal_close_palette_in_replay(mut state, mut r)
+                    if r.handoff_focus is .BrowserQuery {
+                        r.handoff_focus_explicit = true
+                        state.browser_query_focused = true
+                    }
+                } else if r.browser_session_open {
+                    player_modal_close_browser_in_replay(mut state, mut r)
+                } else if r.fs_active {
+                    r.fs_active = false
+                }
+            }
+            .BrowserDismiss { cancels_pending: _, session_id: _ }
+            | .PaletteOpen { session_id: _ }
+            | .PaletteDismiss { cancels_pending: _, session_id: _ }
+            | .ShortcutsOpen { session_id: _ }
+            | .ShortcutsDismiss => ()
+        }
+        idx += 1u64
+    }
+    state.file_browser.open = r.browser_session_open
+    state.palette.open = r.palette_session_open
+    state.shortcuts_panel_open = r.shortcuts_session_open
+    if r.browser_session_open {
+        state.overlays.open(.FileBrowser)
+    } else {
+        state.overlays.close(.FileBrowser)
+        state.browser_pointer_dragging = false
+        state.browser_query_focused = false
+    }
+    if r.palette_session_open {
+        state.overlays.open(.Palette)
+    } else {
+        state.overlays.close(.Palette)
+        state.palette_pointer_dragging = false
+        state.palette_query_focused = false
+    }
+    if r.shortcuts_session_open {
+        state.overlays.open(.Menu)
+    } else {
+        state.overlays.close(.Menu)
+    }
+    state.browser_session_id = r.active_browser_session_id
+    state.browser_committed_session_id = r.active_browser_session_id
+    state.browser_next_session_id = r.next_browser_session_id
+    state.palette_session_id = r.active_palette_session_id
+    state.palette_committed_session_id = r.active_palette_session_id
+    state.palette_next_session_id = r.next_palette_session_id
+    state.shortcuts_session_id = r.active_shortcuts_session_id
+    state.shortcuts_committed_session_id = r.active_shortcuts_session_id
+    state.shortcuts_next_session_id = r.next_shortcuts_session_id
+    if state.file_browser.open
+        && r.browser_field.value != state.file_browser.query {
+        r.browser_field.set(state.file_browser.query.clone())
+    }
+    state.browser_committed_open = state.file_browser.open
+    state.palette_committed_open = state.palette.open
+    state.shortcuts_committed_open = state.shortcuts_panel_open
+    if state.file_browser.open {
+        state.browser_query_field = r.browser_field.clone()
+        state.browser_committed_field = r.browser_field
+        state.browser_committed_query = state.file_browser.query.clone()
+    } else if state.pending_browser_open_path is .Some(_) {
+        state.browser_query_field = r.browser_field.clone()
+        state.browser_committed_field = r.browser_field
+        state.browser_committed_query = state.file_browser.query.clone()
+    } else {
+        state.browser_query_field = ui.TextField {}
+        state.browser_committed_field = ui.TextField {}
+        state.browser_committed_query = ""
+    }
+    if state.palette.open {
+        state.palette_query_field = r.palette_field.clone()
+        state.palette_committed_field = r.palette_field
+        state.palette_committed_query = state.palette_query_field.value.clone()
+    } else {
+        state.palette_query_field = ui.TextField {}
+        state.palette_committed_field = ui.TextField {}
+        state.palette_committed_query = ""
+    }
+    let focus_target_id: Option<ui.Id> = if r.handoff_capture_active
+        || state.shortcuts.is_capturing() {
+        .Some(player_shortcut_capture_id())
+    } else if r.handoff_focus is .Default
+        || !r.handoff_focus_explicit {
+        if r.shortcuts_session_open {
+            .Some(ui.Id.none())
+        } else {
+            .None
+        }
+    } else {
+        .Some(player_handoff_focus_target_id(state, r.handoff_focus))
+    }
+    PlayerModalStepResult {
+        changed: true
+        opened_browser_from_palette: r.opened_browser_from_palette
+        reopened_browser: r.reopened_browser
+        reopened_palette: r.reopened_palette
+        palette_cmd: r.palette_cmd
+        need_toggle_fullscreen: r.fs_active != state.fullscreen
+        need_quit: r.need_quit
+        focus_target_id: focus_target_id
+    }
+}

@@ -1,0 +1,355 @@
+namespace bobine.browser
+
+pub struct FileBrowserState {
+    pub open: bool = false
+    pub current_dir: std.path.OsPath
+    pub entries: Vec<DirEntryRaw> = []
+    pub filtered_indices: Vec<u64> = []
+    pub query: str = ""
+    pub selected: u64 = 0u64
+    pub truncated: bool = false
+    pub show_hidden: bool = false
+    pub error_message: Option<str> = .None
+}
+
+@derive(Copy)
+priv struct FilterHit {
+    priv index: u64
+    priv score: i64
+}
+
+priv fn natural_ascii_lower(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' {
+        b | 32u8
+    } else {
+        b
+    }
+}
+
+priv fn is_digit_byte(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn digit_run_end(bytes: [u8], start: u64) -> u64 {
+    let end: u64 = start
+    while end < bytes.len() && is_digit_byte(bytes[end]) {
+        end += 1u64
+    }
+    end
+}
+
+priv fn compare_digit_runs(
+    a: [u8],
+    a_start: u64,
+    a_end: u64,
+    b: [u8],
+    b_start: u64,
+    b_end: u64,
+) -> Ordering {
+    let sa: u64 = a_start
+    while sa < a_end && a[sa] == '0' {
+        sa += 1u64
+    }
+    let sb: u64 = b_start
+    while sb < b_end && b[sb] == '0' {
+        sb += 1u64
+    }
+    let la: u64 = a_end - sa
+    let lb: u64 = b_end - sb
+    if la < lb {
+        return .Less
+    }
+    if la > lb {
+        return .Greater
+    }
+    let k: u64 = 0u64
+    while k < la {
+        let da: u8 = a[sa + k]
+        let db: u8 = b[sb + k]
+        if da < db {
+            return .Less
+        }
+        if da > db {
+            return .Greater
+        }
+        k += 1u64
+    }
+    .Equal
+}
+
+/// ASCII case-insensitive natural order with numeric digit runs and a raw-byte tie-break.
+pub fn compare_natural_ascii(a: [u8], b: [u8]) -> Ordering {
+    let i: u64 = 0u64
+    let j: u64 = 0u64
+    while i < a.len() && j < b.len() {
+        let ca: u8 = a[i]
+        let cb: u8 = b[j]
+        if is_digit_byte(ca) && is_digit_byte(cb) {
+            let ea: u64 = digit_run_end(a, i)
+            let eb: u64 = digit_run_end(b, j)
+            let ord: Ordering = compare_digit_runs(a, i, ea, b, j, eb)
+            match ord {
+                .Equal => {}
+                _ => return ord,
+            }
+            i = ea
+            j = eb
+        } else {
+            let fa: u8 = natural_ascii_lower(ca)
+            let fb: u8 = natural_ascii_lower(cb)
+            if fa < fb {
+                return .Less
+            }
+            if fa > fb {
+                return .Greater
+            }
+            i += 1u64
+            j += 1u64
+        }
+    }
+    if i < a.len() {
+        return .Greater
+    }
+    if j < b.len() {
+        return .Less
+    }
+    std.bytes.cmp(a, b)
+}
+
+priv fn compare_entries(a: DirEntryRaw, b: DirEntryRaw) -> Ordering {
+    let a_dir: bool = a.kind is .Directory
+    let b_dir: bool = b.kind is .Directory
+    if a_dir && !b_dir {
+        return .Less
+    }
+    if !a_dir && b_dir {
+        return .Greater
+    }
+    compare_natural_ascii(a.name_bytes.view_of(), b.name_bytes.view_of())
+}
+
+priv fn sort_entries(mut state: FileBrowserState) {
+    state.entries.sort_by { a, b => {
+        compare_entries(a, b)
+    } }
+}
+
+priv fn is_hidden_entry(entry: DirEntryRaw) -> bool {
+    entry.name_bytes.len() > 0u64 && entry.name_bytes[0u64] == 46u8
+}
+
+pub fn apply_filter(mut state: FileBrowserState) {
+    state.filtered_indices.clear()
+    let query_copy: str = state.query.clone()
+    let hide_hidden: bool = !state.show_hidden && !query_copy.starts_with(".")
+    let q: str = query_copy.trim()
+
+    if q.is_empty() {
+        for i in 0..state.entries.len() {
+            if hide_hidden && is_hidden_entry(state.entries[i]) {
+                continue
+            }
+            state.filtered_indices.push(i)
+        }
+    } else {
+        let needle: Vec<u8> = std.bytes.of_str(q)
+        let matcher: fuzzy.Matcher = fuzzy.Matcher.new(fuzzy.CaseMode.Smart)
+        let hits: Vec<FilterHit> = []
+        for i in 0..state.entries.len() {
+            if hide_hidden && is_hidden_entry(state.entries[i]) {
+                continue
+            }
+            let hay: Vec<u8> = std.bytes.of_str(state.entries[i].display_name)
+            let score_opt: Option<i64> = matcher.score_only(needle.view_of(), hay.view_of())
+            match score_opt {
+                .Some(score) => hits.push(FilterHit { index: i, score: score }),
+                .None => {}
+            }
+        }
+        hits.sort_by { a, b => {
+            if a.score != b.score {
+                b.score.cmp(a.score)
+            } else {
+                a.index.cmp(b.index)
+            }
+        } }
+        for hit in hits {
+            state.filtered_indices.push(hit.index)
+        }
+    }
+
+    let count: u64 = state.filtered_indices.len()
+    if count == 0u64 {
+        state.selected = 0u64
+    } else if state.selected >= count {
+        state.selected = count - 1u64
+    }
+}
+
+priv fn error_text(err: BrowserError) -> str {
+    match err {
+        .InvalidPath => "Invalid path"
+        .NotFound => "Not found"
+        .PermissionDenied => "Permission denied"
+        .NotADirectory => "Not a directory"
+        .NotARegularFile => "Not a regular local file"
+        .IoError => "Filesystem error"
+    }
+}
+
+pub fn FileBrowserState.new(initial_dir: std.path.OsPath) -> FileBrowserState {
+    FileBrowserState {
+        open: false
+        current_dir: initial_dir.clone()
+        entries: []
+        filtered_indices: []
+        query: ""
+        selected: 0u64
+        truncated: false
+        show_hidden: false
+        error_message: .None
+    }
+}
+
+pub fn FileBrowserState.open_dir(
+    mut state: FileBrowserState,
+    dir: std.path.OsPath,
+) needs { DirReader } {
+    state.open = true
+    let page: DirPage = DirReader.read_dir(dir, 0u64) catch {
+        err => {
+            state.error_message = .Some(error_text(err))
+            return
+        }
+    }
+    let DirPage { dir: resolved_dir, entries: loaded_entries, truncated: was_truncated } = page
+    state.query = ""
+    state.current_dir = resolved_dir
+    state.entries = loaded_entries
+    state.truncated = was_truncated
+    state.selected = 0u64
+    state.error_message = .None
+    sort_entries(mut state)
+    apply_filter(mut state)
+}
+
+pub fn FileBrowserState.refresh(mut state: FileBrowserState) needs { DirReader } {
+    let page: DirPage = DirReader.read_dir(state.current_dir, 0u64) catch {
+        err => {
+            state.error_message = .Some(error_text(err))
+            return
+        }
+    }
+    let DirPage { entries: loaded_entries, truncated: was_truncated, .. } = page
+    state.entries = loaded_entries
+    state.truncated = was_truncated
+    state.error_message = .None
+    sort_entries(mut state)
+    apply_filter(mut state)
+}
+
+pub fn FileBrowserState.close(mut state: FileBrowserState) {
+    state.open = false
+}
+
+pub fn FileBrowserState.set_query(mut state: FileBrowserState, query: str) {
+    state.query = query.clone()
+    state.selected = 0u64
+    apply_filter(mut state)
+}
+
+pub fn FileBrowserState.toggle_hidden(mut state: FileBrowserState) {
+    state.show_hidden = !state.show_hidden
+    state.selected = 0u64
+    apply_filter(mut state)
+}
+
+pub fn FileBrowserState.move_up(mut state: FileBrowserState) {
+    if state.selected > 0u64 {
+        state.selected -= 1u64
+    }
+}
+
+pub fn FileBrowserState.move_down(mut state: FileBrowserState) {
+    let count: u64 = state.filtered_indices.len()
+    if count > 0u64 && state.selected < count - 1u64 {
+        state.selected += 1u64
+    }
+}
+
+pub fn FileBrowserState.move_home(mut state: FileBrowserState) {
+    state.selected = 0u64
+}
+
+pub fn FileBrowserState.move_end(mut state: FileBrowserState) {
+    let count: u64 = state.filtered_indices.len()
+    state.selected = if count == 0u64 { 0u64 } else { count - 1u64 }
+}
+
+pub fn FileBrowserState.go_parent(mut state: FileBrowserState) needs { DirReader } {
+    let parent_opt: Option<std.path.OsPath> = browser_parent_dir(state.current_dir)
+    match parent_opt {
+        .Some(parent) => {
+            state.open_dir(parent.clone())
+            if state.error_message is .Some(_) {
+                state.current_dir = parent
+                state.entries.clear()
+                state.filtered_indices.clear()
+                state.selected = 0u64
+                state.truncated = false
+                state.query = ""
+            }
+        }
+        .None => {}
+    }
+}
+
+pub fn FileBrowserState.selected_entry(state: FileBrowserState) -> Option<DirEntryRaw> {
+    if state.selected >= state.filtered_indices.len() {
+        return .None
+    }
+    let entry_index: u64 = state.filtered_indices[state.selected]
+    if entry_index >= state.entries.len() {
+        return .None
+    }
+    .Some(DirEntryRaw {
+        name_bytes: state.entries[entry_index].name_bytes.clone()
+        display_name: state.entries[entry_index].display_name.clone()
+        kind: state.entries[entry_index].kind
+        size_bytes: state.entries[entry_index].size_bytes
+        is_media: state.entries[entry_index].is_media
+    })
+}
+
+pub fn FileBrowserState.activate_entry(
+    mut state: FileBrowserState,
+    dir: std.path.OsPath,
+    name_bytes: Vec<u8>,
+    kind: EntryKind,
+) -> Option<std.path.OsPath> needs { DirReader } {
+    match kind {
+        .Directory => {
+            let child: std.path.OsPath = os_path_join_bytes(dir, name_bytes.view_of())
+            state.open_dir(child)
+            .None
+        }
+        .RegularFile => {
+            let path: std.path.OsPath = os_path_join_bytes(dir, name_bytes.view_of())
+            let result: Result<u64, BrowserError> = try DirReader.check_open_file(path)
+            match result {
+                .Ok(_) => {
+                    state.error_message = .None
+                    .Some(path)
+                }
+                .Err(err) => {
+                    state.error_message = .Some(error_text(err))
+                    .None
+                }
+            }
+        }
+        .Other => {
+            state.error_message = .Some("Only regular local files can be opened")
+            .None
+        }
+    }
+}

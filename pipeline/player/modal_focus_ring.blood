@@ -1,0 +1,519 @@
+namespace bobine.pipeline
+
+@derive(Copy, Eq)
+priv enum PlayerHandoffFocus {
+    Default
+    Overlays
+    BrowserList
+    BrowserUp
+    BrowserHidden
+    BrowserClose
+    BrowserQuery
+    BrowserRow { pos: u64 }
+    BrowserNone
+    PaletteList
+    PaletteClose
+    PaletteQuery
+    PaletteRow { pos: u64 }
+    PaletteNone
+    ShortcutsList
+    ShortcutsNone
+    ShortcutsReset
+    ShortcutsClose
+    ShortcutsRebind { index: u64 }
+}
+
+priv fn player_handoff_browser_window(state: PlayerState) -> (u64, u64) {
+    let metrics = player_dialog_metrics(state.vp_w, state.vp_h, 660.0, 520.0)
+    let visible: u64 = player_browser_visible_rows(
+        metrics,
+        state.file_browser.error_message is .Some(_),
+        state.file_browser.truncated,
+    )
+    let total: u64 = state.file_browser.filtered_indices.len()
+    let start: u64 = player_modal_window_start(
+        state.browser_scroll_top,
+        total,
+        visible,
+    )
+    let end: u64 = if start + visible > total {
+        total
+    } else {
+        start + visible
+    }
+    (start, end)
+}
+
+priv fn player_handoff_palette_window(state: PlayerState) -> (u64, u64) {
+    let metrics = player_dialog_metrics(state.vp_w, state.vp_h, 600.0, 500.0)
+    let visible: u64 = player_palette_visible_rows(metrics)
+    let total: u64 = state.palette.matches.len()
+    let start: u64 = player_modal_window_start(
+        state.palette_scroll_top,
+        total,
+        visible,
+    )
+    let end: u64 = if start + visible > total {
+        total
+    } else {
+        start + visible
+    }
+    (start, end)
+}
+
+priv fn player_handoff_shortcuts_window(
+    state: PlayerState,
+    capturing: bool,
+) -> (u64, u64) {
+    let metrics = player_dialog_metrics(state.vp_w, state.vp_h, 640.0, 520.0)
+    let visible: u64 = player_shortcuts_visible_rows(metrics, capturing)
+    let total: u64 = state.shortcuts.bindings.len()
+    let start: u64 = player_modal_window_start(
+        state.shortcuts_scroll_top,
+        total,
+        visible,
+    )
+    let end: u64 = if start + visible > total {
+        total
+    } else {
+        start + visible
+    }
+    (start, end)
+}
+
+priv fn player_handoff_effective_browser_focus(
+    focus: PlayerHandoffFocus,
+    start: u64,
+    end: u64,
+) -> PlayerHandoffFocus {
+    match focus {
+        .Overlays => .Overlays
+        .BrowserList => .BrowserList
+        .BrowserUp => .BrowserUp
+        .BrowserHidden => .BrowserHidden
+        .BrowserClose => .BrowserClose
+        .BrowserQuery => .BrowserQuery
+        .BrowserRow { pos } => {
+            if pos >= start && pos < end {
+                .BrowserRow { pos: pos }
+            } else {
+                .BrowserNone
+            }
+        }
+        .BrowserNone => .BrowserNone
+        _ => .BrowserQuery
+    }
+}
+
+priv fn player_handoff_effective_palette_focus(
+    focus: PlayerHandoffFocus,
+    start: u64,
+    end: u64,
+) -> PlayerHandoffFocus {
+    match focus {
+        .Overlays => .Overlays
+        .PaletteList => .PaletteList
+        .PaletteClose => .PaletteClose
+        .PaletteQuery => .PaletteQuery
+        .PaletteRow { pos } => {
+            if pos >= start && pos < end {
+                .PaletteRow { pos: pos }
+            } else {
+                .PaletteNone
+            }
+        }
+        .PaletteNone => .PaletteNone
+        _ => .PaletteQuery
+    }
+}
+
+priv fn player_handoff_effective_shortcuts_focus(
+    focus: PlayerHandoffFocus,
+    start: u64,
+    end: u64,
+) -> PlayerHandoffFocus {
+    match focus {
+        .Overlays => .Overlays
+        .ShortcutsList => .ShortcutsList
+        .ShortcutsNone => .ShortcutsNone
+        .ShortcutsReset => .ShortcutsReset
+        .ShortcutsClose => .ShortcutsClose
+        .ShortcutsRebind { index } => {
+            if index >= start && index < end {
+                .ShortcutsRebind { index: index }
+            } else {
+                .ShortcutsNone
+            }
+        }
+        _ => .ShortcutsNone
+    }
+}
+
+priv fn player_handoff_browser_step(
+    focus: PlayerHandoffFocus,
+    forward: bool,
+    start: u64,
+    end: u64,
+) -> PlayerHandoffFocus {
+    let rows: u64 = if end > start { end - start } else { 0u64 }
+    let len: u64 = 6u64 + rows
+    if focus is .BrowserNone {
+        if forward {
+            return .Overlays
+        }
+        if end > start {
+            return .BrowserRow { pos: end - 1u64 }
+        }
+        return .BrowserList
+    }
+    let idx: u64 = match focus {
+        .Overlays => 0u64
+        .BrowserUp => 1u64
+        .BrowserHidden => 2u64
+        .BrowserClose => 3u64
+        .BrowserQuery => 4u64
+        .BrowserList => 5u64
+        .BrowserRow { pos } => {
+            if pos >= start && pos < end {
+                6u64 + (pos - start)
+            } else {
+                4u64
+            }
+        }
+        _ => 4u64
+    }
+    let next: u64 = if forward {
+        if idx + 1u64 >= len { 0u64 } else { idx + 1u64 }
+    } else if idx == 0u64 {
+        len - 1u64
+    } else {
+        idx - 1u64
+    }
+    if next == 0u64 {
+        .Overlays
+    } else if next == 1u64 {
+        .BrowserUp
+    } else if next == 2u64 {
+        .BrowserHidden
+    } else if next == 3u64 {
+        .BrowserClose
+    } else if next == 4u64 {
+        .BrowserQuery
+    } else if next == 5u64 {
+        .BrowserList
+    } else {
+        .BrowserRow { pos: start + (next - 6u64) }
+    }
+}
+
+priv fn player_handoff_palette_step(
+    focus: PlayerHandoffFocus,
+    forward: bool,
+    start: u64,
+    end: u64,
+) -> PlayerHandoffFocus {
+    let rows: u64 = if end > start { end - start } else { 0u64 }
+    let len: u64 = 4u64 + rows
+    if focus is .PaletteNone {
+        if forward {
+            return .Overlays
+        }
+        if end > start {
+            return .PaletteRow { pos: end - 1u64 }
+        }
+        return .PaletteList
+    }
+    let idx: u64 = match focus {
+        .Overlays => 0u64
+        .PaletteClose => 1u64
+        .PaletteQuery => 2u64
+        .PaletteList => 3u64
+        .PaletteRow { pos } => {
+            if pos >= start && pos < end {
+                4u64 + (pos - start)
+            } else {
+                2u64
+            }
+        }
+        _ => 2u64
+    }
+    let next: u64 = if forward {
+        if idx + 1u64 >= len { 0u64 } else { idx + 1u64 }
+    } else if idx == 0u64 {
+        len - 1u64
+    } else {
+        idx - 1u64
+    }
+    if next == 0u64 {
+        .Overlays
+    } else if next == 1u64 {
+        .PaletteClose
+    } else if next == 2u64 {
+        .PaletteQuery
+    } else if next == 3u64 {
+        .PaletteList
+    } else {
+        .PaletteRow { pos: start + (next - 4u64) }
+    }
+}
+
+priv fn player_handoff_shortcuts_step(
+    focus: PlayerHandoffFocus,
+    forward: bool,
+    start: u64,
+    end: u64,
+) -> PlayerHandoffFocus {
+    let rows: u64 = if end > start { end - start } else { 0u64 }
+    let len: u64 = 4u64 + rows
+    if focus is .ShortcutsNone {
+        if forward {
+            return .Overlays
+        }
+        if end > start {
+            return .ShortcutsRebind { index: end - 1u64 }
+        }
+        return .ShortcutsList
+    }
+    let idx: u64 = match focus {
+        .Overlays => 0u64
+        .ShortcutsReset => 1u64
+        .ShortcutsClose => 2u64
+        .ShortcutsList => 3u64
+        .ShortcutsRebind { index } => {
+            if index >= start && index < end {
+                4u64 + (index - start)
+            } else {
+                1u64
+            }
+        }
+        _ => 1u64
+    }
+    let next: u64 = if forward {
+        if idx + 1u64 >= len { 0u64 } else { idx + 1u64 }
+    } else if idx == 0u64 {
+        len - 1u64
+    } else {
+        idx - 1u64
+    }
+    if next == 0u64 {
+        .Overlays
+    } else if next == 1u64 {
+        .ShortcutsReset
+    } else if next == 2u64 {
+        .ShortcutsClose
+    } else if next == 3u64 {
+        .ShortcutsList
+    } else {
+        .ShortcutsRebind { index: start + (next - 4u64) }
+    }
+}
+
+priv fn player_handoff_focus_is_browser_button(focus: PlayerHandoffFocus) -> bool {
+    match focus {
+        .BrowserUp | .BrowserHidden | .BrowserClose | .BrowserRow { pos: _ } => true
+        _ => false
+    }
+}
+
+priv fn player_handoff_focus_is_palette_button(focus: PlayerHandoffFocus) -> bool {
+    match focus {
+        .PaletteClose | .PaletteRow { pos: _ } => true
+        _ => false
+    }
+}
+
+priv fn player_handoff_focus_is_shortcuts_button(focus: PlayerHandoffFocus) -> bool {
+    match focus {
+        .ShortcutsReset | .ShortcutsClose | .ShortcutsRebind { index: _ } => true
+        _ => false
+    }
+}
+
+priv fn player_field_op_is_space(op: PlayerFieldOp) -> bool {
+    match op {
+        .Type { text, time_ns: _, mods } => {
+            !mods.shift && !mods.cmd && !mods.ctrl && !mods.opt && text == " "
+        }
+        _ => false
+    }
+}
+
+priv fn player_browser_op_is_activate(op: PlayerBrowserDeferredOp) -> bool {
+    op is .ActivateSelected
+}
+
+priv fn player_browser_op_is_space(op: PlayerBrowserDeferredOp) -> bool {
+    match op {
+        .FieldOp { op: field_op } => player_field_op_is_space(field_op)
+        _ => false
+    }
+}
+
+priv fn player_palette_op_is_activate(op: PlayerPaletteDeferredOp) -> bool {
+    op is .ActivateSelected
+}
+
+priv fn player_palette_op_is_space(op: PlayerPaletteDeferredOp) -> bool {
+    match op {
+        .FieldOp { op: field_op } => player_field_op_is_space(field_op)
+        _ => false
+    }
+}
+
+priv fn player_handoff_overlays_id() -> ui.Id {
+    ui.Id.root().child("player-root").child("overlays")
+}
+
+priv fn player_handoff_browser_list_id() -> ui.Id {
+    ui.Id.root()
+        .child("player-root")
+        .child("overlays")
+        .child("browser-modal")
+        .child("browser-center")
+        .child("browser-dialog")
+        .child("browser-list")
+}
+
+priv fn player_handoff_palette_list_id() -> ui.Id {
+    ui.Id.root()
+        .child("player-root")
+        .child("overlays")
+        .child("palette-modal")
+        .child("palette-center")
+        .child("palette-dialog")
+        .child("palette-list")
+}
+
+priv fn player_handoff_shortcuts_list_id() -> ui.Id {
+    ui.Id.root()
+        .child("player-root")
+        .child("overlays")
+        .child("shortcuts-modal")
+        .child("shortcuts-center")
+        .child("shortcuts-dialog")
+        .child("shortcuts-list")
+}
+
+priv fn player_handoff_browser_header_id(session_id: u64, name: str) -> ui.Id {
+    ui.Id.root()
+        .child("player-root")
+        .child("overlays")
+        .child("browser-modal")
+        .child("browser-center")
+        .child("browser-dialog")
+        .child("browser-header")
+        .index(session_id)
+        .child(name)
+}
+
+priv fn player_handoff_browser_row_id(state: PlayerState, pos: u64) -> ui.Id {
+    if pos < state.file_browser.filtered_indices.len() {
+        let entry_index: u64 = state.file_browser.filtered_indices[pos]
+        if entry_index < state.file_browser.entries.len() {
+            let key: Vec<u8> = player_browser_row_key_bytes(
+                state.browser_session_id,
+                state.file_browser.current_dir,
+                state.file_browser.entries[entry_index].name_bytes.view_of(),
+            )
+            return ui.Id.root()
+                .child("player-root")
+                .child("overlays")
+                .child("browser-modal")
+                .child("browser-center")
+                .child("browser-dialog")
+                .child("browser-list")
+                .child_bytes(key.view_of())
+                .child("browser-open")
+        }
+    }
+    ui.Id.none()
+}
+
+priv fn player_handoff_palette_row_id(state: PlayerState, pos: u64) -> ui.Id {
+    if pos < state.palette.matches.len() {
+        let row_key: u64 = player_palette_row_key(
+            state,
+            state.palette.matches[pos].command,
+        )
+        return ui.Id.root()
+            .child("player-root")
+            .child("overlays")
+            .child("palette-modal")
+            .child("palette-center")
+            .child("palette-dialog")
+            .child("palette-list")
+            .index(row_key)
+            .child("palette-pick")
+    }
+    ui.Id.none()
+}
+
+priv fn player_handoff_shortcuts_header_id(
+    session_id: u64,
+    name: str,
+) -> ui.Id {
+    ui.Id.root()
+        .child("player-root")
+        .child("overlays")
+        .child("shortcuts-modal")
+        .child("shortcuts-center")
+        .child("shortcuts-dialog")
+        .child("shortcuts-header")
+        .index(session_id)
+        .child(name)
+}
+
+priv fn player_handoff_shortcuts_rebind_id(
+    state: PlayerState,
+    index: u64,
+) -> ui.Id {
+    ui.Id.root()
+        .child("player-root")
+        .child("overlays")
+        .child("shortcuts-modal")
+        .child("shortcuts-center")
+        .child("shortcuts-dialog")
+        .child("shortcuts-list")
+        .index(state.shortcuts_session_id * 32u64 + index)
+        .child("shortcut-rebind")
+}
+
+priv fn player_handoff_focus_target_id(
+    state: PlayerState,
+    focus: PlayerHandoffFocus,
+) -> ui.Id {
+    if state.shortcuts.is_capturing()
+        && state.overlays.topmost() is .Some(.ShortcutCapture) {
+        return player_shortcut_capture_id()
+    }
+    match focus {
+        .Overlays => player_handoff_overlays_id()
+        .BrowserList => player_handoff_browser_list_id()
+        .BrowserUp => player_handoff_browser_header_id(
+            state.browser_session_id,
+            "browser-up",
+        )
+        .BrowserHidden => player_handoff_browser_header_id(
+            state.browser_session_id,
+            "browser-hidden",
+        )
+        .BrowserClose => player_browser_close_id(state.browser_session_id)
+        .BrowserQuery => player_browser_query_id()
+        .BrowserRow { pos } => player_handoff_browser_row_id(state, pos)
+        .PaletteList => player_handoff_palette_list_id()
+        .PaletteClose => player_palette_close_id(state.palette_session_id)
+        .PaletteQuery => player_palette_query_id()
+        .PaletteRow { pos } => player_handoff_palette_row_id(state, pos)
+        .ShortcutsList => player_handoff_shortcuts_list_id()
+        .ShortcutsReset => player_handoff_shortcuts_header_id(
+            state.shortcuts_session_id,
+            "shortcuts-reset",
+        )
+        .ShortcutsClose => player_shortcuts_close_id(state.shortcuts_session_id)
+        .ShortcutsRebind { index } => player_handoff_shortcuts_rebind_id(
+            state,
+            index,
+        )
+        .BrowserNone | .PaletteNone | .ShortcutsNone | .Default => ui.Id.none()
+    }
+}

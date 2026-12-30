@@ -1,0 +1,138 @@
+namespace bobine.pipeline
+
+priv struct PlayerProbeRequest {
+    open_id: u64
+    path: std.path.OsPath
+    interactive: bool
+}
+
+priv struct PlayerProbeOutcome {
+    open_id: u64
+    path: std.path.OsPath
+    interactive: bool
+    result: Result<PlayerFilm, PlayerError>
+}
+
+priv struct PlayerProbeSlot {
+    pending_request: Option<PlayerProbeRequest> = .None
+    result: Option<PlayerProbeOutcome> = .None
+}
+
+priv fn player_probe_publish(mut slot: PlayerProbeSlot, move outcome: PlayerProbeOutcome) {
+    if slot.pending_request is .None {
+        slot.result = .Some(move outcome)
+    }
+}
+
+priv fn player_probe_outcome_matches(state: PlayerState, open_id: u64) -> bool {
+    open_id == state.probe_open_id
+}
+
+priv fn player_apply_probe_outcome(
+    mut state: PlayerState,
+    move outcome: PlayerProbeOutcome,
+) -> bool {
+    state.probe_active = false
+    state.probe_launched = false
+    state.probe_poll_at_ns = .None
+    state.pending_browser_open_path = .None
+
+    let interactive: bool = outcome.interactive
+    let path: std.path.OsPath = outcome.path
+    let open_id: u64 = state.probe_open_id
+    match move outcome.result {
+        .Ok(new_film) => {
+            if bobine.playback.probe_succeeded(mut state.session, open_id, 0i64) {
+                state.second_open_succeeded = true
+                state.pending_film = .Some(move new_film)
+                return true
+            }
+            let _ = bobine.playback.probe_failed(mut state.session, open_id)
+            state.second_open_failed = true
+            false
+        }
+        .Err(err) => {
+            let _ = bobine.playback.probe_failed(mut state.session, open_id)
+            state.second_open_failed = true
+            if interactive {
+                let message: str =
+                    "Could not open ${path.display_safe()}: ${player_error_message(err)}"
+                let already_open: bool = state.file_browser.open
+                    && state.overlays.is_open(.FileBrowser)
+                if already_open {
+                    state.file_browser.error_message = .Some(message)
+                    if state.browser_scroll_detached {
+                        let visible: u64 = player_browser_visible_rows_for_state(state)
+                        state.browser_scroll_top = player_reclamp_scroll_top(
+                            state.browser_scroll_top,
+                            state.file_browser.selected,
+                            state.file_browser.filtered_indices.len(),
+                            visible,
+                            true,
+                        )
+                    } else {
+                        player_browser_sync_scroll(mut state)
+                    }
+                } else {
+                    state.file_browser.open = true
+                    state.browser_committed_open = true
+                    state.overlays.open(.FileBrowser)
+                    state.browser_opened_in_batch = true
+                    state.browser_query_focused = true
+                    state.file_browser.query = state.browser_committed_query.clone()
+                    player_browser_sync_query_field(mut state)
+                    state.browser_committed_field = state.browser_query_field.clone()
+                    state.file_browser.error_message = .Some(message)
+                    state.browser_scroll_detached = false
+                    player_browser_sync_scroll(mut state)
+                }
+            }
+            false
+        }
+    }
+}
+
+priv fn player_probe_worker(
+    probe_slot: std.sync.Shared<std.sync.Mutex<PlayerProbeSlot>>,
+    probe_req_ch: std.sync.Channel<u8>,
+    ffmpeg_lib_dir: str,
+) needs { std.sys.Fs, bobine.codec.FfmpegRaw } {
+    let slot_share = probe_slot.share()
+    while !std.tasks.scope_cancelled() {
+        let recv_res: Result<u8, std.sync.ChannelClosed> = try probe_req_ch.recv()
+        match recv_res {
+            .Ok(_) => {
+                while !std.tasks.scope_cancelled() {
+                    let empty_req: Option<PlayerProbeRequest> = .None
+                    let req_opt: Option<PlayerProbeRequest> =
+                        std.sync.Shared.with_mutex<PlayerProbeSlot, Option<PlayerProbeRequest>>(
+                            slot_share,
+                            |mut slot: PlayerProbeSlot| -> Option<PlayerProbeRequest> {
+                                std.mem.replace(mut slot.pending_request, empty_req)
+                            },
+                        )
+                    let req: PlayerProbeRequest = match move req_opt {
+                        .Some(value) => value
+                        .None => break,
+                    }
+                    let probe_result: Result<PlayerFilm, PlayerError> =
+                        player_probe_film(req.path.clone(), ffmpeg_lib_dir)
+                    let probe_outcome = PlayerProbeOutcome {
+                        open_id: req.open_id
+                        path: req.path
+                        interactive: req.interactive
+                        result: probe_result
+                    }
+                    std.sync.Shared.with_mutex<PlayerProbeSlot, ()>(
+                        slot_share,
+                        |mut slot: PlayerProbeSlot| {
+                            player_probe_publish(mut slot, probe_outcome)
+                        },
+                    )
+                }
+            }
+            .Err(_) => break
+        }
+    }
+    std.sync.Shared.release_mutex<PlayerProbeSlot>(move slot_share)
+}

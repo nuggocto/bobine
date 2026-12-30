@@ -1,0 +1,138 @@
+namespace bobine.pipeline
+
+priv fn player_step_modal_ops(
+    mut state: PlayerState,
+    probe_slot: std.sync.Shared<std.sync.Mutex<PlayerProbeSlot>>,
+    probe_req_ch: std.sync.Channel<u8>,
+    runner_now_ns: u64,
+    cfg: PlayerConfig,
+) -> PlayerModalStepResult needs { bobine.browser.DirReader } {
+    let clipboard = PlayerLocalClipboard { text: state.clipboard_text.clone() }
+    let result = player_step_modal_ops_core(
+        mut state,
+        probe_slot,
+        probe_req_ch,
+        runner_now_ns,
+        cfg,
+        { move request: PlayerClipboardRequest =>
+            player_local_clipboard_request(mut clipboard, move request)
+        },
+        {
+            (mut field: ui.TextField, local_x: f32, field_w: f32, use_scroll: bool) -> u64 =>
+                player_field_hostless_hit_with_scroll(
+                    field.value,
+                    field.selection.caret,
+                    local_x,
+                    field_w,
+                    use_scroll,
+                )
+        },
+    )
+    state.clipboard_text = clipboard.text
+    result
+}
+
+priv fn player_runner_step_modal_ops(
+    mut runner: ui.app.Runner<PlayerWinId, PlayerMsg>,
+    mut state: PlayerState,
+    probe_slot: std.sync.Shared<std.sync.Mutex<PlayerProbeSlot>>,
+    probe_req_ch: std.sync.Channel<u8>,
+    cfg: PlayerConfig,
+) -> bool needs { bobine.browser.DirReader, ui.WindowHost } {
+    let clipboard = PlayerLocalClipboard { text: state.clipboard_text.clone() }
+    let host_handle: u64 = if cfg.headless {
+        0u64
+    } else {
+        runner.window_handle(.Main)
+    }
+    let result = player_step_modal_ops_core(
+        mut state,
+        probe_slot,
+        probe_req_ch,
+        player_current_runner_ns(runner),
+        cfg,
+        { move request: PlayerClipboardRequest =>
+            player_host_clipboard_request(host_handle, mut clipboard, move request)
+        },
+        {
+            (mut field: ui.TextField, local_x: f32, field_w: f32, use_scroll: bool) -> u64 => {
+                let probe = ui.TextField {}
+                probe.set(field.value.clone())
+                probe.select(field.selection.anchor, field.selection.caret)
+                probe.layout(host_handle, ui.FieldFont {}, 1_000_000.0f32)
+                let line_w: f32 = probe.byte_x(probe.value.len()) ?? 0.0f32
+                let caret_x_raw: f32 = probe.byte_x(probe.selection.caret) ?? 0.0f32
+                let scroll: f32 = if use_scroll {
+                    player_field_stateless_scroll(caret_x_raw, line_w, field_w)
+                } else {
+                    0.0f32
+                }
+                probe.hit(local_x + scroll)
+            }
+        },
+    )
+    state.clipboard_text = clipboard.text
+    let entered_directory: bool = state.browser_entered_directory
+    state.browser_entered_directory = false
+    let changed: bool = result.changed
+    let opened_browser: bool = result.opened_browser_from_palette
+    let reopened_after_close: bool = result.reopened_browser || result.reopened_palette
+    let palette_activated: bool = result.palette_cmd is .Some(_)
+    if result.need_toggle_fullscreen {
+        let _ = runner.send(
+            mut state,
+            .Main,
+            .ToggleFullscreen,
+            player_handle_msg,
+        )
+    }
+    if result.need_quit {
+        let _ = runner.send(
+            mut state,
+            .Main,
+            .Quit,
+            player_handle_msg,
+        )
+    }
+    if result.focus_target_id is .Some(target_id) {
+        let _ = runner.send(
+            mut state,
+            .Main,
+            .FocusNode { id: target_id },
+            player_handle_msg,
+        )
+    } else if entered_directory
+        && !state.query_blurred_in_batch
+        && state.file_browser.open
+        && state.overlays.topmost() is .Some(.FileBrowser) {
+        let _ = runner.send(
+            mut state,
+            .Main,
+            .BrowserRestoreFocus,
+            player_handle_msg,
+        )
+    } else if opened_browser
+        && state.file_browser.open
+        && state.overlays.topmost() is .Some(.FileBrowser) {
+        if !state.query_blurred_in_batch {
+            let _ = runner.send(
+                mut state,
+                .Main,
+                .BrowserRestoreFocus,
+                player_handle_msg,
+            )
+        }
+    } else if !result.need_quit
+        && !state.query_blurred_in_batch
+        && (opened_browser
+            || palette_activated
+            || reopened_after_close) {
+        let _ = runner.send(
+            mut state,
+            .Main,
+            .FocusTopOverlay,
+            player_handle_msg,
+        )
+    }
+    changed
+}

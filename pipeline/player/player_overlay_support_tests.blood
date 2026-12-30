@@ -1,0 +1,234 @@
+namespace bobine.pipeline
+
+priv fn player_controls_scene_draw(
+    state: PlayerState,
+    mut v: ui.View<PlayerMsg>,
+) {
+    player_draw_window(.Main, state, mut v)
+}
+
+priv fn player_controls_scene_on(
+    mut state: PlayerState,
+    move msg: PlayerMsg,
+    move cmds: ui.Cmds<PlayerMsg>,
+) -> ui.Cmds<PlayerMsg> {
+    player_handle_msg(mut state, move msg, mut cmds)
+    cmds
+}
+
+priv fn player_controls_scene_open(state: PlayerState) -> ui.Scene<PlayerMsg> {
+    let scene = ui.Scene.open<PlayerMsg>(256u64, state.vp_w, state.vp_h)
+    scene.prefer(.Instant)
+    let shell = ui.FakeShell {}
+    let _ = scene.step_with(
+        state,
+        mut shell,
+        ui.OutlineText {},
+        player_controls_scene_draw,
+    )
+    scene
+}
+
+priv fn player_controls_scene_settle(
+    mut scene: ui.Scene<PlayerMsg>,
+    state: PlayerState,
+) {
+    let shell = ui.FakeShell {}
+    let _ = scene.step_with(
+        state,
+        mut shell,
+        ui.OutlineText {},
+        player_controls_scene_draw,
+    )
+}
+
+priv fn player_controls_browser_dialog_id() -> ui.Id {
+    ui.Id.root()
+        .child("player-root")
+        .child("overlays")
+        .child("browser-modal")
+        .child("browser-center")
+        .child("browser-dialog")
+}
+
+priv fn player_controls_browser_id(name: str) -> ui.Id {
+    player_controls_browser_dialog_id().child(name)
+}
+
+priv fn player_controls_browser_header_action_id(
+    state: PlayerState,
+    name: str,
+) -> ui.Id {
+    player_controls_browser_id("browser-header")
+        .index(state.browser_session_id)
+        .child(name)
+}
+
+priv fn player_controls_browser_row_id(state: PlayerState, pos: u64) -> ui.Id {
+    let entry_index: u64 = state.file_browser.filtered_indices[pos]
+    let key: Vec<u8> = player_browser_row_key_bytes(
+        state.browser_session_id,
+        state.file_browser.current_dir,
+        state.file_browser.entries[entry_index].name_bytes.view_of(),
+    )
+    player_controls_browser_id("browser-list").child_bytes(key.view_of())
+}
+
+priv fn player_controls_palette_dialog_id() -> ui.Id {
+    ui.Id.root()
+        .child("player-root")
+        .child("overlays")
+        .child("palette-modal")
+        .child("palette-center")
+        .child("palette-dialog")
+}
+
+priv fn player_controls_palette_id(name: str) -> ui.Id {
+    player_controls_palette_dialog_id().child(name)
+}
+
+priv fn player_controls_palette_header_action_id(
+    state: PlayerState,
+    name: str,
+) -> ui.Id {
+    player_controls_palette_id("palette-header")
+        .index(state.palette_session_id)
+        .child(name)
+}
+
+priv fn player_controls_palette_row_id(
+    state: PlayerState,
+    cmd: bobine.controls.CommandId,
+) -> ui.Id {
+    player_controls_palette_id("palette-list").index(
+        player_palette_row_key(state, cmd)
+    )
+}
+
+priv fn player_controls_shortcuts_dialog_id() -> ui.Id {
+    ui.Id.root()
+        .child("player-root")
+        .child("overlays")
+        .child("shortcuts-modal")
+        .child("shortcuts-center")
+        .child("shortcuts-dialog")
+}
+
+priv fn player_controls_shortcuts_header_action_id(
+    state: PlayerState,
+    name: str,
+) -> ui.Id {
+    player_controls_shortcuts_dialog_id()
+        .child("shortcuts-header")
+        .index(state.shortcuts_session_id)
+        .child(name)
+}
+
+priv fn player_controls_inside(
+    rect: ui.Rect,
+    max_w: f32,
+    max_h: f32,
+) -> bool {
+    rect.x >= 0.0
+        && rect.y >= 0.0
+        && rect.w > 0.0
+        && rect.h > 0.0
+        && rect.x + rect.w <= max_w + 0.001
+        && rect.y + rect.h <= max_h + 0.001
+}
+
+priv fn player_controls_within(
+    inner: ui.Rect,
+    outer: ui.Rect,
+) -> bool {
+    inner.x >= outer.x - 0.001
+        && inner.y >= outer.y - 0.001
+        && inner.x + inner.w <= outer.x + outer.w + 0.001
+        && inner.y + inner.h <= outer.y + outer.h + 0.001
+}
+
+priv fn player_controls_drain_modal_ops(
+    mut state: PlayerState,
+    now_ns: u64,
+) -> Option<ui.Id> {
+    let probe_slot = std.sync.Shared.new_mutex<PlayerProbeSlot>(PlayerProbeSlot {})
+    defer std.sync.Shared.release_mutex<PlayerProbeSlot>(move probe_slot)
+    let probe_req_ch = std.sync.Channel.new<u8>(1u64)
+    defer std.sync.Channel.release<u8>(move probe_req_ch)
+    let cfg = PlayerConfig { path: state.film_path.clone() }
+    provide {
+        bobine.browser.DirReader.Memory(bobine.browser.MemoryDirTree { dirs: [] }),
+    } {
+        let result = player_step_modal_ops(
+            mut state,
+            probe_slot,
+            probe_req_ch,
+            now_ns,
+            cfg,
+        )
+        return result.focus_target_id
+    }
+}
+
+priv fn player_controls_drain_modal_ops_focus(
+    mut scene: ui.Scene<PlayerMsg>,
+    mut state: PlayerState,
+    now_ns: u64,
+) {
+    let focus_target = player_controls_drain_modal_ops(mut state, now_ns)
+    if focus_target is .Some(target_id) {
+        ui.dispatch_with(
+            mut scene,
+            mut state,
+            PlayerMsg.FocusNode { id: target_id },
+            player_controls_scene_draw,
+            player_controls_scene_on,
+        )
+    }
+}
+
+priv fn player_overlay_test_resize(mut state: PlayerState, w: f32, h: f32) {
+    let cmds = ui.Cmds.new<PlayerMsg>()
+    player_handle_msg(
+        mut state,
+        PlayerMsg.Changed {
+            info: ui.WindowInfo { w: w, h: h, scale: 1.0f32, focused: true }
+        },
+        mut cmds,
+    )
+}
+
+priv fn player_overlay_test_add_entries(mut state: PlayerState, count: u64) {
+    for i in 0..count {
+        let name: str = "clip_${i}.mkv"
+        let name_bytes: Vec<u8> = Vec.with_capacity(name.len())
+        name_bytes.push_str(name)
+        state.file_browser.entries.push(bobine.browser.DirEntryRaw {
+            name_bytes: name_bytes
+            display_name: name
+            kind: .RegularFile
+            size_bytes: 1u64
+            is_media: true
+        })
+        state.file_browser.filtered_indices.push(i)
+    }
+}
+
+priv fn player_overlay_test_arm_browser_entry(mut state: PlayerState, index: u64) {
+    state.file_browser.selected = index
+    match state.file_browser.selected_entry() {
+        .Some(entry) => {
+            state.pending_modal_ops.push(.Browser {
+                op: .ActivateEntry {
+                    entry: PlayerPendingBrowserEntry {
+                        dir: state.file_browser.current_dir.clone()
+                        name_bytes: entry.name_bytes.clone()
+                        kind: entry.kind
+                        session_id: state.browser_session_id
+                    }
+                }
+            })
+        }
+        .None => ()
+    }
+}

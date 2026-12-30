@@ -1,19 +1,19 @@
 # Bobine engineering book
 
-Bobine is an offline-first desktop media player written in Blood (`0.0.25`). The
+Bobine is an offline-first desktop media player written in Blood (`0.0.26`). The
 product specification and acceptance criteria live in [PROJECT.md](../PROJECT.md).
 This book tracks how the codebase is set up, structured, and operated today.
 
 ## Toolchain and host setup
 
-Bobine pins Blood `0.0.25` in `package.blood` (`toolchain: "0.0.25"`), kept
+Bobine pins Blood `0.0.26` in `package.blood` (`toolchain: "0.0.26"`), kept
 separate from Bobine's own package version (`0.0.1`).
 
 ### Linux x86_64 prerequisites
 
 Building and running the desktop window requires:
 
-- Blood `0.0.25` with its matching `std-store`
+- Blood `0.0.26` with its matching `std-store`
 - Clang 19+ (`23.1.7` on the reference host)
 - `wgpu-native` v29 installed in the standard host layout expected by `pkg/ui`:
   - `/usr/local/include/webgpu/webgpu.h`
@@ -54,23 +54,45 @@ Bobine is a single Blood package (`bobine`) with `bobine.main` as the entry
 point.
 
 - `package.blood` / `package.lock`: package manifest and pinned dependency
-  lockfile (`ui`, `ui.app`, `audio`, and `ffv1` from Blood `v0.0.25`, plus the
+  lockfile (`abi`, `audio`, `ffv1`, `fuzzy`, `ui`, `ui.app`, `ui.doc`, and `ui.tokens` from Blood `v0.0.26`, plus the
   ALSA C shim).
-- `main.blood` + `cli/{parse,decode_check,pattern_check}.blood`: `main.blood`
+- `main.blood` + `cli/{options,parse,decode_check,pattern_check}.blood`:
+  `cli/options.blood` defines the parsed `CliOptions` record. `main.blood`
   owns CLI dispatch and the tone, sync-demo, ffv1-demo, and direct film playback
   (`bobine [--] <file.mkv|file.mp4>`) entry points with headless, report, seek,
-  pause, volume/mute, second-open, playback-speed, and audio-track options.
-  `cli/parse.blood` parses raw-byte arguments, positional and `--open-second`
-  paths, `--` leading-dash handling, mode selection, option validation,
-  `--ffmpeg-lib-dir`, speed bounds (`--speed-milli`, `--speed-at-ms`,
-  `--speed-to-milli`), audio track selection (`--audio-track`,
-  `--switch-audio-at-ms`, `--switch-audio-track`), and usage errors. Playback
-  paths use raw `OsPath` bytes from `OsPath.from_owned_bytes`.
+  pause, volume/mute, second-open, playback-speed, audio-track, theme
+  (`--theme dark|light|high-contrast`), and reduced-motion
+  (`--reduced-motion`) options. `cli/parse.blood` parses raw-byte arguments,
+  positional and `--open-second` paths, `--` leading-dash handling, mode
+  selection, option validation, `--ffmpeg-lib-dir`, speed bounds
+  (`--speed-milli`, `--speed-at-ms`, `--speed-to-milli`), audio track selection
+  (`--audio-track`, `--switch-audio-at-ms`, `--switch-audio-track`), and usage
+  errors. Playback paths use raw `OsPath` bytes from `OsPath.from_owned_bytes`.
   `cli/pattern_check.blood` owns the desktop pattern window event loop,
   window-demo, and headless pattern verification. `cli/decode_check.blood` owns
   the `--probe-mkv` and `--decode-check` diagnostics, with `--decode-check`
   accepting MKV or MP4 through `MediaDemuxer` and counting frames overlapping
   the edit start via `cli/decode_check_video.blood` packet-duration tracking.
+- `browser/dir_reader.blood`, `browser/state.blood`, and
+  `browser/browser_tests.blood`: raw-byte directory listing and file-open
+  validation behind the `DirReader` service with `DirReader.Live` and
+  `DirReader.Memory` layers, kernel-exact resolution of relative and absolute
+  paths and symlink parent traversal through the opened directory descriptor
+  and `/proc/self/fd` (with a fallback that joins `/proc/self/cwd` without
+  collapsing `..`, or returns the raw path verbatim under descriptor
+  exhaustion), natural ASCII
+  ordering, hidden-file filtering, fuzzy filtering, truncation limits,
+  selection navigation, and parent traversal.
+- `controls/{shortcuts,palette,themes}.blood` and their tests: rebindable
+  shortcut map with physical Ctrl/Super modifier translation for Linux host
+  events, conflict policies (reject, clear-existing, swap), capture mode,
+  format labels including printable non-ASCII Unicode scalars, fuzzy
+  `CommandPaletteState` with a default action catalog,
+  `OverlayStack` Escape dismissal priority, and `ThemeSpec` for Dark, Light,
+  and High Contrast themes plus `MotionSetting` system/full/reduced mapping.
+- `packaging/linux/bobine.desktop`: Linux desktop entry for Bobine with
+  video Matroska and MP4 MIME types and `NoDisplay=true` until bare startup
+  opens the browser directly.
 - `main_tests.blood`: runs the `ui.app.Runner` lifecycle headlessly through
   `Runner.open_headless`, including image upload, replacement, pixel readback,
   release, quit teardown, sync-demo, ffv1-demo, and playback CLI parsing,
@@ -192,7 +214,9 @@ point.
   frame-step decisions.
 - `playback/session.blood` / `playback/session_tests.blood`: playback session
   state machine, generations, open/probe, seek, underrun, silent fallback,
-  EOF drain, and close invariants.
+  EOF drain, and close invariants. Opening a replacement while `.Ended` keeps
+  the session `.Ended` until the probe succeeds, so a failed replacement still
+  allows seeking.
 - `sync/signal.blood` / `sync/signal_tests.blood`: generated 60 fps frame
   sequence (sweep bar, one-frame flash each second, frame number) and stereo
   tone bursts on the same media timeline.
@@ -292,8 +316,283 @@ point.
     before switching to monotonic fallback, while video frames or the last
     shown picture still have time left, and transitions to draining only after
     all active streams reach EOF.
-  - `ui_state.blood`: `PlayerWinId`, `PlayerMsg`, `PlayerState`, shell
-    declaration, drawing, and input handling.
+  - `ui_state.blood` / `message_handle.blood` / `deferred_ops.blood`:
+    `PlayerWinId`, `PlayerMsg`, `PlayerState`, shell declaration, drawing,
+    message handling, and the single chronological `PlayerModalOp` queue
+    spanning browser, palette, shortcuts navigation, fullscreen exit, and
+    activation/dismissal operations, including semantic `PlayerFieldOp` field
+    edits carrying their originating key chords and modifiers, delete units,
+    clipboard copy/cut/paste, select-all and undo/redo chords, palette and
+    browser raw-key fallback ops plus chronological palette/browser tab and
+    shift-tab focus handoff ops captured whenever modal work is pending,
+    pointer clicks carrying the field's pre-click focus state,
+    drag selection with surviving direction anchors, field-selection override
+    flags, verbatim native `ui.FieldChange` changes, browser/palette field
+    focus flags sharing a per-turn query-blur flag, browser, palette, and
+    shortcuts session counters, applied volume percentage, and pending
+    relative speed/volume/audio-track command accumulation. Global playback
+    shortcuts are not registered while any overlay is open.
+  - `clipboard_io.blood`: request/reply clipboard adapter that uses
+    `ui.Window.clipboard_read` and `ui.Window.clipboard_write` for windowed
+    runs and a deterministic in-memory clipboard when no native clipboard
+    surface is available (including headless runs).
+  - `controls_wire.blood`: shortcut and overlay command wiring, browser
+    query/selection actions with separate scroll offsets for keyboard clamping
+    and mouse-wheel browsing, detached-scroll tracking only when wheel input
+    actually moves the list so viewport resizes keep selected rows visible
+    without overriding intentional wheel scrolling, browser operation and
+    wheel-scroll queuing on the single chronological modal queue, dismissal
+    records without dropping pending edits or copies, preserves exact
+    activation indices and same-batch query typing, leaves live browser query
+    text untouched until chronological replay while the field still echoes
+    typed input, keeps displayed rows stable while a typed query is pending so
+    pointer clicks still hit the painted row, leaves root `Up` navigation and
+    its active filter untouched, unconditionally restores search-field focus
+    when opening a directory row, queues non-modal root commands behind
+    pending modal work so playback, speed, volume, mute, fullscreen, theme,
+    motion, and quit compose chronologically, restores focus to newly exposed
+    overlays after palette activation, focuses the browser close button when
+    shift-tab hands off an outgoing palette, probe request launching
+    with `open_id` superseding, modal command-chord registration sharing the
+    exact modifier gate with shortcuts handoff while plain keys stay inside
+    dialogs, focus
+    transitions into newly opened browser, palette, and shortcuts dialogs,
+    shortcut capture/reset/close/rebind guarded while capture is active,
+    shortcut open/dismiss operations recorded chronologically on the modal
+    queue, shortcuts navigation queued while modal work is pending and applied
+    in chronological order during replay, escape cancelling stray capture,
+    escape deferring fullscreen exit while queued modal commands are pending,
+    pointer-drag flags left live across replay and cleared on pointer up or
+    when the owning session closes, browser row activation stamped with
+    the browser session id and queued without eagerly mutating selection,
+    eager browser/palette/shortcuts session allocation on every open, browser
+    page movement by visible rows, browser close-button focus restoration for
+    shift-tab handoffs, and session-id checks that reject stale header, close,
+    rebind, reset, and row actions before they can mutate a replacement
+    session.
+  - `palette_wire.blood`: palette field, movement, activation, close,
+    dismiss, and wheel-scroll wiring on the chronological modal queue, queuing
+    every `PaletteSelectAndActivate` command as a `PaletteActivateCommand`
+    without eagerly closing the palette or pre-opening the destination modal
+    so same-batch Close clicks and Escape cancel pending activations uniformly
+    across all commands, applying close only immediately when the queue is
+    empty, queuing movement and scroll while modal work is pending, detecting
+    pending palette activations for raw-key fallback, rejecting stale-session
+    activation and close requests, translating palette-to-browser movement
+    including page ops for `OpenFileBrowser` and stacked-browser handoff
+    including queued wheel deltas, sending raw keys, activation, and
+    clipboard/undo chords with exact key chords back to canvas shortcuts,
+    preserving field key modifiers when handing trailing palette edits back to
+    canvas shortcuts, translating browser deferred ops into palette ops for
+    modal retargeting, and sharing field-op-to-canvas key conversion with
+    browser canvas handoff.
+  - `browser_ops.blood`: browser field, movement, page, parent, hidden,
+    activation, selection, and wheel-scroll operations replayed from the
+    chronological modal queue with semantic field edits and verbatim native
+    field changes, session-guarded parent and hidden operations, pending
+    browser activation detection for raw-key and shift-tab capture and
+    deferred browser raw-key ops, clipboard
+    copy/cut/paste on the replayed active field (preserving text when a host
+    clipboard write fails), probing selected files, restoring a visible filter
+    and selection for the activated file before a failed probe, preserving the
+    current directory, query, and entries when child-directory entry fails, and
+    moving `current_dir` to the parent with cleared entries and filter text when
+    parent navigation fails so repeated `Up` climbs past unreadable ancestors,
+    reconciling scroll after in-place navigation or errors, and cancelling a
+    probe when a later dismissal in the same batch supersedes activation.
+  - `modal_ops.blood`: the single chronological modal replay loop that drains
+    `PlayerModalOp` in FIFO order across browser, palette, shortcuts,
+    fullscreen-exit, and deferred root command operations, handles top-level
+    lifecycle operations (browser refresh/dismiss, palette/shortcuts open/dismiss)
+    before any handoff dispatch and clears stale handoff flags plus focus state
+    on every lifecycle transition, closes palette/shortcuts cleanly when a
+    browser refresh takes over, restores committed browser and palette queries
+    before replay so navigation sees the committed filter, keeps committed vs.
+    displayed modal state, synchronizes open flags and overlay visibility at the
+    end of replay, applies session ids carried by open operations or allocates
+    fresh browser, palette, and shortcuts session ids when absent and rejects
+    row activations from stale sessions or directories, suppresses top-overlay
+    focus restoration for explicitly blurred queries across opened and reopened
+    modals, ignores replacement dismissals while replaying pending activation,
+    resets fields on refresh/open, runs the host-shaped field layout and
+    clipboard callbacks for clicks, drags, and copies through a fresh probe
+    using the painted field's stateless horizontal-scroll formula only when the
+    field was focused and zero scroll for blurred-field clicks, executes every
+    palette `CommandId` in place at its chronological position with no
+    post-loop reordering, guards activation commands on the live palette session
+    id, translates trailing palette ops onto a freshly opened or underlying
+    browser including transferring pointer-drag ownership during handoff, hands
+    trailing palette navigation and wheel ops to shortcuts when a palette
+    activation opens the shortcuts panel while dispatching rebound modal
+    shortcuts from trailing non-navigation palette ops, replays queued root
+    playback commands in place through the shared command executor, closes
+    shortcuts/menus chronologically when opening the palette, replays shortcuts
+    navigation and wheel deltas on the chronological session, restores
+    top-overlay focus only for palette activations or modals reopened after an
+    in-batch close when the query was not explicitly blurred, hands trailing
+    palette commands to the player canvas when activation exposes it with
+    uppercase-letter case fallback while honoring explicit shifted rebinds,
+    drives one destination (`PlayerHandoffTarget`) across chained modal opens
+    and closes so trailing ops follow browser, palette, shortcuts, or canvas
+    without dropping after multi-step handoffs, tracks a handoff focus ring
+    across browser, palette, and shortcuts controls plus every focusable
+    container (`overlays`, each modal list) to match native Tab/Shift+Tab
+    stops, treats containers as non-activating and non-typing while allowing
+    command-modifier shortcuts, ignores shifted Space for button activation,
+    and feeds chronological raw keys and raw field chords into shortcut
+    capture once capture starts mid-replay, forwards trailing browser ops to
+    the exposed canvas after file activation with uppercase-letter case
+    fallback and modal retargeting, XORs
+    repeated mute/fullscreen/pause toggles within a batch, tracks fullscreen
+    state through toggles and exits chronologically, dispatches deferred
+    fullscreen/quit effects to the runner after the loop, clears pointer drag
+    state only when its session ends closed, skips command/probe work cancelled
+    by a later dismissal before reopening, and produces an exact focus target id
+    when replay explicitly moved focus.
+  - `modal_commands.blood`: the shared in-loop command executor and palette
+    activation wrapper used by both palette activations and queued root
+    commands, including chronological volume steps, fullscreen state tracking,
+    command-driven overlay dismissal, overlay opens from commands, respecting
+    the live query-blur batch flag instead of clearing it during replay, the
+    shared modifier gate for trailing shortcuts-handoff keys, direct capture
+    feeding for every queued raw key and raw field chord while capture is
+    active, shortcut capture key/text feeding during handoff, refresh and
+    overlay close on capture completion, shortcut button activation (capture,
+    reset, close), and quit cleanup.
+  - `modal_focus_ring.blood`: the `PlayerHandoffFocus` state machine and exact
+    widget-id mapping for browser, palette, and shortcuts focus rings including
+    the focusable `overlays` and list containers in native Blood order, windowed
+    row stepping with wrap in both directions, unshifted Space/Enter button
+    predicates, and focus target resolution including active shortcut capture.
+  - `modal_replay_ops.blood`: browser and palette deferred-op routing through
+    the unified handoff target that applies the focus ring, normal query
+    editing, button activation, modal-filtered raw-key shortcut dispatch,
+    canvas command dispatch, pointer-drag handoff, close retargeting, and
+    shortcut capture feeding without duplicating replay logic.
+  - `modal_handoff.blood` / `modal_runner_step.blood`: the replay state
+    bundle, single `PlayerHandoffTarget` mode shared by every modal stream,
+    destination-aware palette and shortcuts close-button ids, modal command
+    classification, handoff clearing and close-retarget helpers for
+    browser/palette/shortcuts, and the runner-side modal step that sends
+    `FocusNode` for an explicit handoff focus target or falls back to browser
+    query restore and top-overlay focus after replay.
+  - `overlay_keys.blood`: command, session-keyed palette row, and
+    session-keyed browser row key builders shared by the overlay view and
+    overlay tests.
+  - `browser_provenance.blood`: `ui.TextField` replay through `PlayerFieldOp`,
+    applying same-document `NativeChange` changes verbatim,
+    `player_field_on_input` routing all query edits, caret and selection moves,
+    pointer clicks and drags, and clipboard operations through the deferred
+    `PlayerFieldOp` queue while the modal is topmost, capturing field-start
+    clicks at byte zero before stale text revisions, extending
+    selections through field and window-root pointer drags even beyond field
+    bounds, clearing drag state on pointer up or cancel, tracking field
+    focus/blur messages so blurred click replay uses zero horizontal scroll,
+    locking shortcut-capture focus against backdrop pointer presses, ignoring
+    stale selection offsets while applying type, IME commit, and paste changes
+    after navigation, preserving directional selection anchors across
+    range-edit replay, rebuilding a clean post-navigation field across
+    repaints so undo and redo keep only post-navigation edits, remapping the
+    caret onto the surviving query, keeping intercepted copy/cut/paste in FIFO
+    operation order, forwarding pending palette and browser modified keys
+    (including registered modal shortcuts) as raw key ops plus
+    pending-browser and pending-palette tab/shift-tab handoff ops whenever
+    modal work is pending while excluding plain text, capturing Tab and
+    Shift+Tab from root modal containers with pending work, capturing modified
+    Escape chords while reserving bare Escape and Tab, and applying the painted
+    field's stateless horizontal-scroll formula in the hostless hit fallback
+    only for focused clicks. `player_post_nav_clipboard_tests.blood` covers
+    repaint-free palette
+    and browser field-start clicks plus uninterrupted browser clipboard
+    batches, `player_modal_v27_tests.blood` covers stale clicks, modal session
+    ordering, scrolled field clicks, capture focus locks, pointer drag
+    survival, and repeated toggle XOR, and `player_modal_v28_tests.blood`
+    covers browser session isolation, blurred-field zero-scroll clicks,
+    backdrop capture locking, palette-to-browser drag transfer, fullscreen
+    escape chronology, shortcuts navigation chronology, and relative speed/
+    volume/audio-track command composition, and `player_modal_v29_tests.blood`
+    covers committed-query hidden toggles, reopened focus restoration versus
+    explicit tab focus, session-keyed palette releases, mixed root and palette
+    command order, palette-to-shortcuts navigation handoff, saturating volume
+    steps, and queued query plus wheel scroll replay, and
+    `player_modal_v30_tests.blood` covers blur-aware focus restoration,
+    canvas handoff for deferred palette commands, replacement dismissals,
+    session-keyed header action releases, and shortcuts page navigation, and
+    `player_modal_v31_tests.blood` covers modifier-preserving palette canvas
+    handoff, blur-aware browser and palette focus after activation, stale
+    shortcuts rebind and reset releases, eager browser session replacement,
+    stale header releases across sessions, and direct versus handoff browser
+    page movement, `player_modal_v32_tests.blood` covers replay preserving
+    query blur, delayed probe failures preserving newer browser focus,
+    rebound clipboard/Enter/function/modifier chords during canvas handoff,
+    uppercase canvas fallback, and chained shortcuts opens from handoff, and
+    `player_modal_v33_tests.blood` covers delayed probe error banners keeping
+    the selected row visible or detached scroll preserved, direct palette
+    shift-tab handoffs focusing browser close, rebound modal shortcuts during
+    shortcuts handoff, and shifted Escape rebinds surviving canvas handoff,
+    and `player_modal_v34_tests.blood` covers chronological shift-tab close
+    handoffs without repaint or across revealed browsers and palettes, shared
+    modifier gating for rebound shortcuts during shortcuts handoff, and
+    browser file activation forwarding trailing playback keys to the canvas,
+    `player_modal_v35_tests.blood` covers lifecycle ops clearing stale
+    handoffs, retargeting trailing ops to exposed surfaces after modal close,
+    browser/palette focus-ring stepping and button activation, and shortcut
+    focus-ring capture at compact viewport sizes, and
+    `player_modal_v36_tests.blood` covers stale-row prevention after pending
+    query edits, full Tab/Shift+Tab parity with native focusable containers for
+    browser, palette, and shortcuts, registered modal shortcut capture during
+    shortcut handoff, chained browser-to-palette-to-canvas handoff, and
+    shifted Space leaving modal buttons inactive.
+  - `overlays_view.blood`, `overlays_shortcuts_view.blood`,
+    `overlays_ghost.blood`, and `overlays_layout.blood`: responsive browser,
+    command palette, and keyboard-shortcuts dialogs with a persistent
+    `"overlays"` modal barrier carrying the root input handler while any
+    overlay is open, modal scrims that stay non-blocking, caller-owned text
+    fields, one unconditional `v.on_input` handler per search field that
+    routes ordinary edits, caret and selection moves, pointer clicks and
+    drags, and clipboard operations through the deferred field-op queue so
+    one active field owns text and selection across repaints and modal
+    transitions; compact sizing for small and intermediate viewports,
+    exact-height fixed rows and fixed-height action buttons that keep selected
+    actions inside the list and dialog, inline range titles and single-line
+    truncated banners and rows, field-scoped navigation keys, and wheel input
+    on the browser, palette, and windowed shortcuts lists. Browser rows are
+    keyed by little-endian session id followed by raw directory and filename
+    bytes and palette rows by session id paired with command identity so stale
+    presses cancel across query and session repaints; browser row activations
+    also stamp the current browser session id, shortcuts list rows are keyed by
+    session id and row index, and browser, palette, and shortcuts header
+    actions sit inside session-keyed rows and stamp the current session id so
+    presses cannot survive session replacement. Palette and browser query keys
+    forward page navigation through deferred page ops into shortcuts and
+    browser handoffs. Only the topmost
+    active modal renders interactive controls; a previously committed ghost
+    keeps only empty layout containers and an invisible non-editable route
+    placeholder during the opening batch so frozen pointer routes cannot emit
+    stale button clicks or edit hidden text after a modal switch. Shortcut
+    rows highlight the keyboard-selected binding and keep arrow, page, home,
+    end, and wheel scrolling clamped on resize while buttons remain reachable
+    with Tab and Enter; during key capture the dialog's reset, close, and
+    rebind controls render inert and pointer presses lock focus back to the
+    capture control.
+  - `runner.blood`: the event loop drains the chronological modal queue and
+    then runs probe outcomes in the same turn, restores keyboard focus to the
+    reopened browser search field after a failed interactive probe only when
+    the browser was closed, or after a deferred directory entry, and
+    invalidates the main window whenever modal operations or probe failures
+    change visible state.
+  - `pending_actions.blood`: pause/resume/seek/speed/audio-track/mute/volume
+    pending-action application inside the player step, advancing the pending
+    volume percentage with saturation at 0% and 100% per step before applying
+    it, and advancing audio tracks by the accumulated next-track count modulo
+    the track list so repeated shortcut/palette commands compose
+    chronologically.
+  - `probe_slot.blood`: pending probe request/outcome slot, superseding open-id
+    matching, stale-result rejection, interactive probe error surfacing that
+    reopens a closed browser with the previous selection visible above the
+    error banner while annotating an already-open newer browser session and
+    reclamping its scroll for the shorter banner layout, and the token-woken
+    probe worker loop.
   - `ui_clock.blood`: audio health observation, clock anchoring and updates,
     live audio-clock refresh before controls (skipped while `.Ended` so the
     terminal position stays frozen), silent fallback, and picture
@@ -416,7 +715,7 @@ Run from the repository root after `blood build`:
   clock. `--headless` uses an offscreen window and the in-memory fake audio
   layer with opt-in real-time pacing for CI and tests. The visible path uses
   real ALSA.
-  Blood `0.0.25` lacks a usable `Thread.spawn` path for this worker, so the
+  Blood `0.0.26` lacks a usable `Thread.spawn` path for this worker, so the
   audio thread runs in a scoped `std.tasks.PoolTasks` fork over non-blocking
   ALSA writes, bounded command/reply channels, and short `Channel.recv_timeout`
   pacing waits instead of blocking native poll on pool tasks, including bounded
@@ -443,7 +742,7 @@ Run from the repository root after `blood build`:
   audio frame count, and sample rate. Invalid or rejected libraries (including
   `/usr/lib`), missing paths, demux errors, and decoder errors print a typed
   diagnostic to stderr and exit 1.
-- `./bobine [--] <file.mkv|file.mp4> [--device NAME] [--ffmpeg-lib-dir DIR] [--volume N] [--mute] [--headless] [--play-to-end] [--duration-ms N] [--exit-at-ms N] [--pause-at-ms N] [--pause-ms N] [--seek-at-ms N] [--seek-to-ms N | --seek-delta-ms S] [--open-second PATH] [--open-second-at-ms N] [--speed-milli N] [--speed-at-ms N --speed-to-milli N] [--audio-track ID] [--switch-audio-at-ms N --switch-audio-track ID] [--report]`
+- `./bobine [--] <file.mkv|file.mp4> [--device NAME] [--ffmpeg-lib-dir DIR] [--volume N] [--mute] [--headless] [--play-to-end] [--duration-ms N] [--exit-at-ms N] [--pause-at-ms N] [--pause-ms N] [--seek-at-ms N] [--seek-to-ms N | --seek-delta-ms S] [--open-second PATH] [--open-second-at-ms N] [--speed-milli N] [--speed-at-ms N --speed-to-milli N] [--audio-track ID] [--switch-audio-at-ms N --switch-audio-track ID] [--theme dark|light|high-contrast] [--reduced-motion] [--report]`
   opens a single local H.264/AAC Matroska or MP4 film and plays it through the
   UI event loop with the demux, video, and audio workers. Options map directly
   onto `PlayerConfig`; the `--` marker lets filenames start with `-`, and
@@ -455,14 +754,22 @@ Run from the repository root after `blood build`:
   `--speed-to-milli` script a speed change and must be used together.
   `--audio-track` selects an initial audio track number;
   `--switch-audio-at-ms` and `--switch-audio-track` script an audio track
-  switch and must be used together. `--headless` uses an offscreen window and
-  the real-time-paced fake audio layer; the visible path uses ALSA. `--report`
-  prints the player report in the headless path, which runs automatically for
-  `--headless`. `Space`/`K` pauses and resumes, `Left`/`Right`/`J`/`L` seek
-  back and forward 5 seconds, `Up`/`Down` change volume, `M` toggles mute,
-  `A` cycles the audio track, `[`/`]` lower and raise playback speed, `.`
-  steps one frame while paused, `F` toggles fullscreen, and `Q`/`Esc` closes
-  (leaving fullscreen first). Queue, report, and playback details live in
+  switch and must be used together. `--theme` selects the initial Dark, Light,
+  or High Contrast theme, and `--reduced-motion` starts with reduced motion.
+  `--headless` uses an offscreen window and the real-time-paced fake audio
+  layer; the visible path uses ALSA. `--report` prints the player report in the
+  headless path, which runs automatically for `--headless`. `Space`/`K` pauses
+  and resumes, `Left`/`Right`/`J`/`L` seek back and forward 5 seconds,
+  `Up`/`Down` change volume, `M` toggles mute, `A` cycles the audio track,
+  `[`/`]` lower and raise playback speed, `.` steps one frame while paused,
+  `F` toggles fullscreen, `Ctrl+O` opens the file browser, `Ctrl+K`/`Ctrl+P`
+  opens the command palette, the mouse wheel scrolls the browser, palette, and
+  shortcuts lists, `Ctrl+,` opens keyboard shortcuts where arrows, PageUp,
+  PageDown, Home, and End navigate all bindings,
+  `Ctrl+Shift+T` cycles the theme, `Ctrl+Shift+M` toggles reduced motion, and
+  `Q` quits. `Esc` dismisses the topmost overlay in priority order
+  `ShortcutCapture -> Menu -> Palette -> FileBrowser`, leaves fullscreen next,
+  and never quits playback. Queue, report, and playback details live in
   `pipeline/player/` and decisions `0007` and `0008`. Invalid options, duplicate
   paths, and mode conflicts print an actionable diagnostic to stderr and exit 2.
   Missing files and decode errors print an actionable diagnostic to stderr and

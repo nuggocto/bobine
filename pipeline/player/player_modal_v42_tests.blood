@@ -1,0 +1,562 @@
+namespace bobine.pipeline
+
+priv fn player_v42_cfg() -> PlayerConfig {
+    PlayerConfig {
+        path: std.path.OsPath.from_str("/dir/film.mkv")
+        headless: true
+    }
+}
+
+priv fn player_v42_next(
+    mut runner: ui.app.Runner<PlayerWinId, PlayerMsg>,
+    mut state: PlayerState,
+) needs { ui.WindowHost } {
+    assert runner.next(
+        mut state,
+        player_declare_shell,
+        player_regression_runner_draw,
+        player_handle_msg,
+    )
+}
+
+priv fn player_v42_step(
+    mut runner: ui.app.Runner<PlayerWinId, PlayerMsg>,
+    mut state: PlayerState,
+    cfg: PlayerConfig,
+) needs { ui.WindowHost, bobine.browser.DirReader } {
+    player_v42_next(mut runner, mut state)
+    player_review_control_turn(mut runner, mut state, cfg)
+    player_post_nav_repaint(mut runner, mut state)
+}
+
+priv fn player_v42_key(
+    mut runner: ui.app.Runner<PlayerWinId, PlayerMsg>,
+    mut state: PlayerState,
+    cfg: PlayerConfig,
+    host: u64,
+    code: i32,
+    mods: u32,
+    separated: bool,
+) needs { ui.WindowHost, bobine.browser.DirReader } {
+    player_post_nav_host_key(host, code, mods)
+    if separated {
+        player_v42_step(mut runner, mut state, cfg)
+    }
+}
+
+priv fn player_v42_text(
+    mut runner: ui.app.Runner<PlayerWinId, PlayerMsg>,
+    mut state: PlayerState,
+    cfg: PlayerConfig,
+    host: u64,
+    code: i32,
+    separated: bool,
+) needs { ui.WindowHost, bobine.browser.DirReader } {
+    player_post_nav_host_text(host, code)
+    if separated {
+        player_v42_step(mut runner, mut state, cfg)
+    }
+}
+
+priv fn player_v42_rebind_mute_f2(mut state: PlayerState) {
+    let chord = ui.KeyChord {
+        key_code: ui.tokens.KEY_F1 + 1u32
+        mods: 0u16
+    }
+    assert state.shortcuts.rebind(.ToggleMute, chord, .ClearExisting) is .Bound
+}
+
+priv fn player_v42_rebound_palette_fullscreen(
+    separated: bool,
+    use_text: bool,
+) needs { ui.WindowHost, bobine.browser.DirReader } {
+    let state = player_browser_queue_state()
+    state.fullscreen = true
+    let chord = ui.KeyChord { key_code: 109u32, mods: 0u16 }
+    assert state.shortcuts.rebind(
+        .OpenCommandPalette,
+        chord,
+        .ClearExisting,
+    ) is .Bound
+    let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+    defer runner.close()
+    let cfg = player_v42_cfg()
+    player_replay_open_browser_ready(mut runner, mut state, cfg)
+    let host: u64 = runner.window_handle(.Main)
+    player_post_nav_host_text(host, 50i32)
+    player_v42_step(mut runner, mut state, cfg)
+    assert state.file_browser.open
+    assert state.file_browser.query == "2"
+    assert state.fullscreen
+    player_v42_key(
+        mut runner,
+        mut state,
+        cfg,
+        host,
+        ui.engine.HOST_KEY_ENTER,
+        0u32,
+        separated,
+    )
+    if use_text {
+        player_v42_text(mut runner, mut state, cfg, host, 109i32, separated)
+    } else {
+        player_v42_key(mut runner, mut state, cfg, host, 109i32, 0u32, separated)
+    }
+    player_v42_key(
+        mut runner,
+        mut state,
+        cfg,
+        host,
+        ui.engine.HOST_KEY_ESCAPE,
+        0u32,
+        separated,
+    )
+    player_v42_step(mut runner, mut state, cfg)
+    assert state.fullscreen
+    assert state.probe_active
+    assert player_controls_test_path_eq(
+        state.pending_browser_open_path,
+        b"/dir/clip_2.mkv",
+    )
+    assert !state.palette.open
+    assert !state.file_browser.open
+}
+
+test "v42 fullscreen rebound palette key m keeps fullscreen batched" {
+    provide { ui.WindowHost } {
+        provide { bobine.browser.DirReader.Memory(player_v37_browser_tree()) } {
+            player_v42_rebound_palette_fullscreen(false, false)
+        }
+    }
+}
+
+test "v42 fullscreen rebound palette key m keeps fullscreen separated" {
+    provide { ui.WindowHost } {
+        provide { bobine.browser.DirReader.Memory(player_v37_browser_tree()) } {
+            player_v42_rebound_palette_fullscreen(true, false)
+        }
+    }
+}
+
+test "v42 fullscreen rebound palette text m keeps fullscreen batched" {
+    provide { ui.WindowHost } {
+        provide { bobine.browser.DirReader.Memory(player_v37_browser_tree()) } {
+            player_v42_rebound_palette_fullscreen(false, true)
+        }
+    }
+}
+
+test "v42 fullscreen rebound palette text m keeps fullscreen separated" {
+    provide { ui.WindowHost } {
+        provide { bobine.browser.DirReader.Memory(player_v37_browser_tree()) } {
+            player_v42_rebound_palette_fullscreen(true, true)
+        }
+    }
+}
+
+priv fn player_v42_ctrl_o_escape_f2(
+    separated: bool,
+) needs { ui.WindowHost, bobine.browser.DirReader } {
+    let state = player_browser_queue_state()
+    player_v42_rebind_mute_f2(mut state)
+    let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+    defer runner.close()
+    let cfg = player_v42_cfg()
+    player_provenance_open_runner(mut runner, mut state)
+    let host: u64 = runner.window_handle(.Main)
+    player_v42_key(mut runner, mut state, cfg, host, 111i32, 1u32, separated)
+    player_v42_key(
+        mut runner,
+        mut state,
+        cfg,
+        host,
+        ui.engine.HOST_KEY_ESCAPE,
+        0u32,
+        separated,
+    )
+    player_v42_key(
+        mut runner,
+        mut state,
+        cfg,
+        host,
+        ui.engine.HOST_KEY_F2,
+        0u32,
+        separated,
+    )
+    player_v42_step(mut runner, mut state, cfg)
+    assert state.pending_mute_toggle
+    assert !state.file_browser.open
+    assert !state.palette.open
+}
+
+test "v42 ctrl+o escape rebound f2 mutes batched" {
+    provide { ui.WindowHost } {
+        provide { bobine.browser.DirReader.Memory(player_v37_browser_tree()) } {
+            player_v42_ctrl_o_escape_f2(false)
+        }
+    }
+}
+
+test "v42 ctrl+o escape rebound f2 mutes separated" {
+    provide { ui.WindowHost } {
+        provide { bobine.browser.DirReader.Memory(player_v37_browser_tree()) } {
+            player_v42_ctrl_o_escape_f2(true)
+        }
+    }
+}
+
+priv fn player_v42_ctrl_k_escape_f2(
+    separated: bool,
+) needs { ui.WindowHost, bobine.browser.DirReader } {
+    let state = player_browser_queue_state()
+    player_v42_rebind_mute_f2(mut state)
+    let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+    defer runner.close()
+    let cfg = player_v42_cfg()
+    player_provenance_open_runner(mut runner, mut state)
+    let host: u64 = runner.window_handle(.Main)
+    player_v42_key(mut runner, mut state, cfg, host, 107i32, 1u32, separated)
+    player_v42_key(
+        mut runner,
+        mut state,
+        cfg,
+        host,
+        ui.engine.HOST_KEY_ESCAPE,
+        0u32,
+        separated,
+    )
+    player_v42_key(
+        mut runner,
+        mut state,
+        cfg,
+        host,
+        ui.engine.HOST_KEY_F2,
+        0u32,
+        separated,
+    )
+    player_v42_step(mut runner, mut state, cfg)
+    assert state.pending_mute_toggle
+    assert !state.palette.open
+    assert !state.file_browser.open
+}
+
+test "v42 ctrl+k escape rebound f2 mutes batched" {
+    provide { ui.WindowHost } {
+        provide {
+            bobine.browser.DirReader.Memory(bobine.browser.MemoryDirTree { dirs: [] }),
+        } {
+            player_v42_ctrl_k_escape_f2(false)
+        }
+    }
+}
+
+test "v42 ctrl+k escape rebound f2 mutes separated" {
+    provide { ui.WindowHost } {
+        provide {
+            bobine.browser.DirReader.Memory(bobine.browser.MemoryDirTree { dirs: [] }),
+        } {
+            player_v42_ctrl_k_escape_f2(true)
+        }
+    }
+}
+
+priv fn player_v42_painted_browser_z_escape_f2(
+    separated: bool,
+) needs { ui.WindowHost, bobine.browser.DirReader } {
+    let state = player_browser_queue_state()
+    player_v42_rebind_mute_f2(mut state)
+    let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+    defer runner.close()
+    let cfg = player_v42_cfg()
+    player_review_open_dialog(mut runner, mut state, cfg, true)
+    let host: u64 = runner.window_handle(.Main)
+    player_v42_key(mut runner, mut state, cfg, host, 122i32, 0u32, separated)
+    player_v42_key(
+        mut runner,
+        mut state,
+        cfg,
+        host,
+        ui.engine.HOST_KEY_ESCAPE,
+        0u32,
+        separated,
+    )
+    player_v42_key(
+        mut runner,
+        mut state,
+        cfg,
+        host,
+        ui.engine.HOST_KEY_F2,
+        0u32,
+        separated,
+    )
+    player_v42_step(mut runner, mut state, cfg)
+    assert state.pending_mute_toggle
+    assert !state.file_browser.open
+    assert !state.palette.open
+}
+
+test "v42 painted browser z escape rebound f2 mutes batched" {
+    provide { ui.WindowHost } {
+        provide { bobine.browser.DirReader.Memory(player_v37_browser_tree()) } {
+            player_v42_painted_browser_z_escape_f2(false)
+        }
+    }
+}
+
+test "v42 painted browser z escape rebound f2 mutes separated" {
+    provide { ui.WindowHost } {
+        provide { bobine.browser.DirReader.Memory(player_v37_browser_tree()) } {
+            player_v42_painted_browser_z_escape_f2(true)
+        }
+    }
+}
+
+priv fn player_v42_painted_palette_z_escape_f2(
+    separated: bool,
+) needs { ui.WindowHost, bobine.browser.DirReader } {
+    let state = player_browser_queue_state()
+    player_v42_rebind_mute_f2(mut state)
+    let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+    defer runner.close()
+    let cfg = player_v42_cfg()
+    player_review_open_dialog(mut runner, mut state, cfg, false)
+    let host: u64 = runner.window_handle(.Main)
+    player_v42_key(mut runner, mut state, cfg, host, 122i32, 0u32, separated)
+    player_v42_key(
+        mut runner,
+        mut state,
+        cfg,
+        host,
+        ui.engine.HOST_KEY_ESCAPE,
+        0u32,
+        separated,
+    )
+    player_v42_key(
+        mut runner,
+        mut state,
+        cfg,
+        host,
+        ui.engine.HOST_KEY_F2,
+        0u32,
+        separated,
+    )
+    player_v42_step(mut runner, mut state, cfg)
+    assert state.pending_mute_toggle
+    assert !state.palette.open
+    assert !state.file_browser.open
+}
+
+test "v42 painted palette z escape rebound f2 mutes batched" {
+    provide { ui.WindowHost } {
+        provide {
+            bobine.browser.DirReader.Memory(bobine.browser.MemoryDirTree { dirs: [] }),
+        } {
+            player_v42_painted_palette_z_escape_f2(false)
+        }
+    }
+}
+
+test "v42 painted palette z escape rebound f2 mutes separated" {
+    provide { ui.WindowHost } {
+        provide {
+            bobine.browser.DirReader.Memory(bobine.browser.MemoryDirTree { dirs: [] }),
+        } {
+            player_v42_painted_palette_z_escape_f2(true)
+        }
+    }
+}
+
+priv fn player_v42_painted_browser_z_f2(
+    separated: bool,
+) needs { ui.WindowHost, bobine.browser.DirReader } {
+    let state = player_browser_queue_state()
+    player_v42_rebind_mute_f2(mut state)
+    let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+    defer runner.close()
+    let cfg = player_v42_cfg()
+    player_review_open_dialog(mut runner, mut state, cfg, true)
+    let host: u64 = runner.window_handle(.Main)
+    player_v42_key(mut runner, mut state, cfg, host, 122i32, 0u32, separated)
+    player_v42_key(
+        mut runner,
+        mut state,
+        cfg,
+        host,
+        ui.engine.HOST_KEY_F2,
+        0u32,
+        separated,
+    )
+    player_v42_step(mut runner, mut state, cfg)
+    assert state.file_browser.open
+    assert !state.pending_mute_toggle
+}
+
+test "v42 painted browser z rebound f2 keeps browser open batched" {
+    provide { ui.WindowHost } {
+        provide { bobine.browser.DirReader.Memory(player_v37_browser_tree()) } {
+            player_v42_painted_browser_z_f2(false)
+        }
+    }
+}
+
+test "v42 painted browser z rebound f2 keeps browser open separated" {
+    provide { ui.WindowHost } {
+        provide { bobine.browser.DirReader.Memory(player_v37_browser_tree()) } {
+            player_v42_painted_browser_z_f2(true)
+        }
+    }
+}
+
+priv fn player_v42_painted_browser_click_open(
+    separated: bool,
+) needs { ui.WindowHost, bobine.browser.DirReader } {
+    let state = player_browser_queue_state()
+    state.vp_w = 960.0f32
+    state.vp_h = 540.0f32
+    let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+    defer runner.close()
+    let cfg = player_v42_cfg()
+    player_review_open_dialog(mut runner, mut state, cfg, true)
+    let host: u64 = runner.window_handle(.Main)
+    let clip_pos: u64 = player_edge_browser_entry_pos(state, b"clip_2.mkv")
+    let open_id: ui.Id =
+        player_controls_browser_row_id(state, clip_pos).child("browser-open")
+    let (cx, cy) = player_edge_button_center(mut runner, open_id)
+    player_v42_key(mut runner, mut state, cfg, host, 97i32, 1u32, separated)
+    player_v42_key(
+        mut runner,
+        mut state,
+        cfg,
+        host,
+        ui.engine.HOST_KEY_TAB,
+        2u32,
+        separated,
+    )
+    player_post_nav_host_click(host, cx, cy)
+    if separated {
+        player_v42_step(mut runner, mut state, cfg)
+    }
+    player_v42_step(mut runner, mut state, cfg)
+    assert state.probe_active
+    assert player_controls_test_path_eq(
+        state.pending_browser_open_path,
+        b"/dir/clip_2.mkv",
+    )
+}
+
+test "v42 painted browser ctrl+a shift+tab click open probes batched" {
+    provide { ui.WindowHost } {
+        provide { bobine.browser.DirReader.Memory(player_v37_browser_tree()) } {
+            player_v42_painted_browser_click_open(false)
+        }
+    }
+}
+
+test "v42 painted browser ctrl+a shift+tab click open probes separated" {
+    provide { ui.WindowHost } {
+        provide { bobine.browser.DirReader.Memory(player_v37_browser_tree()) } {
+            player_v42_painted_browser_click_open(true)
+        }
+    }
+}
+
+priv fn player_v42_painted_browser_click_hidden(
+    separated: bool,
+) needs { ui.WindowHost, bobine.browser.DirReader } {
+    let state = player_browser_queue_state()
+    state.vp_w = 960.0f32
+    state.vp_h = 540.0f32
+    let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+    defer runner.close()
+    let cfg = player_v42_cfg()
+    player_review_open_dialog(mut runner, mut state, cfg, true)
+    let host: u64 = runner.window_handle(.Main)
+    let hidden_id: ui.Id =
+        player_controls_browser_header_action_id(state, "browser-hidden")
+    let (hx, hy) = player_edge_button_center(mut runner, hidden_id)
+    player_v42_key(mut runner, mut state, cfg, host, 97i32, 1u32, separated)
+    player_v42_key(
+        mut runner,
+        mut state,
+        cfg,
+        host,
+        ui.engine.HOST_KEY_TAB,
+        2u32,
+        separated,
+    )
+    player_post_nav_host_click(host, hx, hy)
+    if separated {
+        player_v42_step(mut runner, mut state, cfg)
+    }
+    player_v42_step(mut runner, mut state, cfg)
+    assert state.file_browser.open
+    assert state.file_browser.show_hidden
+    assert !state.probe_active
+}
+
+test "v42 painted browser ctrl+a shift+tab click hidden toggles batched" {
+    provide { ui.WindowHost } {
+        provide { bobine.browser.DirReader.Memory(player_v37_browser_tree()) } {
+            player_v42_painted_browser_click_hidden(false)
+        }
+    }
+}
+
+test "v42 painted browser ctrl+a shift+tab click hidden toggles separated" {
+    provide { ui.WindowHost } {
+        provide { bobine.browser.DirReader.Memory(player_v37_browser_tree()) } {
+            player_v42_painted_browser_click_hidden(true)
+        }
+    }
+}
+
+priv fn player_v42_painted_browser_click_up(
+    separated: bool,
+) needs { ui.WindowHost, bobine.browser.DirReader } {
+    let state = player_browser_queue_state()
+    state.vp_w = 960.0f32
+    state.vp_h = 540.0f32
+    state.film_path = std.path.OsPath.from_str("/dir/sub/film.mkv")
+    let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+    defer runner.close()
+    let cfg = player_v42_cfg()
+    player_review_open_dialog(mut runner, mut state, cfg, true)
+    assert std.bytes.eq(state.file_browser.current_dir.view_of(), b"/dir/sub")
+    let host: u64 = runner.window_handle(.Main)
+    let up_id: ui.Id =
+        player_controls_browser_header_action_id(state, "browser-up")
+    let (ux, uy) = player_edge_button_center(mut runner, up_id)
+    player_v42_key(mut runner, mut state, cfg, host, 97i32, 1u32, separated)
+    player_v42_key(
+        mut runner,
+        mut state,
+        cfg,
+        host,
+        ui.engine.HOST_KEY_TAB,
+        2u32,
+        separated,
+    )
+    player_post_nav_host_click(host, ux, uy)
+    if separated {
+        player_v42_step(mut runner, mut state, cfg)
+    }
+    player_v42_step(mut runner, mut state, cfg)
+    assert state.file_browser.open
+    assert std.bytes.eq(state.file_browser.current_dir.view_of(), b"/dir")
+}
+
+test "v42 painted browser ctrl+a shift+tab click up navigates batched" {
+    provide { ui.WindowHost } {
+        provide { bobine.browser.DirReader.Memory(player_v30_tree()) } {
+            player_v42_painted_browser_click_up(false)
+        }
+    }
+}
+
+test "v42 painted browser ctrl+a shift+tab click up navigates separated" {
+    provide { ui.WindowHost } {
+        provide { bobine.browser.DirReader.Memory(player_v30_tree()) } {
+            player_v42_painted_browser_click_up(true)
+        }
+    }
+}

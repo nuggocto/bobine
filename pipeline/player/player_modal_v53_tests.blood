@@ -1,0 +1,209 @@
+namespace bobine.pipeline
+
+priv fn player_v53_cfg() -> PlayerConfig {
+    PlayerConfig {
+        path: std.path.OsPath.from_str("/dir/film.mkv")
+        headless: true
+    }
+}
+
+priv fn player_v53_next(
+    mut runner: ui.app.Runner<PlayerWinId, PlayerMsg>,
+    mut state: PlayerState,
+) needs { ui.WindowHost } {
+    assert runner.next(
+        mut state,
+        player_declare_shell,
+        player_regression_runner_draw,
+        player_handle_msg,
+    )
+}
+
+priv fn player_v53_focused_id(
+    mut runner: ui.app.Runner<PlayerWinId, PlayerMsg>,
+) -> ui.Id {
+    let slot_index_opt = runner.find_slot(.Main)
+    let .Some(slot_index) = slot_index_opt else {
+        assert false
+        return ui.Id.none()
+    }
+    let leased = runner.take_slot(slot_index)
+    let .Some(slot) = move leased else {
+        assert false
+        return ui.Id.none()
+    }
+    let focused: ui.Id = slot.session.scene.focused()
+    runner.restore_slot(slot_index, move slot)
+    focused
+}
+
+priv fn player_v53_step(
+    mut runner: ui.app.Runner<PlayerWinId, PlayerMsg>,
+    mut state: PlayerState,
+    cfg: PlayerConfig,
+) needs { ui.WindowHost, bobine.browser.DirReader } {
+    player_v53_next(mut runner, mut state)
+    player_review_control_turn(mut runner, mut state, cfg)
+    player_post_nav_repaint(mut runner, mut state)
+}
+
+priv fn player_v53_open_empty_surface(
+    vp_w: f32,
+    vp_h: f32,
+) -> (ui.app.Runner<PlayerWinId, PlayerMsg>, PlayerState, u64, PlayerConfig)
+    needs { ui.WindowHost } {
+    let state = player_browser_queue_state()
+    state.vp_w = vp_w
+    state.vp_h = vp_h
+    let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+    let cfg = player_v53_cfg()
+    player_provenance_open_runner(mut runner, mut state)
+    let host: u64 = runner.window_handle(.Main)
+    (runner, state, host, cfg)
+}
+
+priv fn player_v53_shift_tab_capture_case(
+    vp_w: f32,
+    vp_h: f32,
+) needs { ui.WindowHost } {
+    let tree = bobine.browser.MemoryDirTree { dirs: [] }
+    provide { bobine.browser.DirReader.Memory(tree) } {
+        let (runner, state, host, cfg) =
+            player_v53_open_empty_surface(vp_w, vp_h)
+        defer runner.close()
+        player_post_nav_host_key(host, 44i32, 1u32)
+        player_post_nav_host_key(host, ui.engine.HOST_KEY_TAB, 2u32)
+        player_v53_next(mut runner, mut state)
+        player_review_control_turn(mut runner, mut state, cfg)
+        player_post_nav_repaint(mut runner, mut state)
+        let (start, end) = player_handoff_shortcuts_window(state, false)
+        assert end > start
+        let expected_index: u64 = end - 1u64
+        assert player_v53_focused_id(mut runner)
+            == player_handoff_shortcuts_rebind_id(state, expected_index)
+        let expected_cmd = state.shortcuts.bindings[expected_index].command
+        player_post_nav_host_key(host, ui.engine.HOST_KEY_ENTER, 0u32)
+        player_v53_step(mut runner, mut state, cfg)
+        assert state.shortcuts.is_capturing()
+        assert state.shortcuts.capture_target == .Some(expected_cmd)
+        assert state.overlays.is_open(.ShortcutCapture)
+    }
+}
+
+test "v53 pending shift+tab survives repaint and enter starts capture compact" {
+    provide { ui.WindowHost } {
+        player_v53_shift_tab_capture_case(320.0f32, 180.0f32)
+    }
+}
+
+test "v53 pending shift+tab survives repaint and enter starts capture wide" {
+    provide { ui.WindowHost } {
+        player_v53_shift_tab_capture_case(960.0f32, 540.0f32)
+    }
+}
+
+priv fn player_v53_three_tabs_close_case(
+    vp_w: f32,
+    vp_h: f32,
+) needs { ui.WindowHost } {
+    let tree = bobine.browser.MemoryDirTree { dirs: [] }
+    provide { bobine.browser.DirReader.Memory(tree) } {
+        let (runner, state, host, cfg) =
+            player_v53_open_empty_surface(vp_w, vp_h)
+        defer runner.close()
+        player_post_nav_host_key(host, 44i32, 1u32)
+        player_post_nav_host_key(host, ui.engine.HOST_KEY_TAB, 0u32)
+        player_post_nav_host_key(host, ui.engine.HOST_KEY_TAB, 0u32)
+        player_post_nav_host_key(host, ui.engine.HOST_KEY_TAB, 0u32)
+        player_v53_next(mut runner, mut state)
+        player_review_control_turn(mut runner, mut state, cfg)
+        player_post_nav_repaint(mut runner, mut state)
+        assert player_v53_focused_id(mut runner)
+            == player_shortcuts_close_id(state.shortcuts_session_id)
+        player_post_nav_host_key(host, ui.engine.HOST_KEY_ENTER, 0u32)
+        player_v53_step(mut runner, mut state, cfg)
+        assert !state.shortcuts_panel_open
+        assert !state.overlays.is_open(.Menu)
+        assert state.overlays.topmost() is .None
+    }
+}
+
+test "v53 pending three tabs survives repaint and enter closes shortcuts compact" {
+    provide { ui.WindowHost } {
+        player_v53_three_tabs_close_case(320.0f32, 180.0f32)
+    }
+}
+
+test "v53 pending three tabs survives repaint and enter closes shortcuts wide" {
+    provide { ui.WindowHost } {
+        player_v53_three_tabs_close_case(960.0f32, 540.0f32)
+    }
+}
+
+priv fn player_v53_end_shift_tab_quit_case(
+    vp_w: f32,
+    vp_h: f32,
+) needs { ui.WindowHost } {
+    let tree = bobine.browser.MemoryDirTree { dirs: [] }
+    provide { bobine.browser.DirReader.Memory(tree) } {
+        let (runner, state, host, cfg) =
+            player_v53_open_empty_surface(vp_w, vp_h)
+        defer runner.close()
+        player_post_nav_host_key(host, 44i32, 1u32)
+        player_post_nav_host_key(host, ui.engine.HOST_KEY_END, 0u32)
+        player_post_nav_host_key(host, ui.engine.HOST_KEY_TAB, 2u32)
+        player_v53_next(mut runner, mut state)
+        player_review_control_turn(mut runner, mut state, cfg)
+        player_post_nav_repaint(mut runner, mut state)
+        let total: u64 = state.shortcuts.bindings.len()
+        assert total > 0u64
+        assert state.shortcuts_selected == total - 1u64
+        assert player_v53_focused_id(mut runner)
+            == player_handoff_shortcuts_rebind_id(state, total - 1u64)
+        player_post_nav_host_key(host, ui.engine.HOST_KEY_ENTER, 0u32)
+        player_v53_step(mut runner, mut state, cfg)
+        assert state.shortcuts.is_capturing()
+        assert state.shortcuts.capture_target == .Some(.Quit)
+        assert state.overlays.is_open(.ShortcutCapture)
+    }
+}
+
+test "v53 end shift+tab survives repaint and enter starts quit capture compact" {
+    provide { ui.WindowHost } {
+        player_v53_end_shift_tab_quit_case(320.0f32, 180.0f32)
+    }
+}
+
+test "v53 end shift+tab survives repaint and enter starts quit capture wide" {
+    provide { ui.WindowHost } {
+        player_v53_end_shift_tab_quit_case(960.0f32, 540.0f32)
+    }
+}
+
+priv fn player_v53_open_repaint_none_focus_case(vp_w: f32, vp_h: f32)
+    needs { ui.WindowHost } {
+    let tree = bobine.browser.MemoryDirTree { dirs: [] }
+    provide { bobine.browser.DirReader.Memory(tree) } {
+        let (runner, state, host, cfg) =
+            player_v53_open_empty_surface(vp_w, vp_h)
+        defer runner.close()
+        player_post_nav_host_key(host, 44i32, 1u32)
+        player_v53_step(mut runner, mut state, cfg)
+        assert state.shortcuts_panel_open
+        assert state.overlays.topmost() is .Some(.Menu)
+        assert player_v53_focused_id(mut runner).is_none()
+        assert state.pending_modal_ops.is_empty()
+    }
+}
+
+test "v53 shortcut open without tab keeps no focus after repaint compact" {
+    provide { ui.WindowHost } {
+        player_v53_open_repaint_none_focus_case(320.0f32, 180.0f32)
+    }
+}
+
+test "v53 shortcut open without tab keeps no focus after repaint wide" {
+    provide { ui.WindowHost } {
+        player_v53_open_repaint_none_focus_case(960.0f32, 540.0f32)
+    }
+}

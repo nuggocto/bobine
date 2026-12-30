@@ -1,0 +1,187 @@
+namespace bobine.pipeline
+
+test "wheel scrolling advances browser and palette lists to the last entry" {
+    let browser_state = player_controls_test_state()
+    browser_state.vp_w = 320.0f32
+    browser_state.vp_h = 180.0f32
+    browser_state.overlays.open(.FileBrowser)
+    browser_state.file_browser.open = true
+    player_overlay_test_add_entries(mut browser_state, 26u64)
+    let browser_scene = player_controls_scene_open(browser_state)
+    let .Some(browser_list) = browser_scene.rect_of(
+        player_controls_browser_id("browser-list"),
+    ) else {
+        assert false
+        return
+    }
+    let wx: f32 = browser_list.x + 4.0
+    let wy: f32 = browser_list.y + 4.0
+    let browser_visible: u64 = player_browser_visible_rows_for_state(browser_state)
+    let browser_max: u64 = 26u64 - browser_visible
+
+    browser_scene.input_with(
+        mut browser_state,
+        .Wheel { x: wx, y: wy, dy: -96.0 },
+        player_controls_scene_draw,
+        player_controls_scene_on,
+    )
+    assert browser_state.browser_scroll_top == 0u64
+
+    let guard: u64 = 0u64
+    while guard < 100u64 && browser_state.browser_scroll_top < browser_max {
+        browser_scene.input_with(
+            mut browser_state,
+            .Wheel { x: wx, y: wy, dy: 96.0 },
+            player_controls_scene_draw,
+            player_controls_scene_on,
+        )
+        guard += 1u64
+    }
+    assert browser_state.browser_scroll_top == browser_max
+    assert browser_state.file_browser.selected == 0u64
+    player_controls_scene_settle(mut browser_scene, browser_state)
+    assert browser_scene.rect_of(player_controls_browser_row_id(browser_state, 25u64)) is .Some(_)
+    assert browser_scene.rect_of(player_controls_browser_row_id(browser_state, 0u64)) is .None
+
+    ui.dispatch_with(
+        mut browser_scene,
+        mut browser_state,
+        PlayerMsg.BrowserHome,
+        player_controls_scene_draw,
+        player_controls_scene_on,
+    )
+    assert browser_state.browser_scroll_top == 0u64
+    assert browser_state.file_browser.selected == 0u64
+
+    let palette_state = player_controls_test_state()
+    palette_state.vp_w = 320.0f32
+    palette_state.vp_h = 180.0f32
+    palette_state.overlays.open(.Palette)
+    palette_state.palette.open_palette(palette_state.shortcuts)
+    let palette_scene = player_controls_scene_open(palette_state)
+    let .Some(palette_list) = palette_scene.rect_of(
+        player_controls_palette_id("palette-list"),
+    ) else {
+        assert false
+        return
+    }
+    let px: f32 = palette_list.x + 4.0
+    let py: f32 = palette_list.y + 4.0
+    let total_palette: u64 = palette_state.palette.matches.len()
+    let palette_visible: u64 = player_palette_visible_rows_for_state(palette_state)
+    let palette_max: u64 = total_palette - palette_visible
+
+    palette_scene.input_with(
+        mut palette_state,
+        .Wheel { x: px, y: py, dy: -96.0 },
+        player_controls_scene_draw,
+        player_controls_scene_on,
+    )
+    assert palette_state.palette_scroll_top == 0u64
+
+    let pguard: u64 = 0u64
+    while pguard < 100u64 && palette_state.palette_scroll_top < palette_max {
+        palette_scene.input_with(
+            mut palette_state,
+            .Wheel { x: px, y: py, dy: 96.0 },
+            player_controls_scene_draw,
+            player_controls_scene_on,
+        )
+        pguard += 1u64
+    }
+    assert palette_state.palette_scroll_top == palette_max
+    assert palette_state.palette.selected == 0u64
+    player_controls_scene_settle(mut palette_scene, palette_state)
+    assert palette_scene.rect_of(
+        player_controls_palette_row_id(
+            palette_state,
+            palette_state.palette.matches[total_palette - 1u64].command,
+        ),
+    ) is .Some(_)
+    assert palette_scene.rect_of(
+        player_controls_palette_row_id(
+            palette_state,
+            palette_state.palette.matches[0u64].command,
+        ),
+    ) is .None
+
+    ui.dispatch_with(
+        mut palette_scene,
+        mut palette_state,
+        PlayerMsg.PaletteHome,
+        player_controls_scene_draw,
+        player_controls_scene_on,
+    )
+    assert palette_state.palette_scroll_top == 0u64
+    assert palette_state.palette.selected == 0u64
+}
+
+test "resizing viewport reclamps overlay scroll and preserves wheel detachment" {
+    let state = player_controls_test_state()
+    state.vp_w = 960.0f32
+    state.vp_h = 540.0f32
+    state.overlays.open(.Palette)
+    state.palette.open_palette(state.shortcuts)
+    let scene = player_controls_scene_open(state)
+    ui.dispatch_with(
+        mut scene,
+        mut state,
+        PlayerMsg.PaletteEnd,
+        player_controls_scene_draw,
+        player_controls_scene_on,
+    )
+    let last: u64 = state.palette.matches.len() - 1u64
+    assert state.palette.selected == last
+    ui.dispatch_with(
+        mut scene,
+        mut state,
+        PlayerMsg.Changed {
+            info: ui.WindowInfo {
+                w: 320.0f32
+                h: 180.0f32
+                scale: 1.0f32
+                focused: true
+            }
+        },
+        player_controls_scene_draw,
+        player_controls_scene_on,
+    )
+    scene.input_with(
+        mut state,
+        .Resize { width: 320.0f32, height: 180.0f32 },
+        player_controls_scene_draw,
+        player_controls_scene_on,
+    )
+    player_controls_scene_settle(mut scene, state)
+    assert !state.palette_scroll_detached
+    let .Some(list) = scene.rect_of(player_controls_palette_id("palette-list")) else {
+        assert false
+        return
+    }
+    let .Some(row) = scene.rect_of(
+        player_controls_palette_row_id(state, state.palette.matches[last].command),
+    ) else {
+        assert false
+        return
+    }
+    assert player_controls_inside(list, 320.0, 180.0)
+    assert player_controls_within(row, list)
+
+    let detached_state = player_controls_test_state()
+    detached_state.vp_w = 320.0f32
+    detached_state.vp_h = 180.0f32
+    detached_state.overlays.open(.Palette)
+    detached_state.palette.open_palette(detached_state.shortcuts)
+    let cmds = ui.Cmds.new<PlayerMsg>()
+    player_handle_msg(mut detached_state, PlayerMsg.PaletteScroll { delta: 100i64 }, mut cmds)
+    assert detached_state.palette_scroll_detached
+    let total: u64 = detached_state.palette.matches.len()
+    let compact_visible: u64 = player_palette_visible_rows_for_state(detached_state)
+    assert detached_state.palette_scroll_top == total - compact_visible
+    assert detached_state.palette.selected == 0u64
+    player_overlay_test_resize(mut detached_state, 960.0f32, 540.0f32)
+    let large_visible: u64 = player_palette_visible_rows_for_state(detached_state)
+    assert detached_state.palette_scroll_top == total - large_visible
+    assert detached_state.palette.selected == 0u64
+    assert detached_state.palette_scroll_detached
+}
