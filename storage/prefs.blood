@@ -1,0 +1,256 @@
+namespace bobine.storage
+
+priv const PREFS_LIMIT: u64 = 262_144
+
+pub struct BobinePrefs {
+    pub theme: bobine.controls.ThemeKind = .Dark
+    pub theme_file: Option<str> = .None
+    pub motion: bobine.controls.MotionSetting = .System
+    pub default_audio_lang: str = ""
+    pub default_subtitle_lang: str = ""
+    pub secondary_subtitle_lang: str = ""
+    pub subtitle_scale_pct: u32 = 100
+    pub replay_lead_in_ms: u32 = 300
+    pub pause_at_cue_end: bool = false
+    pub shortcuts: bobine.controls.ShortcutMap = bobine.controls.ShortcutMap.defaults()
+}
+
+@derive(Copy, Eq, Show)
+pub enum PrefsAccess {
+    ReadWrite
+    ReadOnly
+    Private
+}
+
+@derive(Eq, Show)
+pub enum PrefsError {
+    TooLarge
+    Syntax(toml.Error)
+    Edit(toml.EditError)
+    Invalid(str)
+    UnknownKey(str)
+    InvalidUtf8
+    ReadOnly
+    Io(std.sys.IoKind)
+}
+
+priv fn command_key(command: bobine.controls.CommandId) -> str {
+    match command {
+        .TogglePause => "toggle_pause",
+        .SeekBack => "seek_back",
+        .SeekForward => "seek_forward",
+        .SeekBackLong => "seek_back_long",
+        .SeekForwardLong => "seek_forward_long",
+        .StepFrame => "step_frame",
+        .VolumeUp => "volume_up",
+        .VolumeDown => "volume_down",
+        .ToggleMute => "toggle_mute",
+        .ToggleFullscreen => "toggle_fullscreen",
+        .SpeedUp => "speed_up",
+        .SpeedDown => "speed_down",
+        .SpeedReset => "speed_reset",
+        .NextAudioTrack => "next_audio_track",
+        .OpenFileBrowser => "open_file_browser",
+        .OpenCommandPalette => "open_command_palette",
+        .OpenShortcuts => "open_shortcuts",
+        .CycleTheme => "cycle_theme",
+        .ToggleReducedMotion => "toggle_reduced_motion",
+        .ToggleSeriesFolder => "toggle_series_folder",
+        .SaveLanguagePreferences => "save_language_preferences",
+        .SubtitleDelayEarlier => "subtitle_delay_earlier",
+        .SubtitleDelayLater => "subtitle_delay_later",
+        .SubtitleDelayReset => "subtitle_delay_reset",
+        .Quit => "quit",
+    }
+}
+
+priv fn prefs_string(entry: toml.Entry) -> str fails { PrefsError } {
+    let .Str(value) = entry.value else { fail .Invalid(entry.key.clone()) }
+    value.clone()
+}
+
+priv fn prefs_number(entry: toml.Entry, lo: i64, hi: i64) -> u32 fails { PrefsError } {
+    let .Int(value) = entry.value else { fail .Invalid(entry.key.clone()) }
+    std.num.clamp(value, lo, hi).to_u32()
+}
+
+priv fn set_shortcut(mut map: bobine.controls.ShortcutMap, entry: toml.Entry) fails { PrefsError } {
+    let raw = prefs_string(entry)?
+    let .Some(chord) = bobine.controls.parse_chord(raw) else { fail .Invalid(entry.key.clone()) }
+    for i in 0..map.bindings.len() {
+        let binding = map.bindings[i]
+        let key = command_key(binding.command)
+        let secondary = entry.key == "${key}_secondary"
+        if entry.key != key && !secondary { continue }
+        if !binding.accepts_chord(chord, secondary) { fail .Invalid(entry.key.clone()) }
+
+        if secondary {
+            map.bindings[i].secondary = if chord.key_code == 0 { .None } else { .Some(chord) }
+        } else {
+            map.bindings[i].primary = chord
+        }
+        return
+    }
+    fail .UnknownKey(entry.key.clone())
+}
+
+priv fn read_shortcuts(value: toml.Value) -> bobine.controls.ShortcutMap fails { PrefsError } {
+    let .Table(entries) = value else { fail .Invalid("shortcuts") }
+    let map = bobine.controls.ShortcutMap.defaults()
+    for entry in entries { set_shortcut(mut map, entry)? }
+
+    // Validate the final map so a swap is independent of TOML key order.
+    for i in 0..map.bindings.len() {
+        let binding = map.bindings[i]
+        let key = command_key(binding.command)
+        if binding.primary.key_code != 0 && map.find_command(binding.primary) != .Some(binding.command) {
+            fail .Invalid(key)
+        }
+        if binding.secondary is .Some(sec) {
+            if map.find_command(sec) != .Some(binding.command) { fail .Invalid(key) }
+            if sec == binding.primary { map.bindings[i].secondary = .None }
+        }
+    }
+    map
+}
+
+pub fn prefs_parse_toml(raw: str) -> BobinePrefs fails { PrefsError } {
+    if raw.len() > PREFS_LIMIT { fail .TooLarge }
+    let root = toml.parse(raw) catch { e => fail .Syntax(e) }
+    let .Table(entries) = root else { fail .Invalid("root") }
+    let prefs = BobinePrefs {}
+    for entry in entries {
+        match entry.key {
+            "theme" => {
+                let .Some(kind) = bobine.controls.ThemeKind.parse(prefs_string(entry)?) else {
+                    fail .Invalid("theme")
+                }
+                prefs.theme = kind
+            },
+            "theme_file" => {
+                let path = prefs_string(entry)?
+                if !path.is_empty() { prefs.theme_file = .Some(path) }
+            },
+            "motion" => {
+                prefs.motion = match prefs_string(entry)? {
+                    "system" => .System,
+                    "full" => .Full,
+                    "reduced" => .Reduced,
+                    _ => fail .Invalid("motion"),
+                }
+            },
+            "default_audio_lang" => { prefs.default_audio_lang = prefs_string(entry)? },
+            "default_subtitle_lang" => { prefs.default_subtitle_lang = prefs_string(entry)? },
+            "secondary_subtitle_lang" => { prefs.secondary_subtitle_lang = prefs_string(entry)? },
+            "subtitle_scale_pct" => { prefs.subtitle_scale_pct = prefs_number(entry, 50, 250)? },
+            "replay_lead_in_ms" => { prefs.replay_lead_in_ms = prefs_number(entry, 0, 5000)? },
+            "pause_at_cue_end" => {
+                let .Bool(value) = entry.value else { fail .Invalid("pause_at_cue_end") }
+                prefs.pause_at_cue_end = value
+            },
+            "shortcuts" => { prefs.shortcuts = read_shortcuts(entry.value)? },
+            _ => fail .UnknownKey(entry.key.clone()),
+        }
+    }
+    prefs
+}
+
+priv fn set_string(mut edits: Vec<toml.EditOp>, key: str, value: str) fails { PrefsError } {
+    if value.len() > PREFS_LIMIT { fail .TooLarge }
+    edits.push(.Set { path: key.clone(), raw_value: value.clone(), as_string: true })
+}
+
+priv fn secondary_label(binding: bobine.controls.ShortcutBinding) -> str {
+    if binding.secondary is .Some(chord) { return bobine.controls.format_chord(chord) }
+    ""
+}
+
+priv fn edit_shortcuts(
+    mut edits: Vec<toml.EditOp>,
+    previous: bobine.controls.ShortcutMap,
+    current: bobine.controls.ShortcutMap,
+) fails { PrefsError } {
+    for binding in current.bindings {
+        let key = command_key(binding.command)
+        let .Some(old) = previous.binding_for(binding.command) else { fail .Invalid(key) }
+        if old.primary != binding.primary {
+            set_string(mut edits, "shortcuts.$key", bobine.controls.format_chord(binding.primary))?
+        }
+        // Moving off an inherited alternate must not silently restore it on reload.
+        if old.secondary != binding.secondary
+            || (old.primary != binding.primary && binding.secondary.is_none() && old.primary.key_code != 0) {
+            set_string(mut edits, "shortcuts.${key}_secondary", secondary_label(binding))?
+        }
+    }
+}
+
+pub fn prefs_update_toml(raw: str, prefs: BobinePrefs) -> str fails { PrefsError } {
+    let previous = prefs_parse_toml(raw)?
+    let edits: Vec<toml.EditOp> = []
+    set_string(mut edits, "theme", prefs.theme.toml_name())?
+    if prefs.theme_file.is_some() || previous.theme_file.is_some() {
+        set_string(mut edits, "theme_file", prefs.theme_file ?? "")?
+    }
+    set_string(mut edits, "motion", std.text.ascii_lower_str(prefs.motion.label()))?
+    set_string(mut edits, "default_audio_lang", prefs.default_audio_lang)?
+    set_string(mut edits, "default_subtitle_lang", prefs.default_subtitle_lang)?
+    set_string(mut edits, "secondary_subtitle_lang", prefs.secondary_subtitle_lang)?
+
+    let scale = std.num.clamp(prefs.subtitle_scale_pct, 50, 250)
+    let lead = std.num.min(prefs.replay_lead_in_ms, 5000)
+    edits.push(.Set { path: "subtitle_scale_pct", raw_value: "$scale", as_string: false })
+    edits.push(.Set { path: "replay_lead_in_ms", raw_value: "$lead", as_string: false })
+    edits.push(.Set { path: "pause_at_cue_end", raw_value: "${prefs.pause_at_cue_end}", as_string: false })
+    edit_shortcuts(mut edits, previous.shortcuts, prefs.shortcuts)?
+
+    let updated = toml.edit(raw, edits) catch { e => fail .Edit(e) }
+    let saved = prefs_parse_toml(updated)?
+    if saved.shortcuts.bindings != prefs.shortcuts.bindings { fail .Invalid("shortcuts") }
+    updated
+}
+
+priv fn read_preferences(path: str) -> str needs { std.sys.Fs } fails { PrefsError } {
+    let bytes = std.sys.Fs.read_regular_bounded(path, PREFS_LIMIT) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return "",
+        std.sys.IoError { kind, .. } => fail .Io(kind),
+    }
+    bytes.to_str() catch { _ => fail .InvalidUtf8 }
+}
+
+priv fn tighten_preferences(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(path)? { return }
+    let st = std.sys.Fs.stat(path)?
+    if st.kind != .File { fail std.sys.io(.Invalid, path) }
+    if st.mode == 0 || (st.mode & 0o7777) == 0o600 { return }
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.set_file_mode(fd, 0o600)?
+}
+
+pub fn prefs_load_file(path: str, access: PrefsAccess) -> BobinePrefs needs { std.sys.Fs } fails { PrefsError } {
+    if access is .Private { return BobinePrefs {} }
+    if access is .ReadWrite {
+        tighten_preferences(path) catch { std.sys.IoError { kind, .. } => fail .Io(kind) }
+    }
+    prefs_parse_toml(read_preferences(path)?)?
+}
+
+// Blood 0.0.26 requests 0644 for the exclusive sibling in write_atomic_os.
+// Restrict creation before the first byte is written, including on failed saves.
+priv layer std.sys.Fs.PrivatePreferences: std.sys.Fs needs { std.sys.Fs } {
+    fn open_mode_os(path: std.path.OsPath, how: std.sys.OpenHow, mode: u32) -> std.os.Fd
+        fails { std.sys.IoError } {
+        std.sys.Fs.open_mode_os(path, how, if how is .CreateNew { 0o600 } else { mode })?
+    }
+    ..
+}
+
+pub fn prefs_save_file(path: str, prefs: BobinePrefs, access: PrefsAccess) needs { std.sys.Fs } fails { PrefsError } {
+    if access != .ReadWrite { fail .ReadOnly }
+    let updated = prefs_update_toml(read_preferences(path)?, prefs)?
+    provide { std.sys.Fs.PrivatePreferences } {
+        std.sys.Fs.write_atomic_os(std.path.OsPath.from_str(path), updated) catch {
+            std.sys.IoError { kind, .. } => fail .Io(kind),
+        }
+    }
+}

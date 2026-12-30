@@ -30,6 +30,11 @@ pub enum CommandId {
     OpenShortcuts
     CycleTheme
     ToggleReducedMotion
+    ToggleSeriesFolder
+    SaveLanguagePreferences
+    SubtitleDelayEarlier
+    SubtitleDelayLater
+    SubtitleDelayReset
     Quit
 }
 
@@ -169,7 +174,7 @@ priv fn sc_push_key_name(mut out: str, key_code: u32) {
         out.push("PageUp")
     } else if key_code == ui.tokens.KEY_PAGE_DOWN {
         out.push("PageDown")
-    } else if key_code >= ui.tokens.KEY_F1 && key_code < ui.tokens.KEY_F1 + 12u32 {
+    } else if key_code >= ui.tokens.KEY_F1 && key_code < ui.tokens.KEY_F1 + 35u32 {
         out.push("F")
         out.push_u64((key_code - ui.tokens.KEY_F1 + 1u32).to_u64())
     } else if key_code >= 65u32 && key_code <= 90u32 {
@@ -268,6 +273,12 @@ priv fn sc_defaults_into(mut out: Vec<ShortcutBinding>) {
         command: .ToggleReducedMotion,
         primary: sc_chord_mod('m', SC_MOD_CTRL | SC_MOD_SHIFT)
     })
+    for command in [
+        CommandId.ToggleSeriesFolder, .SaveLanguagePreferences,
+        .SubtitleDelayEarlier, .SubtitleDelayLater, .SubtitleDelayReset,
+    ] {
+        out.push(ShortcutBinding { command, primary: sc_unbound() })
+    }
     out.push(ShortcutBinding {
         command: .Quit,
         primary: sc_char_chord('q'),
@@ -563,4 +574,59 @@ pub fn ShortcutMap.dispatch_key(
         return .Command { id: id }
     }
     .Unhandled
+}
+
+priv fn sc_parse_key(key: str) -> Option<u32> {
+    if key.is_empty() { return .None }
+    let decoded = std.text.decode_char(key, 0)
+    if decoded.len == key.len() {
+        let code: u32 = decoded.c
+        if code < 32 || (code >= 127 && code < 160) || (code >= 57344 && code <= 63743) {
+            return .None
+        }
+        return .Some(code)
+    }
+
+    for code in [
+        32u32, ui.tokens.KEY_ENTER, ui.tokens.KEY_ESCAPE, ui.tokens.KEY_TAB,
+        ui.tokens.KEY_BACKSPACE, ui.tokens.KEY_INSERT, ui.tokens.KEY_DELETE,
+        ui.tokens.KEY_LEFT, ui.tokens.KEY_RIGHT, ui.tokens.KEY_UP, ui.tokens.KEY_DOWN,
+        ui.tokens.KEY_HOME, ui.tokens.KEY_END, ui.tokens.KEY_PAGE_UP, ui.tokens.KEY_PAGE_DOWN,
+    ] {
+        if std.text.eq_ignore_ascii_case(key, format_chord(sc_chord(code))) {
+            return .Some(code)
+        }
+    }
+    for i in 1u32..=35u32 {
+        if std.text.eq_ignore_ascii_case(key, "F$i") { return .Some(ui.tokens.KEY_F1 + i - 1) }
+    }
+    .None
+}
+
+pub fn parse_chord(raw: str) -> Option<ui.KeyChord> {
+    if raw.is_empty() { return .Some(sc_unbound()) }
+    let key = raw.trim()
+    let mods: u16 = 0
+    // A final plus is itself a key, as in Ctrl++.
+    while key != "+" && key.contains("+") {
+        let pair = key.split_once("+") catch { NotFound {} => return .None }
+        let bit: u16 = match std.text.ascii_lower_str(pair.before) {
+            "shift" => SC_MOD_SHIFT,
+            "ctrl" => SC_MOD_CTRL,
+            "alt" => SC_MOD_ALT,
+            "super" => SC_MOD_SUPER,
+            _ => return .None,
+        }
+        if (mods & bit) != 0 { return .None }
+        mods = mods | bit
+        key = pair.after
+    }
+    let .Some(code) = sc_parse_key(key) else { return .None }
+    .Some(normalize_chord(sc_chord_mod(code, mods)))
+}
+
+pub fn ShortcutBinding.accepts_chord(binding: ShortcutBinding, chord: ui.KeyChord, secondary: bool) -> bool {
+    // The shell's Ctrl+Q is also the built-in secondary Quit binding.
+    !sc_is_reserved_chord(chord)
+        || (secondary && binding.command == .Quit && chord == sc_chord_mod('q', SC_MOD_CTRL))
 }

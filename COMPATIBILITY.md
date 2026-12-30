@@ -359,5 +359,52 @@ Live Linux host limitations for AT-SPI announcements, OS drag-and-drop,
 hidden pointer cursor, and shell-owned chords are documented in
 [docs/linux-host-gaps.md](docs/linux-host-gaps.md).
 
-`blood test` with `BOBINE_FFMPEG_LIB_DIR=/tmp/bobine-ffmpeg-lgpl-prefix/lib`
-reports `listed=0 picked=1087 executed=1087 passed=1087 failed=0 skipped=0 refused=0`.
+## Profiles and custom themes
+
+Headless tests in `pipeline/player/player_storage_tests.blood` and
+`pipeline/player/player_storage_worker_tests.blood` exercise temporary
+profiles, the scoped storage worker and private playback with filesystem
+access denied.
+
+| Check | Result |
+| --- | --- |
+| Custom TOML theme | A raw non-UTF-8 theme path loads. The empty canvas, transport, menu, browser, palette and shortcut views pass the contrast audit. Cycling restores a built-in theme. |
+| Preference edits | Theme, reduced motion and a rebound pause key survive reopening. All 25 commands have shortcut entries. The initially unbound subtitle delay action round-trips as `Alt+X`. Comments survive edits. Missing saved themes fall back and malformed preferences stay intact. |
+| Storage worker | Playback presents frames while a 250 KB commented preferences edit waits in the queue. Closing the queue and joining the worker preserves the comment and the change. A failed save produces a visible warning, a live announcement and a stderr line. |
+| Profile permissions | A pre-existing `0755` directory becomes `0700`. The SQLite database, staged preferences and published `prefs.toml` are `0600`. New SQLite sidecars inherit the database mode. |
+| Path identity | A symlink followed by `..` selects the kernel-resolved directory. Headless CLI runs in directories named `\xff` and `\xfe` produced distinct SQLite BLOB keys for `ep.mp4` in the same profile. |
+| Series and audio | Selecting French in `fixtures/multi-audio-mixed-sr.mp4` or `fixtures/multi-language.mkv` reopens track 3. Explicit track 2 overrides it for one run. A sibling file inherits the marked folder's choice. |
+| Subtitle state | The live region announces −100 ms, zero and +100 ms. The offset survives reopening and resetting a different track leaves it intact. The player currently selects only `sub:0`. Rendering remains untested. |
+| Private playback | The in-memory store accepts edits with filesystem access denied. Existing preferences and database bytes match after close, with no extra files. Private reports omit the path. |
+
+The Matroska language fixture copies the CC0 reference video and duplicates
+its AAC test tones with `eng` and `fra` tags. It tests metadata selection.
+Its SHA-256 is `4e65d63dbaa1945ed4a44afbe6f3598be40e9609c28651513b75fcc3eed95833`.
+
+```sh
+ffmpeg -i fixtures/reference-h264-aac.mkv -map 0:v:0 -map 0:a:0 -map 0:a:0 \
+  -c copy -metadata:s:a:0 language=eng -metadata:s:a:1 language=fra \
+  -fflags +bitexact fixtures/multi-language.mkv
+```
+
+## Live hardware checks and 10-minute sync benchmarks
+
+Measured on `shrek` (Arch Linux `7.3.10-arch1-1` x86_64, Intel Core Ultra 9
+288V, Intel Graphics LNL on Mesa `26.3.3-arch1.1`, Hyprland Wayland +
+XWayland, PipeWire-ALSA) using the `--opt 3 --lto thin` `./bobine` binary:
+
+| Check | Command | Measured result |
+| --- | --- | --- |
+| Live ALSA 440 Hz tone | `./bobine --tone --ms 1000` | `format=F32Le`, `sample_rate=48000`, `channels=2`, `buffer_frames=3840`, `period_frames=960`, `can_pause=true`, `frames_written=48000`, `frames_played=48000`, `max_delay_frames=5240`, `underruns=0` |
+| Native Hyprland Wayland capture | `./bobine --window-demo --pattern a --switch-ms 1500 --exit-ms 3200` (`hyprctl` + `grim`) | `xwayland=False`, `class='bobine'`, `switches=1`; Pattern A quads `[(40,40,220), (90,230,40), (180,40,230), (40,140,90)]` replaced by Pattern B quads `[(210,80,40), (200,220,40), (55,175,215), (120,35,240)]` |
+| X11 fallback capture (XWayland) | `WAYLAND_DISPLAY="" ./bobine --window-demo --pattern a --switch-ms 1500 --exit-ms 3200` (`hyprctl` + `grim`) | `xwayland=True`, `class='Bobine'`, `switches=1`; exact same Pattern A -> Pattern B pixel quads verified via `grim` |
+| Live 320×180 60fps (10 min, 60s pause) | `./bobine --sync-demo --width 320 --height 180 --duration-ms 600000 --pause-at-ms 120000 --pause-ms 60000` | `rendered=31694`, `dropped=686`, `underruns=0`, `render` med `33` us / p95 `67` us, `upload` med `135` us / p95 `421` us, `A/V offset` med `8.07` ms / p95 `16.31` ms / max `17.88` ms, `active CPU=7.58%`, `paused CPU=0.17%`, `RSS=76.9` MiB (peak `83.7` MiB). Note: `audio_interrupted=true` (`silent_fallback=false`) tripped on resume after the 60s pause, marking `sync status: unmeasured` despite all 31,692 samples staying under 17.9 ms. |
+| Live 1280×720 60fps (10 min) | `./bobine --sync-demo --width 1280 --height 720 --duration-ms 600000` | `rendered=35998`, `dropped=0`, `flash=600`, `underruns=0`, `audio_interrupted=false`, `render` med `500` us / p95 `761` us, `upload` med `735` us / p95 `1004` us, `A/V offset` med `7.68` ms / p95 `11.06` ms / max `17.73` ms, `active CPU=14.68%`, `RSS=80.6` MiB (peak `88.1` MiB), **`within 40 ms`** |
+| Live 1920×1080 60fps (10 min) | `./bobine --sync-demo --width 1920 --height 1080 --duration-ms 600000` | `rendered=35569`, `dropped=428`, `flash=593`, `underruns=0`, `audio_interrupted=false`, `render` med `1212` us / p95 `1835` us, `upload` med `1456` us / p95 `1921` us (total `2.67` ms med vs 12 ms escalation threshold), `A/V offset` med `6.46` ms / p95 `10.45` ms / max `24.87` ms, `active CPU=23.71%`, `RSS=84.9` MiB (peak `92.4` MiB), **`within 40 ms`** |
+
+Input latency was not measured. The 320×180 pause run also reported an
+audio interruption on resume, so the benchmark remains incomplete.
+
+With `BOBINE_FFMPEG_LIB_DIR=/tmp/bobine-ffmpeg-lgpl-prefix/lib`, both
+`blood test` and `BLOOD_THREADS=1 blood test` reported
+`listed=0 picked=1123 executed=1123 passed=1123 failed=0 skipped=0 refused=0`.

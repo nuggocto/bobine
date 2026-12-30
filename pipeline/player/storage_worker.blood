@@ -1,0 +1,212 @@
+namespace bobine.pipeline
+
+priv const PLAYER_SAVE_BATCHES: u64 = 8
+
+priv enum PlayerStorageRequest {
+    Save(Vec<PlayerStorageEdit>)
+    Restore { path: std.path.OsPath, prefs: bobine.storage.BobinePrefs }
+}
+
+priv struct PlayerStorageResult {
+    status: str = ""
+    warning: str = ""
+    settings: Option<PlayerFilmSettings> = .None
+}
+
+priv linear struct PlayerStorage {
+    requests: std.sync.Channel<PlayerStorageRequest>
+    replies: std.sync.Channel<PlayerStorageResult>
+}
+
+priv fn player_storage_new() -> PlayerStorage {
+    PlayerStorage {
+        requests: std.sync.Channel.new<PlayerStorageRequest>(PLAYER_SAVE_BATCHES)
+        replies: std.sync.Channel.new<PlayerStorageResult>(PLAYER_SAVE_BATCHES)
+    }
+}
+
+priv fn player_storage_release(move storage: PlayerStorage) {
+    let PlayerStorage { requests, replies } = move storage
+    std.sync.Channel.release(move requests)
+    std.sync.Channel.release(move replies)
+}
+
+priv fn player_log_storage_warning(message: str) needs { std.sys.Stdio } {
+    if !message.is_empty() { std.sys.Stdio.eprintln("bobine: warning: $message") }
+}
+
+priv fn player_write_storage_edit(
+    mut store: bobine.storage.BobineStore,
+    edit: PlayerStorageEdit,
+    config_dir: str,
+) -> PlayerStorageResult needs { std.os.Libc, std.sys.Fs } {
+    let result = PlayerStorageResult {}
+    match edit {
+        .Toggle { folder, choice } => {
+            let key = player_storage_key(folder, true, store.is_private())
+            let saved = try {
+                if store.get_series_folder(key.view_of())?.is_some() {
+                    store.unmark_series_folder(key.view_of())?
+                    result.status = "Series folder unmarked"
+                } else {
+                    player_mark_series(mut store, key.view_of(), choice)?
+                    result.status = "Series folder marked"
+                }
+            }
+            if saved.is_err() { result.warning = "Cannot mark series. Check folder access." }
+        }
+        .Languages(choice) => {
+            let saved = try {
+                store.set_file_languages(choice)?
+                if store.resolve_series_for_file(choice.file_bytes)? is .Some(series) {
+                    player_mark_series(mut store, series.folder_bytes, choice)?
+                }
+            }
+            if saved.is_err() {
+                result.warning = "Cannot save languages. Check storage."
+            } else {
+                result.status = "Language preferences saved"
+            }
+        }
+        .Delay { file, key, delay_ms } => {
+            if (try store.set_track_delay(file.view_of(), key, delay_ms)).is_err() {
+                result.warning = "Cannot save delay. Check storage."
+            }
+        }
+        .Preferences(prefs) => {
+            let path = std.path.join(config_dir, "prefs.toml")
+            let saved: Option<()> = try {
+                player_profile_dir(config_dir)?
+                bobine.storage.prefs_save_file(path, prefs, .ReadWrite)?
+            }
+            if saved.is_none() {
+                result.warning = "Could not save. Check prefs.toml access."
+            }
+        }
+    }
+    result
+}
+
+priv fn player_write_storage_batch(
+    mut store: bobine.storage.BobineStore,
+    edits: Vec<PlayerStorageEdit>,
+    config_dir: str,
+) -> PlayerStorageResult needs { std.os.Libc, std.sys.Fs, std.sys.Stdio } {
+    let result = PlayerStorageResult {}
+    for edit in edits {
+        let saved = player_write_storage_edit(mut store, edit, config_dir)
+        if !saved.warning.is_empty() {
+            player_log_storage_warning(saved.warning)
+            result.warning = saved.warning.clone()
+        }
+        if !saved.status.is_empty() { result.status = saved.status.clone() }
+    }
+    result
+}
+
+priv fn player_storage_worker(
+    requests: std.sync.Channel<PlayerStorageRequest>,
+    replies: std.sync.Channel<PlayerStorageResult>,
+    cfg: PlayerConfig,
+) needs { std.os.Libc, std.sys.Fs, std.sys.Stdio } {
+    defer std.sync.Channel.close(replies)
+    let ready = PlayerStorageResult {}
+    let store = match move (try player_open_store(cfg)) {
+        .Ok(opened) => opened,
+        .Err(_) => {
+            ready.warning = "Check bobine.sqlite. Changes are temporary."
+            player_log_storage_warning(ready.warning)
+            match move (try bobine.storage.BobineStore.open(.Private)) {
+                .Ok(memory) => memory,
+                .Err(_) => return,
+            }
+        },
+    }
+    defer bobine.storage.BobineStore.close(move store)
+    let _ = replies.send(move ready)
+
+    while true {
+        let request = requests.recv() catch { std.sync.ChannelClosed {} => break }
+        let result = match move request {
+            .Save(edits) => player_write_storage_batch(mut store, edits, cfg.config_dir),
+            .Restore { path, prefs } => {
+                let settings = player_read_film_settings(mut store, prefs, path)
+                player_log_storage_warning(settings.warning)
+                PlayerStorageResult { settings: .Some(move settings) }
+            },
+        }
+        if replies.send(move result).is_err() { break }
+    }
+}
+
+priv fn player_storage_feedback(mut state: PlayerState, result: PlayerStorageResult) {
+    if !result.warning.is_empty() {
+        player_show_storage_warning(mut state, result.warning)
+    } else if !result.status.is_empty() {
+        state.transport.live_status = result.status.clone()
+    }
+}
+
+// One reply per batch. Limit outstanding batches to the reply capacity so the
+// worker can always finish, even if the UI stops polling during teardown.
+priv fn player_storage_turn(
+    mut runner: ui.app.Runner<PlayerWinId, PlayerMsg>,
+    mut state: PlayerState,
+    storage: PlayerStorage,
+    cfg: PlayerConfig,
+) needs { ui.WindowHost } {
+    while storage.replies.try_recv() is .Ok(result) {
+        state.storage_pending -= 1
+        player_storage_feedback(mut state, result)
+        runner.invalidate(.Main)
+    }
+
+    if state.storage_pending < PLAYER_SAVE_BATCHES {
+        player_collect_preferences(mut state, cfg)
+        if !state.storage_commands.is_empty() {
+            let edits = std.mem.take(mut state.storage_commands)
+            if storage.requests.try_send(.Save(move edits)).is_ok() {
+                state.storage_pending += 1
+            } else {
+                player_show_storage_warning(mut state, "Storage stopped. Restart to save changes.")
+            }
+            runner.invalidate(.Main)
+        }
+    }
+    if state.storage_pending == 0 {
+        state.storage_poll_at_ns = .None
+    } else if state.storage_poll_at_ns.is_none() {
+        state.storage_poll_at_ns = .Some(player_current_runner_ns(runner) + 25_000_000)
+    }
+}
+
+// Only file replacement and shutdown wait for earlier writes.
+priv fn player_finish_saves(mut state: PlayerState, storage: PlayerStorage, cfg: PlayerConfig) {
+    player_collect_preferences(mut state, cfg)
+    if !state.storage_commands.is_empty() {
+        let edits = std.mem.take(mut state.storage_commands)
+        if storage.requests.send(.Save(move edits)).is_ok() { state.storage_pending += 1 }
+    }
+    while state.storage_pending > 0 {
+        let result = storage.replies.recv() catch { std.sync.ChannelClosed {} => break }
+        state.storage_pending -= 1
+        player_storage_feedback(mut state, result)
+    }
+    state.storage_poll_at_ns = .None
+}
+
+priv fn player_restore_film(
+    mut state: PlayerState,
+    storage: PlayerStorage,
+    move film: PlayerFilm,
+    explicit_track: bool,
+) -> PlayerFilm {
+    let request = PlayerStorageRequest.Restore { path: film.path.clone(), prefs: state.prefs.clone() }
+    if storage.requests.send(move request).is_ok()
+        && (try storage.replies.recv()) is .Ok(reply)
+        && reply.settings is .Some(settings) {
+        return player_apply_film_settings(mut state, settings, move film, explicit_track)
+    }
+    player_show_storage_warning(mut state, "Storage stopped. Restart to restore settings.")
+    film
+}

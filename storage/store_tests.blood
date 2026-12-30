@@ -1,0 +1,222 @@
+namespace bobine.storage
+
+priv fn series_contract(mut store: BobineStore, file: [u8]) needs { std.sys.Fs } fails { StoreError } {
+    let prefs = BobinePrefs {
+        default_audio_lang: "es"
+        default_subtitle_lang: "it"
+        secondary_subtitle_lang: "pt"
+    }
+    let global = resolve_effective_languages(mut store, prefs, file)?
+    assert global.audio_lang == "es" && global.subtitle_lang == "it" && global.secondary_subtitle_lang == "pt"
+    assert store.list_series_folders()?.is_empty()
+
+    let show = SeriesPrefs {
+        folder_bytes: std.bytes.of_str("/tv/show")
+        audio_lang: "ko"
+        subtitle_lang: "de"
+        secondary_subtitle_lang: "fr"
+    }
+    store.mark_series_folder(show)?
+    assert store.get_series_folder(b"/tv/show")? is .Some(found) && found == show
+    assert store.resolve_series_for_file(b"/tv/show/ep1.mkv")? is .Some(found) && found == show
+    assert store.resolve_series_for_file(b"/tv/show/s1/ep1.mkv")? is .Some(found) && found == show
+    assert store.resolve_series_for_file(b"/tv/show2/ep1.mkv")?.is_none()
+    assert store.resolve_series_for_file(b"/tv/show")?.is_none()
+
+    let nested = SeriesPrefs {
+        folder_bytes: std.bytes.of_str("/tv/show/s1")
+        audio_lang: "en"
+    }
+    store.mark_series_folder(nested)?
+    assert store.resolve_series_for_file(b"/tv/show/s1/ep1.mkv")? is .Some(found) && found == nested
+    store.unmark_series_folder(nested.folder_bytes)?
+    assert store.resolve_series_for_file(b"/tv/show/s1/ep1.mkv")? is .Some(found) && found == show
+
+    let raw: [u8] = b"/tmp/dir\xff/show\xfe"
+    let series = SeriesPrefs {
+        folder_bytes: raw.to_vec()
+        audio_lang: "ja"
+        subtitle_lang: "en"
+        secondary_subtitle_lang: "de"
+    }
+    store.mark_series_folder(SeriesPrefs { folder_bytes: raw.to_vec() })?
+    store.mark_series_folder(series)?
+    assert store.list_series_folders()?.len() == 2
+    assert store.resolve_series_for_file(file)? is .Some(found) && found == series
+    let inherited = resolve_effective_languages(mut store, prefs, file)?
+    assert inherited.audio_lang == "ja" && inherited.subtitle_lang == "en" && inherited.secondary_subtitle_lang == "de"
+
+    let choice = FileLanguageChoice {
+        file_bytes: file.to_vec()
+        audio_lang: "fr"
+        subtitle_lang: "ja"
+        secondary_subtitle_lang: "es"
+    }
+    store.set_file_languages(global)?
+    store.set_file_languages(choice)?
+    assert resolve_effective_languages(mut store, prefs, file)? == choice
+    assert store.get_file_languages(b"/tmp/dir\xff/show\xfe/ep2.mkv")?.is_none()
+    assert store.get_series_folder(raw)? is .Some(found) && found == series
+}
+
+priv fn delay_contract(mut store: BobineStore, file: [u8]) needs { std.sys.Fs } fails { StoreError } {
+    let key = "a' OR 1=1 --"
+    assert store.get_track_delay(file, key)? == 0
+    store.set_track_delay(file, "b", -900_000)?
+    assert store.get_track_delay(file, "b")? == -600_000
+    for delay in [-501i64, 0, 100, -23] {
+        store.set_track_delay(file, key, delay)?
+        assert store.get_track_delay(file, key)? == delay
+        assert store.get_track_delay(b"/other", key)? == 0
+        assert store.get_track_delay(file, "b")? == -600_000
+    }
+    store.set_track_delay(file, "b", 900_000)?
+    let delays = list_track_delays(mut store, file)?
+    assert delays.len() == 2
+    assert delays[0].track_key == key && delays[0].delay_ms == -23
+    assert delays[1].track_key == "b" && delays[1].delay_ms == 600_000
+    assert std.bytes.eq(delays[0].file_bytes, file)
+    assert (try store.set_track_delay(file, "", 1)) is .Err(.InvalidTrack)
+    assert (try store.set_track_delay(b"", "b", 1)) is .Err(.InvalidPath)
+    assert (try store.set_track_delay(file, "x".repeat(513), 1)) is .Err(.Limit)
+}
+
+priv fn bookmark_contract(mut store: BobineStore, file: [u8]) needs { std.sys.Fs } fails { StoreError } {
+    let late = add_bookmark(mut store, file, 8_000_000_000, "later", "")?
+    let first = add_bookmark(mut store, file, 200, "l'été", "字幕\n?'; --")?
+    let second = add_bookmark(mut store, file, 200, "second", "line")?
+    let other = add_bookmark(mut store, b"/other", 0, "other", "")?
+    assert first < second && second < other
+    let bookmarks = list_bookmarks(mut store, file)?
+    assert bookmarks.len() == 3
+    assert bookmarks[0].id == first && bookmarks[1].id == second && bookmarks[2].id == late
+    assert bookmarks[0].label == "l'été" && bookmarks[0].cue_text == "字幕\n?'; --"
+    assert bookmarks[2].time_ns == 8_000_000_000
+    assert std.bytes.eq(bookmarks[0].file_bytes, file)
+    remove_bookmark(mut store, first)?
+    let remaining = list_bookmarks(mut store, file)?
+    assert remaining.len() == 2 && remaining[0].id == second
+    assert list_bookmarks(mut store, b"/other")?.len() == 1
+    assert (try add_bookmark(mut store, file, -1, "", "")) is .Err(.InvalidTime)
+    assert (try add_bookmark(mut store, file, 1, "é".repeat(513), "")) is .Err(.Limit)
+    assert (try add_bookmark(mut store, file, 1, "", "x".repeat(16_385))) is .Err(.Limit)
+}
+
+priv fn store_contract(mode: StoreMode) needs { std.sys.Fs } fails { StoreError } {
+    let store = BobineStore.open(mode)?
+    defer BobineStore.close(move store)
+    assert store.is_private() == (mode is .Private)
+    let file: [u8] = b"/tmp/dir\xff/show\xfe/ep1.mkv"
+    series_contract(mut store, file)?
+    delay_contract(mut store, file)?
+    bookmark_contract(mut store, file)?
+}
+
+test "private store implements the full contract with all filesystem writes denied" {
+    provide { std.sys.Fs.Empty } {
+        store_contract(.Private)?
+        let fresh = BobineStore.open(.Private)?
+        defer BobineStore.close(move fresh)
+        assert fresh.list_series_folders()?.is_empty()
+        assert list_bookmarks(mut fresh, b"/other")?.is_empty()
+    }
+}
+
+test "persistent store implements the same contract and reopens after a private session" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let temp = std.test.TempDir.with_prefix("bobine-store")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let path = temp.join("bobine.sqlite")?
+        store_contract(.Persistent(path.clone()))?
+        let before = std.sys.Fs.read(path)?
+        assert !before.is_empty()
+        assert std.sys.Fs.list(temp.path())?.len() == 1
+
+        store_contract(.Private)?
+        assert std.sys.Fs.read(path)? == before
+        assert std.sys.Fs.list(temp.path())?.len() == 1
+
+        let store = BobineStore.open(.Persistent(path))?
+        defer BobineStore.close(move store)
+        let file: [u8] = b"/tmp/dir\xff/show\xfe/ep1.mkv"
+        assert store.resolve_series_for_file(file)? is .Some(series) && series.audio_lang == "ja"
+        assert store.get_file_languages(file)? is .Some(choice) && choice.subtitle_lang == "ja"
+        assert store.get_track_delay(file, "a' OR 1=1 --")? == -23
+        let bookmarks = list_bookmarks(mut store, file)?
+        assert bookmarks.len() == 2 && bookmarks[0].label == "second"
+    }
+}
+
+test "a future schema version is refused without replacing the database" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let temp = std.test.TempDir.with_prefix("bobine-version")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let path = temp.join("state.db")?
+        let db = bsqlite.Database.open_rw(path)?
+        let _ = db.exec("PRAGMA user_version = 2") catch {
+            e => {
+                bsqlite.Database.close(move db)
+                fail e
+            },
+        }
+        bsqlite.Database.close(move db)
+        let before = std.sys.Fs.read(path)?
+        match move (try BobineStore.open(.Persistent(path.clone()))) {
+            .Ok(store) => {
+                BobineStore.close(move store)
+                assert false
+            },
+            .Err(e) => { assert e == .UnsupportedVersion(2) },
+        }
+        assert std.sys.Fs.read(path)? == before
+    }
+}
+
+test "series and bookmark limits reject new entries while allowing updates and removals" {
+    provide { std.sys.Fs.Empty } {
+        let store = BobineStore.open(.Private)?
+        defer BobineStore.close(move store)
+        for i in 0..1024 {
+            store.mark_series_folder(SeriesPrefs { folder_bytes: std.bytes.of_str("/tv/$i") })?
+        }
+        let extra = SeriesPrefs { folder_bytes: std.bytes.of_str("/tv/extra") }
+        assert (try store.mark_series_folder(extra)) is .Err(.Limit)
+        store.mark_series_folder(SeriesPrefs { folder_bytes: std.bytes.of_str("/tv/0"), audio_lang: "ko" })?
+        assert store.get_series_folder(b"/tv/0")? is .Some(series) && series.audio_lang == "ko"
+        store.unmark_series_folder(b"/tv/0")?
+        store.mark_series_folder(extra)?
+
+        let file = b"/episode"
+        let first = add_bookmark(mut store, file, 0, "first", "")?
+        for i in 1..4096 {
+            let _ = add_bookmark(mut store, file, i.to_i64(), "", "")?
+        }
+        assert (try add_bookmark(mut store, file, 4096, "", "")) is .Err(.Limit)
+        let _ = add_bookmark(mut store, b"/other", 0, "", "")?
+        remove_bookmark(mut store, first)?
+        let _ = add_bookmark(mut store, file, 4096, "", "")?
+    }
+}
+
+test "direct SQL cannot bypass playback record bounds on read" {
+    provide { std.sys.Fs.Empty } {
+        let store = BobineStore.open(.Private)?
+        defer BobineStore.close(move store)
+        let huge = bsqlite.OwnedVal.text("x".repeat(65_536))
+        let file = bsqlite.OwnedVal.blob(b"/tv/a")
+        let dir = bsqlite.OwnedVal.blob(b"/tv")
+        let _ = store.db.exec_params("INSERT INTO languages VALUES (?, ?, '', '')", [file.clone(), huge.clone()])?
+        let _ = store.db.exec_params("INSERT INTO series VALUES (?, '', '', ?)", [dir, huge.clone()])?
+        assert (try store.get_file_languages(b"/tv/a")) is .Err(.Limit)
+        assert (try store.get_series_folder(b"/tv")) is .Err(.Limit)
+        assert (try store.resolve_series_for_file(b"/tv/a")) is .Err(.Limit)
+
+        let _ = store.db.exec_params("INSERT INTO delays VALUES (?, 'sub:0', -900000)", [file.clone()])?
+        assert store.get_track_delay(b"/tv/a", "sub:0")? == -600_000
+        assert list_track_delays(mut store, b"/tv/a")?[0].delay_ms == -600_000
+        let _ = store.db.exec_params("INSERT INTO delays VALUES (?, ?, 0)", [file.clone(), huge.clone()])?
+        assert (try list_track_delays(mut store, b"/tv/a")) is .Err(.Limit)
+        let _ = store.db.exec_params("INSERT INTO bookmarks VALUES (1, ?, 0, '', ?)", [file, huge])?
+        assert (try list_bookmarks(mut store, b"/tv/a")) is .Err(.Limit)
+    }
+}

@@ -62,7 +62,7 @@ point.
 ### Entry point, CLI, and desktop integration
 
 - `package.blood` / `package.lock`: manifest and pinned Blood `v0.0.26`
-  dependencies (`abi`, `audio`, `ffv1`, `fuzzy`, `ui`, `ui.app`, `ui.doc`,
+  dependencies (`abi`, `audio`, `bsqlite`, `ffv1`, `fuzzy`, `toml`, `ui`, `ui.app`, `ui.doc`,
   `ui.tokens`) plus the ALSA C shim.
 - `main.blood` and `cli/{options,parse,decode_check,decode_check_video,pattern_check}.blood`:
   raw-byte argument parsing (`OsPath.from_owned_bytes`, `--` leading-dash
@@ -138,6 +138,80 @@ point.
   `#FFD666`/`#FFE600`), wired to `ui.tokens`, `ui.Theme`, `ui.Style`
   hover/pressed/focus states, and `MotionSetting` (with `#D9A653` reserved
   for Suie's star on the empty card); see decision `0013`.
+
+### Profiles, themes and playback state
+
+The CLI resolves the profile directories before the player starts. Empty
+or relative XDG variables use the home directory defaults.
+
+| Contents | XDG location | Default |
+| --- | --- | --- |
+| Appearance, shortcuts and language defaults | `$XDG_CONFIG_HOME/bobine/prefs.toml` | `~/.config/bobine/prefs.toml` |
+| Series folders, file languages and subtitle delays | `$XDG_DATA_HOME/bobine/bobine.sqlite` | `~/.local/share/bobine/bobine.sqlite` |
+
+`--config-dir DIR` puts both files in one directory. Choose a directory
+dedicated to Bobine. On Linux, Bobine sets new and existing profile
+directories to `0700` and profile files to `0600`. That includes temporary
+TOML files and SQLite journals, WAL and shared-memory files. If Bobine
+cannot secure the data directory, it keeps playback changes in memory.
+A banner above the controls, the live region and stderr report storage
+errors. Check permissions and repair malformed TOML before retrying.
+
+`--private` skips both files, opens an in-memory database before probing the
+film and omits the path from reports. A private session can still read an
+explicit `--theme-file`.
+
+`storage/prefs.blood` reads up to 256 KiB and uses TOML edits and
+`write_atomic_os` to preserve comments. Check syntax and unknown keys if
+edits fail to save. The player leaves malformed files intact. For example,
+a profile can contain the following settings.
+
+```toml
+theme = "dark"
+theme_file = "my-theme.toml"
+motion = "system"
+default_audio_lang = "fra"
+default_subtitle_lang = "eng"
+secondary_subtitle_lang = "jpn"
+
+[shortcuts]
+toggle_pause = "Alt+P"
+subtitle_delay_later = "Alt+X"
+```
+
+Run `./bobine --export-theme light > my-theme.toml` to get all supported
+colors and metrics. Relative saved theme paths start at the preferences
+directory. Explicit CLI paths start at the working directory. The loader
+opens a regular file by raw path bytes, checks the 64 KiB bound and validates
+contrast. A bad saved theme falls back to the built-in `theme`. A bad
+`--theme-file` exits with status 1 before opening the player. Startup flags
+override saved settings for one run.
+
+A scoped task in `pipeline/player/storage_worker.blood` owns the database
+and writes preferences. The UI sends edits through a bounded channel and
+checks for replies without waiting during playback. File opens wait for
+earlier edits so a newly selected language takes effect on reopen. Shutdown
+drains the queue and joins the worker. On Linux, the browser and player
+read the opened directory's path from `/proc/self/fd`. Appending the raw
+filename preserves non-UTF-8 bytes and the kernel's interpretation of
+symlinks followed by `..`.
+
+Matroska tracks use `LanguageBCP47` when available, then `Language`, then
+`und`. The reader bounds each language field to 64 bytes.
+`--audio-track` selects the initial track explicitly. Otherwise, Bobine tries
+the file's language choice, the nearest marked series folder, then the
+global defaults. When the language is unavailable, the default track plays
+and the stored choice survives. Switching tracks updates the file and its
+nearest marked folder. The palette also offers **Toggle Series Folder** and
+**Save Language Preferences**. With no film open, the folder command uses
+the browser directory at the instant of activation. The two folder and
+language commands and three subtitle delay commands start unbound. Assign
+them in Keyboard Shortcuts or the TOML `[shortcuts]` table.
+
+The subtitle delay commands adjust the current file and track in 100 ms
+steps, bounded to ±10 minutes. Playback currently exposes only `sub:0`. It
+restores that offset and both subtitle language preferences on open.
+Subtitle track selection and rendering are pending. See [decision 0014](decisions/0014-storage-toml-themes-and-sqlite.md).
 
 ### Film playback pipeline and UI (`pipeline/player/`)
 
@@ -230,7 +304,8 @@ Run from the repository root after `blood build`:
 - `./bobine [options] [--] [<file.mkv|file.mp4>]`: opens a local film or
   launches bare into the file browser. Supports `--device`, `--ffmpeg-lib-dir`,
   `--volume`, `--mute`, `--theme dark|light|high-contrast`,
-  `--reduced-motion`, `--headless`, `--report`, and scripted playback/seek/
+  `--theme-file PATH`, `--config-dir DIR`, `--private`, `--reduced-motion`,
+  `--headless`, `--report`, and scripted playback/seek/
   pause/speed/audio-track/second-open flags (`--` terminates option parsing so
   leading-dash filenames work). Invalid CLI options exit 2; missing files or
   decode failures exit 1.

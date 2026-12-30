@@ -10,6 +10,7 @@ priv fn player_cancel_task(
 }
 
 priv fn player_epoch(
+    storage: PlayerStorage,
     mut runner: ui.app.Runner<PlayerWinId, PlayerMsg>,
     mut state: PlayerState,
     bridge: std.sync.Shared<std.sync.Mutex<PlayerShared>>,
@@ -264,6 +265,7 @@ priv fn player_epoch(
         }
 
         outcome = player_event_loop(
+            storage,
             mut runner,
             mut state,
             bridge,
@@ -305,6 +307,7 @@ priv fn player_epoch(
 }
 
 priv fn player_event_loop(
+    storage: PlayerStorage,
     mut runner: ui.app.Runner<PlayerWinId, PlayerMsg>,
     mut state: PlayerState,
     bridge: std.sync.Shared<std.sync.Mutex<PlayerShared>>,
@@ -358,13 +361,15 @@ priv fn player_event_loop(
                 )
             }
         }
-        if player_runner_control_turn(
+        let replacing = player_runner_control_turn(
             mut runner,
             mut state,
             probe_slot,
             probe_req_ch,
             cfg,
-        ) {
+        )
+        player_storage_turn(mut runner, mut state, storage, cfg)
+        if replacing {
             outcome = .Replace
             break
         }
@@ -420,6 +425,8 @@ priv fn player_event_loop(
 }
 
 priv fn player_run_ui(
+    storage: PlayerStorage,
+    profile: PlayerProfile,
     cfg: PlayerConfig,
     move initial_film: Option<PlayerFilm>,
 ) -> Result<PlayerReport, PlayerError> needs {
@@ -499,12 +506,6 @@ priv fn player_run_ui(
         clock: clock
         open_id: open_id
         film_path: std.path.OsPath.from_str("")
-        theme: cfg.initial_theme
-        motion: if cfg.initial_reduced_motion { .Reduced } else { .System }
-        shortcuts: bobine.controls.ShortcutMap.defaults()
-        palette: bobine.controls.CommandPaletteState.new(
-            bobine.controls.ShortcutMap.defaults(),
-        )
         overlays: overlays
         file_browser: browser
         speed_milli: cfg.initial_speed_milli
@@ -522,8 +523,11 @@ priv fn player_run_ui(
         browser_next_session_id: if has_initial_film { 1u64 } else { 2u64 }
         browser_query_focused: !has_initial_film
     }
+    player_apply_profile(mut state, cfg, profile)
     if initial_film is .Some(film) {
-        player_apply_film_metadata(mut state, film)
+        let restored = player_restore_film(mut state, storage, film.clone(), cfg.initial_audio_track.is_some())
+        player_apply_film_metadata(mut state, restored)
+        initial_film = .Some(restored)
     }
     let bridge = std.sync.Shared.new_mutex<PlayerShared>(PlayerShared {
         volume: initial_volume
@@ -547,6 +551,7 @@ priv fn player_run_ui(
         while !done && loop_error is .None {
             loop_outcome = match film {
                 .Some(current_film) => player_epoch(
+                    storage,
                     mut runner,
                     mut state,
                     bridge,
@@ -559,6 +564,7 @@ priv fn player_run_ui(
                     pending_silent,
                 ),
                 .None => player_idle_epoch(
+                    storage,
                     mut runner,
                     mut state,
                     probe_slot,
@@ -592,6 +598,9 @@ priv fn player_run_ui(
                                             action,
                                         )
                                     player_apply_film_metadata(mut state, updated)
+                                    if action is .Track { .. } {
+                                        player_queue_storage_edit(mut state, .SaveLanguagePreferences)
+                                    }
                                     film = .Some(updated)
                                 }
                                 .None => ()
@@ -606,8 +615,9 @@ priv fn player_run_ui(
                         std.mem.replace(mut state.pending_film, empty_film)
                     match new_film_opt {
                         .Some(new_film) => {
-                            let next_film: PlayerFilm =
-                                player_begin_replaced_film(mut state, move new_film)
+                            player_finish_saves(mut state, storage, cfg)
+                            let restored = player_restore_film(mut state, storage, move new_film, false)
+                            let next_film = player_begin_replaced_film(mut state, move restored)
                             film = .Some(next_film)
                             pending_target = 0i64
                             pending_start_paused = false
@@ -633,6 +643,7 @@ priv fn player_run_ui(
         state.playback_end_ns = end_now
         player_telemetry_accumulate(mut state, end_now)
     }
+    player_finish_saves(mut state, storage, cfg)
     player_begin_close(mut state)
     if !state.frame_id.is_none() {
         let id: ui.ImageId = state.frame_id
@@ -649,81 +660,9 @@ priv fn player_run_ui(
 
     match loop_error {
         .Some(err) => .Err(err)
-        .None => .Ok(player_build_report(state))
-    }
-}
-
-priv fn player_run(cfg: PlayerConfig) -> Result<PlayerReport, PlayerError> needs {
-    bobine.codec.FfmpegRaw,
-    std.sys.Fs,
-    ui.WindowHost,
-    std.tasks.Tasks,
-    std.sys.HostTelemetry,
-    bobine.audio.AudioOutput,
-    bobine.audio.AudioWake,
-    bobine.browser.DirReader,
-} {
-    if cfg.initial_speed_milli < bobine.resample.MIN_SPEED_MILLI
-        || cfg.initial_speed_milli > bobine.resample.MAX_SPEED_MILLI {
-        return .Err(.InvalidConfig)
-    }
-    if cfg.open_empty {
-        return player_run_ui(cfg, .None)
-    }
-    let probe_result = player_probe_film(cfg.path, cfg.ffmpeg_lib_dir)
-    let probed = match probe_result {
-        .Ok(value) => value
-        .Err(err) => return .Err(err)
-    }
-    let initial_result: Result<PlayerFilm, PlayerError> =
-        player_film_apply_initial_track(probed, cfg.initial_audio_track)
-    let film = match initial_result {
-        .Ok(value) => value
-        .Err(err) => return .Err(err)
-    }
-    player_run_ui(cfg, .Some(move film))
-}
-
-pub fn run_player_alsa(cfg: PlayerConfig) -> Result<PlayerReport, PlayerError> needs {
-    std.sys.Fs,
-    ui.WindowHost,
-    bobine.audio.AlsaRaw,
-    bobine.audio.AlsaWake,
-    bobine.codec.FfmpegRaw,
-    std.tasks.Tasks,
-    std.sys.HostTelemetry,
-    bobine.browser.DirReader,
-} {
-    let wake_state = bobine.audio.AlsaWakeState.new()
-    let wake_output = wake_state.share()
-    provide {
-        bobine.audio.AudioWake.Alsa(move wake_state),
-        bobine.audio.AudioOutput.Alsa(move wake_output),
-    } {
-        player_run(cfg)
-    }
-}
-
-pub fn run_player_fake_headless(cfg: PlayerConfig) -> Result<PlayerReport, PlayerError> needs {
-    std.sys.Fs,
-    ui.WindowHost,
-    bobine.codec.FfmpegRaw,
-    std.tasks.Tasks,
-    std.sys.HostTelemetry,
-} {
-    let wake = bobine.audio.FakeWakeState.new()
-    let wake_output = wake.share()
-    provide {
-        bobine.audio.AudioOutput.Fake(move wake_output),
-        bobine.audio.AudioWake.Fake(move wake),
-    } {
-        bobine.audio.FakeAudio.set_realtime_pacing(true)
-        let headless_cfg = cfg
-        headless_cfg.headless = true
-        provide {
-            bobine.browser.DirReader.Memory(bobine.browser.MemoryDirTree { dirs: [] }),
-        } {
-            player_run(headless_cfg)
+        .None => {
+            if cfg.private_mode && state.has_film { state.display_path = "private" }
+            .Ok(player_build_report(state))
         }
     }
 }

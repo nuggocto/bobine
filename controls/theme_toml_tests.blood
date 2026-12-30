@@ -1,0 +1,74 @@
+namespace bobine.controls
+
+test "partial custom themes inherit the selected palette regardless of key order" {
+    assert parse_custom_theme_toml("", true) is .Ok(t) && t.name == "Custom" && t.spec.kind == .Dark
+    for kind in [ThemeKind.Dark, .Light, .HighContrast] {
+        let raw = "star = 'aBC012'\nbase = '${kind.toml_name()}'\n[colors]\nborder = '#BBBBDD'"
+        let result = parse_custom_theme_toml(raw, true)
+        assert result.is_ok()
+        if result is .Ok(t) {
+            let base = ThemeSpec.for_kind(kind)
+            assert t.spec.kind == kind
+            assert t.spec.star_rgb == 0xABC012
+            assert t.spec.border_rgb == 0xBBBBDD
+            assert t.spec.text_rgb == base.text_rgb
+            assert t.spec.radius_md == base.radius_md
+        }
+    }
+}
+
+test "metrics accept finite fractional and integral values and clamp before conversion" {
+    let raw = "[metrics]\nborder_w = -2.0\nfocus_w = 1e99\nradius_sm = 45\nradius_md = -1"
+    let result = parse_custom_theme_toml(raw, true)
+    assert result is .Ok(t) && t.spec.border_w == 1.0 && t.spec.focus_w == 4.0
+    assert result is .Ok(t) && t.spec.radius_sm == 12.0 && t.spec.radius_md == 0.0
+}
+
+test "exported starter themes round trip escaped names, color overrides and fractional metrics" {
+    for kind in [ThemeKind.Dark, .Light, .HighContrast] {
+        let spec = ThemeSpec.for_kind(kind)
+        spec.radius_sm = 1.234567
+        spec.border_rgb = 0xAAAAFF
+        let name = "Étoile \"1\"\n# test"
+        let exported = format_theme_toml(name, spec)
+        let parsed = parse_custom_theme_toml(exported, true)
+        assert parsed.is_ok()
+        if parsed is .Ok(t) {
+            assert t.name == name
+            assert t.spec.border_rgb == spec.border_rgb
+            assert t.spec.radius_sm == spec.radius_sm
+            assert format_theme_toml(t.name, t.spec) == exported
+        }
+    }
+}
+
+test "contrast enforcement distinguishes AA from AAA and checks rail and button states" {
+    assert parse_custom_theme_toml("text = '999999'", true).is_ok()
+    for raw in [
+        "base = 'high-contrast'\ntext = '999999'",
+        "[colors]\ntext = '050507'",
+        "accent_text = 'FF7777'",
+        "accent_pressed = '000000'",
+        "subtle = '101010'",
+        "base = 'high-contrast'\nsubtle = '#777777'",
+        "base = 'high-contrast'\nborder = '#777777'",
+        "base = 'high-contrast'\nactive = '#303030'\nfocus_ring = '#BBBBBB'",
+    ] {
+        assert parse_custom_theme_toml(raw, true) is .Err(.Contrast { .. })
+        assert parse_custom_theme_toml(raw, false).is_ok()
+    }
+}
+
+test "invalid custom input fails even with contrast checks disabled" {
+    for raw in [
+        "[colors", "name = 1", "base = 'blue'", "base = false", "colors = 1",
+        "bg = '#123'", "text = '12345678'", "text = '12345g'", "text = 'ééé'",
+        "bg = '000000'\n[colors]\nbg = '111111'", "extra = 'BBBBDD'",
+        "[colors]\nunknown = 'BBBBDD'", "[colors]\nbg = 3", "[metrics]\nwidth = 1",
+        "[metrics]\nfocus_w = true", "[metrics]\nradius_md = nan", "[metrics]\nfocus_w = inf",
+    ] {
+        assert parse_custom_theme_toml(raw, false).is_err()
+    }
+    assert parse_custom_theme_toml(" ".repeat(65_536), true).is_ok()
+    assert parse_custom_theme_toml("!".repeat(65_537), false) is .Err(.TooLarge)
+}

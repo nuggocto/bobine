@@ -1,0 +1,68 @@
+namespace bobine
+
+test "headless runner opens main window uploads and replaces image and tears down" {
+    provide { ui.WindowHost } {
+        let runner = ui.app.Runner.open_headless<WinId, Msg>(.Scale1x)
+        runner.set_idle_wait_ms(0u64)
+        let state = AppState { pattern: .PatternA, upload_needed: true }
+
+        let running = runner.next(mut state, declare_shell, draw_window, handle_msg)
+        assert running
+        assert runner.is_open(.Main)
+        assert !runner.has_open_error(.Main)
+
+        let has_scale = false
+        let pw: u64 = 0u64
+        let ph: u64 = 0u64
+        let inspected = runner.with_window(.Main, { mut w => {
+            has_scale = w.has_cap(ui.CAP_UI_SCALE)
+            let sz = w.pixel_size()
+            pw = sz.w.to_u64()
+            ph = sz.h.to_u64()
+        } })
+        assert inspected
+        assert has_scale
+        assert pw > 0u64 && ph > 0u64
+
+        let pixels: Vec<u8> = []
+        assert sync_window_image(mut runner, mut state, mut pixels)
+        assert !state.frame_id.is_none()
+        assert !state.upload_failed
+        assert state.displayed_pattern is .PatternA
+        let first_id = state.frame_id
+        assert runner.next(mut state, declare_shell, draw_window, handle_msg)
+
+        let pixels_a = capture_frame_pixels(mut runner, pw, ph)
+        assert !pixels_a.is_empty()
+        assert verify_rendered_pattern(pixels_a.view_of(), pw, ph, state.vp_w, state.vp_h, state.img_w, state.img_h, .PatternA)
+
+        assert runner.send(mut state, .Main, .TogglePattern, handle_msg)
+        assert state.pattern is .PatternB
+        assert state.switches == 0u64
+        assert state.displayed_pattern is .PatternA
+        assert sync_window_image(mut runner, mut state, mut pixels)
+        assert state.frame_id == first_id
+        assert state.switches == 1u64
+        assert !state.upload_failed
+        assert state.displayed_pattern is .PatternB
+        assert sync_window_image(mut runner, mut state, mut pixels)
+        assert runner.next(mut state, declare_shell, draw_window, handle_msg)
+
+        let pixels_b = capture_frame_pixels(mut runner, pw, ph)
+        assert !pixels_b.is_empty()
+        assert bytes_differ(pixels_a.view_of(), pixels_b.view_of())
+        assert verify_rendered_pattern(pixels_b.view_of(), pw, ph, state.vp_w, state.vp_h, state.img_w, state.img_h, .PatternB)
+
+        release_frame(mut runner, mut state)
+        assert state.frame_id.is_none()
+
+        let delivered = runner.send(mut state, .Main, .Quit, handle_msg)
+        assert delivered
+        assert state.quitting
+        assert runner.should_exit()
+
+        let after_quit = runner.next(mut state, declare_shell, draw_window, handle_msg)
+        assert !after_quit
+        runner.close()
+    }
+}

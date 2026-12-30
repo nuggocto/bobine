@@ -1,0 +1,149 @@
+namespace bobine.storage
+
+test "missing preferences use defaults and typed numeric values clamp" {
+    let prefs = prefs_parse_toml("")?
+    assert prefs.theme == .Dark && prefs.theme_file.is_none()
+    assert prefs.motion == .System && !prefs.pause_at_cue_end
+    assert prefs.default_audio_lang == "" && prefs.default_subtitle_lang == ""
+    assert prefs.secondary_subtitle_lang == ""
+    assert prefs.subtitle_scale_pct == 100 && prefs.replay_lead_in_ms == 300
+    assert prefs.shortcuts.primary_label(.TogglePause) == "Space"
+
+    let low = prefs_parse_toml("subtitle_scale_pct = -10\nreplay_lead_in_ms = -1")?
+    assert low.subtitle_scale_pct == 50 && low.replay_lead_in_ms == 0
+    let high = prefs_parse_toml("subtitle_scale_pct = 260\nreplay_lead_in_ms = 99999999999")?
+    assert high.subtitle_scale_pct == 250 && high.replay_lead_in_ms == 5000
+}
+
+test "updates preserve comments while changing values and clearing the custom theme" {
+    let raw = "# my prefs\ntheme  = 'dark'  # appearance\ntheme_file = 'a' # local\n[shortcuts] # keys\ntoggle_pause = 'Alt+P' # pause\n"
+    let prefs = prefs_parse_toml(raw)?
+    prefs.theme = .HighContrast
+    prefs.theme_file = .None
+    prefs.motion = .Reduced
+    prefs.pause_at_cue_end = true
+    prefs.default_audio_lang = "ja"
+    prefs.default_subtitle_lang = "en"
+    prefs.secondary_subtitle_lang = "fr"
+    let .Some(chord) = bobine.controls.parse_chord("Ctrl+Shift+F15") else { fail PrefsError.Invalid("F15") }
+    assert prefs.shortcuts.rebind(.TogglePause, chord, .Reject) is .Bound
+
+    let updated = prefs_update_toml(raw, prefs)?
+    for comment in ["# my prefs", "# appearance", "# local", "# keys", "# pause"] {
+        assert updated.contains(comment)
+    }
+    let saved = prefs_parse_toml(updated)?
+    assert saved.theme == .HighContrast && saved.theme_file.is_none()
+    assert saved.motion == .Reduced && saved.pause_at_cue_end
+    assert saved.default_audio_lang == "ja" && saved.default_subtitle_lang == "en"
+    assert saved.secondary_subtitle_lang == "fr"
+    assert saved.shortcuts.primary_label(.TogglePause) == "Ctrl+Shift+F15"
+    assert prefs_update_toml(updated, saved)? == updated
+}
+
+test "shortcut swaps and cleared secondary bindings survive preference export" {
+    let prefs = prefs_parse_toml("[shortcuts]\nseek_forward = 'Left'\nseek_back = 'Right'")?
+    assert prefs.shortcuts.primary_label(.SeekForward) == "Left"
+    for label in ["Ctrl++", "Alt+É", "Ctrl+,", "Shift+PageDown"] {
+        assert bobine.controls.parse_chord(label) is .Some(k) && bobine.controls.format_chord(k) == label
+    }
+
+    let k = ui.KeyChord { key_code: 'k', mods: 0 }
+    assert prefs.shortcuts.rebind(.ToggleMute, k, .ClearExisting) is .Bound
+    let q = ui.KeyChord { key_code: 'q', mods: 0 }
+    assert prefs.shortcuts.rebind(.StepFrame, q, .ClearExisting) is .Bound
+    let saved = prefs_parse_toml(prefs_update_toml("", prefs)?)?
+    assert saved.shortcuts.bindings == prefs.shortcuts.bindings
+    assert saved.shortcuts.find_command(k) == .Some(.ToggleMute)
+    assert saved.shortcuts.primary_label(.Quit) == ""
+}
+
+test "syntax, value, size and conflicting shortcut errors prevent updates" {
+    for raw in [
+        "theme =", "theme = 'sepia'", "theme_file = false", "motion = 'off'", "other = 1",
+        "pause_at_cue_end = 0", "subtitle_scale_pct = 1.5", "shortcuts = []",
+        "[shortcuts]\ntoggle_pause = 'Ctrl+Ctrl+K'", "[shortcuts]\nquit = 'Esc'",
+        "[shortcuts]\nseek_back = 'Right'", "[shortcuts]\nunknown = 'Left'",
+    ] {
+        assert (try prefs_update_toml(raw, BobinePrefs {})).is_err()
+    }
+    assert (try prefs_parse_toml(" ".repeat(262_145))) is .Err(.TooLarge)
+    let prefs = BobinePrefs { default_audio_lang: "x".repeat(262_144) }
+    assert (try prefs_update_toml("", prefs)) is .Err(.TooLarge)
+}
+
+priv layer std.sys.Fs.DenyPrefsRename: std.sys.Fs needs { std.sys.Fs } {
+    fn rename_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        fail std.sys.io(.Denied, "")
+    }
+    ..
+}
+
+test "atomic saves preserve the old file on rename failure and reject malformed input" {
+    provide { std.sys.MemFs } {
+        let path = "/prefs.toml"
+        let prefs = prefs_load_file(path, .ReadWrite)?
+        assert prefs.theme == .Dark && !std.sys.Fs.exists(path)?
+        prefs.theme_file = .Some("a \"quoted\" theme.toml")
+        prefs_save_file(path, prefs, .ReadWrite)?
+        assert prefs_load_file(path, .ReadOnly)?.theme_file == prefs.theme_file
+        let original = std.sys.Fs.read_text(path)?
+        prefs.theme = .Light
+        provide { std.sys.Fs.DenyPrefsRename } {
+            assert (try prefs_save_file(path, prefs, .ReadWrite)) is .Err(.Io(.Denied))
+        }
+        assert std.sys.Fs.read_text(path)? == original
+        assert std.sys.Fs.list("/")?.len() == 1
+
+        for raw in ["theme = 'bad'", "theme =", " ".repeat(262_145)] {
+            std.sys.write_text(path, raw)?
+            assert (try prefs_save_file(path, prefs, .ReadWrite)).is_err()
+            assert std.sys.Fs.read_text(path)? == raw
+        }
+    }
+}
+
+test "private preferences ignore disk and read-only access cannot save" {
+    provide { std.sys.MemFs } {
+        let path = "/prefs.toml"
+        let raw = "theme = 'light'"
+        std.sys.write_text(path, raw)?
+        assert prefs_load_file(path, .ReadOnly)?.theme == .Light
+        assert prefs_load_file(path, .Private)?.theme == .Dark
+        for access in [PrefsAccess.Private, .ReadOnly] {
+            assert (try prefs_save_file(path, BobinePrefs {}, access)) is .Err(.ReadOnly)
+        }
+        assert std.sys.Fs.read_text(path)? == raw
+        assert std.sys.Fs.list("/")?.len() == 1
+    }
+}
+
+test "rebinding a primary that took over its alternate keeps that alternate cleared" {
+    let raw = "[shortcuts]\ntoggle_pause = 'K' # promoted alternate"
+    let prefs = prefs_parse_toml(raw)?
+    let space = ui.KeyChord { key_code: 32, mods: 0 }
+    assert prefs.shortcuts.rebind(.TogglePause, space, .Reject) is .Bound
+    let updated = prefs_update_toml(raw, prefs)?
+    assert updated.contains("# promoted alternate")
+    assert prefs_parse_toml(updated)?.shortcuts.bindings == prefs.shortcuts.bindings
+}
+
+test "previously unbound storage shortcuts survive saving, clearing and rebinding" {
+    provide { std.sys.MemFs } {
+        let path = "/prefs.toml"
+        let prefs = BobinePrefs {}
+        let .Some(chord) = bobine.controls.parse_chord("Alt+X") else { fail PrefsError.Invalid("Alt+X") }
+        for cmd in [
+            bobine.controls.CommandId.ToggleSeriesFolder, .SaveLanguagePreferences,
+            .SubtitleDelayEarlier, .SubtitleDelayReset, .SubtitleDelayLater,
+        ] {
+            assert prefs.shortcuts.primary_label(cmd) == ""
+            assert prefs.shortcuts.rebind(cmd, chord, .ClearExisting) is .Bound
+            prefs_save_file(path, prefs, .ReadWrite)?
+            let saved = prefs_load_file(path, .ReadOnly)?
+            assert saved.shortcuts.bindings == prefs.shortcuts.bindings
+            assert saved.shortcuts.find_command(chord) == .Some(cmd)
+        }
+        assert prefs_load_file(path, .ReadOnly)?.shortcuts.primary_label(.SubtitleDelayLater) == "Alt+X"
+    }
+}

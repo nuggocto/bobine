@@ -1,0 +1,112 @@
+namespace bobine.pipeline
+
+priv fn player_run(cfg: PlayerConfig) -> Result<PlayerReport, PlayerError> needs {
+    std.sys.Stdio, std.os.Libc,
+    bobine.codec.FfmpegRaw,
+    std.sys.Fs,
+    ui.WindowHost,
+    std.tasks.Tasks,
+    std.sys.HostTelemetry,
+    bobine.audio.AudioOutput,
+    bobine.audio.AudioWake,
+    bobine.browser.DirReader,
+} {
+    if cfg.initial_speed_milli < bobine.resample.MIN_SPEED_MILLI
+        || cfg.initial_speed_milli > bobine.resample.MAX_SPEED_MILLI {
+        return .Err(.InvalidConfig)
+    }
+    let profile = player_load_profile(cfg) catch { err => return .Err(err) }
+    player_log_storage_warning(profile.warning)
+    let storage = player_storage_new()
+    defer player_storage_release(move storage)
+    let result: Result<PlayerReport, PlayerError> = .Err(.StoreUnavailable)
+    let requests: view std.sync.Channel<PlayerStorageRequest> = storage.requests
+    let replies: view std.sync.Channel<PlayerStorageResult> = storage.replies
+    scope {
+        let worker = fork { player_storage_worker(requests, replies, cfg) }
+        if (try storage.replies.recv()) is .Ok(ready) {
+            if !ready.warning.is_empty() { profile.warning = ready.warning.clone() }
+            result = player_open_session(storage, profile, cfg)
+        }
+        std.sync.Channel.close(storage.requests)
+        std.tasks.Task.join_ok(move worker)
+    }
+    result
+}
+
+priv fn player_open_session(
+    storage: PlayerStorage,
+    profile: PlayerProfile,
+    cfg: PlayerConfig,
+) -> Result<PlayerReport, PlayerError> needs {
+    bobine.codec.FfmpegRaw,
+    std.sys.Fs,
+    ui.WindowHost,
+    std.tasks.Tasks,
+    std.sys.HostTelemetry,
+    bobine.audio.AudioOutput,
+    bobine.audio.AudioWake,
+    bobine.browser.DirReader,
+} {
+    if cfg.open_empty {
+        return player_run_ui(storage, profile, cfg, .None)
+    }
+    let probe_result = player_probe_film(cfg.path, cfg.ffmpeg_lib_dir)
+    let probed = match probe_result {
+        .Ok(value) => value
+        .Err(err) => return .Err(err)
+    }
+    let initial_result: Result<PlayerFilm, PlayerError> =
+        player_film_apply_initial_track(probed, cfg.initial_audio_track)
+    let film = match initial_result {
+        .Ok(value) => value
+        .Err(err) => return .Err(err)
+    }
+    player_run_ui(storage, profile, cfg, .Some(move film))
+}
+
+pub fn run_player_alsa(cfg: PlayerConfig) -> Result<PlayerReport, PlayerError> needs {
+    std.sys.Stdio, std.os.Libc,
+    std.sys.Fs,
+    ui.WindowHost,
+    bobine.audio.AlsaRaw,
+    bobine.audio.AlsaWake,
+    bobine.codec.FfmpegRaw,
+    std.tasks.Tasks,
+    std.sys.HostTelemetry,
+    bobine.browser.DirReader,
+} {
+    let wake_state = bobine.audio.AlsaWakeState.new()
+    let wake_output = wake_state.share()
+    provide {
+        bobine.audio.AudioWake.Alsa(move wake_state),
+        bobine.audio.AudioOutput.Alsa(move wake_output),
+    } {
+        player_run(cfg)
+    }
+}
+
+pub fn run_player_fake_headless(cfg: PlayerConfig) -> Result<PlayerReport, PlayerError> needs {
+    std.sys.Stdio, std.os.Libc,
+    std.sys.Fs,
+    ui.WindowHost,
+    bobine.codec.FfmpegRaw,
+    std.tasks.Tasks,
+    std.sys.HostTelemetry,
+} {
+    let wake = bobine.audio.FakeWakeState.new()
+    let wake_output = wake.share()
+    provide {
+        bobine.audio.AudioOutput.Fake(move wake_output),
+        bobine.audio.AudioWake.Fake(move wake),
+    } {
+        bobine.audio.FakeAudio.set_realtime_pacing(true)
+        let headless_cfg = cfg
+        headless_cfg.headless = true
+        provide {
+            bobine.browser.DirReader.Memory(bobine.browser.MemoryDirTree { dirs: [] }),
+        } {
+            player_run(headless_cfg)
+        }
+    }
+}

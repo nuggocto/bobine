@@ -128,7 +128,19 @@ priv fn run_ffv1_demo_cli(opts: CliOptions) -> u8 needs {
     }
 }
 
+priv fn profile_dir(variable: str, fallback: str) -> str needs { std.sys.Env } {
+    if std.sys.Env.var(variable) is .Some(base) && base.starts_with("/") {
+        return std.path.join(base, "bobine")
+    }
+    if std.sys.Env.var("HOME") is .Some(home) && home.starts_with("/") {
+        return std.path.join(home, fallback)
+    }
+    ""
+}
+
 priv fn run_play_cli(move opts: CliOptions) -> u8 needs {
+    std.os.Libc,
+    std.sys.Env,
     std.sys.Stdio,
     std.sys.Fs,
     ui.WindowHost,
@@ -146,7 +158,21 @@ priv fn run_play_cli(move opts: CliOptions) -> u8 needs {
         .Some(value) => value
         .None => std.path.OsPath.from_str(""),
     }
+    let config_dir = opts.config_dir.clone()
+    let data_dir = config_dir.clone()
+    if !opts.private_mode && config_dir.is_empty() {
+        config_dir = profile_dir("XDG_CONFIG_HOME", ".config/bobine")
+        data_dir = profile_dir("XDG_DATA_HOME", ".local/share/bobine")
+        if config_dir.is_empty() || data_dir.is_empty() {
+            std.sys.Stdio.eprintln("bobine: set HOME or use --config-dir DIR or --private")
+            return 2
+        }
+    }
     let cfg = bobine.pipeline.PlayerConfig {
+        private_mode: opts.private_mode
+        config_dir
+        data_dir
+        theme_file: opts.theme_file
         path: path
         open_empty: open_empty
         second_path: opts.play_second_path
@@ -155,7 +181,7 @@ priv fn run_play_cli(move opts: CliOptions) -> u8 needs {
         device: opts.device.clone()
         initial_volume: opts.play_volume
         initial_mute: opts.play_mute
-        initial_theme: opts.play_theme
+        initial_theme: if opts.explicit_theme { .Some(opts.play_theme) } else { .None }
         initial_reduced_motion: opts.play_reduced_motion
         headless: headless
         play_to_end: opts.play_to_end
@@ -200,7 +226,7 @@ priv fn run_play_cli(move opts: CliOptions) -> u8 needs {
 }
 
 priv fn run_cli() -> u8 needs {
-    std.sys.Env,
+    std.os.Libc, std.sys.Env,
     std.sys.Fs,
     std.sys.Stdio,
     ui.WindowHost,
@@ -230,6 +256,17 @@ priv fn run_cli() -> u8 needs {
         .DecodeCheck => match opts.decode_path {
             .Some(path) => run_decode_check(path, opts.ffmpeg_lib_dir)
             .None => return 2u8,
+        }
+        .ExportTheme => {
+            let spec = bobine.controls.ThemeSpec.for_kind(opts.play_theme)
+            let raw = bobine.controls.format_theme_toml(opts.play_theme.label(), spec)
+            std.sys.Stdio.write_out(raw) catch {
+                std.sys.IoError { .. } => {
+                    std.sys.Stdio.eprintln("bobine: failed to write theme to stdout")
+                    return 1
+                },
+            }
+            0
         }
         .Play => run_play_cli(move opts)
     }

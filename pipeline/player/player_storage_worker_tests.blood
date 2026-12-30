@@ -1,0 +1,333 @@
+namespace bobine.pipeline
+
+priv layer std.sys.Fs.CheckPrivateStaging: std.sys.Fs needs { std.sys.Fs } {
+    fn rename_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        assert (std.sys.Fs.stat_os(from)?.mode & 0o777) == 0o600
+        std.sys.Fs.rename_os(from, to)?
+    }
+    ..
+}
+
+test "profile creation tightens shared directories and writes owner-only files" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let temp = std.test.TempDir.with_prefix("bobine-mode")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = temp.join("profile")?
+        std.sys.Fs.create_dir_mode(dir, 0o755)?
+        let fd = std.sys.Fs.open(dir, .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.set_file_mode(fd, 0o755)?
+        assert (std.sys.Fs.stat(dir)?.mode & 0o777) == 0o755
+
+        let store = player_open_store(PlayerConfig { config_dir: dir.clone() })?
+        defer bobine.storage.BobineStore.close(move store)
+        let prefs = std.path.join(dir, "prefs.toml")
+        provide { std.sys.Fs.CheckPrivateStaging } {
+            bobine.storage.prefs_save_file(prefs, bobine.storage.BobinePrefs {}, .ReadWrite)?
+        }
+        assert (std.sys.Fs.stat(dir)?.mode & 0o777) == 0o700
+        assert (std.sys.Fs.stat(prefs)?.mode & 0o777) == 0o600
+        assert (std.sys.Fs.stat(std.path.join(dir, "bobine.sqlite"))?.mode & 0o777) == 0o600
+    }
+}
+
+test "series and file keys follow symlinks before parent traversal" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv } {
+        let temp = std.test.TempDir.with_prefix("bobine-symlink")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let root = temp.path()
+        std.sys.Fs.make_dir_all("$root/a")?
+        std.sys.Fs.make_dir_all("$root/b/sub")?
+        std.sys.Fs.symlink("../b/sub", "$root/a/link")?
+        std.sys.write_text("$root/b/ep.mp4", "episode")?
+        let cfg = PlayerConfig { config_dir: root.clone() }
+        let store = player_open_store(cfg)?
+        defer bobine.storage.BobineStore.close(move store)
+        let state = player_transport_test_state(false)
+        state.film_path = std.path.OsPath.from_str("$root/a/link/../ep.mp4")
+        let film = player_controls_test_film(state.film_path)
+        let _ = storage_test_restore(mut state, mut store, move film, false)
+        storage_test_command(mut state, mut store, cfg, .ToggleSeriesFolder)
+        storage_test_command(mut state, mut store, cfg, .SaveLanguagePreferences)
+        assert store.get_file_languages("$root/b/ep.mp4")?.is_some()
+        assert store.get_file_languages("$root/a/ep.mp4")?.is_none()
+        assert store.get_series_folder("$root/b")?.is_some()
+        assert store.get_series_folder("$root/a")?.is_none()
+    }
+}
+
+// Redirect only "." so parallel tests never change the process cwd. The host
+// opens the real raw-byte directory and resolves its descriptor via procfs.
+priv layer std.sys.Fs.TestCwd(dir: std.path.OsPath): std.sys.Fs needs { std.sys.Fs } {
+    fn open_mode_os(path: std.path.OsPath, how: std.sys.OpenHow, mode: u32) -> std.os.Fd
+        fails { std.sys.IoError } {
+        if std.bytes.eq(path.view_of(), b".") { return std.sys.Fs.open_mode_os(dir, how, mode)? }
+        std.sys.Fs.open_mode_os(path, how, mode)?
+    }
+    ..
+}
+
+test "relative filenames under distinct non-UTF-8 working directories keep distinct blob keys" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv } {
+        let temp = std.test.TempDir.with_prefix("bobine-raw")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let root = std.path.OsPath.from_str(temp.path())
+        let cfg = PlayerConfig { config_dir: temp.path().clone() }
+        let store = player_open_store(cfg)?
+        defer bobine.storage.BobineStore.close(move store)
+        for name in [0xFFu8, 0xFEu8] {
+            let dir = root.join([name])
+            std.sys.Fs.create_dir_mode_os(dir, 0o700)?
+            std.sys.Fs.write_atomic_os(dir.join_str("ep.mp4"), b"episode")?
+            let state = player_transport_test_state(false)
+            state.film_path = std.path.OsPath.from_str("ep.mp4")
+            let film = player_controls_test_film(state.film_path)
+            provide { std.sys.Fs.TestCwd(dir.clone()) } {
+                let _ = storage_test_restore(mut state, mut store, move film, false)
+            }
+            state.subtitle_lang = if name == 0xFF { "fra" } else { "eng" }
+            storage_test_command(mut state, mut store, cfg, .SaveLanguagePreferences)
+        }
+        let a = root.join(b"\xff/ep.mp4")
+        let b = root.join(b"\xfe/ep.mp4")
+        assert store.get_file_languages(a.view_of())? is .Some(x) && x.subtitle_lang == "fra"
+        assert store.get_file_languages(b.view_of())? is .Some(x) && x.subtitle_lang == "eng"
+        assert store.get_file_languages(b"ep.mp4")?.is_none()
+    }
+}
+
+test "a series toggle before Ctrl+O marks the browser directory at activation" {
+    provide { std.os.Libc, std.sys.Fs.Empty } {
+        let cfg = PlayerConfig { private_mode: true }
+        let store = player_open_store(cfg)?
+        defer bobine.storage.BobineStore.close(move store)
+        let state = player_transport_test_state(false)
+        state.has_film = false
+        state.film_path = std.path.OsPath.from_str("")
+        state.file_browser.current_dir = std.path.OsPath.from_str("/show/season")
+        let cmds = ui.Cmds.new<PlayerMsg>()
+        player_execute_command(mut state, .OpenCommandPalette, mut cmds)
+        let _ = player_controls_drain_modal_ops(mut state, 1)
+        player_palette_select_and_activate(mut state, .ToggleSeriesFolder, state.palette_session_id, mut cmds)
+        player_handle_msg(mut state, .ShortcutCommand { id: .OpenFileBrowser }, mut cmds)
+        let _ = player_controls_drain_modal_ops(mut state, 2)
+        assert std.bytes.eq(state.file_browser.current_dir.view_of(), b".")
+        storage_test_flush(mut state, mut store, cfg)
+        assert store.get_series_folder(b"/show/season")?.is_some()
+        assert store.get_series_folder(b".")?.is_none()
+    }
+}
+
+test "a failed background save warns visibly, via the live region and on stderr" {
+    provide {
+        std.os.Libc, std.sys.MemFs, std.sys.Stdio.Capture, std.tasks.PoolTasks, ui.WindowHost,
+    } {
+        let cfg = PlayerConfig { config_dir: "/profile" }
+        std.sys.Fs.make_dir_all(cfg.config_dir)?
+        std.sys.write_text("/profile/prefs.toml", "theme =")?
+        let state = player_transport_test_state(true)
+        let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+        defer runner.close()
+        let storage = player_storage_new()
+        defer player_storage_release(move storage)
+        let requests: view std.sync.Channel<PlayerStorageRequest> = storage.requests
+        let replies: view std.sync.Channel<PlayerStorageResult> = storage.replies
+        scope {
+            let worker = fork { player_storage_worker(requests, replies, cfg) }
+            assert (try storage.replies.recv()).is_ok()
+            player_cycle_theme(mut state)
+            player_storage_turn(mut runner, mut state, storage, cfg)
+            player_finish_saves(mut state, storage, cfg)
+            std.sync.Channel.close(storage.requests)
+            std.tasks.Task.join_ok(move worker)
+        }
+        let .Some(warning) = state.storage_notice else { assert false; return }
+        assert warning.contains("prefs.toml")
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("warning: $warning")
+        for has_film in [false, true] {
+            state.has_film = has_film
+            let scene = player_controls_scene_open(state)
+            let banner = player_root_id().child("storage-notice")
+            assert scene.rect_of(banner) is .Some(r) && r.w > 0.0 && r.h > 0.0 && r.y == 0.0
+            let .Some(b_idx) = scene.slab.v.decl.find(banner) else { assert false; return }
+            let b_style = scene.slab.v.decl.style_of(b_idx.to_u64())
+            assert b_style.overlay && !b_style.blocks_input
+            assert scene.a11y.speak(banner.child("warning")).contains(warning)
+            assert scene.a11y.speak(player_transport_live_id()).contains(warning)
+            let findings: Vec<ui.LayoutFinding> = []
+            ui.lint_contrast(scene, ui.ContrastConfig {
+                theme: player_active_theme_spec(state).tokens_theme
+                min_text: 4.5
+            }, mut findings)
+            assert findings.is_empty()
+        }
+        state.has_film = false
+        state.file_browser.open = true
+        state.browser_committed_open = true
+        state.overlays.open(.FileBrowser)
+        for vp in [(320.0f32, 180.0f32), (640.0, 360.0), (960.0, 540.0)] {
+            state.vp_w = vp.0
+            state.vp_h = vp.1
+            let scene = player_controls_scene_open(state)
+            let banner = player_root_id().child("storage-notice")
+            let dialog = player_overlays_id()
+                .child("browser-modal")
+                .child("browser-center")
+                .child("browser-dialog")
+            let .Some(o_idx) = scene.slab.v.decl.find(player_overlays_id()) else { assert false; return }
+            let .Some(b_idx) = scene.slab.v.decl.find(banner) else { assert false; return }
+            assert b_idx.to_u64() > o_idx.to_u64()
+            let b_style = scene.slab.v.decl.style_of(b_idx.to_u64())
+            assert b_style.overlay && !b_style.blocks_input
+            let .Some(br) = scene.rect_of(banner) else { assert false; return }
+            let .Some(dr) = scene.rect_of(dialog) else { assert false; return }
+            assert br.y == 0.0 && br.w > 0.0 && br.h > 0.0
+            assert dr.y >= br.y + br.h && dr.y + dr.h <= vp.1
+        }
+    }
+}
+
+test "replaced film preserves missing preferred audio fallback announcement" {
+    let state = player_controls_test_state()
+    state.storage_notice = .Some("Earlier profile notice")
+    state.prefs.default_audio_lang = "jpn"
+    let film = player_controls_test_film(std.path.OsPath.from_str("/tmp/film.mp4"))
+    film.audio_tracks = [
+        PlayerAudioTrackInfo { track_number: 2, language: "eng", sample_rate: 48_000, channels: 2, codec_private: [] },
+        PlayerAudioTrackInfo { track_number: 3, language: "fra", sample_rate: 44_100, channels: 2, codec_private: [] },
+    ]
+    let settings = PlayerFilmSettings {
+        file: std.path.OsPath.from_str("/tmp/film.mp4")
+        languages: .Some(bobine.storage.FileLanguageChoice {
+            file_bytes: []
+            audio_lang: "jpn"
+            subtitle_lang: ""
+            secondary_subtitle_lang: ""
+        })
+        delay_ms: 0
+        warning: ""
+    }
+    let restored = player_apply_film_settings(mut state, settings, move film, false)
+    let _started = player_begin_replaced_film(mut state, move restored)
+    assert state.transport.live_status == "Preferred audio unavailable. Using the default track."
+    assert !state.pending_audio_fallback
+
+    let film2 = player_controls_test_film(std.path.OsPath.from_str("/tmp/film2.mp4"))
+    film2.audio_tracks = [
+        PlayerAudioTrackInfo { track_number: 2, language: "eng", sample_rate: 48_000, channels: 2, codec_private: [] },
+        PlayerAudioTrackInfo { track_number: 3, language: "fra", sample_rate: 44_100, channels: 2, codec_private: [] },
+    ]
+    let settings2 = PlayerFilmSettings {
+        file: std.path.OsPath.from_str("/tmp/film2.mp4")
+        languages: .Some(bobine.storage.FileLanguageChoice {
+            file_bytes: []
+            audio_lang: "fra"
+            subtitle_lang: ""
+            secondary_subtitle_lang: ""
+        })
+        delay_ms: 0
+        warning: ""
+    }
+    let restored2 = player_apply_film_settings(mut state, settings2, move film2, false)
+    let _started2 = player_begin_replaced_film(mut state, move restored2)
+    assert state.transport.live_status == "Playing"
+}
+
+@timeout(ms: 15000)
+test "Matroska audio track three persists French and reopens selected" {
+    provide {
+        std.os.Libc, std.sys.Stdio.Null, std.sys.SystemFs, std.sys.SystemEnv, ui.WindowHost,
+        std.tasks.PoolTasks, std.sys.HostTelemetry.Live, bobine.codec.FfmpegRaw,
+    } {
+        let dir = player_test_env_lib_dir()
+        if dir.is_empty() { return }
+        let temp = std.test.TempDir.with_prefix("bobine-mkv-choice")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let cfg = PlayerConfig {
+            path: std.path.OsPath.from_str("fixtures/multi-language.mkv")
+            config_dir: temp.path().clone()
+            ffmpeg_lib_dir: dir
+            duration_ms: 750
+            script_audio_track_at_ms: .Some(250)
+            script_audio_track_number: .Some(3)
+        }
+        let switched = run_player_fake_headless(cfg)?
+        assert switched.active_audio_track == .Some(3) && switched.audio_track_switches == 1
+        let key = player_storage_key(cfg.path, false, false)
+        let store = player_open_store(cfg)?
+        let choice = try store.get_file_languages(key.view_of())
+        bobine.storage.BobineStore.close(move store)
+        assert choice is .Ok(.Some(saved)) && saved.audio_lang == "fra"
+        cfg.script_audio_track_at_ms = .None
+        cfg.script_audio_track_number = .None
+        let reopened = run_player_fake_headless(cfg)?
+        assert reopened.active_audio_track == .Some(3) && reopened.audio_track_switches == 0
+    }
+}
+
+@timeout(ms: 15000)
+test "playback presents frames while a large commented preference save is still queued" {
+    let wake = bobine.audio.FakeWakeState.new()
+    let wake_output = wake.share()
+    provide {
+        std.os.Libc, std.sys.Stdio.Capture, std.sys.SystemFs, std.sys.SystemEnv, ui.WindowHost,
+        std.tasks.PoolTasks, std.sys.HostTelemetry.Live, bobine.codec.FfmpegRaw,
+        bobine.audio.AudioOutput.Fake(move wake_output), bobine.audio.AudioWake.Fake(move wake),
+        bobine.browser.DirReader.Memory(bobine.browser.MemoryDirTree { dirs: [] }),
+    } {
+        let dir = player_test_env_lib_dir()
+        if dir.is_empty() { return }
+        let temp = std.test.TempDir.with_prefix("bobine-large-prefs")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let path = temp.join("prefs.toml")?
+        let comment = "#".repeat(250_000)
+        std.sys.write_text(path, "$comment\ntheme = 'dark'\n")?
+        let cfg = PlayerConfig {
+            path: std.path.OsPath.from_str(PLAYER_MP4_SILENT_FIXTURE)
+            config_dir: temp.path().clone()
+            ffmpeg_lib_dir: dir
+            headless: true
+            duration_ms: 450
+        }
+        let film = player_probe_film(cfg.path, cfg.ffmpeg_lib_dir)?
+        let state = player_controls_test_state()
+        state.has_film = true
+        state.open_id = bobine.playback.begin_open(mut state.session)
+        assert bobine.playback.probe_succeeded(mut state.session, state.open_id, 0)
+        player_apply_film_metadata(mut state, film)
+        player_apply_profile(mut state, cfg, player_load_profile(cfg)?)
+        player_cycle_theme(mut state)
+
+        let storage = player_storage_new()
+        defer player_storage_release(move storage)
+        let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+        defer runner.close()
+        let bridge = std.sync.Shared.new_mutex<PlayerShared>(PlayerShared {})
+        defer std.sync.Shared.release_mutex<PlayerShared>(move bridge)
+        let probe_slot = std.sync.Shared.new_mutex<PlayerProbeSlot>(PlayerProbeSlot {})
+        defer std.sync.Shared.release_mutex<PlayerProbeSlot>(move probe_slot)
+        let probe_req_ch = std.sync.Channel.new<u8>(1)
+        defer std.sync.Channel.release(move probe_req_ch)
+
+        // Withhold the consumer entirely so a blocking save would prevent presentation.
+        let outcome = player_epoch(
+            storage, mut runner, mut state, bridge, probe_slot, probe_req_ch,
+            film, cfg, 0, false, false,
+        )
+        assert outcome is .Quit && state.frames_rendered > 0
+        assert bobine.storage.prefs_load_file(path, .ReadOnly)?.theme == .Dark
+        player_clear_presented_frame(mut runner, mut state)
+
+        let requests: view std.sync.Channel<PlayerStorageRequest> = storage.requests
+        let replies: view std.sync.Channel<PlayerStorageResult> = storage.replies
+        scope {
+            let worker = fork { player_storage_worker(requests, replies, cfg) }
+            assert (try storage.replies.recv()).is_ok()
+            std.sync.Channel.close(storage.requests)
+            std.tasks.Task.join_ok(move worker)
+        }
+        assert bobine.storage.prefs_load_file(path, .ReadOnly)?.theme == .Light
+        assert std.sys.Fs.read_text(path)?.starts_with(comment)
+        assert std.sys.Stdio.Capture.stderr_text()?.is_empty()
+    }
+}

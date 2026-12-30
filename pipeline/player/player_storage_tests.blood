@@ -1,0 +1,284 @@
+namespace bobine.pipeline
+
+priv fn storage_test_command(
+    mut state: PlayerState,
+    mut store: bobine.storage.BobineStore,
+    cfg: PlayerConfig,
+    cmd: bobine.controls.CommandId,
+) needs { std.os.Libc, std.sys.Fs } {
+    let cmds = ui.Cmds.new<PlayerMsg>()
+    player_execute_command(mut state, .OpenCommandPalette, mut cmds)
+    let _ = player_controls_drain_modal_ops(mut state, 1)
+    assert state.palette.open
+    assert state.palette.matches.any { entry => entry.command == cmd }
+    player_palette_select_and_activate(mut state, cmd, state.palette_session_id, mut cmds)
+    let _ = player_controls_drain_modal_ops(mut state, 2)
+    assert !state.palette.open
+    storage_test_flush(mut state, mut store, cfg)
+}
+
+priv fn storage_test_edits(
+    mut state: PlayerState,
+    mut store: bobine.storage.BobineStore,
+    cfg: PlayerConfig,
+) needs { std.os.Libc, std.sys.Fs } fails { bobine.storage.StoreError } {
+    state.storage_file = player_storage_key(state.film_path, false, store.is_private())
+    let cmds = ui.Cmds.new<PlayerMsg>()
+    player_execute_command(mut state, .CycleTheme, mut cmds)
+    player_execute_command(mut state, .ToggleReducedMotion, mut cmds)
+    state.shortcuts_panel_open = true
+    state.overlays.open(.Menu)
+    player_shortcut_begin_capture(mut state, .TogglePause, 0, mut cmds)
+    player_shortcut_capture_key(mut state, .Char { ch: 'x' }, ui.Mods {})
+    assert state.shortcuts.primary_label(.TogglePause) == "X"
+    player_shortcut_close(mut state, 0, mut cmds)
+    storage_test_flush(mut state, mut store, cfg)
+    assert state.theme == .Light && state.motion == .Reduced
+
+    state.subtitle_lang = "jpn"
+    state.secondary_subtitle_lang = "deu"
+    storage_test_command(mut state, mut store, cfg, .ToggleSeriesFolder)
+    assert state.transport.live_status == "Series folder marked"
+    state.active_audio_track = .Some(3)
+    storage_test_command(mut state, mut store, cfg, .SaveLanguagePreferences)
+    assert state.transport.live_status == "Language preferences saved"
+    let file = state.storage_file.clone()
+    let .Some(choice) = store.get_file_languages(file.view_of())? else { assert false; return }
+    assert choice.audio_lang == "fra" && choice.subtitle_lang == "jpn"
+    let .Some(series) = store.resolve_series_for_file(file.view_of())? else { assert false; return }
+    assert series.audio_lang == "fra" && series.secondary_subtitle_lang == "deu"
+
+    storage_test_command(mut state, mut store, cfg, .SubtitleDelayEarlier)
+    assert state.subtitle_delay_ms == -100 && state.transport.live_status == "Subtitle delay: -100 ms"
+    storage_test_command(mut state, mut store, cfg, .SubtitleDelayLater)
+    assert state.subtitle_delay_ms == 0 && state.transport.live_status == "Subtitle delay: 0 ms"
+    storage_test_command(mut state, mut store, cfg, .SubtitleDelayLater)
+    assert state.subtitle_delay_ms == 100
+    let scene = player_controls_scene_open(state)
+    assert scene.a11y.speak(player_transport_live_id()).contains("Subtitle delay: +100 ms")
+    assert store.get_track_delay(file.view_of(), "sub:0")? == 100
+    state.subtitle_track_key = "sub:1"
+    storage_test_command(mut state, mut store, cfg, .SubtitleDelayReset)
+    assert state.subtitle_delay_ms == 0
+    assert store.get_track_delay(file.view_of(), "sub:1")? == 0
+    assert store.get_track_delay(file.view_of(), "sub:0")? == 100
+}
+
+test "custom theme loads from raw bytes across the canvas, transport, menus and dialogs" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv } {
+        let temp = std.test.TempDir.with_prefix("bobine-colors")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let path = std.path.OsPath.from_str(temp.path()).join(b"\xff.toml")
+        std.sys.Fs.write_atomic_os(path, "name = 'Night'\nbase = 'light'\nstar = '#CD7822'")?
+        let cfg = PlayerConfig { private_mode: true, theme_file: .Some(path.clone()) }
+        let state = player_transport_test_state(false)
+        player_apply_profile(mut state, cfg, player_load_profile(cfg)?)
+        assert state.custom_theme is .Some(theme) && theme.name == "Night"
+        assert state.theme == .Light
+        for overlay in 0..5 {
+            state.has_film = overlay != 0
+            state.overlays.clear()
+            state.transport.active_menu = .None
+            if overlay == 1 {
+                state.overlays.open(.Menu)
+                state.transport.active_menu = .Overflow
+            } else if overlay == 2 {
+                state.overlays.open(.Palette)
+                state.palette.open_palette(state.shortcuts)
+            } else if overlay == 3 {
+                state.overlays.open(.FileBrowser)
+                state.file_browser.open = true
+            } else if overlay == 4 {
+                state.overlays.open(.Menu)
+                state.shortcuts_panel_open = true
+            }
+            let scene = player_controls_scene_open(state)
+            let findings: Vec<ui.LayoutFinding> = []
+            ui.lint_contrast(scene, ui.ContrastConfig {
+                theme: player_active_theme_spec(state).tokens_theme
+                min_text: 4.5
+            }, mut findings)
+            assert findings.is_empty()
+        }
+        player_cycle_theme(mut state)
+        assert state.custom_theme.is_none() && state.theme == .HighContrast
+        std.sys.Fs.write_atomic_os(path, "base = 'blue'")?
+        assert (try player_load_profile(cfg)) is .Err(.ThemeInvalid)
+        std.sys.Fs.write_atomic_os(path, " ".repeat(65_537))?
+        assert (try player_load_profile(cfg)) is .Err(.ThemeRead { .. })
+    }
+}
+
+test "persistent edits restore commented preferences, series languages and a per-track offset" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv } {
+        let temp = std.test.TempDir.with_prefix("bobine-profile")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let cfg = PlayerConfig {
+            config_dir: temp.path().clone()
+            path: std.path.OsPath.from_str(PLAYER_MP4_MULTI_AUDIO_FIXTURE)
+        }
+        let prefs = temp.join("prefs.toml")?
+        std.sys.write_text(prefs, "theme = 'dark' # keep this\n")?
+        let state = player_transport_test_state(false)
+        state.film_path = cfg.path.clone()
+        player_transport_test_add_tracks(mut state)
+        player_apply_profile(mut state, cfg, player_load_profile(cfg)?)
+        let store = player_open_store(cfg)?
+        storage_test_edits(mut state, mut store, cfg) catch {
+            err => {
+                bobine.storage.BobineStore.close(move store)
+                fail err
+            },
+        }
+        bobine.storage.BobineStore.close(move store)
+        assert std.sys.Fs.read_text(prefs)?.contains("# keep this")
+        let reopened = player_open_store(cfg)?
+        defer bobine.storage.BobineStore.close(move reopened)
+        let next = player_transport_test_state(false)
+        player_apply_profile(mut next, cfg, player_load_profile(cfg)?)
+        assert next.theme == .Light && next.motion == .Reduced
+        assert next.shortcuts.primary_label(.TogglePause) == "X"
+        let film = player_controls_test_film(cfg.path)
+        film.audio_tracks = state.available_audio_tracks.clone()
+        let selected = storage_test_restore(mut next, mut reopened, film.clone(), false)
+        assert selected.active_audio_track == .Some(3)
+        assert next.subtitle_delay_ms == 100 && next.subtitle_lang == "jpn"
+        assert next.secondary_subtitle_lang == "deu"
+        film.path = std.path.OsPath.from_str("fixtures/other.mp4")
+        let sibling = storage_test_restore(mut next, mut reopened, move film, false)
+        assert sibling.active_audio_track == .Some(3) && next.subtitle_delay_ms == 0
+        next.has_film = false
+        next.file_browser.current_dir = std.path.OsPath.from_str("fixtures")
+        storage_test_command(mut next, mut reopened, cfg, .ToggleSeriesFolder)
+        assert next.transport.live_status == "Series folder unmarked"
+        assert reopened.list_series_folders()?.is_empty()
+    }
+}
+
+test "private commands work without a filesystem and leave existing profile bytes untouched" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv } {
+        let temp = std.test.TempDir.with_prefix("bobine-private")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let prefs = temp.join("prefs.toml")?
+        let db = temp.join("bobine.sqlite")?
+        std.sys.write_text(prefs, "theme = 'high-contrast'\n")?
+        let original = bobine.storage.BobineStore.open(.Persistent(db.clone()))?
+        bobine.storage.BobineStore.close(move original)
+        let before_db = std.sys.Fs.read(db)?
+        let before_prefs = std.sys.Fs.read(prefs)?
+        let cfg = PlayerConfig { private_mode: true, config_dir: temp.path().clone() }
+        provide { std.sys.Fs.Empty } {
+            let store = player_open_store(cfg)?
+            defer bobine.storage.BobineStore.close(move store)
+            assert store.is_private()
+            let state = player_transport_test_state(false)
+            state.film_path = std.path.OsPath.from_bytes(b"/show/\xff.mp4")
+            player_transport_test_add_tracks(mut state)
+            player_apply_profile(mut state, cfg, player_load_profile(cfg)?)
+            storage_test_edits(mut state, mut store, cfg)?
+            let film = player_controls_test_film(state.film_path)
+            film.audio_tracks = state.available_audio_tracks.clone()
+            let selected = storage_test_restore(mut state, mut store, move film, false)
+            assert selected.active_audio_track == .Some(3) && state.subtitle_delay_ms == 100
+        }
+        assert std.sys.Fs.read(db)? == before_db && std.sys.Fs.read(prefs)? == before_prefs
+        assert std.sys.Fs.list(temp.path())?.len() == 2
+    }
+}
+
+test "saved themes fall back safely and unrelated edits leave startup overrides temporary" {
+    provide { std.os.Libc, std.sys.MemFs } {
+        let cfg = PlayerConfig { config_dir: "/profile" }
+        std.sys.Fs.make_dir_all(cfg.config_dir)?
+        let path = "/profile/prefs.toml"
+        std.sys.write_text(path, "theme = 'light'\ntheme_file = 'moon.toml'\n")?
+        let state = player_controls_test_state()
+        player_apply_profile(mut state, cfg, player_load_profile(cfg)?)
+        assert state.theme == .Light && state.custom_theme.is_none()
+        std.sys.write_text("/profile/moon.toml", "name = 'Moon'")?
+        player_apply_profile(mut state, cfg, player_load_profile(cfg)?)
+        assert state.custom_theme is .Some(theme) && theme.name == "Moon"
+        cfg.initial_theme = .Some(.Dark)
+        cfg.initial_reduced_motion = true
+        player_apply_profile(mut state, cfg, player_load_profile(cfg)?)
+        assert state.custom_theme.is_none() && state.theme == .Dark && state.motion == .Reduced
+        let store = bobine.storage.BobineStore.open(.Private)?
+        defer bobine.storage.BobineStore.close(move store)
+        player_toggle_reduced_motion(mut state)
+        storage_test_flush(mut state, mut store, cfg)
+        let saved = bobine.storage.prefs_load_file(path, .ReadOnly)?
+        assert saved.theme == .Light && saved.theme_file == .Some("moon.toml") && saved.motion == .Full
+        player_apply_theme_and_status(mut state, .HighContrast)
+        storage_test_flush(mut state, mut store, cfg)
+        assert bobine.storage.prefs_load_file(path, .ReadOnly)?.theme_file.is_none()
+
+        std.sys.write_text(path, "theme =")?
+        player_apply_profile(mut state, cfg, player_load_profile(cfg)?)
+        player_cycle_theme(mut state)
+        storage_test_flush(mut state, mut store, cfg)
+        assert std.sys.Fs.read_text(path)? == "theme ="
+        assert state.transport.live_status.contains("Could not save")
+    }
+}
+
+@timeout(ms: 15000)
+test "live mixed-rate audio switch survives player shutdown and explicit track wins for one open" {
+    provide {
+        std.os.Libc, std.sys.Stdio.Null, std.sys.SystemFs, std.sys.SystemEnv, ui.WindowHost, std.tasks.PoolTasks,
+        std.sys.HostTelemetry.Live, bobine.codec.FfmpegRaw,
+    } {
+        let dir = player_test_env_lib_dir()
+        if dir.is_empty() { return }
+        let temp = std.test.TempDir.with_prefix("bobine-audio-choice")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let cfg = PlayerConfig {
+            path: std.path.OsPath.from_str(PLAYER_MP4_MULTI_AUDIO_FIXTURE)
+            config_dir: temp.path().clone()
+            ffmpeg_lib_dir: dir
+            duration_ms: 750
+            script_audio_track_at_ms: .Some(250)
+            script_audio_track_number: .Some(3)
+        }
+        let switched = run_player_fake_headless(cfg)?
+        assert switched.active_audio_track == .Some(3) && switched.audio_track_switches == 1
+        cfg.script_audio_track_at_ms = .None
+        cfg.script_audio_track_number = .None
+        cfg.duration_ms = 350
+        cfg.initial_audio_track = .Some(2)
+        assert run_player_fake_headless(cfg)?.active_audio_track == .Some(2)
+        cfg.initial_audio_track = .None
+        let restored = run_player_fake_headless(cfg)?
+        assert restored.active_audio_track == .Some(3) && restored.audio_track_switches == 0
+        assert restored.audio_frames_played > 0
+        let db = temp.join("bobine.sqlite")?
+        let before = std.sys.Fs.read(db)?
+        cfg.private_mode = true
+        let private_report = run_player_fake_headless(cfg)?
+        assert private_report.active_audio_track == .Some(2)
+        assert !format_player_report(private_report).contains("multi-audio")
+        assert std.sys.Fs.read(db)? == before && std.sys.Fs.list(temp.path())?.len() == 1
+    }
+}
+
+priv fn storage_test_restore(
+    mut state: PlayerState,
+    mut store: bobine.storage.BobineStore,
+    move film: PlayerFilm,
+    explicit_track: bool,
+) -> PlayerFilm needs { std.os.Libc, std.sys.Fs } {
+    let settings = player_read_film_settings(mut store, state.prefs, film.path)
+    player_apply_film_settings(mut state, settings, move film, explicit_track)
+}
+
+priv fn storage_test_flush(
+    mut state: PlayerState,
+    mut store: bobine.storage.BobineStore,
+    cfg: PlayerConfig,
+) needs { std.os.Libc, std.sys.Fs } {
+    player_collect_preferences(mut state, cfg)
+    let edits = std.mem.take(mut state.storage_commands)
+    provide { std.sys.Stdio.Null } {
+        let result = player_write_storage_batch(mut store, edits, cfg.config_dir)
+        player_storage_feedback(mut state, result)
+    }
+}
