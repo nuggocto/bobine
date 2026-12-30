@@ -1,8 +1,8 @@
 # Bobine
 
-Bobine is an offline desktop media player written in Blood `0.0.26`. It opens local H.264/AAC Matroska and MP4 files, demuxes and decodes them in-process, and draws its interface with `pkg/ui`. It does not use the network.
+Bobine is an offline desktop media player written in Blood `0.0.28`. It opens local H.264/AAC Matroska and MP4 files, demuxes and decodes them in-process, and draws its interface with `pkg/ui`. It does not use the network.
 
-Requirements are Blood `0.0.26` with its `std-store`, Clang 19+, `wgpu-native` v29, and the Linux Wayland/X11, Vulkan, text shaping, and ALSA development libraries listed in [docs/book.md](docs/book.md). FFmpeg is loaded dynamically from a pinned LGPL 8.0.1 build; do not link system GPL FFmpeg.
+Requirements are Blood `0.0.28` with its `std-store`, Clang 19+, `wgpu-native` v29, and the Linux Wayland/X11, Vulkan, text shaping, and ALSA development libraries listed in [docs/book.md](docs/book.md). FFmpeg is loaded dynamically from a pinned LGPL 8.0.1 build; do not link system GPL FFmpeg.
 
 ## Build and run
 
@@ -128,4 +128,4 @@ The Audio Tracks, Subtitles, Playback Speed and overflow menus open above the vi
 
 - [docs/book.md](docs/book.md): setup, architecture, and diagnostic commands
 - [COMPATIBILITY.md](COMPATIBILITY.md): verified fixtures and test status
-- [docs/linux-host-gaps.md](docs/linux-host-gaps.md): Linux host limitations in Blood `0.0.26` and their workarounds
+- [docs/linux-host-gaps.md](docs/linux-host-gaps.md): Linux host limitations in Blood `0.0.28` and their workarounds

@@ -185,3 +185,372 @@ test "resizing viewport reclamps overlay scroll and preserves wheel detachment" 
     assert detached_state.palette.selected == 0u64
     assert detached_state.palette_scroll_detached
 }
+
+test "precise motion accumulates whole rows and discrete notches respond immediately" {
+    let state = player_browser_queue_state()
+    state.overlays.open(.FileBrowser)
+    state.file_browser.open = true
+    player_overlay_test_add_entries(mut state, 26)
+    let scene = player_controls_scene_open(state)
+    let .Some(list) = scene.rect_of(player_controls_browser_id("browser-list")) else { assert false; return }
+    let x = list.x + 4.0
+    let y = list.y + 4.0
+
+    for (dy, top) in [(12.5f32, 0u64), (12.0, 1), (23.5, 2), (-12.0, 2), (-12.0, 1)] {
+        scene.input_with(mut state, .Wheel { x, y, dy, precise: true },
+            player_controls_scene_draw, player_controls_scene_on)
+        assert state.browser_scroll_top == top
+    }
+    scene.input_with(mut state, .Wheel { x, y, dy: 1.0, notch: true },
+        player_controls_scene_draw, player_controls_scene_on)
+    assert state.browser_scroll_top == 2
+    scene.input_with(mut state, .Wheel { x, y, dy: -120.0, notch: true },
+        player_controls_scene_draw, player_controls_scene_on)
+    assert state.browser_scroll_top == 0 && state.file_browser.selected == 0
+}
+
+test "wheel over a subtitle track scrolls the visible tracks without changing languages" {
+    let state = player_transport_test_state(true)
+    player_wheel_test_tracks(mut state)
+    player_open_subtitles(mut state)
+    player_select_subtitle(mut state, .Some(0), false)
+    let scene = player_controls_scene_open(state)
+    let id = player_menu_content_id().child("subtitle-0")
+    let .Some(row) = scene.rect_of(id) else { assert false; return }
+    scene.input_with(mut state, .Wheel { x: row.x + 4.0, y: row.y + 4.0, dy: 24.0, notch: true },
+        player_controls_scene_draw, player_controls_scene_on)
+    player_controls_scene_settle(mut scene, state)
+    assert state.transport.subtitle_page == 1 && scene.a11y.speak(id).contains("track:1")
+    assert state.subtitle_track_key == "track:0" && state.secondary_subtitle_track_key.is_empty()
+}
+
+priv fn player_wheel_test_tracks(mut state: PlayerState) {
+    for i in 0..10 {
+        subtitle_add(mut state.subtitles, bobine.subtitles.SubtitleTrackData { key: "track:$i", format: .Ass })
+    }
+}
+
+priv fn player_wheel_at(
+    mut scene: ui.Scene<PlayerMsg>,
+    mut state: PlayerState,
+    id: ui.Id,
+    dy: f32,
+    precise: bool,
+) {
+    let .Some(rect) = scene.rect_of(id) else { assert false; return }
+    scene.input_with(mut state, .Wheel {
+        x: rect.x + 4.0, y: rect.y + 4.0, dy, precise, notch: !precise
+    }, player_controls_scene_draw, player_controls_scene_on)
+}
+
+test "wheel keeps keyboard activation on a mounted subtitle track" {
+    let state = player_transport_test_state(true)
+    player_wheel_test_tracks(mut state)
+    let scene = player_controls_scene_open(state)
+    ui.dispatch_with(mut scene, mut state, PlayerMsg.ShortcutCommand { id: .OpenSubtitles },
+        player_controls_scene_draw, player_controls_scene_on)
+    player_controls_scene_settle(mut scene, state)
+    let content = player_menu_content_id()
+    assert state.transport.active_menu is .Subtitles
+    for _ in 0..8 {
+        if scene.focused() == content.child("subtitle-0") { break }
+        dialogue_key(mut scene, mut state, .Tab)
+    }
+
+    assert scene.focused() == content.child("subtitle-0")
+    player_wheel_at(mut scene, mut state, scene.focused(), 24.0, false)
+    player_controls_scene_settle(mut scene, state)
+    assert scene.focused() == content.child("subtitle-0")
+    assert scene.a11y.speak(scene.focused()).contains("track:1")
+    dialogue_key(mut scene, mut state, .Enter)
+    assert state.subtitle_track_key == "track:1"
+}
+
+test "headless subtitle wheel keeps Enter on the visible track" {
+    provide { ui.WindowHost } {
+        let state = player_transport_test_state(true)
+        player_wheel_test_tracks(mut state)
+        let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+        defer runner.close()
+        player_transport_test_open_runner(mut runner, mut state)
+        let host = runner.window_handle(.Main)
+        assert runner.send(mut state, .Main, .ShortcutCommand { id: .OpenSubtitles }, player_handle_msg)
+        assert player_transport_test_turn(mut runner, mut state)
+        player_transport_test_redraw(mut runner, mut state)
+        assert state.transport.active_menu is .Subtitles
+        let content = player_menu_content_id()
+        let first = content.child("subtitle-0")
+        for _ in 0..8 {
+            if player_transport_test_focus(mut runner) == first { break }
+            player_transport_test_key(host, ui.engine.HOST_KEY_TAB, 0)
+            assert player_transport_test_turn(mut runner, mut state)
+        }
+
+        assert player_transport_test_focus(mut runner) == first
+        let (x, y) = player_edge_button_center(mut runner, first)
+        player_v1b_host_wheel(host, x, y, 24.0)
+        assert player_transport_test_turn(mut runner, mut state)
+        player_transport_test_redraw(mut runner, mut state)
+        assert player_transport_test_focus(mut runner) == content.child("subtitle-0")
+        player_transport_test_key(host, ui.engine.HOST_KEY_ENTER, 0)
+        assert player_transport_test_turn(mut runner, mut state)
+        assert state.subtitle_track_key == "track:1"
+    }
+}
+
+test "palette and subtitle wheel fractions expire on immediate close and reopen" {
+    for palette in [true, false] {
+        let state = player_transport_test_state(true)
+        player_wheel_test_tracks(mut state)
+        let cmds = ui.Cmds.new<PlayerMsg>()
+        let cmd: bobine.controls.CommandId = if palette { .OpenCommandPalette } else { .OpenSubtitles }
+        let id = if palette {
+            player_controls_palette_id("palette-list")
+        } else {
+            player_menu_content_id().child("subtitle-0")
+        }
+
+        for pass in 0..2 {
+            player_execute_command(mut state, cmd, mut cmds)
+            let _ = player_controls_drain_modal_ops(mut state, 1)
+            let scene = player_controls_scene_open(state)
+            player_wheel_at(mut scene, mut state, id, 12.0, true)
+            assert state.palette_scroll_top == 0 && state.transport.subtitle_page == 0
+            if pass == 0 {
+                player_handle_escape(mut state, mut cmds)
+                let _ = player_controls_drain_modal_ops(mut state, 2)
+            } else {
+                player_wheel_at(mut scene, mut state, id, 12.0, true)
+                assert (if palette { state.palette_scroll_top } else { state.transport.subtitle_page }) == 1
+            }
+        }
+    }
+}
+
+priv fn player_wheel_test_drain(mut state: PlayerState) {
+    let slot = std.sync.Shared.new_mutex<PlayerProbeSlot>(PlayerProbeSlot {})
+    defer std.sync.Shared.release_mutex<PlayerProbeSlot>(move slot)
+    let channel = std.sync.Channel.new<u8>(1)
+    defer std.sync.Channel.release<u8>(move channel)
+    let entries: Vec<bobine.browser.MemoryDirEntry> = []
+    for i in 0..20 { entries.push(player_regression_entry("clip_$i.mkv", .RegularFile, 1)) }
+    let root = entries.clone()
+    root.push(player_regression_entry("sub", .Directory, 0))
+    let tree = bobine.browser.MemoryDirTree { dirs: [
+        player_provenance_dir(b"/dir", move root), player_provenance_dir(b"/dir/sub", move entries)
+    ] }
+    provide { bobine.browser.DirReader.Memory(tree) } {
+        let _ = player_step_modal_ops(mut state, slot, channel, 1, player_v56_cfg())
+    }
+}
+
+test "browser wheel motion starts fresh inside a directory and on return to its parent" {
+    let state = player_browser_queue_state()
+    let cmds = ui.Cmds.new<PlayerMsg>()
+    player_execute_command(mut state, .OpenFileBrowser, mut cmds)
+    player_wheel_test_drain(mut state)
+    let list = player_controls_browser_id("browser-list")
+    for parent in [false, true] {
+        let scene = player_controls_scene_open(state)
+        player_wheel_at(mut scene, mut state, list, 12.0, true)
+        if parent {
+            player_browser_parent(mut state, state.browser_session_id)
+        } else {
+            player_browser_activate(mut state)
+        }
+        player_wheel_at(mut scene, mut state, list, 12.0, true)
+        player_wheel_test_drain(mut state)
+        assert state.file_browser.current_dir.display_safe() == (if parent { "/dir" } else { "/dir/sub" })
+        assert state.browser_scroll_top == 0
+
+        let next = player_controls_scene_open(state)
+        player_wheel_at(mut next, mut state, list, 12.0, true)
+        assert state.browser_scroll_top == 1
+    }
+}
+
+test "palette wheel motion follows Enter into dialogue, browser and subtitles with or without a drain" {
+    let commands: [bobine.controls.CommandId; 3] = [.OpenDialoguePanel, .OpenFileBrowser, .OpenSubtitles]
+    for cmd in commands {
+        for batched in [true, false] {
+            let state = dialogue_test_state()
+            player_wheel_test_tracks(mut state)
+            state.film_path = std.path.OsPath.from_str("/dir/film.mkv")
+            let cmds = ui.Cmds.new<PlayerMsg>()
+            player_execute_command(mut state, .OpenCommandPalette, mut cmds)
+            player_wheel_test_drain(mut state)
+            for i in 0..state.palette.matches.len() {
+                if state.palette.matches[i].command == cmd { state.palette.selected = i }
+            }
+            assert state.palette.selected_command() == .Some(cmd)
+            let palette = player_controls_palette_id("palette-list")
+            let scene = player_controls_scene_open(state)
+            scene.input_with(mut state, .Focus { id: player_palette_query_id() },
+                player_controls_scene_draw, player_controls_scene_on)
+            player_wheel_at(mut scene, mut state, palette, 12.0, true)
+            dialogue_key(mut scene, mut state, .Enter)
+
+            let subtitles = cmd is .OpenSubtitles
+            let target = match cmd {
+                .OpenDialoguePanel => player_dialogue_id().child("dialogue-list")
+                .OpenFileBrowser => player_controls_browser_id("browser-list")
+                _ => player_menu_content_id().child("subtitle-0")
+            }
+            let dy: f32 = if subtitles { 24.0 } else { 12.0 }
+            if batched {
+                player_wheel_at(mut scene, mut state, palette, dy, !subtitles)
+                player_wheel_test_drain(mut state)
+            } else {
+                player_wheel_test_drain(mut state)
+                let next = player_controls_scene_open(state)
+                player_wheel_at(mut next, mut state, target, dy, !subtitles)
+            }
+
+            assert !state.palette.open
+            if subtitles {
+                assert state.transport.subtitle_page == 1
+            } else {
+                assert state.dialogue_scroll_top == 0 && state.browser_scroll_top == 0
+                let next = player_controls_scene_open(state)
+                player_wheel_at(mut next, mut state, target, 12.0, true)
+                let top = if cmd is .OpenFileBrowser { state.browser_scroll_top } else { state.dialogue_scroll_top }
+                assert top == 1
+            }
+        }
+    }
+}
+
+test "extreme finite wheel deltas and keyboard navigation leave no backlog" {
+    let state = player_regression_browser_state(26)
+    let scene = player_controls_scene_open(state)
+    let list = player_controls_browser_id("browser-list")
+    scene.input_with(mut state, .Focus { id: player_browser_query_id() },
+        player_controls_scene_draw, player_controls_scene_on)
+    for dy in [std.f32.MAX, std.f32.MAX, -std.f32.MAX, std.f32.MAX] {
+        player_wheel_at(mut scene, mut state, list, dy, true)
+        if state.wheel_remainder is .Some(rest) { assert std.f32.abs(rest.dy) < 24.0 }
+    }
+    assert state.browser_scroll_top > 0
+    dialogue_key(mut scene, mut state, .Home)
+    player_wheel_at(mut scene, mut state, list, 1.0, true)
+    assert state.browser_scroll_top == 0
+    player_wheel_at(mut scene, mut state, list, 22.0, true)
+    assert state.browser_scroll_top == 0
+    player_wheel_at(mut scene, mut state, list, 1.0, true)
+    assert state.browser_scroll_top == 1
+}
+
+test "subtitle wheel past mounted rows keeps focus through follow-up and upward scrolls" {
+    let state = player_transport_test_state(true)
+    player_wheel_test_tracks(mut state)
+    let scene = player_controls_scene_open(state)
+    ui.dispatch_with(mut scene, mut state, PlayerMsg.ShortcutCommand { id: .OpenSubtitles },
+        player_controls_scene_draw, player_controls_scene_on)
+    player_controls_scene_settle(mut scene, state)
+    let content = player_menu_content_id()
+    for _ in 0..8 {
+        if scene.focused() == content.child("subtitle-0") { break }
+        dialogue_key(mut scene, mut state, .Tab)
+    }
+    assert scene.focused() == content.child("subtitle-0")
+
+    // Jump 5 rows past the 3 visible rows (0 -> 5), then scroll 1 more row (5 -> 6).
+    player_wheel_at(mut scene, mut state, content.child("subtitle-0"), 120.0, false)
+    player_controls_scene_settle(mut scene, state)
+    assert state.transport.subtitle_page == 5
+    assert scene.focused() == content.child("subtitle-0")
+    assert scene.a11y.speak(scene.focused()).contains("track:5")
+
+    player_wheel_at(mut scene, mut state, content.child("subtitle-0"), 24.0, false)
+    player_controls_scene_settle(mut scene, state)
+    assert state.transport.subtitle_page == 6
+    assert scene.focused() == content.child("subtitle-0")
+    assert scene.a11y.speak(scene.focused()).contains("track:6")
+
+    // Focus the bottom visible slot (slot 2 -> track 8) and scroll up 1 row (6 -> 5 -> track 7).
+    dialogue_key(mut scene, mut state, .Tab)
+    dialogue_key(mut scene, mut state, .Tab)
+    assert scene.focused() == content.child("subtitle-2")
+    player_wheel_at(mut scene, mut state, content.child("subtitle-2"), -24.0, false)
+    player_controls_scene_settle(mut scene, state)
+    assert state.transport.subtitle_page == 5
+    assert scene.focused() == content.child("subtitle-2")
+    assert scene.a11y.speak(scene.focused()).contains("track:7")
+
+    dialogue_key(mut scene, mut state, .Enter)
+    assert state.subtitle_track_key == "track:7"
+}
+
+test "list filter edits and toggles discard pending precise wheel remainder" {
+    let browser = player_regression_browser_state(26)
+    let bscene = player_controls_scene_open(browser)
+    let blist = player_controls_browser_id("browser-list")
+    player_wheel_at(mut bscene, mut browser, blist, 12.0, true)
+    assert browser.wheel_remainder is .Some(_)
+    ui.dispatch_with(mut bscene, mut browser, PlayerMsg.BrowserToggleHidden { session_id: browser.browser_session_id },
+        player_controls_scene_draw, player_controls_scene_on)
+    assert browser.wheel_remainder is .None
+    player_wheel_at(mut bscene, mut browser, blist, 12.0, true)
+    assert browser.browser_scroll_top == 0
+
+    let palette = player_transport_test_state(true)
+    let pscene = player_controls_scene_open(palette)
+    ui.dispatch_with(mut pscene, mut palette, PlayerMsg.ShortcutCommand { id: .OpenCommandPalette },
+        player_controls_scene_draw, player_controls_scene_on)
+    player_wheel_test_drain(mut palette)
+    let pscene2 = player_controls_scene_open(palette)
+    let plist = player_controls_palette_id("palette-list")
+    player_wheel_at(mut pscene2, mut palette, plist, 12.0, true)
+    assert palette.wheel_remainder is .Some(_)
+    palette.pending_modal_ops.push(.Palette { op: .FieldOp { op: .Type { text: "s", time_ns: 0 } } })
+    player_wheel_test_drain(mut palette)
+    assert palette.wheel_remainder is .None
+
+    let dlg = dialogue_test_state()
+    let dscene = player_controls_scene_open(dlg)
+    ui.dispatch_with(mut dscene, mut dlg, PlayerMsg.ShortcutCommand { id: .OpenDialoguePanel },
+        player_controls_scene_draw, player_controls_scene_on)
+    player_wheel_test_drain(mut dlg)
+    let dscene2 = player_controls_scene_open(dlg)
+    player_wheel_at(mut dscene2, mut dlg, player_dialogue_id().child("dialogue-list"), 12.0, true)
+    assert dlg.wheel_remainder is .Some(_)
+    let dcmds = ui.Cmds.new<PlayerMsg>()
+    player_dialogue_action(mut dlg, .Filter, mut dcmds)
+    assert dlg.wheel_remainder is .None
+}
+
+test "headless subtitle menu keeps same-batch follow-up wheel over scrolled-out track" {
+    provide { ui.WindowHost } {
+        let state = player_transport_test_state(true)
+        state.vp_w = 320.0f32
+        state.vp_h = 180.0f32
+        player_wheel_test_tracks(mut state)
+        let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+        defer runner.close()
+        player_transport_test_open_runner(mut runner, mut state)
+        let host = runner.window_handle(.Main)
+        assert runner.send(mut state, .Main, .ShortcutCommand { id: .OpenSubtitles }, player_handle_msg)
+        assert player_transport_test_turn(mut runner, mut state)
+        player_transport_test_redraw(mut runner, mut state)
+        let content = player_menu_content_id()
+        let first = content.child("subtitle-0")
+        for _ in 0..8 {
+            if player_transport_test_focus(mut runner) == first { break }
+            player_transport_test_key(host, ui.engine.HOST_KEY_TAB, 0)
+            assert player_transport_test_turn(mut runner, mut state)
+        }
+        assert player_transport_test_focus(mut runner) == first
+
+        let (x, y) = player_edge_button_center(mut runner, first)
+        player_v1b_host_wheel(host, x, y, 120.0)
+        player_v1b_host_wheel(host, x, y, 24.0)
+        assert player_transport_test_turn(mut runner, mut state)
+        player_transport_test_redraw(mut runner, mut state)
+        assert state.transport.subtitle_page == 6
+        assert player_transport_test_focus(mut runner) == content.child("subtitle-0")
+
+        player_transport_test_key(host, ui.engine.HOST_KEY_ENTER, 0)
+        assert player_transport_test_turn(mut runner, mut state)
+        assert state.subtitle_track_key == "track:6"
+    }
+}

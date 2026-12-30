@@ -5,6 +5,7 @@ priv enum PlayerSubtitleAction {
     Secondary(bool)
     Select(Option<u64>)
     Page(bool)
+    Scroll(i64)
     Adjust(bobine.controls.CommandId)
 }
 
@@ -22,13 +23,9 @@ priv fn subtitle_label(data: bobine.subtitles.SubtitleTrackData, index: u64) -> 
 }
 
 priv fn player_open_subtitles(mut state: PlayerState) {
-    player_clear_pointer_drags(mut state)
-    state.transport.active_menu = .Subtitles
+    player_open_transport_menu(mut state, .Subtitles)
     state.transport.subtitle_secondary = false
     state.transport.subtitle_page = 0
-    state.transport.visible = true
-    state.transport.hide_deadline_ns = .None
-    state.overlays.open(.Menu)
 }
 
 priv fn subtitle_rows(state: PlayerState) -> u64 {
@@ -51,20 +48,24 @@ priv fn player_subtitle_menu_height(state: PlayerState) -> f32 {
     player_menu_column_height(player_menu_metrics(state), rows + extra)
 }
 
+priv fn player_scroll_subtitles(mut state: PlayerState, delta: i64) {
+    let count = state.subtitles.tracks.len()
+    let rows = subtitle_rows(state)
+    let start = std.num.min(state.transport.subtitle_page, count - rows)
+    state.transport.subtitle_page = player_scroll_by_delta(start, delta, count, rows)
+}
+
 priv fn player_subtitle_action(mut state: PlayerState, action: PlayerSubtitleAction) {
     if !state.has_film || !(state.transport.active_menu is .Subtitles) { return }
     match action {
         .Secondary(second) => state.transport.subtitle_secondary = second
         .Select(index) => player_select_subtitle(mut state, index, state.transport.subtitle_secondary)
         .Page(forward) => {
-            let count = state.subtitles.tracks.len()
-            let rows = subtitle_rows(state)
-            if count <= rows { return }
-            let start = std.num.min(state.transport.subtitle_page, count - rows)
-            state.transport.subtitle_page = player_scroll_by_delta(
-                start, if forward { rows.to_i64() } else { -rows.to_i64() }, count, rows,
-            )
+            state.wheel_remainder = .None
+            let rows = subtitle_rows(state).to_i64()
+            player_scroll_subtitles(mut state, if forward { rows } else { -rows })
         }
+        .Scroll(delta) => player_scroll_subtitles(mut state, delta)
         .Adjust(cmd) => {
             if cmd is .SubtitleSizeUp || cmd is .SubtitleSizeDown {
                 player_resize_subtitles(mut state, cmd is .SubtitleSizeUp)
@@ -124,14 +125,17 @@ priv fn player_draw_subtitle_menu(
     let total = state.subtitles.tracks.len()
     let rows = subtitle_rows(state)
     let start = std.num.min(state.transport.subtitle_page, total - rows)
-    for i in start..start + rows {
+    // Key visible rows by slot so pointer hit-testing and keyboard focus stay
+    // mounted across same-batch wheel scrolls without dropping follow-up input.
+    for slot in 0..rows {
+        let i = start + slot
         let data: view bobine.subtitles.SubtitleTrackData = state.subtitles.tracks[i].data
         let label = subtitle_label(data, i)
         if data.key == state.subtitle_track_key { label.push(" · Primary") }
         if data.key == state.secondary_subtitle_track_key { label.push(" · Secondary") }
         let active = data.key == current
         let text = player_fit_single_line(mut v, label, width - 28.0)
-        player_menu_button(state, mut v, "subtitle-$i", text, if active { selected } else { button },
+        player_menu_button(state, mut v, "subtitle-$slot", text, if active { selected } else { button },
             h, .Subtitle(.Select(.Some(i))))
         v.describe_label(label)
         v.describe_radio(active)

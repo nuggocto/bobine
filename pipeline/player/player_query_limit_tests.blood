@@ -1,0 +1,74 @@
+namespace bobine.pipeline
+
+test "dialogue limits committed graphemes and undo restores the selected text" {
+    let state = dialogue_test_state()
+    let cmds = ui.Cmds.new<PlayerMsg>()
+    player_execute_command(mut state, .OpenDialoguePanel, mut cmds)
+    let prefix = "x".repeat(PLAYER_QUERY_BYTES - 4)
+    state.dialogue_query_field.set("${prefix}abc!")
+    let replace = ui.doc.Selection { anchor: prefix.len() + 3, caret: prefix.len() }
+    player_dialogue_action(mut state, .Edit(ui.FieldChange {
+        operation: .Commit, selection: replace, text: "駅で"
+    }), mut cmds)
+    assert state.study.query == "${prefix}駅!"
+    player_dialogue_action(mut state, .Edit(ui.FieldChange {
+        operation: .Undo, selection: state.dialogue_query_field.selection
+    }), mut cmds)
+    assert state.study.query == "${prefix}abc!"
+}
+
+test "browser and palette replay a bounded paste without detaching a combining accent" {
+    let prefix = "x".repeat(PLAYER_QUERY_BYTES - 2)
+    for browser in [true, false] {
+        let state = player_browser_queue_state()
+        let change = ui.FieldChange {
+            operation: .Paste, selection: ui.doc.Selection {}, text: "${prefix}\r\né"
+        }
+        let cmds = ui.Cmds.new<PlayerMsg>()
+        if browser {
+            player_execute_command(mut state, .OpenFileBrowser, mut cmds)
+            player_browser_field_changed(mut state, change)
+        } else {
+            player_execute_command(mut state, .OpenCommandPalette, mut cmds)
+            player_palette_field_changed(mut state, change)
+        }
+        assert player_sse_query_value(state, browser) == "$prefix "
+        let _ = player_controls_drain_modal_ops(mut state, 1)
+        let query = if browser { state.file_browser.query.clone() } else { state.palette.query.clone() }
+        assert query == "$prefix "
+    }
+}
+
+test "browser and palette undo a truncated IME commit separately from preceding typing" {
+    let prefix = "x".repeat(4092)
+    for browser in [true, false] {
+        let state = player_browser_queue_state()
+        let scene = player_controls_scene_open(state)
+        let cmd: bobine.controls.CommandId = if browser { .OpenFileBrowser } else { .OpenCommandPalette }
+        ui.dispatch_with(mut scene, mut state, PlayerMsg.ShortcutCommand { id: cmd },
+            player_controls_scene_draw, player_controls_scene_on)
+        let paste = ui.FieldChange { operation: .Paste, selection: ui.doc.Selection {}, text: prefix.clone() }
+        if browser {
+            player_browser_field_changed(mut state, paste)
+        } else {
+            player_palette_field_changed(mut state, paste)
+        }
+        player_controls_drain_modal_ops_focus(mut scene, mut state, 1)
+        player_controls_scene_settle(mut scene, state)
+
+        dialogue_key(mut scene, mut state, .Char { ch: 'y' })
+        scene.input_with(mut state, .Preedit { text: "待って" }, player_controls_scene_draw, player_controls_scene_on)
+        scene.input_with(mut state, .Commit { text: "待って", composed: true },
+            player_controls_scene_draw, player_controls_scene_on)
+        assert player_sse_query_value(state, browser) == "${prefix}y待"
+
+        for expected in ["${prefix}y", prefix.clone()] {
+            scene.input_with(mut state, .Key { key: .Char { ch: 'z' }, mods: ui.Mods { cmd: true } },
+                player_controls_scene_draw, player_controls_scene_on)
+            assert player_sse_query_value(state, browser) == expected
+            let _ = player_controls_drain_modal_ops(mut state, 2)
+            assert player_sse_query_value(state, browser) == expected
+            player_controls_scene_settle(mut scene, state)
+        }
+    }
+}
