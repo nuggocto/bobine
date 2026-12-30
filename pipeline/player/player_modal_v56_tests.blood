@@ -1,0 +1,299 @@
+namespace bobine.pipeline
+
+priv fn player_v56_cfg() -> PlayerConfig {
+    PlayerConfig {
+        path: std.path.OsPath.from_str("/dir/film.mkv")
+        headless: true
+    }
+}
+
+priv fn player_v56_next(
+    mut runner: ui.app.Runner<PlayerWinId, PlayerMsg>,
+    mut state: PlayerState,
+) needs { ui.WindowHost } {
+    assert runner.next(
+        mut state,
+        player_declare_shell,
+        player_regression_runner_draw,
+        player_handle_msg,
+    )
+}
+
+priv fn player_v56_step(
+    mut runner: ui.app.Runner<PlayerWinId, PlayerMsg>,
+    mut state: PlayerState,
+    cfg: PlayerConfig,
+) needs { ui.WindowHost, bobine.browser.DirReader } {
+    player_v56_next(mut runner, mut state)
+    player_review_control_turn(mut runner, mut state, cfg)
+    player_post_nav_repaint(mut runner, mut state)
+}
+
+priv fn player_v56_state(vp_w: f32, vp_h: f32) -> PlayerState {
+    let state = player_browser_queue_state()
+    state.vp_w = vp_w
+    state.vp_h = vp_h
+    state
+}
+
+priv fn player_v56_wheel(
+    mut runner: ui.app.Runner<PlayerWinId, PlayerMsg>,
+    mut state: PlayerState,
+    x: f32,
+    y: f32,
+    dy: f32,
+) {
+    let slot_index_opt = runner.find_slot(.Main)
+    let .Some(slot_index) = slot_index_opt else {
+        assert false
+        return
+    }
+    let leased = runner.take_slot(slot_index)
+    let .Some(slot) = move leased else {
+        assert false
+        return
+    }
+    slot.session.scene.input_with(
+        mut state,
+        .Wheel { x: x, y: y, dy: dy },
+        player_controls_scene_draw,
+        player_controls_scene_on,
+    )
+    runner.restore_slot(slot_index, move slot)
+}
+
+priv fn player_v56_scroll_max(state: PlayerState) -> u64 {
+    let total: u64 = state.shortcuts.bindings.len()
+    let visible: u64 = player_shortcuts_visible_rows_for_state(state)
+    total.saturating_sub(visible)
+}
+
+priv fn player_v56_assert_first_wheel_up(
+    mut runner: ui.app.Runner<PlayerWinId, PlayerMsg>,
+    mut state: PlayerState,
+) needs { ui.WindowHost } {
+    let expected_max: u64 = player_v56_scroll_max(state)
+    assert expected_max > 0u64
+    assert state.shortcuts_scroll_top == expected_max
+    let list_id: ui.Id = player_controls_shortcuts_dialog_id()
+        .child("shortcuts-list")
+    let (wx, wy) = player_edge_button_center(mut runner, list_id)
+    player_v56_wheel(mut runner, mut state, wx, wy, -24.0f32)
+    assert state.shortcuts_scroll_top == expected_max - 1u64
+}
+
+priv fn player_v56_prepare_capture(
+    mut runner: ui.app.Runner<PlayerWinId, PlayerMsg>,
+    mut state: PlayerState,
+    cfg: PlayerConfig,
+    host: u64,
+) needs { ui.WindowHost, bobine.browser.DirReader } {
+    player_post_nav_host_key(host, 44i32, 1u32)
+    player_post_nav_host_key(host, ui.engine.HOST_KEY_END, 0u32)
+    player_post_nav_host_key(host, ui.engine.HOST_KEY_TAB, 2u32)
+    player_v56_step(mut runner, mut state, cfg)
+    let total: u64 = state.shortcuts.bindings.len()
+    assert total > 0u64
+    assert state.shortcuts_selected == total - 1u64
+    player_post_nav_host_key(host, ui.engine.HOST_KEY_ENTER, 0u32)
+    player_v56_step(mut runner, mut state, cfg)
+    assert state.shortcuts.is_capturing()
+    assert state.shortcuts.capture_target is .Some(.Quit)
+    assert state.overlays.is_open(.ShortcutCapture)
+}
+
+priv fn player_v56_capture_cancel_wheel_case(
+    vp_w: f32,
+    vp_h: f32,
+) needs { ui.WindowHost, bobine.browser.DirReader } {
+    let state = player_v56_state(vp_w, vp_h)
+    let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+    defer runner.close()
+    let cfg = player_v56_cfg()
+    player_provenance_open_runner(mut runner, mut state)
+    let host: u64 = runner.window_handle(.Main)
+    player_v56_prepare_capture(mut runner, mut state, cfg, host)
+    player_post_nav_host_key(host, ui.engine.HOST_KEY_ESCAPE, 0u32)
+    player_v56_step(mut runner, mut state, cfg)
+    assert !state.shortcuts.is_capturing()
+    assert !state.overlays.is_open(.ShortcutCapture)
+    assert state.shortcuts_panel_open
+    player_v56_assert_first_wheel_up(mut runner, mut state)
+}
+
+test "v56 shortcut capture cancel reclamps scroll before wheel compact" {
+    provide { ui.WindowHost } {
+        provide {
+            bobine.browser.DirReader.Memory(
+                bobine.browser.MemoryDirTree { dirs: [] },
+            ),
+        } {
+            player_v56_capture_cancel_wheel_case(320.0f32, 180.0f32)
+        }
+    }
+}
+
+test "v56 shortcut capture cancel reclamps scroll before wheel wide" {
+    provide { ui.WindowHost } {
+        provide {
+            bobine.browser.DirReader.Memory(
+                bobine.browser.MemoryDirTree { dirs: [] },
+            ),
+        } {
+            player_v56_capture_cancel_wheel_case(960.0f32, 540.0f32)
+        }
+    }
+}
+
+priv fn player_v56_capture_rebind_wheel_case(
+    vp_w: f32,
+    vp_h: f32,
+) needs { ui.WindowHost, bobine.browser.DirReader } {
+    let state = player_v56_state(vp_w, vp_h)
+    let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+    defer runner.close()
+    let cfg = player_v56_cfg()
+    player_provenance_open_runner(mut runner, mut state)
+    let host: u64 = runner.window_handle(.Main)
+    player_v56_prepare_capture(mut runner, mut state, cfg, host)
+    player_post_nav_host_key(host, ui.engine.HOST_KEY_UP, 2u32)
+    player_v56_step(mut runner, mut state, cfg)
+    assert !state.shortcuts.is_capturing()
+    assert !state.overlays.is_open(.ShortcutCapture)
+    assert state.shortcuts_panel_open
+    let .Some(binding) = state.shortcuts.binding_for(.Quit) else {
+        assert false
+        return
+    }
+    assert binding.primary.key_code == ui.tokens.KEY_UP
+    player_v56_assert_first_wheel_up(mut runner, mut state)
+}
+
+test "v56 shortcut capture rebind reclamps scroll before wheel compact" {
+    provide { ui.WindowHost } {
+        provide {
+            bobine.browser.DirReader.Memory(
+                bobine.browser.MemoryDirTree { dirs: [] },
+            ),
+        } {
+            player_v56_capture_rebind_wheel_case(320.0f32, 180.0f32)
+        }
+    }
+}
+
+test "v56 shortcut capture rebind reclamps scroll before wheel wide" {
+    provide { ui.WindowHost } {
+        provide {
+            bobine.browser.DirReader.Memory(
+                bobine.browser.MemoryDirTree { dirs: [] },
+            ),
+        } {
+            player_v56_capture_rebind_wheel_case(960.0f32, 540.0f32)
+        }
+    }
+}
+
+priv fn player_v56_reopen_browser_case(
+    vp_w: f32,
+    vp_h: f32,
+) needs { ui.WindowHost, bobine.browser.DirReader } {
+    let state = player_v56_state(vp_w, vp_h)
+    let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+    defer runner.close()
+    let cfg = player_v56_cfg()
+    player_provenance_open_runner(mut runner, mut state)
+    let host: u64 = runner.window_handle(.Main)
+    player_post_nav_host_key(host, 44i32, 1u32)
+    player_v56_step(mut runner, mut state, cfg)
+    assert state.shortcuts_panel_open
+    assert state.overlays.topmost() is .Some(.Menu)
+    assert state.shortcuts_committed_open
+    player_post_nav_host_key(host, 44i32, 1u32)
+    player_post_nav_host_key(host, 111i32, 1u32)
+    player_post_nav_host_text(host, 49i32)
+    player_post_nav_host_key(host, ui.engine.HOST_KEY_ENTER, 0u32)
+    player_v56_step(mut runner, mut state, cfg)
+    assert state.probe_active
+    assert player_controls_test_path_eq(
+        state.pending_browser_open_path,
+        b"/dir/clip_1.mkv",
+    )
+    assert !player_controls_test_path_eq(
+        state.pending_browser_open_path,
+        b"/dir/clip_0.mkv",
+    )
+}
+
+test "v56 painted shortcuts reopen keeps browser typed input compact" {
+    provide { ui.WindowHost } {
+        provide {
+            bobine.browser.DirReader.Memory(
+                player_regression_tree_with_entries(b"/dir", 2u64),
+            ),
+        } {
+            player_v56_reopen_browser_case(320.0f32, 180.0f32)
+        }
+    }
+}
+
+test "v56 painted shortcuts reopen keeps browser typed input wide" {
+    provide { ui.WindowHost } {
+        provide {
+            bobine.browser.DirReader.Memory(
+                player_regression_tree_with_entries(b"/dir", 2u64),
+            ),
+        } {
+            player_v56_reopen_browser_case(960.0f32, 540.0f32)
+        }
+    }
+}
+
+priv fn player_v56_reopen_palette_mute_case(
+    vp_w: f32,
+    vp_h: f32,
+) needs { ui.WindowHost, bobine.browser.DirReader } {
+    let state = player_v56_state(vp_w, vp_h)
+    let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+    defer runner.close()
+    let cfg = player_v56_cfg()
+    player_provenance_open_runner(mut runner, mut state)
+    let host: u64 = runner.window_handle(.Main)
+    player_post_nav_host_key(host, 44i32, 1u32)
+    player_v56_step(mut runner, mut state, cfg)
+    assert state.shortcuts_panel_open
+    assert state.shortcuts_committed_open
+    player_post_nav_host_key(host, 44i32, 1u32)
+    player_post_nav_host_key(host, 107i32, 1u32)
+    player_post_nav_host_text(host, 109i32)
+    player_post_nav_host_text(host, 117i32)
+    player_post_nav_host_text(host, 116i32)
+    player_post_nav_host_text(host, 101i32)
+    player_post_nav_host_key(host, ui.engine.HOST_KEY_ENTER, 0u32)
+    player_v56_step(mut runner, mut state, cfg)
+    assert state.pending_mute_toggle
+    assert !state.pending_toggle_pause
+}
+
+test "v56 painted shortcuts reopen keeps palette typed input compact" {
+    provide { ui.WindowHost } {
+        provide {
+            bobine.browser.DirReader.Memory(
+                bobine.browser.MemoryDirTree { dirs: [] },
+            ),
+        } {
+            player_v56_reopen_palette_mute_case(320.0f32, 180.0f32)
+        }
+    }
+}
+
+test "v56 painted shortcuts reopen keeps palette typed input wide" {
+    provide { ui.WindowHost } {
+        provide {
+            bobine.browser.DirReader.Memory(
+                bobine.browser.MemoryDirTree { dirs: [] },
+            ),
+        } {
+            player_v56_reopen_palette_mute_case(960.0f32, 540.0f32)
+        }
+    }
+}

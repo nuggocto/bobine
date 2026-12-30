@@ -1,0 +1,375 @@
+namespace bobine.pipeline
+
+priv fn player_handoff_tree_with_files(
+    names: [str; 3],
+) -> bobine.browser.MemoryDirTree {
+    let entries: Vec<bobine.browser.MemoryDirEntry> = []
+    for name in names {
+        entries.push(player_regression_entry(name, .RegularFile, 1u64))
+    }
+    let dirs: Vec<bobine.browser.MemoryDir> = []
+    dirs.push(player_provenance_dir(b"/dir", move entries))
+    bobine.browser.MemoryDirTree { dirs: dirs }
+}
+
+priv fn player_handoff_tree_with_sub(
+    names: [str; 2],
+) -> bobine.browser.MemoryDirTree {
+    let root_entries: Vec<bobine.browser.MemoryDirEntry> = []
+    root_entries.push(player_regression_entry("sub", .Directory, 0u64))
+    let sub_entries: Vec<bobine.browser.MemoryDirEntry> = []
+    for name in names {
+        sub_entries.push(player_regression_entry(name, .RegularFile, 1u64))
+    }
+    let dirs: Vec<bobine.browser.MemoryDir> = []
+    dirs.push(player_provenance_dir(b"/dir", move root_entries))
+    dirs.push(player_provenance_dir(b"/dir/sub", move sub_entries))
+    bobine.browser.MemoryDirTree { dirs: dirs }
+}
+
+priv fn player_handoff_open_palette(
+    mut runner: ui.app.Runner<PlayerWinId, PlayerMsg>,
+    mut state: PlayerState,
+) needs { ui.WindowHost } {
+    player_provenance_open_runner(mut runner, mut state)
+    player_provenance_runner_send(
+        mut runner,
+        mut state,
+        .Key { key: ui.KeyIn.Char { ch: 'k' }, mods: ui.Mods { cmd: true } },
+        true,
+    )
+    assert state.palette.open
+}
+
+priv fn player_handoff_chord(
+    mut runner: ui.app.Runner<PlayerWinId, PlayerMsg>,
+    mut state: PlayerState,
+    key: ui.KeyIn,
+    mods: ui.Mods,
+) {
+    player_provenance_runner_send(
+        mut runner,
+        mut state,
+        .Key { key: key, mods: mods },
+        false,
+    )
+}
+
+priv fn player_handoff_open_path_eq(
+    state: PlayerState,
+    expected: [u8],
+) -> bool {
+    player_controls_test_path_eq(state.pending_browser_open_path, expected)
+}
+
+test "runner palette handoff moves selection before browser enter" {
+    provide { ui.WindowHost } {
+        let tree = player_handoff_tree_with_files([
+            "clip_0.mkv",
+            "clip_1.mkv",
+            "clip_2.mkv",
+        ])
+        provide { bobine.browser.DirReader.Memory(tree) } {
+            let state = player_browser_queue_state()
+            let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+            defer runner.close()
+            player_handoff_open_palette(mut runner, mut state)
+            player_provenance_runner_keys(
+                mut runner,
+                mut state,
+                [
+                    .Char { ch: 'f' },
+                    .Char { ch: 'i' },
+                    .Char { ch: 'l' },
+                    .Char { ch: 'e' },
+                    .Enter,
+                    .Down,
+                ],
+            )
+            let probe_slot = std.sync.Shared.new_mutex<PlayerProbeSlot>(PlayerProbeSlot {})
+            defer std.sync.Shared.release_mutex<PlayerProbeSlot>(move probe_slot)
+            let probe_req_ch = std.sync.Channel.new<u8>(1u64)
+            defer std.sync.Channel.release<u8>(move probe_req_ch)
+            let cfg = PlayerConfig { path: std.path.OsPath.from_str("/dir/film.mkv") }
+            assert !player_runner_control_turn(
+                mut runner,
+                mut state,
+                probe_slot,
+                probe_req_ch,
+                cfg,
+            )
+            assert state.file_browser.open
+            assert state.file_browser.query == ""
+            assert state.file_browser.filtered_indices.len() == 3u64
+            let selected = state.file_browser.selected_entry()
+            let .Some(entry) = selected else {
+                assert false
+                return
+            }
+            assert std.bytes.eq(entry.name_bytes.view_of(), b"clip_1.mkv")
+            assert !player_handoff_open_path_eq(state, b"/dir/clip_1.mkv")
+
+            assert runner.next(
+                mut state,
+                player_declare_shell,
+                player_regression_runner_draw,
+                player_handle_msg,
+            )
+            player_provenance_runner_keys(mut runner, mut state, [.Enter])
+            assert !player_runner_control_turn(
+                mut runner,
+                mut state,
+                probe_slot,
+                probe_req_ch,
+                cfg,
+            )
+            assert player_handoff_open_path_eq(state, b"/dir/clip_1.mkv")
+            assert !player_handoff_open_path_eq(state, b"/dir/clip_0.mkv")
+            assert state.probe_active
+        }
+    }
+}
+
+test "runner palette handoff double enter opens first entry before trailing edit" {
+    provide { ui.WindowHost } {
+        let tree = player_handoff_tree_with_files([
+            "clip_0.mkv",
+            "clip_1.mkv",
+            "clip_2.mkv",
+        ])
+        provide { bobine.browser.DirReader.Memory(tree) } {
+            let state = player_browser_queue_state()
+            let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+            defer runner.close()
+            player_handoff_open_palette(mut runner, mut state)
+            player_provenance_runner_keys(
+                mut runner,
+                mut state,
+                [
+                    .Char { ch: 'f' },
+                    .Char { ch: 'i' },
+                    .Char { ch: 'l' },
+                    .Char { ch: 'e' },
+                    .Enter,
+                    .Enter,
+                    .Char { ch: '2' },
+                ],
+            )
+            let probe_slot = std.sync.Shared.new_mutex<PlayerProbeSlot>(PlayerProbeSlot {})
+            defer std.sync.Shared.release_mutex<PlayerProbeSlot>(move probe_slot)
+            let probe_req_ch = std.sync.Channel.new<u8>(1u64)
+            defer std.sync.Channel.release<u8>(move probe_req_ch)
+            let cfg = PlayerConfig { path: std.path.OsPath.from_str("/dir/film.mkv") }
+            assert !player_runner_control_turn(
+                mut runner,
+                mut state,
+                probe_slot,
+                probe_req_ch,
+                cfg,
+            )
+            assert !state.file_browser.open
+            assert player_handoff_open_path_eq(state, b"/dir/clip_0.mkv")
+            assert !player_handoff_open_path_eq(state, b"/dir/clip_2.mkv")
+            assert state.probe_active
+        }
+    }
+}
+
+test "runner palette handoff left cursor edit filters clip_2 not clip_2e" {
+    provide { ui.WindowHost } {
+        let tree = player_handoff_tree_with_files([
+            "clip_0.mkv",
+            "clip_1.mkv",
+            "clip_2.mkv",
+        ])
+        provide { bobine.browser.DirReader.Memory(tree) } {
+            let state = player_browser_queue_state()
+            let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+            defer runner.close()
+            player_handoff_open_palette(mut runner, mut state)
+            player_provenance_runner_keys(
+                mut runner,
+                mut state,
+                [
+                    .Char { ch: 'f' },
+                    .Char { ch: 'i' },
+                    .Char { ch: 'l' },
+                    .Char { ch: 'e' },
+                    .Enter,
+                    .Left,
+                    .Char { ch: '2' },
+                ],
+            )
+            let probe_slot = std.sync.Shared.new_mutex<PlayerProbeSlot>(PlayerProbeSlot {})
+            defer std.sync.Shared.release_mutex<PlayerProbeSlot>(move probe_slot)
+            let probe_req_ch = std.sync.Channel.new<u8>(1u64)
+            defer std.sync.Channel.release<u8>(move probe_req_ch)
+            let cfg = PlayerConfig { path: std.path.OsPath.from_str("/dir/film.mkv") }
+            assert !player_runner_control_turn(
+                mut runner,
+                mut state,
+                probe_slot,
+                probe_req_ch,
+                cfg,
+            )
+            assert state.file_browser.open
+            assert state.file_browser.query == "2"
+            assert state.browser_query_field.value == "2"
+            assert state.file_browser.filtered_indices.len() == 1u64
+            let selected = state.file_browser.selected_entry()
+            let .Some(entry) = selected else {
+                assert false
+                return
+            }
+            assert std.bytes.eq(entry.name_bytes.view_of(), b"clip_2.mkv")
+
+            assert runner.next(
+                mut state,
+                player_declare_shell,
+                player_regression_runner_draw,
+                player_handle_msg,
+            )
+            player_provenance_runner_keys(mut runner, mut state, [.Enter])
+            assert !player_runner_control_turn(
+                mut runner,
+                mut state,
+                probe_slot,
+                probe_req_ch,
+                cfg,
+            )
+            assert player_handoff_open_path_eq(state, b"/dir/clip_2.mkv")
+            assert !player_handoff_open_path_eq(state, b"/dir/clip_0.mkv")
+            assert state.probe_active
+        }
+    }
+}
+
+test "runner browser post-navigation undo uses post field query not live bytes" {
+    provide { ui.WindowHost } {
+        let tree = player_handoff_tree_with_sub(["clip_2.mkv", "clip_2a.mkv"])
+        provide { bobine.browser.DirReader.Memory(tree) } {
+            let state = player_browser_queue_state()
+            let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+            defer runner.close()
+            player_provenance_open_runner(mut runner, mut state)
+            player_provenance_open_browser_at_runner(mut runner, mut state)
+            player_provenance_runner_keys(
+                mut runner,
+                mut state,
+                [
+                    .Char { ch: 's' },
+                    .Enter,
+                    .Char { ch: 'a' },
+                    .Left,
+                    .Backspace,
+                ],
+            )
+            player_handoff_chord(
+                mut runner,
+                mut state,
+                .Char { ch: 'z' },
+                ui.Mods { cmd: true },
+            )
+            player_provenance_runner_keys(
+                mut runner,
+                mut state,
+                [.Char { ch: '2' }, .Enter],
+            )
+            let probe_slot = std.sync.Shared.new_mutex<PlayerProbeSlot>(PlayerProbeSlot {})
+            defer std.sync.Shared.release_mutex<PlayerProbeSlot>(move probe_slot)
+            let probe_req_ch = std.sync.Channel.new<u8>(1u64)
+            defer std.sync.Channel.release<u8>(move probe_req_ch)
+            let cfg = PlayerConfig { path: std.path.OsPath.from_str("/dir/film.mkv") }
+            assert !player_runner_control_turn(
+                mut runner,
+                mut state,
+                probe_slot,
+                probe_req_ch,
+                cfg,
+            )
+            assert !state.file_browser.open
+            assert state.file_browser.query == "2"
+            assert player_handoff_open_path_eq(state, b"/dir/sub/clip_2.mkv")
+            assert !player_handoff_open_path_eq(state, b"/dir/sub/clip_2a.mkv")
+            assert state.probe_active
+        }
+    }
+}
+
+test "runner browser backwards range edit replay keeps undo selection direction" {
+    provide { ui.WindowHost } {
+        let tree = player_handoff_tree_with_sub(["clip_2.mkv", "clip_a2.mkv"])
+        provide { bobine.browser.DirReader.Memory(tree) } {
+            let state = player_browser_queue_state()
+            let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+            defer runner.close()
+            player_provenance_open_runner(mut runner, mut state)
+            player_provenance_open_browser_at_runner(mut runner, mut state)
+            player_provenance_runner_keys(
+                mut runner,
+                mut state,
+                [.Char { ch: 's' }, .Enter, .Char { ch: 'a' }],
+            )
+            player_handoff_chord(
+                mut runner,
+                mut state,
+                .Left,
+                ui.Mods { shift: true },
+            )
+            player_provenance_runner_keys(mut runner, mut state, [.Backspace])
+            let probe_slot = std.sync.Shared.new_mutex<PlayerProbeSlot>(PlayerProbeSlot {})
+            defer std.sync.Shared.release_mutex<PlayerProbeSlot>(move probe_slot)
+            let probe_req_ch = std.sync.Channel.new<u8>(1u64)
+            defer std.sync.Channel.release<u8>(move probe_req_ch)
+            let cfg = PlayerConfig { path: std.path.OsPath.from_str("/dir/film.mkv") }
+            assert !player_runner_control_turn(
+                mut runner,
+                mut state,
+                probe_slot,
+                probe_req_ch,
+                cfg,
+            )
+            assert state.file_browser.open
+            assert state.file_browser.query == ""
+            assert state.browser_query_field.value == ""
+            assert state.browser_query_field.selection.anchor == 0u64
+            assert state.browser_query_field.selection.caret == 0u64
+
+            assert runner.next(
+                mut state,
+                player_declare_shell,
+                player_regression_runner_draw,
+                player_handle_msg,
+            )
+            player_handoff_chord(
+                mut runner,
+                mut state,
+                .Char { ch: 'z' },
+                ui.Mods { cmd: true },
+            )
+            player_handoff_chord(
+                mut runner,
+                mut state,
+                .Right,
+                ui.Mods { shift: true },
+            )
+            player_provenance_runner_keys(
+                mut runner,
+                mut state,
+                [.Char { ch: '2' }, .Enter],
+            )
+            assert !player_runner_control_turn(
+                mut runner,
+                mut state,
+                probe_slot,
+                probe_req_ch,
+                cfg,
+            )
+            assert !state.file_browser.open
+            assert state.file_browser.query == "a2"
+            assert player_handoff_open_path_eq(state, b"/dir/sub/clip_a2.mkv")
+            assert !player_handoff_open_path_eq(state, b"/dir/sub/clip_2.mkv")
+            assert state.probe_active
+        }
+    }
+}

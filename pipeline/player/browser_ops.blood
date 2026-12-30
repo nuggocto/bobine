@@ -1,0 +1,538 @@
+namespace bobine.pipeline
+
+priv fn player_browser_find_entry_pos(
+    state: PlayerState,
+    name_bytes: [u8],
+) -> Option<u64> {
+    for pos in 0..state.file_browser.filtered_indices.len() {
+        let entry_index: u64 = state.file_browser.filtered_indices[pos]
+        if entry_index < state.file_browser.entries.len()
+            && std.bytes.eq(
+                state.file_browser.entries[entry_index].name_bytes.view_of(),
+                name_bytes,
+            ) {
+            return .Some(pos)
+        }
+    }
+    .None
+}
+
+priv fn player_browser_select_named_entry(
+    mut state: PlayerState,
+    name_bytes: [u8],
+) {
+    match player_browser_find_entry_pos(state, name_bytes) {
+        .Some(pos) => {
+            state.file_browser.selected = pos
+        }
+        .None => ()
+    }
+}
+
+priv fn player_browser_restore_entry_selection(
+    mut state: PlayerState,
+    name_bytes: [u8],
+) {
+    state.file_browser.query = state.browser_committed_query.clone()
+    match player_browser_find_entry_pos(state, name_bytes) {
+        .Some(pos) => {
+            state.file_browser.selected = pos
+            return
+        }
+        .None => ()
+    }
+
+    state.file_browser.set_query("")
+    state.browser_committed_query = ""
+    match player_browser_find_entry_pos(state, name_bytes) {
+        .Some(pos) => {
+            state.file_browser.selected = pos
+            return
+        }
+        .None => ()
+    }
+
+    if name_bytes.len() > 0u64
+        && name_bytes[0] == 46u8
+        && !state.file_browser.show_hidden {
+        state.file_browser.toggle_hidden()
+        match player_browser_find_entry_pos(state, name_bytes) {
+            .Some(pos) => {
+                state.file_browser.selected = pos
+            }
+            .None => {
+                state.file_browser.selected = 0u64
+            }
+        }
+    } else {
+        state.file_browser.selected = 0u64
+    }
+}
+
+priv fn player_browser_sync_query_field(mut state: PlayerState) {
+    if state.browser_query_field.value != state.file_browser.query {
+        state.browser_query_field.set(state.file_browser.query.clone())
+        state.browser_committed_field = state.browser_query_field.clone()
+    }
+}
+
+priv fn player_browser_field_op(
+    mut state: PlayerState,
+    move op: PlayerFieldOp,
+) {
+    player_apply_field_op(mut state.browser_query_field, op.clone())
+    state.pending_modal_ops.push(.Browser { op: .FieldOp { op: op } })
+}
+
+priv fn player_has_pending_browser_activate(state: PlayerState) -> bool {
+    if !(state.file_browser.open && state.overlays.topmost() is .Some(.FileBrowser)) {
+        return false
+    }
+    let activate_ix: Option<u64> = .None
+    let lifecycle_ix: Option<u64> = .None
+    for i in 0..state.pending_modal_ops.len() {
+        let op: PlayerModalOp = state.pending_modal_ops[i].clone()
+        match move op {
+            .Browser { op: browser_op } => {
+                if browser_op is .ActivateSelected
+                    || browser_op is .ActivateEntry { .. }
+                    || player_browser_op_is_space(browser_op) {
+                    activate_ix = .Some(i)
+                } else if browser_op is .Refresh { session_id: _ } {
+                    lifecycle_ix = .Some(i)
+                }
+            }
+            .BrowserDismiss { cancels_pending: _, session_id: _ } => {
+                lifecycle_ix = .Some(i)
+            }
+            _ => ()
+        }
+    }
+    if activate_ix is .Some(a) {
+        if lifecycle_ix is .Some(l) {
+            return a > l
+        }
+        return true
+    }
+    false
+}
+
+priv fn player_browser_raw_key(
+    mut state: PlayerState,
+    key: ui.KeyIn,
+    mods: ui.Mods,
+) {
+    if !(state.overlays.topmost() is .Some(.FileBrowser)) {
+        return
+    }
+    state.pending_modal_ops.push(.Browser { op: .RawKey { key: key, mods: mods } })
+}
+
+priv fn player_browser_field_changed(
+    mut state: PlayerState,
+    change: ui.FieldChange,
+) {
+    let operation: ui.FieldOperation = change.operation
+    let selection: ui.doc.Selection = change.selection
+    let text: str = change.text.clone()
+    let time_ns: u64 = change.time_ns
+    let _ = state.browser_query_field.apply_change(change)
+    state.pending_modal_ops.push(.Browser {
+        op: .FieldOp {
+            op: .NativeChange { operation, selection, text, time_ns }
+        }
+    })
+}
+
+priv fn player_browser_apply_activation_entry(
+    mut state: PlayerState,
+    entry: PlayerPendingBrowserEntry,
+    mut active_field: ui.TextField,
+    mut post_nav_active: bool,
+    probe_slot: std.sync.Shared<std.sync.Mutex<PlayerProbeSlot>>,
+    probe_req_ch: std.sync.Channel<u8>,
+    runner_now_ns: u64,
+    probe_cancelled: bool,
+) -> bool needs { bobine.browser.DirReader } {
+    if !state.file_browser.open {
+        return false
+    }
+    if probe_cancelled && entry.kind is .RegularFile {
+        return false
+    }
+    let was_dir: bool = entry.kind is .Directory
+    let before_dir: std.path.OsPath = state.file_browser.current_dir.clone()
+    let activated_name: Vec<u8> = entry.name_bytes.clone()
+    let selected = state.file_browser.activate_entry(
+        entry.dir,
+        entry.name_bytes,
+        entry.kind,
+    )
+    if selected is .Some(selected_path) {
+        // The field may already hold queued keystrokes, so restore a visible filter and selection.
+        player_browser_restore_entry_selection(mut state, activated_name.view_of())
+        state.file_browser.close()
+        state.overlays.close(.FileBrowser)
+        state.browser_entered_directory = false
+        state.browser_opened_in_batch = false
+        state.browser_pointer_dragging = false
+        state.browser_query_focused = false
+        state.pending_browser_open_path = .Some(selected_path.clone())
+        let launched = player_launch_probe_request(
+            mut state,
+            probe_slot,
+            probe_req_ch,
+            selected_path,
+            true,
+            runner_now_ns,
+        )
+        if !launched {
+            state.pending_browser_open_path = .None
+        }
+        return true
+    }
+    if was_dir {
+        state.browser_committed_query = state.file_browser.query.clone()
+        let dir_opened: bool = state.file_browser.open
+            && state.file_browser.error_message is .None
+        if dir_opened {
+            active_field = ui.TextField {}
+            post_nav_active = true
+        }
+        if dir_opened
+            && !std.bytes.eq(
+                state.file_browser.current_dir.view_of(),
+                before_dir.view_of(),
+            ) {
+            state.browser_entered_directory = true
+        }
+    }
+    state.browser_scroll_detached = false
+    player_browser_sync_scroll(mut state)
+    false
+}
+
+priv fn player_browser_initial_dir_for_state(
+    state: PlayerState,
+    cfg: PlayerConfig,
+) -> std.path.OsPath {
+    if state.film_path.view_of().len() > 0u64 {
+        player_browser_initial_dir(state.film_path)
+    } else {
+        player_browser_initial_dir(cfg.path)
+    }
+}
+
+priv fn player_browser_execute_op(
+    mut state: PlayerState,
+    move op: PlayerBrowserDeferredOp,
+    mut active_field: ui.TextField,
+    mut post_nav_active: bool,
+    active_browser_session_id: u64,
+    probe_slot: std.sync.Shared<std.sync.Mutex<PlayerProbeSlot>>,
+    probe_req_ch: std.sync.Channel<u8>,
+    runner_now_ns: u64,
+    cfg: PlayerConfig,
+    clipboard: (move PlayerClipboardRequest) -> PlayerClipboardReply,
+    click_at: (mut ui.TextField, f32, f32, bool) -> u64,
+    probe_cancelled: bool,
+) -> bool needs { bobine.browser.DirReader } {
+    match move op {
+        .Refresh { session_id: _ } => {
+            state.browser_scroll_top = 0u64
+            state.browser_scroll_detached = false
+            let initial_dir: std.path.OsPath =
+                player_browser_initial_dir_for_state(state, cfg)
+            state.file_browser.open_dir(initial_dir)
+            active_field = ui.TextField {}
+            post_nav_active = true
+            state.browser_committed_query = state.file_browser.query.clone()
+            player_browser_sync_scroll(mut state)
+        }
+        .Parent { session_id } => {
+            if session_id == 0u64 || session_id == active_browser_session_id {
+                state.browser_scroll_top = 0u64
+                state.browser_scroll_detached = false
+                let before_dir: std.path.OsPath = state.file_browser.current_dir.clone()
+                let had_parent: bool =
+                    bobine.browser.browser_parent_dir(state.file_browser.current_dir) is .Some(_)
+                state.file_browser.go_parent()
+                if had_parent {
+                    state.browser_committed_query = state.file_browser.query.clone()
+                }
+                let moved: bool = had_parent
+                    && !std.bytes.eq(
+                        state.file_browser.current_dir.view_of(),
+                        before_dir.view_of(),
+                    )
+                if moved {
+                    active_field = ui.TextField {}
+                    post_nav_active = true
+                    state.browser_committed_query = state.file_browser.query.clone()
+                }
+                player_browser_sync_scroll(mut state)
+            }
+        }
+        .FieldOp { op: field_op } => {
+            let before_query: str = active_field.value.clone()
+            match move field_op {
+                .Copy { key: _, mods: _ } => player_field_copy(active_field, clipboard),
+                .Cut { time_ns: _, key: _, mods: _ } => {
+                    player_field_cut(mut active_field, clipboard)
+                }
+                .PasteClipboard { time_ns: _, key: _, mods: _ } => {
+                    player_field_paste_clipboard(mut active_field, clipboard)
+                }
+                .PointerClick {
+                    local_x,
+                    extend,
+                    clicks,
+                    field_w,
+                    time_ns,
+                    was_focused,
+                } => {
+                    let at: u64 = click_at(
+                        mut active_field,
+                        local_x,
+                        field_w,
+                        was_focused,
+                    )
+                    player_apply_field_pointer_click(
+                        mut active_field,
+                        at,
+                        local_x,
+                        extend,
+                        clicks,
+                        time_ns,
+                    )
+                }
+                .PointerDrag { local_x, field_w } => {
+                    let at: u64 = click_at(
+                        mut active_field,
+                        local_x,
+                        field_w,
+                        true,
+                    )
+                    let anchor: u64 = active_field.selection.anchor
+                    active_field.select(anchor, at)
+                }
+                other => {
+                    player_apply_field_op_state(mut active_field, move other, post_nav_active)
+                }
+            }
+            if active_field.value != before_query {
+                let next_query: str = active_field.value.clone()
+                state.file_browser.set_query(next_query.clone())
+                state.browser_committed_query = next_query
+                state.browser_scroll_top = 0u64
+                state.browser_scroll_detached = false
+            }
+        }
+        .ToggleHidden { session_id } => {
+            if session_id == 0u64 || session_id == active_browser_session_id {
+                state.file_browser.toggle_hidden()
+                state.browser_scroll_top = 0u64
+                state.browser_scroll_detached = false
+            }
+        }
+        .MoveUp => {
+            state.file_browser.move_up()
+            state.browser_scroll_detached = false
+            player_browser_sync_scroll(mut state)
+        }
+        .MoveDown => {
+            state.file_browser.move_down()
+            state.browser_scroll_detached = false
+            player_browser_sync_scroll(mut state)
+        }
+        .MoveHome => {
+            state.file_browser.move_home()
+            state.browser_scroll_top = 0u64
+            state.browser_scroll_detached = false
+        }
+        .MoveEnd => {
+            state.file_browser.move_end()
+            state.browser_scroll_detached = false
+            player_browser_sync_scroll(mut state)
+        }
+        .PageUp => {
+            player_browser_page_move(mut state, false)
+        }
+        .PageDown => {
+            player_browser_page_move(mut state, true)
+        }
+        .Scroll { delta } => {
+            player_browser_apply_scroll(mut state, delta)
+        }
+        .RawKey { key: _, mods: _ } => ()
+        .ShiftTab => ()
+        .Tab => ()
+        .ActivateSelected => {
+            match player_pending_browser_entry_from_selected(
+                state,
+                active_browser_session_id,
+            ) {
+                .Some(entry) => {
+                    return player_browser_apply_activation_entry(
+                        mut state,
+                        entry,
+                        mut active_field,
+                        mut post_nav_active,
+                        probe_slot,
+                        probe_req_ch,
+                        runner_now_ns,
+                        probe_cancelled,
+                    )
+                }
+                .None => ()
+            }
+        }
+        .ActivateEntry { entry } => {
+            if entry.session_id != active_browser_session_id {
+                return false
+            }
+            if !std.bytes.eq(
+                entry.dir.view_of(),
+                state.file_browser.current_dir.view_of(),
+            ) {
+                return false
+            }
+            return player_browser_apply_activation_entry(
+                mut state,
+                entry,
+                mut active_field,
+                mut post_nav_active,
+                probe_slot,
+                probe_req_ch,
+                runner_now_ns,
+                probe_cancelled,
+            )
+        }
+    }
+    false
+}
+
+priv fn player_modal_browser_refresh(
+    mut state: PlayerState,
+    mut browser_field: ui.TextField,
+    mut browser_post_nav: bool,
+    cfg: PlayerConfig,
+) needs { bobine.browser.DirReader } {
+    state.browser_scroll_top = 0u64
+    state.browser_scroll_detached = false
+    state.file_browser.entries.clear()
+    state.file_browser.filtered_indices.clear()
+    state.file_browser.selected = 0u64
+    state.file_browser.query = ""
+    state.file_browser.error_message = .None
+    state.file_browser.truncated = false
+    let initial_dir: std.path.OsPath = player_browser_initial_dir_for_state(state, cfg)
+    state.file_browser.current_dir = initial_dir.clone()
+    state.file_browser.open_dir(initial_dir)
+    browser_field = ui.TextField {}
+    browser_post_nav = true
+    state.browser_committed_query = state.file_browser.query.clone()
+    player_browser_sync_scroll(mut state)
+}
+
+priv fn player_modal_handoff_open_browser(
+    mut state: PlayerState,
+    mut browser_field: ui.TextField,
+    mut browser_post_nav: bool,
+    cfg: PlayerConfig,
+) needs { bobine.browser.DirReader } {
+    state.palette.close_palette()
+    state.overlays.close(.Palette)
+    state.overlays.open(.FileBrowser)
+    state.palette_opened_in_batch = false
+    state.browser_opened_in_batch = true
+    state.file_browser.open = true
+    if !state.query_blurred_in_batch {
+        state.browser_query_focused = true
+    }
+    state.file_browser.entries.clear()
+    state.file_browser.filtered_indices.clear()
+    state.file_browser.selected = 0u64
+    state.file_browser.query = ""
+    state.browser_query_field = ui.TextField {}
+    state.file_browser.error_message = .None
+    state.file_browser.truncated = false
+    state.browser_entered_directory = false
+    player_modal_browser_refresh(mut state, mut browser_field, mut browser_post_nav, cfg)
+    state.browser_entered_directory = false
+}
+
+priv fn player_modal_immediate_browser_cancel(
+    ops: [PlayerModalOp],
+    next_idx: u64,
+    r: PlayerModalReplayState,
+) -> bool {
+    let i: u64 = next_idx
+    while i < ops.len() {
+        match ops[i] {
+            .ModalFocusButton { .. } => i += 1u64
+            _ => break
+        }
+    }
+    if i >= ops.len() {
+        return false
+    }
+    match ops[i] {
+        .ModalEscape => true
+        .BrowserDismiss { cancels_pending, session_id } => {
+            cancels_pending
+                && !r.palette_session_open
+                && !r.shortcuts_session_open
+                && (session_id == 0u64
+                    || session_id == r.active_browser_session_id)
+        }
+        .ShortcutsNav { op } => op is .Escape
+        _ => false
+    }
+}
+
+priv fn player_modal_immediate_palette_cancel(
+    ops: [PlayerModalOp],
+    next_idx: u64,
+    r: PlayerModalReplayState,
+) -> bool {
+    let i: u64 = next_idx
+    while i < ops.len() {
+        match ops[i] {
+            .ModalFocusButton { .. } => i += 1u64
+            _ => break
+        }
+    }
+    if i >= ops.len() {
+        return false
+    }
+    match ops[i] {
+        .ModalEscape => true
+        .PaletteDismiss { cancels_pending, session_id } => {
+            cancels_pending
+                && !r.shortcuts_session_open
+                && (session_id == 0u64
+                    || session_id == r.active_palette_session_id)
+        }
+        .ShortcutsNav { op } => op is .Escape
+        _ => false
+    }
+}
+
+priv fn player_step_browser_ops(
+    mut state: PlayerState,
+    probe_slot: std.sync.Shared<std.sync.Mutex<PlayerProbeSlot>>,
+    probe_req_ch: std.sync.Channel<u8>,
+    runner_now_ns: u64,
+    cfg: PlayerConfig,
+) -> bool needs {
+    bobine.browser.DirReader,
+} {
+    player_step_modal_ops(
+        mut state,
+        probe_slot,
+        probe_req_ch,
+        runner_now_ns,
+        cfg,
+    ).changed
+}

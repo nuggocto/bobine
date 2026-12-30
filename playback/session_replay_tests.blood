@@ -1,0 +1,178 @@
+namespace bobine.playback
+
+priv fn session_replay_check(s: PlaybackSession, c: MediaClock, previous_media_ns: i64) {
+    assert session_model_balance_ok(s)
+    assert accept_output(s, s.generation) == session_model_live(s.state)
+    if s.state is .Paused {
+        assert s.intent is .Pause
+        assert c.paused
+    }
+    if s.state is .Playing {
+        assert s.intent is .Play
+    }
+    if s.draining_before_buffer {
+        assert s.state is .Buffering || s.state is .Paused
+    }
+    assert c.last_media_ns >= previous_media_ns
+}
+
+priv fn session_replay_sample(pos: bobine.audio.OutputPosition, silence_frames: u64) -> AudioClockSample {
+    AudioClockSample {
+        frames_played: pos.frames_played + silence_frames
+        resampler_delay_frames: 0u64
+        underrun_silence_frames: silence_frames
+        sample_rate: 48_000u32
+    }
+}
+
+test "playback session and clock replay sequences against FakeAudio" {
+    let wake = bobine.audio.FakeWakeState.new()
+    provide { bobine.audio.AudioOutput.Fake(move wake) } {
+        let cfg = bobine.audio.OutputConfig {
+            sample_rate: 48_000u32
+            channels: 2u16
+            format: .F32Le
+            buffer_frames: 3_840u32
+            period_frames: 960u32
+            can_pause: true
+        }
+        let negotiated = bobine.audio.AudioOutput.open("fake", cfg)?
+        assert negotiated.sample_rate == 48_000u32
+
+        let s = PlaybackSession.new()
+        let open_id = begin_open(mut s)
+        assert probe_succeeded(mut s, open_id, 0i64)
+        assert buffering_ready(mut s, s.generation)
+        assert s.state is .Playing
+
+        let clock = MediaClock.new(0i64, 0u64, 48_000u32, .AudioMaster)?
+        let samples: Vec<f32> = std.Vec.filled(1_920u64, 0.0f32)
+        let silence_total: u64 = 0u64
+        let now_ns: u64 = 1_000_000_000u64
+        session_replay_check(s, clock, 0i64)
+
+        assert bobine.audio.AudioOutput.write_f32(samples.view_of())? == 960u64
+        let first_pos = bobine.audio.AudioOutput.query_position()?
+        let first_media = update_audio(mut clock, session_replay_sample(first_pos, silence_total), now_ns)?
+        assert first_media == frames_to_ns(first_pos.frames_played, 48_000u32)?
+        session_replay_check(s, clock, first_media)
+
+        assert s.pause()
+        assert s.state is .Paused && s.intent is .Pause
+        clock.pause(now_ns + 1_000_000_000u64)?
+        bobine.audio.AudioOutput.pause()?
+        assert media_ns(mut clock, now_ns + 10_000_000_000u64)? == first_media
+        assert update_audio(mut clock, session_replay_sample(first_pos, silence_total), now_ns + 10_000_000_000u64)?
+            == first_media
+        session_replay_check(s, clock, first_media)
+
+        let paused_pos = bobine.audio.AudioOutput.query_position()?
+        assert paused_pos.frames_played == first_pos.frames_played
+        bobine.audio.AudioOutput.resume()?
+        clock.resume(.Some(session_replay_sample(paused_pos, silence_total)), now_ns + 20_000_000_000u64)?
+        assert s.resume()
+        assert s.state is .Playing && s.intent is .Play
+        session_replay_check(s, clock, first_media)
+
+        assert bobine.audio.AudioOutput.write_f32(samples.view_of())? == 960u64
+        let resumed_pos = bobine.audio.AudioOutput.query_position()?
+        let resumed_media = update_audio(mut clock, session_replay_sample(resumed_pos, silence_total), now_ns + 30_000_000_000u64)?
+        assert resumed_media == frames_to_ns(resumed_pos.frames_played, 48_000u32)?
+        assert resumed_media > first_media
+        session_replay_check(s, clock, resumed_media)
+
+        let old_gen = s.generation
+        let seek_gen = begin_seek(mut s, 2_000_000_000i64) ?? 0u64
+        assert seek_gen == old_gen + 1u64
+        assert s.state is .Seeking && !accept_output(s, old_gen)
+        bobine.audio.AudioOutput.discard()?
+        let pos_at_seek = bobine.audio.AudioOutput.query_position()?
+        seek(mut clock, 2_000_000_000i64, .Some(session_replay_sample(pos_at_seek, silence_total)), now_ns + 40_000_000_000u64)
+        assert complete_seek(mut s, seek_gen, 2_000_000_000i64)
+        assert s.state is .Playing && s.intent is .Play
+        assert media_ns(mut clock, now_ns + 40_000_000_000u64)? == 2_000_000_000i64
+        session_replay_check(s, clock, resumed_media)
+        let active_gen = s.generation
+
+        assert bobine.audio.AudioOutput.write_f32(samples.view_of())? == 960u64
+        let after_seek_pos = bobine.audio.AudioOutput.query_position()?
+        let after_seek_media = update_audio(mut clock, session_replay_sample(after_seek_pos, silence_total), now_ns + 50_000_000_000u64)?
+        assert after_seek_media
+            == 2_000_000_000i64 + frames_to_ns(after_seek_pos.frames_played - pos_at_seek.frames_played, 48_000u32)?
+        session_replay_check(s, clock, after_seek_media)
+
+        let pre_underrun_pos = bobine.audio.AudioOutput.query_position()?
+        let pre_underrun_media = update_audio(mut clock, session_replay_sample(pre_underrun_pos, silence_total), now_ns + 60_000_000_000u64)?
+        assert pre_underrun_media > after_seek_media
+        session_replay_check(s, clock, pre_underrun_media)
+
+        bobine.audio.FakeAudio.inject_underrun(1u32)
+        let underrun_write: Result<u64, bobine.audio.AudioError> =
+            try bobine.audio.AudioOutput.write_f32(samples.view_of())
+        assert match underrun_write {
+            .Err(.Underrun) => true
+            _ => false
+        }
+        assert report_underrun_or_device_loss(mut s, active_gen)
+        assert s.state is .Buffering && !s.draining_before_buffer
+        silence_total += 240u64
+        let frozen_at_underrun = media_ns(mut clock, now_ns + 70_000_000_000u64)?
+        assert frozen_at_underrun == pre_underrun_media
+        rebase_audio(mut clock, session_replay_sample(pre_underrun_pos, silence_total), now_ns + 70_000_000_000u64)?
+        assert clock.source is .AudioMaster
+        assert media_ns(mut clock, now_ns + 80_000_000_000u64)? == pre_underrun_media
+        assert buffering_ready(mut s, active_gen)
+        assert s.state is .Playing
+        session_replay_check(s, clock, pre_underrun_media)
+
+        assert bobine.audio.AudioOutput.write_f32(samples.view_of())? == 960u64
+        let recovery_pos = bobine.audio.AudioOutput.query_position()?
+        let recovery_media = update_audio(mut clock, session_replay_sample(recovery_pos, silence_total), now_ns + 90_000_000_000u64)?
+        assert recovery_media
+            == pre_underrun_media + frames_to_ns(recovery_pos.frames_played - pre_underrun_pos.frames_played, 48_000u32)?
+        session_replay_check(s, clock, recovery_media)
+
+        bobine.audio.FakeAudio.inject_device_lost()
+        let lost_write: Result<u64, bobine.audio.AudioError> =
+            try bobine.audio.AudioOutput.write_f32(samples.view_of())
+        assert match lost_write {
+            .Err(.DeviceLost) => true
+            _ => false
+        }
+        assert report_underrun_or_device_loss(mut s, active_gen)
+        assert s.state is .Buffering
+        switch_to_monotonic_fallback(mut clock, now_ns + 100_000_000_000u64)
+        assert clock.source is .MonotonicFallback
+        assert enable_silent_fallback(mut s, active_gen)
+        assert s.state is .Playing && s.audio_silent_fallback
+        let fallback_media = media_ns(mut clock, now_ns + 100_050_000_000u64)?
+        assert fallback_media == recovery_media + 50_000_000i64
+        session_replay_check(s, clock, recovery_media)
+
+        assert report_eof_input(mut s, active_gen)
+        assert s.state is .Draining
+        let drain_media = media_ns(mut clock, now_ns + 100_200_000_000u64)?
+        assert drain_media == recovery_media + 200_000_000i64
+        assert finish_drain(mut s, active_gen)
+        assert s.state is .Ended && s.end_advances == 1u64
+        assert !report_eof_input(mut s, active_gen)
+        assert !finish_drain(mut s, active_gen)
+        assert s.end_advances == 1u64
+        session_replay_check(s, clock, drain_media)
+
+        assert begin_close(mut s)
+        assert s.state is .Closing
+        assert finish_close(mut s)
+        assert s.state is .Closed
+        assert s.active_resources == 0u64 && s.released_resources == s.generation
+        session_replay_check(s, clock, drain_media)
+
+        bobine.audio.AudioOutput.close()
+        assert bobine.audio.FakeAudio.active_handles() == 0u64
+        assert bobine.audio.FakeAudio.open_count() == 1u64
+        assert bobine.audio.FakeAudio.close_count() == 1u64
+        assert bobine.audio.FakeAudio.pause_count() == 1u64
+        assert bobine.audio.FakeAudio.resume_count() == 1u64
+        assert bobine.audio.FakeAudio.discard_count() == 1u64
+    }
+}

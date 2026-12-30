@@ -19,12 +19,13 @@
   git,
   cacert,
   binutils,
+  desktop-file-utils,
   bloodPackageCache ? null,
   bloodCpu ? "x86-64-v3",
 }:
 let
-  bloodVersion = "0.0.25";
-  bloodHash = "sha256-DF6Qh37aKhdFANvgLzezWwxedxp+YJGbPrQstRf9foQ=";
+  bloodVersion = "0.0.26";
+  bloodHash = "sha256-SNhVlUCDERKuNdVpnbmQ7sUXZWbu6OOsKVBf005iweY=";
 
   ffmpegVersion = "8.0.1";
   ffmpegHash = "sha256-Be4LAxGbRcC9tN9lS5aALpCeCnUvcuT+N5T0hyKeWkE=";
@@ -318,7 +319,7 @@ let
 
     outputHashMode = "recursive";
     outputHashAlgo = "sha256";
-    outputHash = "sha256-z83C+25WtqH3Ew9X9wYcZqbuaNGMQouixbcsXLYpBGM=";
+    outputHash = "sha256-uJG9fekyxz89dBl17t1Sn4w3a88NY/ZgohZiocMeO+4=";
 
     dontConfigure = true;
     dontBuild = true;
@@ -332,7 +333,7 @@ let
       mkdir -p "$out"
       "${bloodToolchain}/blood" pkg fetch
       # Strip the 46 MiB bare git mirror; `blood --frozen pkg fetch` validates the
-      # 14 content-addressed package directories and receipt files offline.
+      # 15 content-addressed package directories and receipt files offline.
       rm -rf "$out/git"
     '';
   };
@@ -450,6 +451,7 @@ stdenv.mkDerivation {
       ) ../..)
       ../../package.lock
       ../../LICENSE
+      ../../packaging/linux/bobine.desktop
       ../../fixtures
       ../../third_party/ffmpeg/COPYING.LGPLv2.1
     ];
@@ -461,6 +463,7 @@ stdenv.mkDerivation {
     llvmPackages_19.clang
     llvmPackages_19.lld
     binutils
+    desktop-file-utils
   ];
   buildInputs = buildLibraries;
 
@@ -517,6 +520,8 @@ stdenv.mkDerivation {
   buildPhase = ''
     runHook preBuild
 
+    desktop-file-validate packaging/linux/bobine.desktop
+
     icd_dir="${mesa}/share/vulkan/icd.d"
     icd="$(find "$icd_dir" -maxdepth 1 -type f \
       \( -name 'lvp_icd*.json' -o -name '*lavapipe*.json' \) 2>/dev/null \
@@ -558,6 +563,7 @@ stdenv.mkDerivation {
     install -Dm755 bobine "$out/bin/bobine"
     install -Dm644 LICENSE "$out/share/licenses/bobine/LICENSE"
     install -Dm644 third_party/ffmpeg/COPYING.LGPLv2.1 "$out/share/licenses/bobine/COPYING.LGPLv2.1"
+    install -Dm644 packaging/linux/bobine.desktop "$out/share/applications/bobine.desktop"
     runHook postInstall
   '';
 

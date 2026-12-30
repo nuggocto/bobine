@@ -1,0 +1,749 @@
+namespace bobine.playback
+
+@derive(Eq, Hash, Show)
+pub struct SessionModelState {
+    pub session: PlaybackSession = PlaybackSession.new()
+    pub ends_in_generation: u64 = 0
+    pub fault: u32 = 0
+}
+
+@derive(Copy)
+pub struct SessionModel {}
+
+priv fn session_model_balance_ok(raw: PlaybackSession) -> bool {
+    if raw.active_resources > 1u64 {
+        return false
+    }
+    let expected_active: u64 = if raw.active_open_id > 0u64 { 1u64 } else { 0u64 }
+    raw.active_resources == expected_active
+        && raw.released_resources + raw.active_resources == raw.generation
+}
+
+priv fn session_model_canonicalize(raw: PlaybackSession) -> PlaybackSession {
+    let active: u64 = if raw.active_resources > 0u64 { 1u64 } else { 0u64 }
+    let released: u64 = if raw.released_resources > 1u64 { 1u64 } else { raw.released_resources }
+    let active_id: u64 = if raw.active_open_id > 0u64 { 1u64 } else { 0u64 }
+    let pending: Option<u64> = match raw.pending_open_id {
+        .Some(_) => .Some(if active_id > 0u64 { 2u64 } else { 1u64 }),
+        .None => .None,
+    }
+    let next_cap: u64 = if raw.next_open_id > 2u64 { 2u64 } else { raw.next_open_id }
+
+    let out = raw
+    out.active_resources = active
+    out.released_resources = released
+    out.generation = active + released
+    out.active_open_id = active_id
+    out.pending_open_id = pending
+    out.next_open_id = next_cap
+    out.end_advances = if raw.end_advances > 0u64 { 1u64 } else { 0u64 }
+    out
+}
+
+priv fn session_model_seekable(state: SessionState) -> bool {
+    match state {
+        .Playing | .Paused | .Buffering | .Draining | .Ended | .Seeking => true,
+        _ => false,
+    }
+}
+
+priv fn session_model_live(state: SessionState) -> bool {
+    match state {
+        .Playing | .Paused | .Buffering | .Seeking | .Draining => true,
+        _ => false,
+    }
+}
+
+priv fn session_model_action_name(a: SessionAction) -> str {
+    match a {
+        .Open => "open"
+        .ProbeSucceed => "probe_succeed"
+        .ProbeSucceedStale => "probe_succeed_stale"
+        .ProbeFail => "probe_fail"
+        .ProbeFailStale => "probe_fail_stale"
+        .BufferingReady => "buffering_ready"
+        .TogglePause => "toggle_pause"
+        .Pause => "pause"
+        .Resume => "resume"
+        .Seek { target_ns: _ } => "seek"
+        .CompleteSeek => "complete_seek"
+        .SwitchTrack => "switch_track"
+        .Underrun => "underrun"
+        .SilentFallback => "silent_fallback"
+        .SubtitleError => "subtitle_error"
+        .FatalError { track: _ } => "fatal_error"
+        .EofInput => "eof_input"
+        .FinishDrain => "finish_drain"
+        .Close => "close"
+        .FinishClose => "finish_close"
+        .StaleGeneration => "stale_generation"
+    }
+}
+
+impl verify.Named<SessionAction> for SessionModel {
+    fn action_name(_m: Self, a: SessionAction) -> str {
+        session_model_action_name(a)
+    }
+}
+
+impl verify.Model<SessionModelState, SessionAction> for SessionModel {
+    fn init(_m: Self, mut out: Vec<SessionModelState>) {
+        out.push(SessionModelState {
+            session: PlaybackSession.new()
+            ends_in_generation: 0u64
+            fault: 0u32
+        })
+    }
+
+    fn actions(_m: Self, s: SessionModelState, mut out: Vec<SessionAction>) {
+        out.push(.Open)
+        if s.session.pending_open_id.is_some() {
+            out.push(.ProbeSucceed)
+            out.push(.ProbeFail)
+        }
+        out.push(.ProbeSucceedStale)
+        out.push(.ProbeFailStale)
+        out.push(.BufferingReady)
+        out.push(.TogglePause)
+        out.push(.Pause)
+        out.push(.Resume)
+        if session_model_seekable(s.session.state) {
+            out.push(.Seek { target_ns: -1_000i64 })
+            out.push(.Seek { target_ns: 2_000i64 })
+        } else {
+            out.push(.Seek { target_ns: 0i64 })
+        }
+        out.push(.CompleteSeek)
+        out.push(.SwitchTrack)
+        out.push(.Underrun)
+        out.push(.SilentFallback)
+        out.push(.SubtitleError)
+        out.push(.FatalError { track: .Video })
+        out.push(.FatalError { track: .Audio })
+        out.push(.EofInput)
+        out.push(.FinishDrain)
+        out.push(.Close)
+        out.push(.FinishClose)
+        out.push(.StaleGeneration)
+    }
+
+    fn step(_m: Self, s: SessionModelState, a: SessionAction) -> Option<SessionModelState> {
+        let before = s.session.clone()
+        let session = before.clone()
+        let ok = true
+        let end_advanced = false
+
+        match a {
+            .Open => {
+                let expected_next = before.next_open_id + 1u64
+                let id = begin_open(mut session)
+                if before.state is .Closing {
+                    if id != 0u64 || session != before {
+                        ok = false
+                    }
+                } else {
+                    let expected = before.clone()
+                    expected.next_open_id = id
+                    expected.pending_open_id = .Some(id)
+                    if expected.state is .Closed || expected.state is .Failed {
+                        expected.state = .Opening
+                    }
+                    if id != expected_next || session != expected {
+                        ok = false
+                    }
+                }
+            }
+            .ProbeSucceed => {
+                let pending: u64 = match before.pending_open_id {
+                    .Some(id) => id,
+                    .None => return .None,
+                }
+                let accepted = probe_succeeded(mut session, pending, 0i64)
+                let expected = before.clone()
+                expected.generation = before.generation + 1u64
+                expected.active_resources = 1u64
+                if before.active_resources > 0u64 {
+                    expected.released_resources = before.released_resources + 1u64
+                }
+                expected.active_open_id = pending
+                expected.pending_open_id = .None
+                expected.position_ns = 0i64
+                expected.subtitle_enabled = true
+                expected.audio_silent_fallback = false
+                expected.draining_before_buffer = false
+                expected.intent = .Play
+                expected.last_error_track = .None
+                expected.state = .Buffering
+                if !accepted || session != expected {
+                    ok = false
+                }
+            }
+            .ProbeSucceedStale => {
+                let stale_id: u64 = match before.pending_open_id {
+                    .Some(1u64) => 2u64,
+                    .Some(_) => 1u64,
+                    .None => before.next_open_id + 1u64,
+                }
+                if probe_succeeded(mut session, stale_id, 1_000i64) || session != before {
+                    ok = false
+                }
+            }
+            .ProbeFail => {
+                let pending: u64 = match before.pending_open_id {
+                    .Some(id) => id,
+                    .None => return .None,
+                }
+                let accepted = probe_failed(mut session, pending)
+                let expected = before.clone()
+                expected.pending_open_id = .None
+                if before.state is .Opening {
+                    expected.state = .Failed
+                }
+                if !accepted || session != expected {
+                    ok = false
+                }
+            }
+            .ProbeFailStale => {
+                let stale_id: u64 = match before.pending_open_id {
+                    .Some(1u64) => 2u64,
+                    .Some(_) => 1u64,
+                    .None => before.next_open_id + 1u64,
+                }
+                if probe_failed(mut session, stale_id) || session != before {
+                    ok = false
+                }
+            }
+            .BufferingReady => {
+                let accepted = buffering_ready(mut session, before.generation)
+                let expected = before.clone()
+                if before.state is .Buffering {
+                    expected.state = match before.intent {
+                        .Play => {
+                            if before.draining_before_buffer {
+                                expected.draining_before_buffer = false
+                                .Draining
+                            } else {
+                                .Playing
+                            }
+                        }
+                        .Pause => .Paused,
+                    }
+                }
+                let want = before.state is .Buffering
+                if accepted != want || session != expected {
+                    ok = false
+                }
+            }
+            .TogglePause => {
+                let accepted = toggle_pause(mut session)
+                let expected = before.clone()
+                let want = match before.state {
+                    .Playing => {
+                        expected.state = .Paused
+                        expected.intent = .Pause
+                        true
+                    }
+                    .Draining => {
+                        expected.draining_before_buffer = true
+                        expected.state = .Paused
+                        expected.intent = .Pause
+                        true
+                    }
+                    .Paused => {
+                        if before.draining_before_buffer {
+                            expected.draining_before_buffer = false
+                            expected.state = .Draining
+                        } else {
+                            expected.state = .Playing
+                        }
+                        expected.intent = .Play
+                        true
+                    }
+                    .Buffering | .Seeking => {
+                        expected.intent = if before.intent is .Play { .Pause } else { .Play }
+                        true
+                    }
+                    _ => false,
+                }
+                if accepted != want || session != expected {
+                    ok = false
+                }
+            }
+            .Pause => {
+                let accepted = session.pause()
+                let expected = before.clone()
+                let want = match before.state {
+                    .Playing => {
+                        expected.state = .Paused
+                        expected.intent = .Pause
+                        true
+                    }
+                    .Draining => {
+                        expected.draining_before_buffer = true
+                        expected.state = .Paused
+                        expected.intent = .Pause
+                        true
+                    }
+                    .Buffering | .Seeking => {
+                        expected.intent = .Pause
+                        true
+                    }
+                    _ => false,
+                }
+                if accepted != want || session != expected {
+                    ok = false
+                }
+            }
+            .Resume => {
+                let accepted = session.resume()
+                let expected = before.clone()
+                let want = match before.state {
+                    .Paused => {
+                        if before.draining_before_buffer {
+                            expected.draining_before_buffer = false
+                            expected.state = .Draining
+                        } else {
+                            expected.state = .Playing
+                        }
+                        expected.intent = .Play
+                        true
+                    }
+                    .Buffering | .Seeking => {
+                        expected.intent = .Play
+                        true
+                    }
+                    _ => false,
+                }
+                if accepted != want || session != expected {
+                    ok = false
+                }
+            }
+            .Seek { target_ns } => {
+                let seekable = session_model_seekable(before.state)
+                let result = begin_seek(mut session, target_ns)
+                if seekable {
+                    let expected = before.clone()
+                    expected.intent = match before.state {
+                        .Paused => .Pause,
+                        .Playing | .Draining | .Ended => .Play,
+                        .Buffering | .Seeking => before.intent,
+                        _ => before.intent,
+                    }
+                    expected.generation = before.generation + 1u64
+                    if before.active_resources > 0u64 {
+                        expected.released_resources = before.released_resources + 1u64
+                    } else {
+                        expected.active_resources = 1u64
+                    }
+                    expected.draining_before_buffer = false
+                    expected.position_ns = target_ns
+                    expected.state = .Seeking
+                    let got_gen = false
+                    let got_value = 0u64
+                    match result {
+                        .Some(gen) => {
+                            got_gen = true
+                            got_value = gen
+                        }
+                        .None => ()
+                    }
+                    if !got_gen || got_value != expected.generation || session != expected {
+                        ok = false
+                    }
+                    if accept_output(session, before.generation) {
+                        ok = false
+                    }
+                } else {
+                    if result is .Some(_) || session != before {
+                        ok = false
+                    }
+                }
+            }
+            .CompleteSeek => {
+                let result = complete_seek(mut session, before.generation, 1_500i64)
+                if before.state is .Seeking {
+                    let expected = before.clone()
+                    expected.position_ns = 1_500i64
+                    expected.state = match before.intent {
+                        .Play => .Playing,
+                        .Pause => .Paused,
+                    }
+                    if !result || session != expected {
+                        ok = false
+                    }
+                } else if result || session != before {
+                    ok = false
+                }
+            }
+            .SwitchTrack => {
+                let seekable = session_model_seekable(before.state)
+                let result = switch_track(mut session)
+                if seekable {
+                    let expected = before.clone()
+                    expected.intent = match before.state {
+                        .Paused => .Pause,
+                        .Playing | .Draining | .Ended => .Play,
+                        .Buffering | .Seeking => before.intent,
+                        _ => before.intent,
+                    }
+                    expected.generation = before.generation + 1u64
+                    if before.active_resources > 0u64 {
+                        expected.released_resources = before.released_resources + 1u64
+                    } else {
+                        expected.active_resources = 1u64
+                    }
+                    expected.draining_before_buffer = false
+                    expected.state = .Seeking
+                    let got_gen = false
+                    let got_value = 0u64
+                    match result {
+                        .Some(gen) => {
+                            got_gen = true
+                            got_value = gen
+                        }
+                        .None => ()
+                    }
+                    if !got_gen || got_value != expected.generation || session != expected {
+                        ok = false
+                    }
+                    if accept_output(session, before.generation) {
+                        ok = false
+                    }
+                } else if result is .Some(_) || session != before {
+                    ok = false
+                }
+            }
+            .Underrun => {
+                let accepted = report_underrun_or_device_loss(mut session, before.generation)
+                let want = before.state is .Playing || before.state is .Draining
+                let expected = before.clone()
+                if want {
+                    if before.state is .Draining {
+                        expected.draining_before_buffer = true
+                    }
+                    expected.state = .Buffering
+                }
+                if accepted != want || session != expected {
+                    ok = false
+                }
+            }
+            .SilentFallback => {
+                let accepted = enable_silent_fallback(mut session, before.generation)
+                let want = before.state is .Buffering
+                let expected = before.clone()
+                if want {
+                    expected.audio_silent_fallback = true
+                    expected.state = match before.intent {
+                        .Play => {
+                            if before.draining_before_buffer {
+                                expected.draining_before_buffer = false
+                                .Draining
+                            } else {
+                                .Playing
+                            }
+                        }
+                        .Pause => .Paused,
+                    }
+                }
+                if accepted != want || session != expected {
+                    ok = false
+                }
+            }
+            .SubtitleError => {
+                let accepted = report_error(mut session, before.generation, .Subtitle)
+                let want = session_model_live(before.state)
+                let expected = before.clone()
+                if want {
+                    expected.subtitle_enabled = false
+                }
+                if accepted != want || session != expected {
+                    ok = false
+                }
+            }
+            .FatalError { track } => {
+                let accepted = report_error(mut session, before.generation, track)
+                let want = session_model_live(before.state)
+                let expected = before.clone()
+                if want {
+                    expected.draining_before_buffer = false
+                    expected.state = .Failed
+                    expected.last_error_track = .Some(track)
+                }
+                if accepted != want || session != expected {
+                    ok = false
+                }
+            }
+            .EofInput => {
+                let accepted = report_eof_input(mut session, before.generation)
+                let want = before.state is .Playing
+                let expected = before.clone()
+                if want {
+                    expected.state = .Draining
+                }
+                if accepted != want || session != expected {
+                    ok = false
+                }
+            }
+            .FinishDrain => {
+                let accepted = finish_drain(mut session, before.generation)
+                end_advanced = accepted
+                let want = before.state is .Draining
+                let expected = before.clone()
+                if want {
+                    expected.draining_before_buffer = false
+                    expected.state = .Ended
+                    expected.end_advances = before.end_advances + 1u64
+                }
+                if accepted != want || session != expected {
+                    ok = false
+                }
+            }
+            .Close => {
+                let accepted = begin_close(mut session)
+                let want = !(before.state is .Closed) && !(before.state is .Closing)
+                let expected = before.clone()
+                if want {
+                    expected.draining_before_buffer = false
+                    expected.state = .Closing
+                    expected.pending_open_id = .None
+                }
+                if accepted != want || session != expected {
+                    ok = false
+                }
+            }
+            .FinishClose => {
+                let accepted = finish_close(mut session)
+                let want = before.state is .Closing
+                let expected = before.clone()
+                if want {
+                    if before.active_resources > 0u64 {
+                        expected.active_resources = before.active_resources - 1u64
+                        expected.released_resources = before.released_resources + 1u64
+                    }
+                    expected.pending_open_id = .None
+                    expected.active_open_id = 0u64
+                    expected.draining_before_buffer = false
+                    expected.state = .Closed
+                }
+                if accepted != want || session != expected {
+                    ok = false
+                }
+            }
+            .StaleGeneration => {
+                let stale: u64 = if before.generation == 0u64 { 1u64 }
+                    else if before.generation == 1u64 { 2u64 }
+                    else { before.generation - 1u64 }
+                let p = session.clone()
+                if buffering_ready(mut p, stale) || p != session {
+                    ok = false
+                }
+                p = session.clone()
+                if complete_seek(mut p, stale, 0i64) || p != session {
+                    ok = false
+                }
+                p = session.clone()
+                if report_underrun_or_device_loss(mut p, stale) || p != session {
+                    ok = false
+                }
+                p = session.clone()
+                if enable_silent_fallback(mut p, stale) || p != session {
+                    ok = false
+                }
+                p = session.clone()
+                if report_eof_input(mut p, stale) || p != session {
+                    ok = false
+                }
+                p = session.clone()
+                if finish_drain(mut p, stale) || p != session {
+                    ok = false
+                }
+                p = session.clone()
+                if report_error(mut p, stale, .Subtitle) || p != session {
+                    ok = false
+                }
+                p = session.clone()
+                if report_error(mut p, stale, .Video) || p != session {
+                    ok = false
+                }
+                if accept_output(session, stale) {
+                    ok = false
+                }
+            }
+        }
+
+        let ends = s.ends_in_generation
+        if session.generation != before.generation {
+            ends = 0u64
+        } else if end_advanced {
+            ends = s.ends_in_generation + 1u64
+        }
+
+        let balance = session_model_balance_ok(session)
+        let next = SessionModelState {
+            session: session_model_canonicalize(session)
+            ends_in_generation: ends
+            fault: if ok && balance { 0u32 } else { 1u32 }
+        }
+        if !balance {
+            next.fault = 1u32
+        }
+        .Some(next)
+    }
+
+    fn check(_m: Self, s: SessionModelState, mut broken: Vec<verify.FailureId>) {
+        let sess = s.session.clone()
+        if s.fault != 0u32 {
+            broken.push(verify.FailureId.invariant(
+                "transition",
+                verify.FailureKind.Custom("unexpected session transition"),
+            ))
+        }
+        if sess.active_resources > 1u64 {
+            broken.push(verify.FailureId.invariant(
+                "resources",
+                verify.FailureKind.Custom("more than one active resource"),
+            ))
+        }
+        if !session_model_balance_ok(sess) {
+            broken.push(verify.FailureId.invariant(
+                "resources",
+                verify.FailureKind.Custom("resource release balance"),
+            ))
+        }
+        if sess.state is .Closed {
+            if sess.active_resources != 0u64 || sess.active_open_id != 0u64
+                || sess.pending_open_id.is_some() || sess.released_resources != sess.generation {
+                broken.push(verify.FailureId.invariant(
+                    "closed",
+                    verify.FailureKind.Custom("closed session leaks resources"),
+                ))
+            }
+        }
+        if s.ends_in_generation > 1u64 {
+            broken.push(verify.FailureId.invariant(
+                "eof",
+                verify.FailureKind.Custom("natural end advanced more than once"),
+            ))
+        }
+        if sess.state is .Ended && s.ends_in_generation != 1u64 {
+            broken.push(verify.FailureId.invariant(
+                "eof",
+                verify.FailureKind.Custom("ended without a single drain finish"),
+            ))
+        }
+        if sess.state is .Paused && !(sess.intent is .Pause) {
+            broken.push(verify.FailureId.invariant(
+                "intent",
+                verify.FailureKind.Custom("paused session intends to play"),
+            ))
+        }
+        if sess.state is .Playing && !(sess.intent is .Play) {
+            broken.push(verify.FailureId.invariant(
+                "intent",
+                verify.FailureKind.Custom("playing session intends pause"),
+            ))
+        }
+        if sess.draining_before_buffer && !(sess.state is .Buffering) && !(sess.state is .Paused) {
+            broken.push(verify.FailureId.invariant(
+                "drain",
+                verify.FailureKind.Custom("draining intent leaked outside buffering"),
+            ))
+        }
+
+        let live = session_model_live(sess.state)
+        if accept_output(sess, sess.generation) != live {
+            broken.push(verify.FailureId.invariant(
+                "output",
+                verify.FailureKind.Custom("accept_output disagrees with state"),
+            ))
+        }
+        let stale: u64 = if sess.generation == 0u64 { 1u64 }
+            else if sess.generation == 1u64 { 2u64 }
+            else { sess.generation - 1u64 }
+        if accept_output(sess, stale) {
+            broken.push(verify.FailureId.invariant(
+                "output",
+                verify.FailureKind.Custom("stale generation accepted"),
+            ))
+        }
+
+        let probe = sess.clone()
+        if buffering_ready(mut probe, stale) || probe != sess {
+            broken.push(verify.FailureId.invariant(
+                "stale",
+                verify.FailureKind.Custom("stale buffering_ready accepted"),
+            ))
+        }
+        probe = sess.clone()
+        if complete_seek(mut probe, stale, 0i64) || probe != sess {
+            broken.push(verify.FailureId.invariant(
+                "stale",
+                verify.FailureKind.Custom("stale complete_seek accepted"),
+            ))
+        }
+        probe = sess.clone()
+        if report_underrun_or_device_loss(mut probe, stale) || probe != sess {
+            broken.push(verify.FailureId.invariant(
+                "stale",
+                verify.FailureKind.Custom("stale underrun accepted"),
+            ))
+        }
+        probe = sess.clone()
+        if enable_silent_fallback(mut probe, stale) || probe != sess {
+            broken.push(verify.FailureId.invariant(
+                "stale",
+                verify.FailureKind.Custom("stale silent fallback accepted"),
+            ))
+        }
+        probe = sess.clone()
+        if report_eof_input(mut probe, stale) || probe != sess {
+            broken.push(verify.FailureId.invariant(
+                "stale",
+                verify.FailureKind.Custom("stale eof accepted"),
+            ))
+        }
+        probe = sess.clone()
+        if finish_drain(mut probe, stale) || probe != sess {
+            broken.push(verify.FailureId.invariant(
+                "stale",
+                verify.FailureKind.Custom("stale drain finish accepted"),
+            ))
+        }
+        probe = sess.clone()
+        if report_error(mut probe, stale, .Subtitle) || probe != sess {
+            broken.push(verify.FailureId.invariant(
+                "stale",
+                verify.FailureKind.Custom("stale subtitle error accepted"),
+            ))
+        }
+        probe = sess.clone()
+        if report_error(mut probe, stale, .Video) || probe != sess {
+            broken.push(verify.FailureId.invariant(
+                "stale",
+                verify.FailureKind.Custom("stale fatal error accepted"),
+            ))
+        }
+    }
+}
+
+test "playback session model explores all bounded invariants" {
+    let sp = verify.spec<SessionModel, SessionModelState, SessionAction>(SessionModel {})
+    let space = sp.explore(.{
+        name: "session_model"
+        max_states: .Some(4_000u64)
+        max_depth: .Some(24u64)
+    })
+    assert space.is_exhausted()
+    assert space.states_len() > 0u64
+}
+
+test "playback session model survives seeded random campaigns" {
+    let sp = verify.spec<SessionModel, SessionModelState, SessionAction>(SessionModel {})
+    sp.campaign(.{
+        seed: 20_261_227u64
+        trials: 256u64
+        max_steps: 48u64
+        shrink_replays: 256u64
+        name: "session_model_campaign"
+    })
+}

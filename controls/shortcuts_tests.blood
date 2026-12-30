@@ -1,0 +1,379 @@
+namespace bobine.controls
+
+priv fn sc_test_chord(key_code: u32) -> ui.KeyChord {
+    ui.KeyChord { key_code: key_code, mods: 0u16 }
+}
+
+priv fn sc_test_chord_mod(key_code: u32, mods: u16) -> ui.KeyChord {
+    ui.KeyChord { key_code: key_code, mods: mods }
+}
+
+priv fn sc_test_char(ch: u32) -> ui.KeyChord {
+    ui.KeyChord { key_code: ch, mods: 0u16 }
+}
+
+test "defaults cover every command with expected primary and secondary bindings" {
+    let map = ShortcutMap.defaults()
+    assert map.bindings.len() == 20u64
+    assert !map.is_capturing()
+
+    assert map.find_command(sc_test_chord(32u32)) == .Some(.TogglePause)
+    assert map.find_command(sc_test_char('k')) == .Some(.TogglePause)
+    assert map.find_command(sc_test_chord(ui.tokens.KEY_LEFT)) == .Some(.SeekBack)
+    assert map.find_command(sc_test_char('j')) == .Some(.SeekBack)
+    assert map.find_command(sc_test_chord(ui.tokens.KEY_RIGHT)) == .Some(.SeekForward)
+    assert map.find_command(sc_test_char('l')) == .Some(.SeekForward)
+    assert map.find_command(sc_test_chord_mod(ui.tokens.KEY_LEFT, ui.tokens.MOD_SHIFT.to_u16())) == .Some(.SeekBackLong)
+    assert map.find_command(sc_test_chord_mod(ui.tokens.KEY_RIGHT, ui.tokens.MOD_SHIFT.to_u16())) == .Some(.SeekForwardLong)
+    assert map.find_command(sc_test_char('.')) == .Some(.StepFrame)
+    assert map.find_command(sc_test_chord(ui.tokens.KEY_UP)) == .Some(.VolumeUp)
+    assert map.find_command(sc_test_chord(ui.tokens.KEY_DOWN)) == .Some(.VolumeDown)
+    assert map.find_command(sc_test_char('m')) == .Some(.ToggleMute)
+    assert map.find_command(sc_test_char('f')) == .Some(.ToggleFullscreen)
+    assert map.find_command(sc_test_char(']')) == .Some(.SpeedUp)
+    assert map.find_command(sc_test_char('[')) == .Some(.SpeedDown)
+    assert map.find_command(sc_test_chord(ui.tokens.KEY_BACKSPACE)) == .Some(.SpeedReset)
+    assert map.find_command(sc_test_char('a')) == .Some(.NextAudioTrack)
+    assert map.find_command(sc_test_chord_mod('o', ui.tokens.MOD_CTRL.to_u16())) == .Some(.OpenFileBrowser)
+    assert map.find_command(sc_test_chord_mod('k', ui.tokens.MOD_CTRL.to_u16())) == .Some(.OpenCommandPalette)
+    assert map.find_command(sc_test_chord_mod('p', ui.tokens.MOD_CTRL.to_u16())) == .Some(.OpenCommandPalette)
+    assert map.find_command(sc_test_chord_mod(',', ui.tokens.MOD_CTRL.to_u16())) == .Some(.OpenShortcuts)
+    assert map.find_command(sc_test_chord_mod('t', ui.tokens.MOD_CTRL.to_u16() | ui.tokens.MOD_SHIFT.to_u16())) == .Some(.CycleTheme)
+    assert map.find_command(sc_test_chord_mod('m', ui.tokens.MOD_CTRL.to_u16() | ui.tokens.MOD_SHIFT.to_u16())) == .Some(.ToggleReducedMotion)
+    assert map.find_command(sc_test_char('q')) == .Some(.Quit)
+    assert map.find_command(sc_test_chord_mod('q', ui.tokens.MOD_CTRL.to_u16())) == .Some(.Quit)
+
+    let .Some(step) = map.binding_for(.StepFrame) else {
+        assert false
+        return
+    }
+    assert step.primary.key_code == 46u32
+    assert step.secondary is .None
+}
+
+test "normalize_chord canonicalizes ASCII letters and format_chord is readable" {
+    let norm = normalize_chord(ui.KeyChord { key_code: 70u32, mods: 0xFFFFu16 })
+    assert norm.key_code == 102u32
+    assert norm.mods == 0x0Fu16
+
+    let map = ShortcutMap.defaults()
+    assert map.find_command(sc_test_chord(70u32)) == .Some(.ToggleFullscreen)
+    assert map.find_command(sc_test_chord_mod(84u32, ui.tokens.MOD_CTRL.to_u16() | ui.tokens.MOD_SHIFT.to_u16())) == .Some(.CycleTheme)
+    assert map.find_command(sc_test_chord_mod(70u32, ui.tokens.MOD_CTRL.to_u16())) == .None
+
+    assert format_chord(sc_test_chord(0u32)) == ""
+    assert format_chord(sc_test_chord(32u32)) == "Space"
+    assert format_chord(sc_test_chord(ui.tokens.KEY_LEFT)) == "Left"
+    assert format_chord(sc_test_chord_mod(ui.tokens.KEY_LEFT, ui.tokens.MOD_SHIFT.to_u16())) == "Shift+Left"
+    assert format_chord(sc_test_chord_mod(84u32, ui.tokens.MOD_CTRL.to_u16() | ui.tokens.MOD_SHIFT.to_u16())) == "Ctrl+Shift+T"
+    assert format_chord(sc_test_chord_mod(44u32, ui.tokens.MOD_CTRL.to_u16())) == "Ctrl+,"
+    assert format_chord(sc_test_chord(ui.tokens.KEY_F1 + 4u32)) == "F5"
+    assert format_chord(sc_test_chord_mod(
+        ui.tokens.KEY_UP,
+        ui.tokens.MOD_CTRL.to_u16() | ui.tokens.MOD_ALT.to_u16()
+            | ui.tokens.MOD_SHIFT.to_u16() | ui.tokens.MOD_SUPER.to_u16(),
+    )) == "Ctrl+Alt+Shift+Super+Up"
+
+    assert map.primary_label(.TogglePause) == "Space"
+    assert map.primary_label(.SeekBack) == "Left"
+    assert map.primary_label(.OpenFileBrowser) == "Ctrl+O"
+    assert map.primary_label(.OpenCommandPalette) == "Ctrl+K"
+    assert map.primary_label(.CycleTheme) == "Ctrl+Shift+T"
+    assert map.primary_label(.Quit) == "Q"
+}
+
+test "rebind enforces reject, clear-existing, and swap conflict policies" {
+    let map = ShortcutMap.defaults()
+    let space = sc_test_chord(32u32)
+
+    let rejected = map.rebind(.ToggleMute, space, .Reject)
+    assert rejected == .Conflict { existing: .TogglePause }
+    assert map.find_command(space) == .Some(.TogglePause)
+    assert map.find_command(sc_test_char('m')) == .Some(.ToggleMute)
+
+    let cleared = map.rebind(.ToggleMute, space, .ClearExisting)
+    assert cleared == .Bound
+    assert map.find_command(space) == .Some(.ToggleMute)
+    assert map.find_command(sc_test_char('k')) == .Some(.TogglePause)
+    assert map.primary_label(.TogglePause) == "K"
+    assert map.find_command(sc_test_char('m')) == .None
+
+    let cleared_sole = map.rebind(.ToggleFullscreen, space, .ClearExisting)
+    assert cleared_sole == .Bound
+    assert map.find_command(space) == .Some(.ToggleFullscreen)
+    assert map.primary_label(.ToggleMute) == ""
+    assert map.find_command(sc_test_char('f')) == .None
+
+    let swap_map = ShortcutMap.defaults()
+    assert swap_map.rebind(.ToggleMute, space, .Swap) == .Bound
+    assert swap_map.find_command(space) == .Some(.ToggleMute)
+    assert swap_map.find_command(sc_test_char('m')) == .Some(.TogglePause)
+    assert swap_map.primary_label(.ToggleMute) == "Space"
+    assert swap_map.primary_label(.TogglePause) == "M"
+
+    let swap_secondary = ShortcutMap.defaults()
+    assert swap_secondary.rebind(.ToggleMute, sc_test_char('k'), .Swap) == .Bound
+    assert swap_secondary.find_command(sc_test_char('k')) == .Some(.ToggleMute)
+    assert swap_secondary.find_command(sc_test_char('m')) == .Some(.TogglePause)
+    assert swap_secondary.find_command(space) == .Some(.TogglePause)
+    assert swap_secondary.primary_label(.TogglePause) == "Space"
+}
+
+test "rebind rejects reserved keys and unbound chords" {
+    let map = ShortcutMap.defaults()
+    let ctrl_tab = sc_test_chord_mod(ui.tokens.KEY_TAB, ui.tokens.MOD_CTRL.to_u16())
+    let shift_tab = sc_test_chord_mod(ui.tokens.KEY_TAB, ui.tokens.MOD_SHIFT.to_u16())
+
+    assert map.rebind(.ToggleMute, sc_test_chord(ui.tokens.KEY_ESCAPE), .ClearExisting) == .RejectedReserved
+    assert map.rebind(.ToggleMute, sc_test_chord(ui.tokens.KEY_TAB), .ClearExisting) == .RejectedReserved
+    assert map.rebind(.ToggleMute, shift_tab, .ClearExisting) == .RejectedReserved
+    assert map.find_command(sc_test_char('m')) == .Some(.ToggleMute)
+
+    assert map.rebind(.ToggleMute, ctrl_tab, .ClearExisting) == .Bound
+    assert map.find_command(ctrl_tab) == .Some(.ToggleMute)
+    assert map.rebind(.TogglePause, sc_test_chord(0u32), .ClearExisting) == .InvalidChord
+}
+
+test "rebind rejects shell-owned Linux host chords but keeps plain q and Super+Q" {
+    let map = ShortcutMap.defaults()
+    let ctrl = ui.tokens.MOD_CTRL.to_u16()
+    let shift = ui.tokens.MOD_SHIFT.to_u16()
+    let super = ui.tokens.MOD_SUPER.to_u16()
+    let ctrl_q = sc_test_chord_mod('q', ctrl)
+    let ctrl_shift_q = sc_test_chord_mod('q', ctrl | shift)
+    let f11 = sc_test_chord(ui.tokens.KEY_F1 + 10u32)
+    let ctrl_super_f = sc_test_chord_mod('f', ctrl | super)
+
+    assert map.rebind(.ToggleMute, ctrl_q, .ClearExisting) == .RejectedReserved
+    assert map.rebind(.ToggleMute, ctrl_shift_q, .ClearExisting) == .RejectedReserved
+    assert map.rebind(.ToggleMute, f11, .ClearExisting) == .RejectedReserved
+    assert map.rebind(.ToggleMute, ctrl_super_f, .ClearExisting) == .RejectedReserved
+    assert map.find_command(sc_test_char('m')) == .Some(.ToggleMute)
+
+    assert map.rebind(.ToggleMute, sc_test_char('q'), .ClearExisting) == .Bound
+    assert map.find_command(sc_test_char('q')) == .Some(.ToggleMute)
+    assert map.rebind(.ToggleMute, sc_test_chord_mod('q', super), .ClearExisting) == .Bound
+    assert map.find_command(sc_test_chord_mod('q', super)) == .Some(.ToggleMute)
+}
+
+test "capture mode binds the next key and escape cancels capture" {
+    let map = ShortcutMap.defaults()
+    assert !map.is_capturing()
+
+    map.begin_capture(.ToggleMute)
+    assert map.is_capturing()
+    let captured = map.dispatch_key(ui.KeyIn.Char { ch: 'g' }, ui.Mods {}, .Canvas)
+    assert captured == .Captured { target: .ToggleMute, outcome: .Bound }
+    assert !map.is_capturing()
+    assert map.find_command(sc_test_char('g')) == .Some(.ToggleMute)
+    assert map.find_command(sc_test_char('m')) == .None
+
+    map.begin_capture(.TogglePause)
+    let cancelled = map.dispatch_key(ui.KeyIn.Escape, ui.Mods {}, .Canvas)
+    assert cancelled == .CaptureCancelled
+    assert !map.is_capturing()
+    assert map.find_command(sc_test_chord(32u32)) == .Some(.TogglePause)
+}
+
+test "focused text field consumes typing while commands and escape pass through" {
+    let map = ShortcutMap.defaults()
+
+    assert map.dispatch_key(ui.KeyIn.Space, ui.Mods {}, .TextField) == .TextFieldConsumed
+    assert map.dispatch_key(ui.KeyIn.Char { ch: 'f' }, ui.Mods {}, .TextField) == .TextFieldConsumed
+    assert map.dispatch_key(ui.KeyIn.Char { ch: 'm' }, ui.Mods {}, .TextField) == .TextFieldConsumed
+    assert map.dispatch_key(ui.KeyIn.Char { ch: 'q' }, ui.Mods {}, .TextField) == .TextFieldConsumed
+    assert map.dispatch_key(ui.KeyIn.Left, ui.Mods {}, .TextField) == .TextFieldConsumed
+    assert map.dispatch_key(ui.KeyIn.Backspace, ui.Mods {}, .TextField) == .TextFieldConsumed
+    assert map.dispatch_key(ui.KeyIn.Escape, ui.Mods {}, .TextField) == .Escape
+    assert map.dispatch_key(ui.KeyIn.Char { ch: 'k' }, ui.Mods { cmd: true }, .TextField)
+        == .Command { id: .OpenCommandPalette }
+    assert map.dispatch_key(ui.KeyIn.Char { ch: 'o' }, ui.Mods { cmd: true }, .TextField)
+        == .Command { id: .OpenFileBrowser }
+    assert map.dispatch_key(ui.KeyIn.Char { ch: 'l' }, ui.Mods { ctrl: true }, .TextField)
+        == .TextFieldConsumed
+    assert map.dispatch_key(ui.KeyIn.Char { ch: 't' }, ui.Mods { cmd: true, shift: true }, .TextField)
+        == .Command { id: .CycleTheme }
+    assert map.dispatch_key(ui.KeyIn.Char { ch: 'k' }, ui.Mods { cmd: true, shift: true }, .TextField)
+        == .TextFieldConsumed
+
+    assert map.dispatch_key(ui.KeyIn.Space, ui.Mods {}, .Canvas) == .Command { id: .TogglePause }
+    assert map.dispatch_key(ui.KeyIn.Escape, ui.Mods {}, .Canvas) == .Escape
+    assert map.dispatch_key(ui.KeyIn.Char { ch: 'z' }, ui.Mods {}, .Canvas) == .Unhandled
+    assert map.dispatch_key(ui.KeyIn.Hotkey { id: 1u32 }, ui.Mods {}, .Canvas) == .Unhandled
+    assert map.dispatch_key(ui.KeyIn.F { n: 40u8 }, ui.Mods {}, .Canvas) == .Unhandled
+}
+
+test "host modifier mapping translates Linux Mods fields to physical labels" {
+    assert host_mods_to_physical_bits(ui.Mods { cmd: true })
+        == ui.tokens.MOD_CTRL.to_u16()
+    assert host_mods_to_physical_bits(ui.Mods { ctrl: true })
+        == ui.tokens.MOD_SUPER.to_u16()
+    assert host_mods_to_physical_bits(ui.Mods { opt: true, shift: true })
+        == (ui.tokens.MOD_ALT.to_u16() | ui.tokens.MOD_SHIFT.to_u16())
+
+    let ctrl_host = physical_bits_to_host_mods(ui.tokens.MOD_CTRL.to_u16())
+    assert ctrl_host.cmd && !ctrl_host.ctrl && !ctrl_host.opt && !ctrl_host.shift
+    let super_host = physical_bits_to_host_mods(ui.tokens.MOD_SUPER.to_u16())
+    assert super_host.ctrl && !super_host.cmd && !super_host.opt && !super_host.shift
+    let combo = physical_bits_to_host_mods(
+        ui.tokens.MOD_CTRL.to_u16()
+            | ui.tokens.MOD_ALT.to_u16()
+            | ui.tokens.MOD_SHIFT.to_u16(),
+    )
+    assert combo.cmd && !combo.ctrl && combo.opt && combo.shift
+
+    let map = ShortcutMap.defaults()
+    assert map.dispatch_key(ui.KeyIn.Char { ch: 'o' }, ui.Mods { cmd: true }, .Canvas)
+        == .Command { id: .OpenFileBrowser }
+    assert map.dispatch_key(ui.KeyIn.Char { ch: 'k' }, ui.Mods { cmd: true }, .Canvas)
+        == .Command { id: .OpenCommandPalette }
+    assert map.dispatch_key(ui.KeyIn.Char { ch: 't' }, ui.Mods { cmd: true, shift: true }, .Canvas)
+        == .Command { id: .CycleTheme }
+    assert map.dispatch_key(ui.KeyIn.Char { ch: 'o' }, ui.Mods { ctrl: true }, .Canvas)
+        == .Unhandled
+
+    let ctrl_pair = chord_to_key_in_mods(
+        sc_test_chord_mod('o', ui.tokens.MOD_CTRL.to_u16()),
+    )
+    if ctrl_pair is .Some(pair) {
+        assert pair.0 == ui.KeyIn.Char { ch: 'o' }
+        assert pair.1.cmd && !pair.1.ctrl
+    } else {
+        assert false
+    }
+    let super_pair = chord_to_key_in_mods(
+        sc_test_chord_mod('o', ui.tokens.MOD_SUPER.to_u16()),
+    )
+    if super_pair is .Some(pair) {
+        assert pair.1.ctrl && !pair.1.cmd
+    } else {
+        assert false
+    }
+}
+
+test "capture records physical Linux Ctrl and Super labels from host mods" {
+    let ctrl_map = ShortcutMap.defaults()
+    ctrl_map.begin_capture(.ToggleMute)
+    let captured = ctrl_map.dispatch_key(
+        ui.KeyIn.Char { ch: 'o' },
+        ui.Mods { cmd: true },
+        .Canvas,
+    )
+    assert captured == .Captured { target: .ToggleMute, outcome: .Bound }
+    assert ctrl_map.primary_label(.ToggleMute) == "Ctrl+O"
+    assert ctrl_map.find_command(sc_test_chord_mod('o', ui.tokens.MOD_CTRL.to_u16()))
+        == .Some(.ToggleMute)
+
+    let super_map = ShortcutMap.defaults()
+    super_map.begin_capture(.ToggleFullscreen)
+    let captured_super = super_map.dispatch_key(
+        ui.KeyIn.Char { ch: 'o' },
+        ui.Mods { ctrl: true },
+        .Canvas,
+    )
+    assert captured_super == .Captured { target: .ToggleFullscreen, outcome: .Bound }
+    assert super_map.primary_label(.ToggleFullscreen) == "Super+O"
+    assert super_map.find_command(sc_test_chord_mod('o', ui.tokens.MOD_SUPER.to_u16()))
+        == .Some(.ToggleFullscreen)
+    assert super_map.find_command(sc_test_chord_mod('o', ui.tokens.MOD_CTRL.to_u16()))
+        == .Some(.OpenFileBrowser)
+}
+
+test "shifted uppercase letter capture normalizes with shift intact" {
+    let map = ShortcutMap.defaults()
+    map.begin_capture(.ToggleMute)
+    let captured = map.dispatch_key(
+        ui.KeyIn.Char { ch: 'F' },
+        ui.Mods { shift: true },
+        .Canvas,
+    )
+    assert captured == .Captured { target: .ToggleMute, outcome: .Bound }
+    let .Some(binding) = map.binding_for(.ToggleMute) else {
+        assert false
+        return
+    }
+    assert binding.primary.key_code == 'f'
+    assert (binding.primary.mods & ui.tokens.MOD_SHIFT.to_u16()) != 0u16
+    assert format_chord(binding.primary) == "Shift+F"
+
+    let pair = chord_to_key_in_mods(binding.primary)
+    if pair is .Some(pair) {
+        assert pair.0 == ui.KeyIn.Char { ch: 'f' }
+        assert pair.1.shift && !pair.1.cmd && !pair.1.ctrl
+    } else {
+        assert false
+    }
+    assert map.dispatch_key(ui.KeyIn.Char { ch: 'F' }, ui.Mods { shift: true }, .Canvas)
+        == .Command { id: .ToggleMute }
+}
+
+test "swap from an unbound target promotes the conflicting secondary" {
+    let map = ShortcutMap.defaults()
+    for i in 0..map.bindings.len() {
+        if map.bindings[i].command == .StepFrame {
+            map.bindings[i].primary = sc_test_chord(0u32)
+        }
+    }
+    assert map.rebind(.StepFrame, sc_test_chord(32u32), .Swap) == .Bound
+    let .Some(pause) = map.binding_for(.TogglePause) else {
+        assert false
+        return
+    }
+    assert pause.primary.key_code == 'k'
+    assert pause.primary.mods == 0u16
+    assert pause.secondary is .None
+    assert map.find_command(sc_test_chord(32u32)) == .Some(.StepFrame)
+    assert map.primary_label(.TogglePause) == "K"
+}
+
+test "clear existing then swap never promotes reserved ctrl+q onto another command" {
+    let map = ShortcutMap.defaults()
+    let ctrl = ui.tokens.MOD_CTRL.to_u16()
+    let ctrl_q = sc_test_chord_mod('q', ctrl)
+
+    assert map.rebind(.TogglePause, sc_test_char('q'), .ClearExisting) == .Bound
+    let .Some(quit_after_clear) = map.binding_for(.Quit) else {
+        assert false
+        return
+    }
+    assert quit_after_clear.primary.key_code == 0u32
+    assert quit_after_clear.secondary is .Some(sec) && sec == ctrl_q
+    assert map.find_command(ctrl_q) == .Some(.Quit)
+
+    assert map.rebind(.Quit, sc_test_char('m'), .Swap) == .Bound
+    let .Some(mute_after_swap) = map.binding_for(.ToggleMute) else {
+        assert false
+        return
+    }
+    assert mute_after_swap.primary != ctrl_q
+    match mute_after_swap.secondary {
+        .Some(sec) => assert sec != ctrl_q
+        .None => ()
+    }
+    assert map.find_command(ctrl_q) != .Some(.ToggleMute)
+    assert map.find_command(ctrl_q) == .Some(.Quit)
+    assert map.find_command(sc_test_char('m')) == .Some(.Quit)
+    assert map.primary_label(.Quit) == "M"
+}
+
+test "printable non-ASCII rebinding formats and dispatches Mute" {
+    let map = ShortcutMap.defaults()
+    let e_acute = sc_test_chord(233u32)
+    assert map.rebind(.ToggleMute, e_acute, .ClearExisting) == .Bound
+    assert map.primary_label(.ToggleMute) == "é"
+    assert format_chord(sc_test_chord_mod(233u32, ui.tokens.MOD_CTRL.to_u16()))
+        == "Ctrl+é"
+    assert map.dispatch_key(ui.KeyIn.Char { ch: 233u32 }, ui.Mods {}, .Canvas)
+        == .Command { id: .ToggleMute }
+}
+
+test "reset_defaults restores every default and clears capture" {
+    let map = ShortcutMap.defaults()
+    let _ = map.rebind(.TogglePause, sc_test_char('x'), .ClearExisting)
+    map.begin_capture(.Quit)
+    map.reset_defaults()
+    assert map.find_command(sc_test_chord(32u32)) == .Some(.TogglePause)
+    assert map.find_command(sc_test_char('x')) == .None
+    assert !map.is_capturing()
+    assert map.primary_label(.TogglePause) == "Space"
+}

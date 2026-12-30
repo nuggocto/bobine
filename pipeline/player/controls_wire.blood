@@ -1,0 +1,767 @@
+namespace bobine.pipeline
+
+priv fn player_shortcut_conflicts_with_shift(
+    map: bobine.controls.ShortcutMap,
+    norm_key_code: u32,
+) -> bool {
+    let shift_bits: u16 = ui.tokens.MOD_SHIFT.to_u16()
+    for i in 0..map.bindings.len() {
+        let binding = map.bindings[i]
+        let chords: [Option<ui.KeyChord>; 2] = [.Some(binding.primary), binding.secondary]
+        for chord_opt in chords {
+            if chord_opt is .Some(chord) {
+                let norm = bobine.controls.normalize_chord(chord)
+                if norm.key_code == norm_key_code && norm.mods == shift_bits {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn player_dispatch_canvas_key_with_case_fallback(
+    mut map: bobine.controls.ShortcutMap,
+    key: ui.KeyIn,
+    mods: ui.Mods,
+) -> bobine.controls.KeyDispatch {
+    let dispatched = map.dispatch_key(key, mods, .Canvas)
+    if !(dispatched is .Unhandled) {
+        return dispatched
+    }
+    match key {
+        ui.KeyIn.Char { ch } => {
+            if ch >= 65u32 && ch <= 90u32 && !mods.cmd && !mods.ctrl && !mods.opt {
+                let lower: u32 = ch + 32u32
+                if !mods.shift || !player_shortcut_conflicts_with_shift(map, lower) {
+                    return map.dispatch_key(ui.KeyIn.Char { ch: lower }, ui.Mods {}, .Canvas)
+                }
+            }
+        }
+        _ => ()
+    }
+    .Unhandled
+}
+
+priv fn player_register_chord_and_case(
+    mut v: ui.View<PlayerMsg>,
+    map: bobine.controls.ShortcutMap,
+    chord: ui.KeyChord,
+    cmd: bobine.controls.CommandId,
+) {
+    let converted = bobine.controls.chord_to_key_in_mods(chord)
+    if converted is .Some(pair) {
+        v.key(pair.0, pair.1, PlayerMsg.ShortcutCommand { id: cmd })
+
+        let norm = bobine.controls.normalize_chord(chord)
+        let is_lower_letter: bool = norm.key_code >= 97u32 && norm.key_code <= 122u32
+        if is_lower_letter {
+            let upper: u32 = norm.key_code - 32u32
+            if norm.mods == 0u16 {
+                v.key(
+                    ui.KeyIn.Char { ch: upper },
+                    ui.Mods {},
+                    PlayerMsg.ShortcutCommand { id: cmd },
+                )
+                if !player_shortcut_conflicts_with_shift(map, norm.key_code) {
+                    v.key(
+                        ui.KeyIn.Char { ch: upper },
+                        ui.Mods { shift: true },
+                        PlayerMsg.ShortcutCommand { id: cmd },
+                    )
+                }
+            } else if (norm.mods & ui.tokens.MOD_SHIFT.to_u16()) != 0u16 {
+                // Linux reports Shift+letter as an uppercase Char with shift still set.
+                v.key(
+                    ui.KeyIn.Char { ch: upper },
+                    pair.1,
+                    PlayerMsg.ShortcutCommand { id: cmd },
+                )
+            }
+        }
+    }
+}
+
+priv fn player_register_shortcuts(
+    mut v: ui.View<PlayerMsg>,
+    map: bobine.controls.ShortcutMap,
+) {
+    for i in 0..map.bindings.len() {
+        let binding = map.bindings[i]
+        player_register_chord_and_case(mut v, map, binding.primary, binding.command)
+        if binding.secondary is .Some(secondary) {
+            player_register_chord_and_case(mut v, map, secondary, binding.command)
+        }
+    }
+    v.key(ui.KeyIn.Escape, ui.Mods {}, .Escape)
+}
+
+priv fn player_modal_shortcut_mods_allowed(mods: ui.Mods) -> bool {
+    mods.cmd || mods.ctrl || mods.opt
+}
+
+priv fn player_register_modal_shortcuts(
+    mut v: ui.View<PlayerMsg>,
+    map: bobine.controls.ShortcutMap,
+) {
+    for i in 0..map.bindings.len() {
+        let binding = map.bindings[i]
+        let primary_mods = bobine.controls.physical_bits_to_host_mods(
+            binding.primary.mods,
+        )
+        if player_modal_shortcut_mods_allowed(primary_mods) {
+            player_register_chord_and_case(mut v, map, binding.primary, binding.command)
+        }
+        if binding.secondary is .Some(secondary) {
+            let secondary_mods = bobine.controls.physical_bits_to_host_mods(
+                secondary.mods,
+            )
+            if player_modal_shortcut_mods_allowed(secondary_mods) {
+                player_register_chord_and_case(mut v, map, secondary, binding.command)
+            }
+        }
+    }
+}
+
+priv fn player_launch_probe_request(
+    mut state: PlayerState,
+    probe_slot: std.sync.Shared<std.sync.Mutex<PlayerProbeSlot>>,
+    probe_req_ch: std.sync.Channel<u8>,
+    path: std.path.OsPath,
+    interactive: bool,
+    runner_now_ns: u64,
+) -> bool {
+    let open_id: u64 = bobine.playback.begin_open(mut state.session)
+    if open_id == 0u64 {
+        return false
+    }
+    let request = PlayerProbeRequest {
+        open_id: open_id
+        path: path.clone()
+        interactive: interactive
+    }
+    std.sync.Shared.with_mutex<PlayerProbeSlot, ()>(
+        probe_slot,
+        |mut slot: PlayerProbeSlot| {
+            slot.pending_request = .Some(request)
+        },
+    )
+    state.probe_launched = true
+    state.probe_active = true
+    state.probe_open_id = open_id
+    state.probe_poll_at_ns = .Some(std.u64.saturating_add(runner_now_ns, PLAYER_PROBE_POLL_NS))
+    let _ = probe_req_ch.try_send(1u8)
+    true
+}
+
+priv fn player_execute_command(
+    mut state: PlayerState,
+    cmd: bobine.controls.CommandId,
+    mut cmds: ui.Cmds<PlayerMsg>,
+) {
+    let keep_modal_command: bool = cmd is .OpenFileBrowser
+        || cmd is .OpenCommandPalette
+        || cmd is .OpenShortcuts
+    if !keep_modal_command && !state.pending_modal_ops.is_empty() {
+        state.pending_modal_ops.push(.RunCommand { cmd: cmd })
+        return
+    }
+    match cmd {
+        .TogglePause => player_handle_msg(mut state, .TogglePause, mut cmds)
+        .SeekBack => player_handle_msg(mut state, .SeekBack, mut cmds)
+        .SeekForward => player_handle_msg(mut state, .SeekForward, mut cmds)
+        .SeekBackLong => {
+            state.pending_seek_delta_ns = std.i64.saturating_add(
+                state.pending_seek_delta_ns,
+                -30_000_000_000i64,
+            )
+        }
+        .SeekForwardLong => {
+            state.pending_seek_delta_ns = std.i64.saturating_add(
+                state.pending_seek_delta_ns,
+                30_000_000_000i64,
+            )
+        }
+        .StepFrame => player_handle_msg(mut state, .StepFrame, mut cmds)
+        .VolumeUp => player_step_pending_volume(mut state, true)
+        .VolumeDown => player_step_pending_volume(mut state, false)
+        .ToggleMute => state.pending_mute_toggle = !state.pending_mute_toggle
+        .ToggleFullscreen => player_handle_msg(mut state, .ToggleFullscreen, mut cmds)
+        .SpeedUp => player_queue_speed_step(mut state, true)
+        .SpeedDown => player_queue_speed_step(mut state, false)
+        .SpeedReset => {
+            state.pending_speed_milli = .Some(1000u32)
+        }
+        .NextAudioTrack => player_handle_msg(mut state, .NextAudioTrack, mut cmds)
+        .OpenFileBrowser => {
+            player_clear_pointer_drags(mut state)
+            state.query_blurred_in_batch = false
+            let had_pending: bool = !state.pending_modal_ops.is_empty()
+            if state.overlays.is_open(.Palette) {
+                state.palette.close_palette()
+                state.overlays.close(.Palette)
+                state.palette_opened_in_batch = false
+                state.palette_query_field = ui.TextField {}
+                state.palette_query_focused = false
+                state.pending_modal_ops.push(.PaletteDismiss {
+                    cancels_pending: false
+                    session_id: state.palette_session_id
+                })
+            }
+            if state.overlays.is_open(.Menu) {
+                state.shortcuts_panel_open = false
+                state.overlays.close(.Menu)
+            }
+            state.overlays.open(.FileBrowser)
+            state.browser_opened_in_batch = true
+            state.file_browser.open = true
+            state.browser_query_focused = true
+            if !had_pending {
+                state.file_browser.entries.clear()
+                state.file_browser.filtered_indices.clear()
+                state.file_browser.selected = 0u64
+                state.file_browser.query = ""
+                state.file_browser.error_message = .None
+                state.file_browser.truncated = false
+                state.browser_scroll_top = 0u64
+                state.browser_scroll_detached = false
+            }
+            let session_id: u64 = state.browser_next_session_id
+            state.browser_next_session_id += 1u64
+            state.browser_session_id = session_id
+            state.browser_query_field = ui.TextField {}
+            state.pending_modal_ops.push(.Browser { op: .Refresh { session_id: session_id } })
+            state.browser_entered_directory = false
+            cmds.focus(player_browser_query_id())
+        }
+        .OpenCommandPalette => {
+            player_clear_pointer_drags(mut state)
+            state.query_blurred_in_batch = false
+            let had_pending: bool = !state.pending_modal_ops.is_empty()
+            if state.overlays.is_open(.Menu) {
+                state.shortcuts_panel_open = false
+                state.overlays.close(.Menu)
+            }
+            if !had_pending {
+                state.palette.open_palette(state.shortcuts)
+                state.palette_scroll_top = 0u64
+                state.palette_scroll_detached = false
+            }
+            let session_id: u64 = state.palette_next_session_id
+            state.palette_next_session_id += 1u64
+            state.palette_session_id = session_id
+            state.palette.open = true
+            state.palette_query_field = ui.TextField {}
+            state.overlays.open(.Palette)
+            state.palette_opened_in_batch = true
+            state.palette_query_focused = true
+            state.pending_modal_ops.push(.PaletteOpen { session_id: session_id })
+            cmds.focus(player_palette_query_id())
+        }
+        .OpenShortcuts => {
+            player_clear_pointer_drags(mut state)
+            let had_pending: bool = !state.pending_modal_ops.is_empty()
+            let session_id: u64 = state.shortcuts_next_session_id
+            state.shortcuts_next_session_id += 1u64
+            state.shortcuts_session_id = session_id
+            state.shortcuts_panel_open = true
+            if !had_pending {
+                state.shortcuts_selected = 0u64
+                state.shortcuts_scroll_top = 0u64
+                state.shortcuts_scroll_detached = false
+            }
+            state.overlays.open(.Menu)
+            state.pending_modal_ops.push(.ShortcutsOpen { session_id: session_id })
+            cmds.focus(player_overlays_id())
+        }
+        .CycleTheme => {
+            state.theme = state.theme.next()
+        }
+        .ToggleReducedMotion => {
+            state.motion = state.motion.toggle_reduced()
+        }
+        .Quit => {
+            player_clear_pointer_drags(mut state)
+            state.overlays.clear()
+            state.palette_opened_in_batch = false
+            state.browser_opened_in_batch = false
+            state.shortcuts_panel_open = false
+            state.file_browser.close()
+            state.palette.close_palette()
+            state.browser_query_focused = false
+            state.palette_query_focused = false
+            player_handle_msg(mut state, .Quit, mut cmds)
+        }
+    }
+}
+
+priv fn player_close_shortcut_capture(mut state: PlayerState) {
+    state.shortcuts.cancel_capture()
+    state.overlays.close(.ShortcutCapture)
+    player_shortcuts_reclamp(mut state)
+}
+
+priv fn player_focus_top_overlay(state: PlayerState, mut cmds: ui.Cmds<PlayerMsg>) {
+    match state.overlays.topmost() {
+        .Some(.ShortcutCapture) => cmds.focus(player_shortcut_capture_id())
+        .Some(.Palette) => cmds.focus(player_palette_query_id())
+        .Some(.FileBrowser) => cmds.focus(player_browser_query_id())
+        .Some(.Menu) => cmds.focus(ui.Id.none())
+        .None => cmds.focus(ui.Id.none())
+    }
+}
+
+priv fn player_handle_escape(mut state: PlayerState, mut cmds: ui.Cmds<PlayerMsg>) {
+    player_clear_pointer_drags(mut state)
+    if !state.pending_modal_ops.is_empty() {
+        state.pending_modal_ops.push(.ModalEscape)
+        return
+    }
+    if state.shortcuts.is_capturing() && !state.shortcuts_panel_open {
+        player_close_shortcut_capture(mut state)
+        player_focus_top_overlay(state, mut cmds)
+        return
+    }
+    match state.overlays.dismiss_topmost(state.fullscreen) {
+        .Dismissed { kind } => {
+            match kind {
+                .ShortcutCapture => player_close_shortcut_capture(mut state)
+                .Menu => {
+                    state.shortcuts_panel_open = false
+                    state.shortcuts.cancel_capture()
+                    state.pending_modal_ops.push(.ShortcutsDismiss)
+                }
+                .Palette => {
+                    let had_pending: bool = !state.pending_modal_ops.is_empty()
+                    state.palette.close_palette()
+                    state.palette_opened_in_batch = false
+                    state.palette_query_focused = false
+                    if had_pending {
+                        state.palette_query_field = ui.TextField {}
+                    } else {
+                        player_reset_palette_query(mut state)
+                    }
+                    state.pending_modal_ops.push(.PaletteDismiss {
+                        cancels_pending: true
+                        session_id: state.palette_session_id
+                    })
+                }
+                .FileBrowser => {
+                    state.file_browser.close()
+                    state.browser_entered_directory = false
+                    state.browser_opened_in_batch = false
+                    state.browser_query_focused = false
+                    state.pending_modal_ops.push(.BrowserDismiss {
+                        cancels_pending: true
+                        session_id: state.browser_session_id
+                    })
+                }
+            }
+            player_focus_top_overlay(state, mut cmds)
+        }
+        .ExitFullscreen => {
+            state.fullscreen = false
+            cmds.fullscreen()
+        }
+        .None => ()
+    }
+}
+
+priv fn player_browser_visible_rows_for_state(state: PlayerState) -> u64 {
+    let metrics = player_dialog_metrics(state.vp_w, state.vp_h, 660.0, 520.0)
+    player_browser_visible_rows(
+        metrics,
+        state.file_browser.error_message is .Some(_),
+        state.file_browser.truncated,
+    )
+}
+
+priv fn player_palette_visible_rows_for_state(state: PlayerState) -> u64 {
+    let metrics = player_dialog_metrics(state.vp_w, state.vp_h, 600.0, 500.0)
+    player_palette_visible_rows(metrics)
+}
+
+priv fn player_reclamp_scroll_top(
+    scroll_top: u64,
+    selected: u64,
+    total: u64,
+    visible_rows: u64,
+    detached: bool,
+) -> u64 {
+    if detached {
+        let visible: u64 = if visible_rows == 0u64 { 1u64 } else { visible_rows }
+        let max_start: u64 = total.saturating_sub(visible)
+        return if scroll_top > max_start { max_start } else { scroll_top }
+    }
+    player_clamp_scroll_for_selection(scroll_top, selected, total, visible_rows)
+}
+
+priv fn player_reclamp_overlay_scrolls_on_resize(mut state: PlayerState) {
+    let browser_visible: u64 = player_browser_visible_rows_for_state(state)
+    state.browser_scroll_top = player_reclamp_scroll_top(
+        state.browser_scroll_top,
+        state.file_browser.selected,
+        state.file_browser.filtered_indices.len(),
+        browser_visible,
+        state.browser_scroll_detached,
+    )
+    let palette_visible: u64 = player_palette_visible_rows_for_state(state)
+    state.palette_scroll_top = player_reclamp_scroll_top(
+        state.palette_scroll_top,
+        state.palette.selected,
+        state.palette.matches.len(),
+        palette_visible,
+        state.palette_scroll_detached,
+    )
+    let shortcuts_visible: u64 = player_shortcuts_visible_rows_for_state(state)
+    state.shortcuts_scroll_top = player_reclamp_scroll_top(
+        state.shortcuts_scroll_top,
+        state.shortcuts_selected,
+        state.shortcuts.bindings.len(),
+        shortcuts_visible,
+        state.shortcuts_scroll_detached,
+    )
+}
+
+priv fn player_browser_sync_scroll(mut state: PlayerState) {
+    let total: u64 = state.file_browser.filtered_indices.len()
+    state.browser_scroll_top = player_clamp_scroll_for_selection(
+        state.browser_scroll_top,
+        state.file_browser.selected,
+        total,
+        player_browser_visible_rows_for_state(state),
+    )
+}
+
+priv fn player_palette_sync_scroll(mut state: PlayerState) {
+    let total: u64 = state.palette.matches.len()
+    state.palette_scroll_top = player_clamp_scroll_for_selection(
+        state.palette_scroll_top,
+        state.palette.selected,
+        total,
+        player_palette_visible_rows_for_state(state),
+    )
+}
+
+priv fn player_browser_apply_scroll(mut state: PlayerState, delta: i64) {
+    let total: u64 = state.file_browser.filtered_indices.len()
+    let old_top: u64 = state.browser_scroll_top
+    let next_top: u64 = player_scroll_by_delta(
+        old_top,
+        delta,
+        total,
+        player_browser_visible_rows_for_state(state),
+    )
+    if next_top != old_top {
+        state.browser_scroll_detached = true
+        state.browser_scroll_top = next_top
+    }
+}
+
+priv fn player_browser_scroll(mut state: PlayerState, delta: i64) {
+    if !(state.overlays.topmost() is .Some(.FileBrowser)) {
+        return
+    }
+    if !state.pending_modal_ops.is_empty() {
+        state.pending_modal_ops.push(.Browser { op: .Scroll { delta: delta } })
+        return
+    }
+    player_browser_apply_scroll(mut state, delta)
+}
+
+priv fn player_palette_apply_scroll(mut state: PlayerState, delta: i64) {
+    let total: u64 = state.palette.matches.len()
+    let old_top: u64 = state.palette_scroll_top
+    let next_top: u64 = player_scroll_by_delta(
+        old_top,
+        delta,
+        total,
+        player_palette_visible_rows_for_state(state),
+    )
+    if next_top != old_top {
+        state.palette_scroll_detached = true
+        state.palette_scroll_top = next_top
+    }
+}
+
+priv fn player_palette_scroll(mut state: PlayerState, delta: i64) {
+    if !(state.overlays.topmost() is .Some(.Palette)) {
+        return
+    }
+    if !state.pending_modal_ops.is_empty() {
+        state.pending_modal_ops.push(.Palette { op: .Scroll { delta: delta } })
+        return
+    }
+    player_palette_apply_scroll(mut state, delta)
+}
+
+priv fn player_browser_up(mut state: PlayerState) {
+    if !(state.overlays.topmost() is .Some(.FileBrowser)) {
+        return
+    }
+    if !state.pending_modal_ops.is_empty() {
+        state.pending_modal_ops.push(.Browser { op: .MoveUp })
+        return
+    }
+    state.file_browser.move_up()
+    state.browser_scroll_detached = false
+    player_browser_sync_scroll(mut state)
+}
+
+priv fn player_browser_down(mut state: PlayerState) {
+    if !(state.overlays.topmost() is .Some(.FileBrowser)) {
+        return
+    }
+    if !state.pending_modal_ops.is_empty() {
+        state.pending_modal_ops.push(.Browser { op: .MoveDown })
+        return
+    }
+    state.file_browser.move_down()
+    state.browser_scroll_detached = false
+    player_browser_sync_scroll(mut state)
+}
+
+priv fn player_browser_home(mut state: PlayerState) {
+    if !(state.overlays.topmost() is .Some(.FileBrowser)) {
+        return
+    }
+    if !state.pending_modal_ops.is_empty() {
+        state.pending_modal_ops.push(.Browser { op: .MoveHome })
+        return
+    }
+    state.file_browser.move_home()
+    state.browser_scroll_top = 0u64
+    state.browser_scroll_detached = false
+}
+
+priv fn player_browser_end(mut state: PlayerState) {
+    if !(state.overlays.topmost() is .Some(.FileBrowser)) {
+        return
+    }
+    if !state.pending_modal_ops.is_empty() {
+        state.pending_modal_ops.push(.Browser { op: .MoveEnd })
+        return
+    }
+    state.file_browser.move_end()
+    state.browser_scroll_detached = false
+    player_browser_sync_scroll(mut state)
+}
+
+priv fn player_browser_page_move(mut state: PlayerState, down: bool) {
+    let metrics = player_dialog_metrics(state.vp_w, state.vp_h, 660.0, 520.0)
+    let step: u64 = player_browser_visible_rows(
+        metrics,
+        state.file_browser.error_message is .Some(_),
+        state.file_browser.truncated,
+    )
+    let amount: u64 = if step == 0u64 { 1u64 } else { step }
+    let total: u64 = state.file_browser.filtered_indices.len()
+    if down {
+        if total == 0u64 {
+            state.file_browser.selected = 0u64
+        } else {
+            let max_index: u64 = total - 1u64
+            let next: u64 =
+                std.u64.saturating_add(state.file_browser.selected, amount)
+            state.file_browser.selected = if next > max_index {
+                max_index
+            } else {
+                next
+            }
+        }
+    } else if amount >= state.file_browser.selected {
+        state.file_browser.selected = 0u64
+    } else {
+        state.file_browser.selected -= amount
+    }
+    state.browser_scroll_detached = false
+    player_browser_sync_scroll(mut state)
+}
+
+priv fn player_browser_page_up(mut state: PlayerState) {
+    if !(state.overlays.topmost() is .Some(.FileBrowser)) {
+        return
+    }
+    if !state.pending_modal_ops.is_empty() {
+        state.pending_modal_ops.push(.Browser { op: .PageUp })
+        return
+    }
+    player_browser_page_move(mut state, false)
+}
+
+priv fn player_browser_page_down(mut state: PlayerState) {
+    if !(state.overlays.topmost() is .Some(.FileBrowser)) {
+        return
+    }
+    if !state.pending_modal_ops.is_empty() {
+        state.pending_modal_ops.push(.Browser { op: .PageDown })
+        return
+    }
+    player_browser_page_move(mut state, true)
+}
+
+priv fn player_browser_parent(mut state: PlayerState, session_id: u64) {
+    if session_id != 0u64 && session_id != state.browser_session_id {
+        return
+    }
+    if !(state.overlays.topmost() is .Some(.FileBrowser)) {
+        return
+    }
+    let parent_exists: bool =
+        bobine.browser.browser_parent_dir(state.file_browser.current_dir) is .Some(_)
+    if state.pending_modal_ops.is_empty() && !parent_exists {
+        return
+    }
+    state.browser_scroll_detached = false
+    state.pending_modal_ops.push(.Browser { op: .Parent { session_id: session_id } })
+}
+
+priv fn player_browser_toggle_hidden(mut state: PlayerState, session_id: u64) {
+    if session_id != 0u64 && session_id != state.browser_session_id {
+        return
+    }
+    if !(state.overlays.topmost() is .Some(.FileBrowser)) {
+        return
+    }
+    if !state.pending_modal_ops.is_empty() {
+        state.pending_modal_ops.push(.Browser { op: .ToggleHidden { session_id: session_id } })
+        return
+    }
+    state.file_browser.toggle_hidden()
+    state.browser_scroll_top = 0u64
+    state.browser_scroll_detached = false
+}
+
+priv fn player_pending_browser_entry_from_selected(
+    state: PlayerState,
+    session_id: u64,
+) -> Option<PlayerPendingBrowserEntry> {
+    match state.file_browser.selected_entry() {
+        .Some(entry) => .Some(PlayerPendingBrowserEntry {
+            dir: state.file_browser.current_dir.clone()
+            name_bytes: entry.name_bytes.clone()
+            kind: entry.kind
+            session_id: session_id
+        })
+        .None => .None
+    }
+}
+
+priv fn player_browser_activate(mut state: PlayerState) {
+    if !(state.overlays.topmost() is .Some(.FileBrowser)) {
+        return
+    }
+    if !state.pending_modal_ops.is_empty() {
+        state.pending_modal_ops.push(.Browser { op: .ActivateSelected })
+        return
+    }
+    if !(state.file_browser.open && state.file_browser.filtered_indices.len() > 0u64) {
+        return
+    }
+    match player_pending_browser_entry_from_selected(state, state.browser_session_id) {
+        .Some(entry) => {
+            state.pending_modal_ops.push(.Browser { op: .ActivateEntry { entry: entry } })
+        }
+        .None => ()
+    }
+}
+
+priv fn player_browser_select_and_activate(
+    mut state: PlayerState,
+    dir: std.path.OsPath,
+    name_bytes: Vec<u8>,
+    kind: bobine.browser.EntryKind,
+    session_id: u64,
+    mut cmds: ui.Cmds<PlayerMsg>,
+) {
+    if !(state.file_browser.open && state.overlays.topmost() is .Some(.FileBrowser)) {
+        return
+    }
+    cmds.focus(player_browser_query_id())
+    if session_id != 0u64 && session_id != state.browser_session_id {
+        return
+    }
+    state.pending_modal_ops.push(.Browser {
+        op: .ActivateEntry {
+            entry: PlayerPendingBrowserEntry {
+                dir: dir.clone()
+                name_bytes: name_bytes.clone()
+                kind: kind
+                session_id: session_id
+            }
+        }
+    })
+}
+
+priv fn player_browser_close(
+    mut state: PlayerState,
+    session_id: u64,
+    mut cmds: ui.Cmds<PlayerMsg>,
+) {
+    if session_id != 0u64 && session_id != state.browser_session_id {
+        return
+    }
+    if !state.pending_modal_ops.is_empty() {
+        player_clear_pointer_drags(mut state)
+        state.pending_modal_ops.push(.BrowserDismiss {
+            cancels_pending: true
+            session_id: session_id
+        })
+        return
+    }
+    if !(state.overlays.topmost() is .Some(.FileBrowser)) {
+        return
+    }
+    player_clear_pointer_drags(mut state)
+    state.file_browser.close()
+    state.overlays.close(.FileBrowser)
+    state.browser_scroll_top = 0u64
+    state.browser_scroll_detached = false
+    state.browser_entered_directory = false
+    state.browser_opened_in_batch = false
+    state.browser_query_focused = false
+    state.pending_modal_ops.push(.BrowserDismiss {
+        cancels_pending: true
+        session_id: session_id
+    })
+    player_focus_top_overlay(state, mut cmds)
+}
+
+priv fn player_browser_query_id() -> ui.Id {
+    ui.Id.root()
+        .child("player-root")
+        .child("overlays")
+        .child("browser-modal")
+        .child("browser-center")
+        .child("browser-dialog")
+        .child("browser-query")
+}
+
+priv fn player_browser_close_id(session_id: u64) -> ui.Id {
+    ui.Id.root()
+        .child("player-root")
+        .child("overlays")
+        .child("browser-modal")
+        .child("browser-center")
+        .child("browser-dialog")
+        .child("browser-header")
+        .index(session_id)
+        .child("browser-close")
+}
+
+priv fn player_palette_query_id() -> ui.Id {
+    ui.Id.root()
+        .child("player-root")
+        .child("overlays")
+        .child("palette-modal")
+        .child("palette-center")
+        .child("palette-dialog")
+        .child("palette-query")
+}
+
+priv fn player_browser_initial_dir(path: std.path.OsPath) -> std.path.OsPath {
+    match bobine.browser.os_path_parent_bytes(path) {
+        .Some(parent) => parent
+        .None => std.path.OsPath.from_str("."),
+    }
+}

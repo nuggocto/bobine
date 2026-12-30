@@ -1,0 +1,612 @@
+namespace bobine.pipeline
+
+test "linux host ctrl opens the file browser while super does not" {
+    let state = player_controls_test_state()
+    let scene = player_controls_scene_open(state)
+
+    scene.input_with(
+        mut state,
+        .Key { key: ui.KeyIn.Char { ch: 'o' }, mods: ui.Mods { ctrl: true } },
+        player_controls_scene_draw,
+        player_controls_scene_on,
+    )
+    assert !state.file_browser.open
+    assert !state.overlays.is_open(.FileBrowser)
+
+    scene.input_with(
+        mut state,
+        .Key { key: ui.KeyIn.Char { ch: 'o' }, mods: ui.Mods { cmd: true } },
+        player_controls_scene_draw,
+        player_controls_scene_on,
+    )
+    assert state.file_browser.open
+    assert state.overlays.is_open(.FileBrowser)
+    assert state.pending_modal_ops.len() == 1u64
+    player_controls_scene_settle(mut scene, state)
+    assert scene.focused() == player_browser_query_id()
+}
+
+test "capturing shift+F for mute registers uppercase F and fires through scene routing" {
+    let state = player_controls_test_state()
+    let scene = player_controls_scene_open(state)
+
+    ui.dispatch_with(
+        mut scene,
+        mut state,
+        PlayerMsg.ShortcutCommand { id: .OpenShortcuts },
+        player_controls_scene_draw,
+        player_controls_scene_on,
+    )
+    assert state.shortcuts_panel_open
+    assert state.overlays.is_open(.Menu)
+    player_controls_drain_modal_ops(mut state, 1u64)
+
+    ui.dispatch_with(
+        mut scene,
+        mut state,
+        PlayerMsg.ShortcutBeginCapture { cmd: .ToggleMute, session_id: 0u64 },
+        player_controls_scene_draw,
+        player_controls_scene_on,
+    )
+    assert state.shortcuts.is_capturing()
+    assert state.overlays.is_open(.ShortcutCapture)
+    player_controls_scene_settle(mut scene, state)
+    assert scene.focused() == player_shortcut_capture_id()
+
+    scene.input_with(
+        mut state,
+        .Key { key: ui.KeyIn.Char { ch: 'F' }, mods: ui.Mods { shift: true } },
+        player_controls_scene_draw,
+        player_controls_scene_on,
+    )
+    assert !state.shortcuts.is_capturing()
+    let .Some(binding) = state.shortcuts.binding_for(.ToggleMute) else {
+        assert false
+        return
+    }
+    assert binding.primary.key_code == 'f'
+    assert (binding.primary.mods & ui.tokens.MOD_SHIFT.to_u16()) != 0u16
+    assert bobine.controls.format_chord(binding.primary) == "Shift+F"
+    player_controls_scene_settle(mut scene, state)
+
+    scene.input_with(
+        mut state,
+        .Key { key: ui.KeyIn.Escape, mods: ui.Mods {} },
+        player_controls_scene_draw,
+        player_controls_scene_on,
+    )
+    assert !state.shortcuts_panel_open
+    assert !state.overlays.has_any()
+    player_controls_scene_settle(mut scene, state)
+
+    assert !state.pending_mute_toggle
+    scene.input_with(
+        mut state,
+        .Key { key: ui.KeyIn.Char { ch: 'F' }, mods: ui.Mods { shift: true } },
+        player_controls_scene_draw,
+        player_controls_scene_on,
+    )
+    player_controls_drain_modal_ops(mut state, 1u64)
+    assert state.pending_mute_toggle
+}
+
+test "capture text normalizes shifted uppercase letters like key capture" {
+    let state = player_controls_test_state()
+    let scene = player_controls_scene_open(state)
+    ui.dispatch_with(
+        mut scene,
+        mut state,
+        PlayerMsg.ShortcutCommand { id: .OpenShortcuts },
+        player_controls_scene_draw,
+        player_controls_scene_on,
+    )
+    player_controls_scene_settle(mut scene, state)
+    player_controls_drain_modal_ops(mut state, 1u64)
+    ui.dispatch_with(
+        mut scene,
+        mut state,
+        PlayerMsg.ShortcutBeginCapture { cmd: .ToggleMute, session_id: 0u64 },
+        player_controls_scene_draw,
+        player_controls_scene_on,
+    )
+    ui.dispatch_with(
+        mut scene,
+        mut state,
+        PlayerMsg.ShortcutCaptureText { text: "F", mods: ui.Mods { shift: true } },
+        player_controls_scene_draw,
+        player_controls_scene_on,
+    )
+    assert !state.shortcuts.is_capturing()
+    let .Some(binding) = state.shortcuts.binding_for(.ToggleMute) else {
+        assert false
+        return
+    }
+    assert binding.primary.key_code == 'f'
+    assert (binding.primary.mods & ui.tokens.MOD_SHIFT.to_u16()) != 0u16
+    assert bobine.controls.format_chord(binding.primary) == "Shift+F"
+}
+
+test "focused dialog buttons activate themselves while focused search fields activate the selection" {
+    let state = player_controls_test_state()
+    player_overlay_test_add_entries(mut state, 3u64)
+    let scene = player_controls_scene_open(state)
+
+    ui.dispatch_with(
+        mut scene,
+        mut state,
+        PlayerMsg.ShortcutCommand { id: .OpenFileBrowser },
+        player_controls_scene_draw,
+        player_controls_scene_on,
+    )
+    player_controls_scene_settle(mut scene, state)
+    assert scene.focused() == player_browser_query_id()
+    scene.input_with(
+        mut state,
+        .Key { key: ui.KeyIn.Enter, mods: ui.Mods {} },
+        player_controls_scene_draw,
+        player_controls_scene_on,
+    )
+    assert state.pending_modal_ops.len() == 2u64
+    state.pending_modal_ops.clear()
+    state.file_browser.current_dir = std.path.OsPath.from_str("/dir")
+
+    let browser_up = player_controls_browser_header_action_id(state, "browser-up")
+    scene.input_with(
+        mut state,
+        .Focus { id: browser_up },
+        player_controls_scene_draw,
+        player_controls_scene_on,
+    )
+    player_controls_scene_settle(mut scene, state)
+    assert scene.focused() == browser_up
+    scene.input_with(
+        mut state,
+        .Key { key: ui.KeyIn.Enter, mods: ui.Mods {} },
+        player_controls_scene_draw,
+        player_controls_scene_on,
+    )
+    assert state.pending_modal_ops.len() == 1u64
+
+    let browser_close =
+        player_controls_browser_header_action_id(state, "browser-close")
+    scene.input_with(
+        mut state,
+        .Focus { id: browser_close },
+        player_controls_scene_draw,
+        player_controls_scene_on,
+    )
+    scene.input_with(
+        mut state,
+        .Key { key: ui.KeyIn.Enter, mods: ui.Mods {} },
+        player_controls_scene_draw,
+        player_controls_scene_on,
+    )
+    assert state.pending_modal_ops.len() == 3u64
+    player_controls_drain_modal_ops(mut state, 1u64)
+    assert !state.file_browser.open
+    assert !state.overlays.is_open(.FileBrowser)
+
+    ui.dispatch_with(
+        mut scene,
+        mut state,
+        PlayerMsg.ShortcutCommand { id: .OpenCommandPalette },
+        player_controls_scene_draw,
+        player_controls_scene_on,
+    )
+    player_controls_scene_settle(mut scene, state)
+    assert scene.focused() == player_palette_query_id()
+    player_controls_drain_modal_ops(mut state, 1u64)
+    scene.input_with(
+        mut state,
+        .Key { key: ui.KeyIn.Enter, mods: ui.Mods {} },
+        player_controls_scene_draw,
+        player_controls_scene_on,
+    )
+    player_controls_drain_modal_ops(mut state, 1u64)
+    assert state.pending_toggle_pause
+    assert !state.palette.open
+    assert !state.overlays.is_open(.Palette)
+    state.pending_toggle_pause = false
+
+    ui.dispatch_with(
+        mut scene,
+        mut state,
+        PlayerMsg.ShortcutCommand { id: .OpenCommandPalette },
+        player_controls_scene_draw,
+        player_controls_scene_on,
+    )
+    player_controls_scene_settle(mut scene, state)
+    player_controls_drain_modal_ops(mut state, 1u64)
+    let palette_close =
+        player_controls_palette_header_action_id(state, "palette-close")
+    scene.input_with(
+        mut state,
+        .Focus { id: palette_close },
+        player_controls_scene_draw,
+        player_controls_scene_on,
+    )
+    player_controls_scene_settle(mut scene, state)
+    assert scene.focused() == palette_close
+    scene.input_with(
+        mut state,
+        .Key { key: ui.KeyIn.Enter, mods: ui.Mods {} },
+        player_controls_scene_draw,
+        player_controls_scene_on,
+    )
+    assert !state.palette.open
+    assert !state.overlays.is_open(.Palette)
+    assert !state.pending_toggle_pause
+}
+
+test "modals fit a 320x180 viewport and keep the header path truncated" {
+    let browser_state = player_controls_test_state()
+    browser_state.vp_w = 320.0f32
+    browser_state.vp_h = 180.0f32
+    browser_state.overlays.open(.FileBrowser)
+    browser_state.file_browser.open = true
+    browser_state.file_browser.truncated = true
+    browser_state.file_browser.current_dir = std.path.OsPath.from_str(
+        "/home/someone/with/a/very/long/path/components/fixtures",
+    )
+    let browser_scene = player_controls_scene_open(browser_state)
+
+    let .Some(browser_dialog) = browser_scene.rect_of(
+        player_controls_browser_dialog_id(),
+    ) else {
+        assert false
+        return
+    }
+    let .Some(browser_query) = browser_scene.rect_of(
+        player_controls_browser_id("browser-query"),
+    ) else {
+        assert false
+        return
+    }
+    let .Some(browser_close) = browser_scene.rect_of(
+        player_controls_browser_header_action_id(browser_state, "browser-close"),
+    ) else {
+        assert false
+        return
+    }
+    let .Some(browser_truncated) = browser_scene.rect_of(
+        player_controls_browser_id("browser-truncated"),
+    ) else {
+        assert false
+        return
+    }
+
+    assert player_controls_inside(browser_dialog, 320.0, 180.0)
+    assert player_controls_inside(browser_query, 320.0, 180.0)
+    assert player_controls_inside(browser_close, 320.0, 180.0)
+    assert player_controls_inside(browser_truncated, 320.0, 180.0)
+    assert player_controls_within(browser_query, browser_dialog)
+    assert player_controls_within(browser_close, browser_dialog)
+
+    let palette_state = player_controls_test_state()
+    palette_state.vp_w = 320.0f32
+    palette_state.vp_h = 180.0f32
+    palette_state.overlays.open(.Palette)
+    palette_state.palette.open_palette(palette_state.shortcuts)
+    let palette_scene = player_controls_scene_open(palette_state)
+    let .Some(palette_dialog) = palette_scene.rect_of(
+        player_controls_palette_dialog_id(),
+    ) else {
+        assert false
+        return
+    }
+    assert player_controls_inside(palette_dialog, 320.0, 180.0)
+
+    let shortcuts_state = player_controls_test_state()
+    shortcuts_state.vp_w = 320.0f32
+    shortcuts_state.vp_h = 180.0f32
+    shortcuts_state.overlays.open(.Menu)
+    shortcuts_state.shortcuts_panel_open = true
+    let shortcuts_scene = player_controls_scene_open(shortcuts_state)
+    let .Some(shortcuts_dialog) = shortcuts_scene.rect_of(
+        player_controls_shortcuts_dialog_id(),
+    ) else {
+        assert false
+        return
+    }
+    assert player_controls_inside(shortcuts_dialog, 320.0, 180.0)
+}
+
+test "row windows keep the selected browser and palette entries rendered" {
+    let browser_state = player_controls_test_state()
+    browser_state.vp_w = 660.0f32
+    browser_state.vp_h = 520.0f32
+    browser_state.overlays.open(.FileBrowser)
+    browser_state.file_browser.open = true
+    for i in 0..20u64 {
+        let name: str = "clip_${i}.mkv"
+        let name_bytes: Vec<u8> = Vec.with_capacity(name.len())
+        name_bytes.push_str(name)
+        browser_state.file_browser.entries.push(bobine.browser.DirEntryRaw {
+            name_bytes: name_bytes
+            display_name: name
+            kind: .RegularFile
+            size_bytes: 1u64
+            is_media: true
+        })
+        browser_state.file_browser.filtered_indices.push(i)
+    }
+    browser_state.file_browser.selected = 18u64
+    browser_state.browser_scroll_top = player_clamp_scroll_for_selection(
+        0u64,
+        browser_state.file_browser.selected,
+        20u64,
+        player_browser_visible_rows_for_state(browser_state),
+    )
+    let browser_scene = player_controls_scene_open(browser_state)
+    assert browser_scene.rect_of(
+        player_controls_browser_row_id(browser_state, 18u64),
+    ) is .Some(_)
+    assert browser_scene.rect_of(
+        player_controls_browser_row_id(browser_state, 0u64),
+    ) is .None
+    assert browser_scene.rect_of(
+        player_controls_browser_id("browser-range"),
+    ) is .Some(_)
+
+    let palette_state = player_controls_test_state()
+    palette_state.vp_w = 660.0f32
+    palette_state.vp_h = 520.0f32
+    palette_state.overlays.open(.Palette)
+    palette_state.palette.open_palette(palette_state.shortcuts)
+    palette_state.palette.selected = 19u64
+    palette_state.palette_scroll_top = player_clamp_scroll_for_selection(
+        0u64,
+        palette_state.palette.selected,
+        palette_state.palette.matches.len(),
+        player_palette_visible_rows_for_state(palette_state),
+    )
+    let palette_scene = player_controls_scene_open(palette_state)
+    assert palette_scene.rect_of(
+        player_controls_palette_row_id(
+            palette_state,
+            palette_state.palette.matches[19u64].command,
+        ),
+    ) is .Some(_)
+    assert palette_scene.rect_of(
+        player_controls_palette_row_id(
+            palette_state,
+            palette_state.palette.matches[0u64].command,
+        ),
+    ) is .None
+    assert palette_scene.rect_of(
+        player_controls_palette_id("palette-range"),
+    ) is .Some(_)
+}
+
+
+test "compact browser and palette keep selected actions and long errors inside the list" {
+    let state = player_controls_test_state()
+    state.vp_w = 320.0f32
+    state.vp_h = 180.0f32
+    state.overlays.open(.FileBrowser)
+    state.file_browser.open = true
+    state.file_browser.error_message = .Some(
+        "Could not open /a/very/long/path/with/many/components/missing_movie.mkv: invalid player configuration",
+    )
+    state.file_browser.truncated = true
+    player_overlay_test_add_entries(mut state, 26u64)
+    state.file_browser.selected = 0u64
+    let scene = player_controls_scene_open(state)
+
+    let .Some(browser_dialog) = scene.rect_of(player_controls_browser_dialog_id()) else {
+        assert false
+        return
+    }
+    let .Some(browser_list) = scene.rect_of(player_controls_browser_id("browser-list")) else {
+        assert false
+        return
+    }
+    let .Some(browser_row) = scene.rect_of(player_controls_browser_row_id(state, 0u64)) else {
+        assert false
+        return
+    }
+    let .Some(browser_open) = scene.rect_of(
+        player_controls_browser_row_id(state, 0u64).child("browser-open"),
+    ) else {
+        assert false
+        return
+    }
+    let .Some(browser_error) = scene.rect_of(player_controls_browser_id("browser-error")) else {
+        assert false
+        return
+    }
+    assert player_controls_inside(browser_dialog, 320.0, 180.0)
+    assert browser_list.h >= 24.0
+    assert player_controls_inside(browser_list, 320.0, 180.0)
+    assert player_controls_within(browser_row, browser_list)
+    assert browser_open.y >= browser_list.y - 0.001
+    assert browser_open.y + browser_open.h <= browser_list.y + browser_list.h + 0.001
+    assert browser_open.y + browser_open.h <= 180.0 + 0.001
+    assert player_controls_within(browser_error, browser_dialog)
+
+    let selected_state = player_controls_test_state()
+    selected_state.vp_w = 320.0f32
+    selected_state.vp_h = 180.0f32
+    selected_state.overlays.open(.FileBrowser)
+    selected_state.file_browser.open = true
+    player_overlay_test_add_entries(mut selected_state, 26u64)
+    player_browser_end(mut selected_state)
+    let selected_scene = player_controls_scene_open(selected_state)
+    let .Some(selected_list) = selected_scene.rect_of(
+        player_controls_browser_id("browser-list"),
+    ) else {
+        assert false
+        return
+    }
+    let .Some(selected_open) = selected_scene.rect_of(
+        player_controls_browser_row_id(selected_state, 25u64).child("browser-open"),
+    ) else {
+        assert false
+        return
+    }
+    assert selected_open.y >= selected_list.y - 0.001
+    assert selected_open.y + selected_open.h <= selected_list.y + selected_list.h + 0.001
+    assert selected_list.y + selected_list.h <= 180.0 + 0.001
+
+    let palette_state = player_controls_test_state()
+    palette_state.vp_w = 320.0f32
+    palette_state.vp_h = 180.0f32
+    palette_state.overlays.open(.Palette)
+    palette_state.palette.open_palette(palette_state.shortcuts)
+    player_palette_end(mut palette_state)
+    let palette_scene = player_controls_scene_open(palette_state)
+    let .Some(palette_dialog) = palette_scene.rect_of(player_controls_palette_dialog_id()) else {
+        assert false
+        return
+    }
+    let .Some(palette_list) = palette_scene.rect_of(
+        player_controls_palette_id("palette-list"),
+    ) else {
+        assert false
+        return
+    }
+    let last_palette: u64 = palette_state.palette.matches.len() - 1u64
+    let .Some(palette_run) = palette_scene.rect_of(
+        player_controls_palette_row_id(palette_state, palette_state.palette.matches[last_palette].command)
+            .child("palette-pick"),
+    ) else {
+        assert false
+        return
+    }
+    assert player_controls_inside(palette_dialog, 320.0, 180.0)
+    assert palette_run.y >= palette_list.y - 0.001
+    assert palette_run.y + palette_run.h <= palette_list.y + palette_list.h + 0.001
+    assert palette_list.y + palette_list.h <= 180.0 + 0.001
+}
+
+test "browser with both banners and 10001 entries fits a 512x288 viewport" {
+    let state = player_controls_test_state()
+    state.vp_w = 512.0f32
+    state.vp_h = 288.0f32
+    state.overlays.open(.FileBrowser)
+    state.file_browser.open = true
+    state.file_browser.error_message = .Some(
+        "Could not open /media/very/long/path/missing_movie.mkv: invalid player configuration",
+    )
+    state.file_browser.truncated = true
+    player_overlay_test_add_entries(mut state, 10_001u64)
+    let scene = player_controls_scene_open(state)
+    let .Some(dlg) = scene.rect_of(player_controls_browser_dialog_id()) else {
+        assert false
+        return
+    }
+    let .Some(list) = scene.rect_of(player_controls_browser_id("browser-list")) else {
+        assert false
+        return
+    }
+    let .Some(row) = scene.rect_of(player_controls_browser_row_id(state, 0u64)) else {
+        assert false
+        return
+    }
+    let .Some(open) = scene.rect_of(
+        player_controls_browser_row_id(state, 0u64).child("browser-open"),
+    ) else {
+        assert false
+        return
+    }
+    let .Some(error) = scene.rect_of(player_controls_browser_id("browser-error")) else {
+        assert false
+        return
+    }
+    let .Some(truncated) = scene.rect_of(player_controls_browser_id("browser-truncated")) else {
+        assert false
+        return
+    }
+    assert player_controls_inside(dlg, 512.0, 288.0)
+    assert player_controls_within(list, dlg)
+    assert player_controls_within(row, list)
+    assert player_controls_within(open, row)
+    assert player_controls_inside(open, 512.0, 288.0)
+    assert player_controls_within(error, dlg)
+    assert player_controls_within(truncated, dlg)
+    assert open.y + open.h <= list.y + list.h + 0.001
+    assert list.y + list.h <= dlg.y + dlg.h + 0.001
+    assert dlg.y + dlg.h <= 288.0 + 0.001
+}
+
+test "failed interactive probe reopens browser with selected entry visible" {
+    let state = player_controls_test_state()
+    state.vp_w = 320.0f32
+    state.vp_h = 180.0f32
+    state.overlays.open(.FileBrowser)
+    state.file_browser.open = true
+    state.browser_committed_open = true
+    state.file_browser.current_dir = std.path.OsPath.from_str("/dir")
+    player_overlay_test_add_entries(mut state, 26u64)
+    player_browser_end(mut state)
+    assert state.file_browser.selected == 25u64
+    let preserved_scroll: u64 = state.browser_scroll_top
+    assert preserved_scroll > 0u64
+    state.browser_scroll_detached = true
+
+    let entry_bytes: Vec<u8> = Vec.with_capacity(13u64)
+    entry_bytes.push_bytes(b"clip_25.mkv")
+    let entries: Vec<bobine.browser.MemoryDirEntry> = []
+    entries.push(bobine.browser.MemoryDirEntry {
+        name_bytes: entry_bytes
+        kind: .RegularFile
+        size_bytes: 1u64
+    })
+    let dir_path: Vec<u8> = Vec.with_capacity(4u64)
+    dir_path.push_bytes(b"/dir")
+    let dirs: Vec<bobine.browser.MemoryDir> = []
+    dirs.push(bobine.browser.MemoryDir {
+        path_bytes: dir_path
+        entries: entries
+    })
+    let tree = bobine.browser.MemoryDirTree { dirs: dirs }
+    let probe_slot = std.sync.Shared.new_mutex<PlayerProbeSlot>(PlayerProbeSlot {})
+    defer std.sync.Shared.release_mutex<PlayerProbeSlot>(move probe_slot)
+    let probe_req_ch = std.sync.Channel.new<u8>(1u64)
+    defer std.sync.Channel.release<u8>(move probe_req_ch)
+    let cfg = PlayerConfig { path: std.path.OsPath.from_str("/dir/clip_0.mkv") }
+    provide { bobine.browser.DirReader.Memory(tree) } {
+        state.pending_modal_ops.push(.Browser {
+            op: .ActivateEntry {
+                entry: PlayerPendingBrowserEntry {
+                    dir: state.file_browser.current_dir.clone()
+                    name_bytes: {
+                        let bytes: Vec<u8> = Vec.with_capacity(13u64)
+                        bytes.push_bytes(b"clip_25.mkv")
+                        bytes
+                    }
+                    kind: .RegularFile
+                    session_id: state.browser_session_id
+                }
+            }
+        })
+        player_step_browser_ops(mut state, probe_slot, probe_req_ch, 10u64, cfg)
+    }
+    assert !state.file_browser.open
+    assert !state.overlays.is_open(.FileBrowser)
+    assert state.browser_scroll_top == preserved_scroll
+    assert state.probe_active
+    let outcome = PlayerProbeOutcome {
+        open_id: state.probe_open_id
+        path: std.path.OsPath.from_str("/dir/clip_25.mkv")
+        interactive: true
+        result: .Err(.InvalidConfig)
+    }
+    assert !player_apply_probe_outcome(mut state, outcome)
+    assert state.file_browser.open
+    assert state.overlays.is_open(.FileBrowser)
+    assert state.file_browser.error_message is .Some(_)
+    assert state.file_browser.selected == 25u64
+    assert !state.browser_scroll_detached
+    let scene = player_controls_scene_open(state)
+    let .Some(list) = scene.rect_of(player_controls_browser_id("browser-list")) else {
+        assert false
+        return
+    }
+    let .Some(row) = scene.rect_of(player_controls_browser_row_id(state, 25u64)) else {
+        assert false
+        return
+    }
+    assert player_controls_inside(list, 320.0, 180.0)
+    assert player_controls_within(row, list)
+}

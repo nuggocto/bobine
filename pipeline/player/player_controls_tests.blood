@@ -1,0 +1,659 @@
+namespace bobine.pipeline
+
+priv fn player_controls_test_state() -> PlayerState {
+    let session = bobine.playback.PlaybackSession.new()
+    let clock = player_make_media_clock(
+        0i64,
+        std.perf.now_ns(),
+        48_000u32,
+        .AudioMaster,
+    )
+    PlayerState {
+        session: session
+        clock: clock
+    }
+}
+
+priv fn player_controls_test_entry(
+    name: [u8],
+    kind: bobine.browser.EntryKind,
+    size_bytes: u64,
+) -> bobine.browser.MemoryDirEntry {
+    let name_bytes: Vec<u8> = Vec.with_capacity(name.len())
+    name_bytes.push_bytes(name)
+    bobine.browser.MemoryDirEntry {
+        name_bytes: name_bytes
+        kind: kind
+        size_bytes: size_bytes
+    }
+}
+
+priv fn player_controls_test_path_eq(
+    path_opt: Option<std.path.OsPath>,
+    expected: [u8],
+) -> bool {
+    if path_opt is .Some(path) {
+        return std.bytes.eq(path.view_of(), expected)
+    }
+    false
+}
+
+
+test "player commands wire theme motion speed seek and overlays" {
+    let state = player_controls_test_state()
+    let cmds = ui.Cmds.new<PlayerMsg>()
+
+    player_execute_command(mut state, .CycleTheme, mut cmds)
+    assert state.theme is .Light
+    player_execute_command(mut state, .CycleTheme, mut cmds)
+    assert state.theme is .HighContrast
+    player_execute_command(mut state, .CycleTheme, mut cmds)
+    assert state.theme is .Dark
+
+    player_execute_command(mut state, .ToggleReducedMotion, mut cmds)
+    assert state.motion is .Reduced
+    player_execute_command(mut state, .ToggleReducedMotion, mut cmds)
+    assert state.motion is .Full
+
+    state.speed_milli = 1500u32
+    player_execute_command(mut state, .SpeedReset, mut cmds)
+    assert state.pending_speed_milli is .Some(rate) && rate == 1000u32
+
+    player_execute_command(mut state, .SeekBackLong, mut cmds)
+    assert state.pending_seek_delta_ns == -30_000_000_000i64
+    player_execute_command(mut state, .SeekForwardLong, mut cmds)
+    assert state.pending_seek_delta_ns == 0i64
+    player_execute_command(mut state, .SeekBackLong, mut cmds)
+    player_execute_command(mut state, .SeekForward, mut cmds)
+    assert state.pending_seek_delta_ns == -25_000_000_000i64
+
+    player_execute_command(mut state, .OpenCommandPalette, mut cmds)
+    assert state.palette.open
+    assert state.overlays.is_open(.Palette)
+
+    player_execute_command(mut state, .OpenFileBrowser, mut cmds)
+    assert state.file_browser.open
+    assert state.pending_modal_ops.len() == 3u64
+    assert state.overlays.is_open(.FileBrowser)
+
+    player_execute_command(mut state, .OpenShortcuts, mut cmds)
+    assert state.shortcuts_panel_open
+    assert state.overlays.is_open(.Menu)
+}
+
+test "player escape dismisses overlays in priority order and never quits outside fullscreen" {
+    let state = player_controls_test_state()
+    state.overlays.open(.FileBrowser)
+    state.overlays.open(.Palette)
+    state.overlays.open(.Menu)
+    state.overlays.open(.ShortcutCapture)
+    state.file_browser.open = true
+    state.palette.open = true
+    state.shortcuts_panel_open = true
+    state.shortcuts.begin_capture(.ToggleMute)
+    state.fullscreen = true
+
+    let cmds = ui.Cmds.new<PlayerMsg>()
+    player_handle_escape(mut state, mut cmds)
+    assert !state.shortcuts.is_capturing()
+    assert !state.overlays.is_open(.ShortcutCapture)
+    assert state.shortcuts_panel_open
+    assert state.palette.open
+    assert state.file_browser.open
+    assert state.fullscreen
+
+    player_handle_escape(mut state, mut cmds)
+    assert !state.shortcuts_panel_open
+    assert !state.overlays.is_open(.Menu)
+    assert state.palette.open
+    assert state.file_browser.open
+    assert state.fullscreen
+    state.pending_modal_ops.clear()
+
+    player_handle_escape(mut state, mut cmds)
+    assert !state.palette.open
+    assert !state.overlays.is_open(.Palette)
+    assert state.file_browser.open
+    assert state.fullscreen
+    state.pending_modal_ops.clear()
+
+    player_handle_escape(mut state, mut cmds)
+    assert !state.file_browser.open
+    assert !state.overlays.is_open(.FileBrowser)
+    assert state.fullscreen
+    state.pending_modal_ops.clear()
+
+    player_handle_escape(mut state, mut cmds)
+    assert !state.fullscreen
+    assert !state.overlays.has_any()
+    assert !state.quitting
+
+    let quiet_cmds = ui.Cmds.new<PlayerMsg>()
+    player_handle_escape(mut state, mut quiet_cmds)
+    assert !state.quitting
+    assert quiet_cmds.is_empty()
+}
+
+test "browser activation launches a lossless raw path through the probe slot" {
+    let entities: Vec<bobine.browser.MemoryDirEntry> = []
+    let raw_name: [u8] = b"clip_\xff\x80.mkv"
+    entities.push(player_controls_test_entry(raw_name, .RegularFile, 7u64))
+    let dir_path: Vec<u8> = Vec.with_capacity(4)
+    dir_path.push_bytes(b"/dir")
+    let dirs: Vec<bobine.browser.MemoryDir> = []
+    dirs.push(bobine.browser.MemoryDir {
+        path_bytes: dir_path
+        entries: entities
+    })
+    let tree = bobine.browser.MemoryDirTree { dirs: dirs }
+
+    let state = player_controls_test_state()
+    state.film_path = std.path.OsPath.from_bytes(b"/dir/film.mkv")
+    state.file_browser.open = true
+    state.overlays.open(.FileBrowser)
+    state.pending_modal_ops.push(.Browser {
+        op: .Refresh { session_id: state.browser_next_session_id }
+    })
+    let probe_slot = std.sync.Shared.new_mutex<PlayerProbeSlot>(PlayerProbeSlot {})
+    defer std.sync.Shared.release_mutex<PlayerProbeSlot>(move probe_slot)
+    let probe_req_ch = std.sync.Channel.new<u8>(1u64)
+    defer std.sync.Channel.release<u8>(move probe_req_ch)
+    let cfg = PlayerConfig { path: std.path.OsPath.from_bytes(b"/dir/film.mkv") }
+
+    provide {
+        bobine.browser.DirReader.Memory(tree),
+    } {
+        player_step_browser_ops(
+            mut state,
+            probe_slot,
+            probe_req_ch,
+            10_000_000u64,
+            cfg,
+        )
+        assert state.file_browser.open
+        assert state.file_browser.filtered_indices.len() == 1u64
+        assert state.pending_browser_open_path is .None
+
+        player_overlay_test_arm_browser_entry(mut state, 0u64)
+        player_step_browser_ops(
+            mut state,
+            probe_slot,
+            probe_req_ch,
+            20_000_000u64,
+            cfg,
+        )
+        assert !state.file_browser.open
+        assert !state.overlays.is_open(.FileBrowser)
+        let expected: [u8] = b"/dir/clip_\xff\x80.mkv"
+        assert player_controls_test_path_eq(
+            state.pending_browser_open_path,
+            expected,
+        )
+        assert state.probe_active
+        let launched_id: u64 = state.probe_open_id
+        assert launched_id > 0u64
+        assert state.probe_poll_at_ns == .Some(22_000_000u64)
+
+        let pending_ok: bool =
+            std.sync.Shared.with_mutex<PlayerProbeSlot, bool>(
+                probe_slot,
+                |mut slot: PlayerProbeSlot| -> bool {
+                    if slot.pending_request is .Some(req) {
+                        req.open_id == launched_id
+                            && req.interactive
+                            && std.bytes.eq(req.path.view_of(), expected)
+                    } else {
+                        false
+                    }
+                },
+            )
+        assert pending_ok
+        match probe_req_ch.try_recv() {
+            .Ok(token) => assert token == 1u8
+            .Err(_) => assert false
+        }
+    }
+}
+
+
+test "newer interactive open supersedes an in-flight probe and discards stale completion" {
+    let state = player_controls_test_state()
+    let active_id: u64 = bobine.playback.begin_open(mut state.session)
+    assert active_id > 0u64
+    assert bobine.playback.probe_succeeded(mut state.session, active_id, 0i64)
+    let probe_slot = std.sync.Shared.new_mutex<PlayerProbeSlot>(PlayerProbeSlot {})
+    defer std.sync.Shared.release_mutex<PlayerProbeSlot>(move probe_slot)
+    let probe_req_ch = std.sync.Channel.new<u8>(1u64)
+    defer std.sync.Channel.release<u8>(move probe_req_ch)
+
+    let path_one = std.path.OsPath.from_str("/media/one.mkv")
+    let path_two = std.path.OsPath.from_str("/media/two.mkv")
+    assert player_launch_probe_request(
+        mut state,
+        probe_slot,
+        probe_req_ch,
+        path_one,
+        true,
+        100u64,
+    )
+    let id_one: u64 = state.probe_open_id
+    assert id_one > active_id
+    assert state.probe_active
+    let one_ok: bool = std.sync.Shared.with_mutex<PlayerProbeSlot, bool>(
+        probe_slot,
+        |mut slot: PlayerProbeSlot| -> bool {
+            if slot.pending_request is .Some(req) {
+                req.open_id == id_one
+                    && req.interactive
+                    && std.bytes.eq(req.path.view_of(), b"/media/one.mkv")
+            } else {
+                false
+            }
+        },
+    )
+    assert one_ok
+    match probe_req_ch.try_recv() {
+        .Ok(token) => assert token == 1u8
+        .Err(_) => assert false
+    }
+
+    assert player_launch_probe_request(
+        mut state,
+        probe_slot,
+        probe_req_ch,
+        path_two,
+        true,
+        200u64,
+    )
+    let id_two: u64 = state.probe_open_id
+    assert id_two > id_one
+    assert state.probe_active
+    assert state.probe_poll_at_ns == .Some(2_000_000u64 + 200u64)
+    let two_ok: bool = std.sync.Shared.with_mutex<PlayerProbeSlot, bool>(
+        probe_slot,
+        |mut slot: PlayerProbeSlot| -> bool {
+            if slot.pending_request is .Some(req) {
+                req.open_id == id_two
+                    && req.interactive
+                    && std.bytes.eq(req.path.view_of(), b"/media/two.mkv")
+                    && slot.result is .None
+            } else {
+                false
+            }
+        },
+    )
+    assert two_ok
+    match probe_req_ch.try_recv() {
+        .Ok(token) => assert token == 1u8
+        .Err(_) => assert false
+    }
+    assert !player_probe_outcome_matches(state, id_one)
+    assert player_probe_outcome_matches(state, id_two)
+
+    std.sync.Shared.with_mutex<PlayerProbeSlot, ()>(
+        probe_slot,
+        |mut slot: PlayerProbeSlot| {
+            let stale = PlayerProbeOutcome {
+                open_id: id_one
+                path: std.path.OsPath.from_str("/media/one.mkv")
+                interactive: true
+                result: .Err(.InvalidConfig)
+            }
+            player_probe_publish(mut slot, stale)
+        },
+    )
+    let stale_discarded: bool = std.sync.Shared.with_mutex<PlayerProbeSlot, bool>(
+        probe_slot,
+        |mut slot: PlayerProbeSlot| -> bool {
+            slot.result is .None && slot.pending_request is .Some(req) && req.open_id == id_two
+        },
+    )
+    assert stale_discarded
+
+    let drained: Option<PlayerProbeRequest> = std.sync.Shared.with_mutex<
+        PlayerProbeSlot,
+        Option<PlayerProbeRequest>,
+    >(
+        probe_slot,
+        |mut slot: PlayerProbeSlot| -> Option<PlayerProbeRequest> {
+            std.mem.replace(mut slot.pending_request, Option.None)
+        },
+    )
+    let got_req: bool = if drained is .Some(req) {
+        req.open_id == id_two && std.bytes.eq(req.path.view_of(), b"/media/two.mkv")
+    } else {
+        false
+    }
+    assert got_req
+    std.sync.Shared.with_mutex<PlayerProbeSlot, ()>(
+        probe_slot,
+        |mut slot: PlayerProbeSlot| {
+            let fresh = PlayerProbeOutcome {
+                open_id: id_two
+                path: std.path.OsPath.from_str("/media/two.mkv")
+                interactive: true
+                result: .Err(.InvalidConfig)
+            }
+            player_probe_publish(mut slot, fresh)
+        },
+    )
+    let fresh_stored: bool = std.sync.Shared.with_mutex<PlayerProbeSlot, bool>(
+        probe_slot,
+        |mut slot: PlayerProbeSlot| -> bool {
+            if slot.result is .Some(outcome) {
+                outcome.open_id == id_two
+            } else {
+                false
+            }
+        },
+    )
+    assert fresh_stored
+}
+
+test "failed interactive probe surfaces the filename without disturbing playback" {
+    let state = player_controls_test_state()
+    let active_id: u64 = bobine.playback.begin_open(mut state.session)
+    assert bobine.playback.probe_succeeded(mut state.session, active_id, 0i64)
+    let generation: u64 = state.session.generation
+    assert bobine.playback.buffering_ready(mut state.session, generation)
+    assert state.session.state is .Playing
+
+    let probe_slot = std.sync.Shared.new_mutex<PlayerProbeSlot>(PlayerProbeSlot {})
+    defer std.sync.Shared.release_mutex<PlayerProbeSlot>(move probe_slot)
+    let probe_req_ch = std.sync.Channel.new<u8>(1u64)
+    defer std.sync.Channel.release<u8>(move probe_req_ch)
+    let missing_path = std.path.OsPath.from_str("/media/missing_movie.mkv")
+    assert player_launch_probe_request(
+        mut state,
+        probe_slot,
+        probe_req_ch,
+        missing_path,
+        true,
+        0u64,
+    )
+    let probe_id: u64 = state.probe_open_id
+    let outcome = PlayerProbeOutcome {
+        open_id: probe_id
+        path: std.path.OsPath.from_str("/media/missing_movie.mkv")
+        interactive: true
+        result: .Err(.InvalidConfig)
+    }
+    let should_replace: bool = player_apply_probe_outcome(mut state, outcome)
+    assert !should_replace
+    assert state.file_browser.open
+    assert state.overlays.is_open(.FileBrowser)
+    if state.file_browser.error_message is .Some(message) {
+        assert message.contains("Could not open")
+        assert message.contains("missing_movie.mkv")
+    } else {
+        assert false
+    }
+    assert state.session.state is .Playing
+    assert state.session.active_open_id == active_id
+    assert state.session.generation == generation
+    assert state.pending_film is .None
+    assert !state.quitting
+    assert !state.probe_active
+    assert !state.probe_launched
+}
+
+priv fn player_controls_test_film(path: std.path.OsPath) -> PlayerFilm {
+    let display_path: str = path.display_safe()
+    PlayerFilm {
+        display_path: display_path
+        path: path.clone()
+        width: 320u64
+        height: 180u64
+        sar_num: 1u64
+        sar_den: 1u64
+        duration_ns: .Some(1_000_000_000u64)
+        video_track: 1u64
+        video_extradata: []
+        video_colour: bobine.demux.ColourInfo {}
+        has_audio: false
+        audio_track: 0u64
+        audio_sample_rate: 0u32
+        audio_channels: 0u32
+        audio_extradata: []
+        audio_seek_preroll_ns: 0u64
+    }
+}
+
+test "runner invalidates main window for deferred browser ops and probe failures" {
+    provide { ui.WindowHost } {
+        let entities: Vec<bobine.browser.MemoryDirEntry> = []
+        entities.push(player_controls_test_entry(b"movie.mp4", .RegularFile, 7u64))
+        let dir_path: Vec<u8> = Vec.with_capacity(4)
+        dir_path.push_bytes(b"/dir")
+        let dirs: Vec<bobine.browser.MemoryDir> = []
+        dirs.push(bobine.browser.MemoryDir {
+            path_bytes: dir_path
+            entries: entities
+        })
+        let tree = bobine.browser.MemoryDirTree { dirs: dirs }
+        provide { bobine.browser.DirReader.Memory(tree) } {
+            let state = player_controls_test_state()
+            state.vp_w = 320.0f32
+            state.vp_h = 180.0f32
+            let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+            defer runner.close()
+            runner.set_idle_wait_ms(0u64)
+            runner.wake_now()
+            let draws: u64 = 0u64
+            let drawn_entries: u64 = 0u64
+            let drawn_error: bool = false
+            assert runner.next(
+                mut state,
+                player_declare_shell,
+                { id, s, mut v => {
+                    draws += 1u64
+                    drawn_entries = s.file_browser.filtered_indices.len()
+                    drawn_error = s.file_browser.error_message is .Some(_)
+                    player_draw_window(id, s, mut v)
+                } },
+                player_handle_msg,
+            )
+            assert draws > 0u64
+            let _ = runner.next(
+                mut state,
+                player_declare_shell,
+                { id, s, mut v => {
+                    draws += 1u64
+                    drawn_entries = s.file_browser.filtered_indices.len()
+                    drawn_error = s.file_browser.error_message is .Some(_)
+                    player_draw_window(id, s, mut v)
+                } },
+                player_handle_msg,
+            )
+            let probe_slot = std.sync.Shared.new_mutex<PlayerProbeSlot>(PlayerProbeSlot {})
+            defer std.sync.Shared.release_mutex<PlayerProbeSlot>(move probe_slot)
+            let probe_req_ch = std.sync.Channel.new<u8>(1u64)
+            defer std.sync.Channel.release<u8>(move probe_req_ch)
+            let cfg = PlayerConfig { path: std.path.OsPath.from_str("/dir/movie.mkv") }
+            state.film_path = std.path.OsPath.from_str("/dir/movie.mkv")
+            state.file_browser.open = true
+            state.overlays.open(.FileBrowser)
+            state.pending_modal_ops.push(.Browser {
+        op: .Refresh { session_id: state.browser_next_session_id }
+    })
+            let draws_before_refresh: u64 = draws
+            assert !player_runner_control_turn(
+                mut runner,
+                mut state,
+                probe_slot,
+                probe_req_ch,
+                cfg,
+            )
+            assert state.file_browser.filtered_indices.len() == 1u64
+            assert runner.next(
+                mut state,
+                player_declare_shell,
+                { id, s, mut v => {
+                    draws += 1u64
+                    drawn_entries = s.file_browser.filtered_indices.len()
+                    drawn_error = s.file_browser.error_message is .Some(_)
+                    player_draw_window(id, s, mut v)
+                } },
+                player_handle_msg,
+            )
+            assert draws > draws_before_refresh
+            assert drawn_entries == 1u64
+
+            let failed_path = std.path.OsPath.from_str("/dir/missing.mkv")
+            assert player_launch_probe_request(
+                mut state,
+                probe_slot,
+                probe_req_ch,
+                failed_path,
+                true,
+                200u64,
+            )
+            let failed_id: u64 = state.probe_open_id
+            std.sync.Shared.with_mutex<PlayerProbeSlot, ()>(
+                probe_slot,
+                |mut slot: PlayerProbeSlot| {
+                    slot.pending_request = .None
+                    slot.result = .Some(PlayerProbeOutcome {
+                        open_id: failed_id
+                        path: failed_path.clone()
+                        interactive: true
+                        result: .Err(.InvalidConfig)
+                    })
+                },
+            )
+            let draws_before_probe: u64 = draws
+            assert !player_runner_control_turn(
+                mut runner,
+                mut state,
+                probe_slot,
+                probe_req_ch,
+                cfg,
+            )
+            assert state.file_browser.error_message is .Some(_)
+            assert runner.next(
+                mut state,
+                player_declare_shell,
+                { id, s, mut v => {
+                    draws += 1u64
+                    drawn_entries = s.file_browser.filtered_indices.len()
+                    drawn_error = s.file_browser.error_message is .Some(_)
+                    player_draw_window(id, s, mut v)
+                } },
+                player_handle_msg,
+            )
+            assert draws > draws_before_probe
+            assert drawn_error
+        }
+    }
+}
+
+test "runner processes pending interactive activation before stale probe completion" {
+    provide { ui.WindowHost } {
+        let entities: Vec<bobine.browser.MemoryDirEntry> = []
+        entities.push(player_controls_test_entry(b"new.mp4", .RegularFile, 5u64))
+        let dir_path: Vec<u8> = Vec.with_capacity(4)
+        dir_path.push_bytes(b"/dir")
+        let dirs: Vec<bobine.browser.MemoryDir> = []
+        dirs.push(bobine.browser.MemoryDir {
+            path_bytes: dir_path
+            entries: entities
+        })
+        let tree = bobine.browser.MemoryDirTree { dirs: dirs }
+        provide { bobine.browser.DirReader.Memory(tree) } {
+            let state = player_controls_test_state()
+            state.vp_w = 320.0f32
+            state.vp_h = 180.0f32
+            let active_id: u64 = bobine.playback.begin_open(mut state.session)
+            assert bobine.playback.probe_succeeded(mut state.session, active_id, 0i64)
+            let active_gen: u64 = state.session.generation
+            assert bobine.playback.buffering_ready(mut state.session, active_gen)
+            assert state.session.state is .Playing
+
+            let probe_slot = std.sync.Shared.new_mutex<PlayerProbeSlot>(PlayerProbeSlot {})
+            defer std.sync.Shared.release_mutex<PlayerProbeSlot>(move probe_slot)
+            let probe_req_ch = std.sync.Channel.new<u8>(1u64)
+            defer std.sync.Channel.release<u8>(move probe_req_ch)
+            let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+            defer runner.close()
+            let cfg = PlayerConfig {
+                path: std.path.OsPath.from_str("/dir/old.mkv")
+            }
+            let old_path = std.path.OsPath.from_str("/dir/old.mkv")
+            assert player_launch_probe_request(
+                mut state,
+                probe_slot,
+                probe_req_ch,
+                old_path,
+                true,
+                10u64,
+            )
+            let old_id: u64 = state.probe_open_id
+            std.sync.Shared.with_mutex<PlayerProbeSlot, ()>(
+                probe_slot,
+                |mut slot: PlayerProbeSlot| {
+                    slot.pending_request = .None
+                    slot.result = .Some(PlayerProbeOutcome {
+                        open_id: old_id
+                        path: old_path.clone()
+                        interactive: true
+                        result: .Ok(player_controls_test_film(old_path))
+                    })
+                },
+            )
+
+            state.file_browser.open = true
+            state.browser_committed_open = true
+            state.overlays.open(.FileBrowser)
+            state.file_browser.current_dir = std.path.OsPath.from_str("/dir")
+            state.file_browser.entries.push(bobine.browser.DirEntryRaw {
+                name_bytes: {
+                    let name: Vec<u8> = Vec.with_capacity(7u64)
+                    name.push_bytes(b"new.mp4")
+                    name
+                }
+                display_name: "new.mp4"
+                kind: .RegularFile
+                size_bytes: 5u64
+                is_media: true
+            })
+            state.file_browser.filtered_indices.push(0u64)
+            player_overlay_test_arm_browser_entry(mut state, 0u64)
+
+            let replaced: bool = player_runner_control_turn(
+                mut runner,
+                mut state,
+                probe_slot,
+                probe_req_ch,
+                cfg,
+            )
+            assert !replaced
+            assert state.pending_film is .None
+            assert state.session.state is .Playing
+            assert state.session.generation == active_gen
+            assert state.probe_active
+            assert state.probe_open_id > old_id
+            assert state.pending_browser_open_path is .Some(_)
+
+            let new_id: u64 = state.probe_open_id
+            let pending_ok: bool = std.sync.Shared.with_mutex<PlayerProbeSlot, bool>(
+                probe_slot,
+                |mut slot: PlayerProbeSlot| -> bool {
+                    if slot.pending_request is .Some(req) {
+                        req.open_id == new_id
+                            && std.bytes.eq(req.path.view_of(), b"/dir/new.mp4")
+                    } else {
+                        false
+                    }
+                },
+            )
+            assert pending_ok
+            let result_cleared: bool = std.sync.Shared.with_mutex<PlayerProbeSlot, bool>(
+                probe_slot,
+                |mut slot: PlayerProbeSlot| -> bool {
+                    slot.result is .None
+                },
+            )
+            assert result_cleared
+        }
+    }
+}

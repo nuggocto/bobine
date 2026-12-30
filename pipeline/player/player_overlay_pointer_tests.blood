@@ -1,0 +1,210 @@
+namespace bobine.pipeline
+
+test "runner same-batch typing then pointer click opens displayed browser row" {
+    provide { ui.WindowHost } {
+        let dir_entries: Vec<bobine.browser.MemoryDirEntry> = []
+        dir_entries.push(player_regression_entry("sub", .Directory, 0u64))
+        dir_entries.push(player_regression_entry("clip_0.mkv", .RegularFile, 1u64))
+        dir_entries.push(player_regression_entry("clip_2.mkv", .RegularFile, 1u64))
+        let dirs: Vec<bobine.browser.MemoryDir> = []
+        dirs.push(player_provenance_dir(b"/dir", move dir_entries))
+        let tree = bobine.browser.MemoryDirTree { dirs: dirs }
+        provide { bobine.browser.DirReader.Memory(tree) } {
+            let state = player_browser_queue_state()
+            let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+            defer runner.close()
+            player_provenance_open_runner(mut runner, mut state)
+            player_provenance_open_browser_at_runner(mut runner, mut state)
+            let probe_slot = std.sync.Shared.new_mutex<PlayerProbeSlot>(PlayerProbeSlot {})
+            defer std.sync.Shared.release_mutex<PlayerProbeSlot>(move probe_slot)
+            let probe_req_ch = std.sync.Channel.new<u8>(1u64)
+            defer std.sync.Channel.release<u8>(move probe_req_ch)
+            let cfg = PlayerConfig { path: std.path.OsPath.from_str("/dir/film.mkv") }
+            assert !player_runner_control_turn(
+                mut runner,
+                mut state,
+                probe_slot,
+                probe_req_ch,
+                cfg,
+            )
+            assert std.bytes.eq(state.file_browser.current_dir.view_of(), b"/dir")
+            assert runner.next(
+                mut state,
+                player_declare_shell,
+                player_regression_runner_draw,
+                player_handle_msg,
+            )
+
+            let slot_index_opt = runner.find_slot(.Main)
+            let .Some(slot_index) = slot_index_opt else {
+                assert false
+                return
+            }
+            let leased = runner.take_slot(slot_index)
+            let .Some(slot) = move leased else {
+                assert false
+                return
+            }
+            let row_id: ui.Id =
+                player_controls_browser_row_id(state, 1u64).child("browser-open")
+            let .Some(row_rect) = slot.session.scene.rect_of(row_id) else {
+                assert false
+                runner.restore_slot(slot_index, move slot)
+                return
+            }
+            let cx: f32 = row_rect.x + row_rect.w * 0.5
+            let cy: f32 = row_rect.y + row_rect.h * 0.5
+            slot.session.scene.input_with(
+                mut state,
+                .Commit { text: "2" },
+                player_controls_scene_draw,
+                player_controls_scene_on,
+            )
+            assert state.browser_query_field.value == "2"
+            assert state.file_browser.filtered_indices.len() == 3u64
+            slot.session.scene.input_with(
+                mut state,
+                .Down { x: cx, y: cy },
+                player_controls_scene_draw,
+                player_controls_scene_on,
+            )
+            slot.session.scene.input_with(
+                mut state,
+                .Up { x: cx, y: cy },
+                player_controls_scene_draw,
+                player_controls_scene_on,
+            )
+            runner.restore_slot(slot_index, move slot)
+            assert state.pending_modal_ops.len() == 3u64
+
+            assert !player_runner_control_turn(
+                mut runner,
+                mut state,
+                probe_slot,
+                probe_req_ch,
+                cfg,
+            )
+            assert player_controls_test_path_eq(
+                state.pending_browser_open_path,
+                b"/dir/clip_0.mkv",
+            )
+            assert state.probe_active
+
+            let outcome = PlayerProbeOutcome {
+                open_id: state.probe_open_id
+                path: std.path.OsPath.from_str("/dir/clip_0.mkv")
+                interactive: true
+                result: .Err(.InvalidConfig)
+            }
+            assert !player_apply_probe_outcome(mut state, outcome)
+            assert state.file_browser.open
+            assert state.overlays.is_open(.FileBrowser)
+            assert state.file_browser.error_message is .Some(_)
+            assert state.file_browser.query == ""
+            let contains_clip_0 = false
+            for pos in 0..state.file_browser.filtered_indices.len() {
+                let entry_index: u64 = state.file_browser.filtered_indices[pos]
+                if entry_index < state.file_browser.entries.len()
+                    && std.bytes.eq(
+                        state.file_browser.entries[entry_index].name_bytes.view_of(),
+                        b"clip_0.mkv",
+                    ) {
+                    contains_clip_0 = true
+                }
+            }
+            assert contains_clip_0
+            let selected = state.file_browser.selected_entry()
+            let .Some(entry) = selected else {
+                assert false
+                return
+            }
+            assert std.bytes.eq(entry.name_bytes.view_of(), b"clip_0.mkv")
+        }
+    }
+}
+
+test "runner same-batch typing then pointer click runs displayed palette row" {
+    provide { ui.WindowHost } {
+        let state = player_controls_test_state()
+        state.vp_w = 960.0f32
+        state.vp_h = 540.0f32
+        let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+        defer runner.close()
+        player_provenance_open_runner(mut runner, mut state)
+        let _ = runner.send(
+            mut state,
+            .Main,
+            .ShortcutCommand { id: .OpenCommandPalette },
+            player_handle_msg,
+        )
+        assert runner.next(
+            mut state,
+            player_declare_shell,
+            player_regression_runner_draw,
+            player_handle_msg,
+        )
+        assert state.palette.open
+        assert state.palette.matches[2u64].command is .SeekForward
+
+        let slot_index_opt = runner.find_slot(.Main)
+        let .Some(slot_index) = slot_index_opt else {
+            assert false
+            return
+        }
+        let leased = runner.take_slot(slot_index)
+        let .Some(slot) = move leased else {
+            assert false
+            return
+        }
+        let row_id: ui.Id = player_controls_palette_row_id(state, .SeekForward)
+            .child("palette-pick")
+        let .Some(row_rect) = slot.session.scene.rect_of(row_id) else {
+            assert false
+            runner.restore_slot(slot_index, move slot)
+            return
+        }
+        let cx: f32 = row_rect.x + row_rect.w * 0.5
+        let cy: f32 = row_rect.y + row_rect.h * 0.5
+        slot.session.scene.input_with(
+            mut state,
+            .Commit { text: "q" },
+            player_controls_scene_draw,
+            player_controls_scene_on,
+        )
+        assert state.palette_query_field.value == "q"
+        assert state.palette.matches[2u64].command is .SeekForward
+        slot.session.scene.input_with(
+            mut state,
+            .Down { x: cx, y: cy },
+            player_controls_scene_draw,
+            player_controls_scene_on,
+        )
+        slot.session.scene.input_with(
+            mut state,
+            .Up { x: cx, y: cy },
+            player_controls_scene_draw,
+            player_controls_scene_on,
+        )
+        runner.restore_slot(slot_index, move slot)
+
+        let probe_slot = std.sync.Shared.new_mutex<PlayerProbeSlot>(PlayerProbeSlot {})
+        defer std.sync.Shared.release_mutex<PlayerProbeSlot>(move probe_slot)
+        let probe_req_ch = std.sync.Channel.new<u8>(1u64)
+        defer std.sync.Channel.release<u8>(move probe_req_ch)
+        let cfg = PlayerConfig { path: std.path.OsPath.from_str("/dir/film.mkv") }
+        provide { bobine.browser.DirReader.Memory(bobine.browser.MemoryDirTree { dirs: [] }) } {
+            assert !player_runner_control_turn(
+                mut runner,
+                mut state,
+                probe_slot,
+                probe_req_ch,
+                cfg,
+            )
+        }
+        assert state.pending_seek_delta_ns == 5_000_000_000i64
+        assert !state.quitting
+        assert !state.palette.open
+        assert !state.overlays.is_open(.Palette)
+        assert state.pending_modal_ops.is_empty()
+    }
+}

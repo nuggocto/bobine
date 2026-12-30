@@ -1,0 +1,739 @@
+namespace bobine.pipeline
+
+@derive(Copy, Eq)
+priv enum PlayerHandoffTarget {
+    None
+    Browser
+    Palette
+    Shortcuts
+    Canvas
+}
+
+priv struct PlayerModalReplayState {
+    browser_field: ui.TextField
+    browser_post_nav: bool
+    browser_session_open: bool
+    active_browser_session_id: u64
+    next_browser_session_id: u64
+    palette_field: ui.TextField
+    palette_session_open: bool
+    active_palette_session_id: u64
+    next_palette_session_id: u64
+    shortcuts_session_open: bool
+    active_shortcuts_session_id: u64
+    next_shortcuts_session_id: u64
+    handoff_target: PlayerHandoffTarget = .None
+    handoff_focus: PlayerHandoffFocus = .Default
+    handoff_focus_explicit: bool = false
+    handoff_capture_active: bool = false
+    browser_closed_in_batch: bool = false
+    palette_closed_in_batch: bool = false
+    opened_browser_from_palette: bool = false
+    reopened_browser: bool = false
+    reopened_palette: bool = false
+    palette_cmd: Option<bobine.controls.CommandId> = .None
+    fs_active: bool = false
+    need_quit: bool = false
+}
+
+priv fn player_modal_clear_handoff(mut r: PlayerModalReplayState) {
+    r.handoff_target = .None
+    r.handoff_focus = .Default
+    r.handoff_focus_explicit = false
+    r.handoff_capture_active = false
+}
+
+priv fn player_modal_bump_browser_session(mut r: PlayerModalReplayState) {
+    if r.browser_session_open {
+        r.active_browser_session_id = r.next_browser_session_id
+        r.next_browser_session_id += 1u64
+    }
+}
+
+priv fn player_modal_bump_palette_session(mut r: PlayerModalReplayState) {
+    if r.palette_session_open {
+        r.active_palette_session_id = r.next_palette_session_id
+        r.next_palette_session_id += 1u64
+    }
+}
+
+priv fn player_overlays_id() -> ui.Id {
+    ui.Id.root().child("player-root").child("overlays")
+}
+
+priv fn player_palette_close_id(session_id: u64) -> ui.Id {
+    ui.Id.root()
+        .child("player-root")
+        .child("overlays")
+        .child("palette-modal")
+        .child("palette-center")
+        .child("palette-dialog")
+        .child("palette-header")
+        .index(session_id)
+        .child("palette-close")
+}
+
+priv fn player_shortcuts_close_id(session_id: u64) -> ui.Id {
+    ui.Id.root()
+        .child("player-root")
+        .child("overlays")
+        .child("shortcuts-modal")
+        .child("shortcuts-center")
+        .child("shortcuts-dialog")
+        .child("shortcuts-header")
+        .index(session_id)
+        .child("shortcuts-close")
+}
+
+priv fn player_modal_command_changes_modal(cmd: bobine.controls.CommandId) -> bool {
+    cmd is .OpenFileBrowser
+        || cmd is .OpenCommandPalette
+        || cmd is .OpenShortcuts
+        || cmd is .Quit
+}
+
+priv fn player_browser_op_is_pointer_click(
+    op: PlayerBrowserDeferredOp,
+) -> bool {
+    match op {
+        .FieldOp { op: field_op } => match field_op {
+            .PointerClick { .. } => true
+            _ => false
+        }
+        _ => false
+    }
+}
+
+/// Routes trailing ops to the newly exposed surface after a modal closes mid-handoff.
+priv fn player_modal_retarget_after_close(mut r: PlayerModalReplayState) {
+    if r.palette_session_open {
+        r.handoff_target = .Palette
+        r.handoff_focus = .PaletteQuery
+    } else if r.browser_session_open {
+        r.handoff_target = .Browser
+        r.handoff_focus = .BrowserQuery
+    } else if r.shortcuts_session_open {
+        r.handoff_target = .Shortcuts
+        r.handoff_focus = .ShortcutsNone
+    } else {
+        r.handoff_target = .Canvas
+        r.handoff_focus = .Default
+    }
+}
+
+priv fn player_modal_retarget_after_browser_close(
+    mut r: PlayerModalReplayState,
+) {
+    player_modal_retarget_after_close(mut r)
+}
+
+priv fn player_modal_retarget_after_palette_close(
+    mut r: PlayerModalReplayState,
+) {
+    player_modal_retarget_after_close(mut r)
+}
+
+priv fn player_modal_retarget_after_shortcuts_close(
+    mut r: PlayerModalReplayState,
+) {
+    player_modal_retarget_after_close(mut r)
+}
+
+priv fn player_modal_close_browser_in_replay(
+    mut state: PlayerState,
+    mut r: PlayerModalReplayState,
+) {
+    if r.browser_session_open {
+        r.browser_closed_in_batch = true
+    }
+    r.browser_session_open = false
+    state.file_browser.close()
+    state.overlays.close(.FileBrowser)
+    state.browser_pointer_dragging = false
+    state.browser_query_focused = false
+    player_modal_retarget_after_browser_close(mut r)
+}
+
+priv fn player_modal_close_palette_in_replay(
+    mut state: PlayerState,
+    mut r: PlayerModalReplayState,
+) {
+    if r.palette_session_open {
+        r.palette_closed_in_batch = true
+    }
+    r.palette_session_open = false
+    r.palette_field = ui.TextField {}
+    state.palette.close_palette()
+    state.overlays.close(.Palette)
+    state.palette_opened_in_batch = false
+    state.palette_query_focused = false
+    player_modal_retarget_after_palette_close(mut r)
+}
+
+priv fn player_modal_close_shortcuts_in_replay(
+    mut state: PlayerState,
+    mut r: PlayerModalReplayState,
+) {
+    r.shortcuts_session_open = false
+    state.shortcuts.cancel_capture()
+    state.shortcuts_panel_open = false
+    state.overlays.close(.ShortcutCapture)
+    state.overlays.close(.Menu)
+    player_clear_pointer_drags(mut state)
+    player_modal_retarget_after_shortcuts_close(mut r)
+    if r.handoff_focus is .PaletteQuery {
+        r.handoff_focus_explicit = true
+        state.palette_query_focused = true
+    } else if r.handoff_focus is .BrowserQuery {
+        r.handoff_focus_explicit = true
+        state.browser_query_focused = true
+    }
+}
+
+priv fn player_pending_changes_focus_or_modal(state: PlayerState) -> bool {
+    for i in 0..state.pending_modal_ops.len() {
+        match state.pending_modal_ops[i].clone() {
+            .Browser { op } => {
+                let changes_focus: bool = match op {
+                    .Tab | .ShiftTab | .ActivateSelected
+                    | .ActivateEntry { entry: _ } => true,
+                    _ => false,
+                }
+                if changes_focus {
+                    return true
+                }
+            }
+            .Palette { op } => {
+                if op is .Tab || op is .ShiftTab || op is .ActivateSelected {
+                    return true
+                }
+            }
+            .ShortcutsNav { op } => {
+                let changes_focus: bool = match op {
+                    .Tab | .ShiftTab | .Escape | .Close { session_id: _ } => true,
+                    _ => false,
+                }
+                if changes_focus {
+                    return true
+                }
+            }
+            .ModalEscape
+            | .ModalFocusButton { focus: _, session_id: _, identity: _ }
+            | .BrowserDismiss { cancels_pending: _, session_id: _ }
+            | .PaletteDismiss { cancels_pending: _, session_id: _ }
+            | .ShortcutsDismiss
+            | .PaletteOpen { session_id: _ }
+            | .ShortcutsOpen { session_id: _ }
+            | .PaletteActivateCommand {
+                cmd: _
+                session_id: _
+                target_session_id: _
+            } => {
+                return true
+            }
+            _ => ()
+        }
+    }
+    false
+}
+
+priv fn player_modal_button_on_input(
+    state: PlayerState,
+    button_focus: PlayerHandoffFocus,
+    button_session_id: u64,
+    identity: PlayerModalButtonIdentity,
+    move ev: ui.InputEvent,
+) -> ui.Reply<PlayerMsg> {
+    match ev.kind {
+        ui.InputKind.Wheel { dx: _, dy, precise: _ } => {
+            if player_handoff_focus_is_browser_button(button_focus) {
+                return player_wheel_reply(dy)
+            }
+            if player_handoff_focus_is_palette_button(button_focus) {
+                return player_palette_wheel_reply(dy)
+            }
+            if player_handoff_focus_is_shortcuts_button(button_focus) {
+                return player_shortcuts_wheel_reply(dy)
+            }
+        }
+        _ => ()
+    }
+    let has_pending: bool = !state.pending_modal_ops.is_empty()
+    if has_pending && ev.kind is ui.InputKind.Focus {
+        return .Send(PlayerMsg.ModalButtonFocus {
+            focus: button_focus
+            session_id: button_session_id
+            identity: identity.clone()
+        })
+    }
+    if !has_pending {
+        return .Pass
+    }
+    match ev.kind {
+        ui.InputKind.Key { key, repeat: _ } => {
+            if key is ui.KeyIn.Enter
+                && player_mods_none(ev.mods)
+                && !player_pending_changes_focus_or_modal(state) {
+                return .Pass
+            }
+            player_root_on_input(state, move ev)
+        }
+        ui.InputKind.Text { text: _ } => {
+            player_root_on_input(state, move ev)
+        }
+        _ => .Pass,
+    }
+}
+
+priv fn player_modal_resolve_browser_entry_focus(
+    state: PlayerState,
+    dir: std.path.OsPath,
+    name_bytes: Vec<u8>,
+) -> PlayerHandoffFocus {
+    if !std.bytes.eq(dir.view_of(), state.file_browser.current_dir.view_of()) {
+        return .BrowserNone
+    }
+    let (start, end) = player_handoff_browser_window(state)
+    let pos: u64 = start
+    while pos < end {
+        let entry_index: u64 = state.file_browser.filtered_indices[pos]
+        if entry_index < state.file_browser.entries.len()
+            && std.bytes.eq(
+                state.file_browser.entries[entry_index].name_bytes.view_of(),
+                name_bytes.view_of(),
+            ) {
+            return .BrowserRow { pos: pos }
+        }
+        pos += 1u64
+    }
+    .BrowserNone
+}
+
+priv fn player_modal_resolve_palette_command_focus(
+    state: PlayerState,
+    cmd: bobine.controls.CommandId,
+) -> PlayerHandoffFocus {
+    let (start, end) = player_handoff_palette_window(state)
+    let pos: u64 = start
+    while pos < end {
+        if state.palette.matches[pos].command == cmd {
+            return .PaletteRow { pos: pos }
+        }
+        pos += 1u64
+    }
+    .PaletteNone
+}
+
+priv fn player_modal_apply_button_focus(
+    mut state: PlayerState,
+    mut r: PlayerModalReplayState,
+    focus: PlayerHandoffFocus,
+    session_id: u64,
+    identity: PlayerModalButtonIdentity,
+) {
+    if player_handoff_focus_is_browser_button(focus) {
+        if r.browser_session_open
+            && !r.palette_session_open
+            && !r.shortcuts_session_open
+            && (session_id == 0u64
+                || session_id == r.active_browser_session_id) {
+            let target: PlayerHandoffFocus = match identity.clone() {
+                .BrowserEntry { dir, name_bytes } => {
+                    player_modal_resolve_browser_entry_focus(
+                        state,
+                        dir,
+                        name_bytes,
+                    )
+                }
+                _ => focus,
+            }
+            r.handoff_focus = target
+            r.handoff_focus_explicit = true
+            state.browser_query_focused = false
+        }
+    } else if player_handoff_focus_is_palette_button(focus) {
+        if r.palette_session_open
+            && !r.shortcuts_session_open
+            && (session_id == 0u64
+                || session_id == r.active_palette_session_id) {
+            let target: PlayerHandoffFocus = match identity.clone() {
+                .PaletteCommand { cmd } => {
+                    player_modal_resolve_palette_command_focus(state, cmd)
+                }
+                _ => focus,
+            }
+            r.handoff_focus = target
+            r.handoff_focus_explicit = true
+            state.palette_query_focused = false
+        }
+    } else if player_handoff_focus_is_shortcuts_button(focus) {
+        if r.shortcuts_session_open
+            && !state.shortcuts.is_capturing()
+            && !r.handoff_capture_active
+            && (session_id == 0u64
+                || session_id == r.active_shortcuts_session_id) {
+            r.handoff_focus = focus
+            r.handoff_focus_explicit = true
+        }
+    }
+}
+
+priv fn player_modal_field_key_reply(
+    browser: bool,
+    key: ui.KeyIn,
+    repeat: bool,
+    mods: ui.Mods,
+    time_ns: u64,
+    pending_activate: bool,
+) -> ui.Reply<PlayerMsg> {
+    let bare_escape: bool = key is ui.KeyIn.Escape
+        && !mods.shift
+        && !mods.cmd
+        && !mods.ctrl
+        && !mods.opt
+    if bare_escape {
+        return .Pass
+    }
+    if !repeat && player_mods_none(mods) {
+        let nav_msg: Option<PlayerMsg> = if browser {
+            match key {
+                ui.KeyIn.Up => .Some(PlayerMsg.BrowserUp)
+                ui.KeyIn.Down => .Some(PlayerMsg.BrowserDown)
+                ui.KeyIn.Home => .Some(PlayerMsg.BrowserHome)
+                ui.KeyIn.End => .Some(PlayerMsg.BrowserEnd)
+                ui.KeyIn.PageUp => .Some(PlayerMsg.BrowserPageUp)
+                ui.KeyIn.PageDown => .Some(PlayerMsg.BrowserPageDown)
+                _ => .None
+            }
+        } else {
+            match key {
+                ui.KeyIn.Up => .Some(PlayerMsg.PaletteUp)
+                ui.KeyIn.Down => .Some(PlayerMsg.PaletteDown)
+                ui.KeyIn.Home => .Some(PlayerMsg.PaletteHome)
+                ui.KeyIn.End => .Some(PlayerMsg.PaletteEnd)
+                ui.KeyIn.PageUp => .Some(PlayerMsg.PalettePageUp)
+                ui.KeyIn.PageDown => .Some(PlayerMsg.PalettePageDown)
+                _ => .None
+            }
+        }
+        match nav_msg {
+            .Some(msg) => return .Send(move msg)
+            .None => ()
+        }
+    }
+    match ui.edit_key(key, mods) {
+        .Move { unit, right, extend } => {
+            return player_field_op_reply(
+                browser,
+                .MoveCaret {
+                    right: right
+                    extend: extend
+                    unit: unit
+                    mods: mods
+                },
+            )
+        }
+        .Delete { unit, right } => {
+            if unit is .Grapheme {
+                if right {
+                    return player_field_op_reply(
+                        browser,
+                        .ForwardDelete { time_ns: time_ns, mods: mods },
+                    )
+                }
+                return player_field_op_reply(
+                    browser,
+                    .Backspace { time_ns: time_ns, mods: mods },
+                )
+            }
+            return player_field_op_reply(
+                browser,
+                .DeleteUnit {
+                    right: right
+                    unit: unit
+                    time_ns: time_ns
+                    mods: mods
+                },
+            )
+        }
+        .SelectAll => {
+            return player_field_op_reply(
+                browser,
+                .SelectAll { key: key, mods: mods },
+            )
+        }
+        .Undo => {
+            return player_field_op_reply(
+                browser,
+                .Undo { time_ns: time_ns, key: key, mods: mods },
+            )
+        }
+        .Redo => {
+            return player_field_op_reply(
+                browser,
+                .Redo { time_ns: time_ns, key: key, mods: mods },
+            )
+        }
+        .Copy => {
+            return player_field_op_reply(
+                browser,
+                .Copy { key: key, mods: mods },
+            )
+        }
+        .Cut => {
+            return player_field_op_reply(
+                browser,
+                .Cut { time_ns: time_ns, key: key, mods: mods },
+            )
+        }
+        .Paste => {
+            return player_field_op_reply(
+                browser,
+                .PasteClipboard { time_ns: time_ns, key: key, mods: mods },
+            )
+        }
+        .Pass => ()
+    }
+    let tab_handoff: bool = key is ui.KeyIn.Tab
+        && !mods.cmd
+        && !mods.ctrl
+        && !mods.opt
+    if key is ui.KeyIn.Space && !mods.cmd && !mods.ctrl {
+        return player_field_op_reply(
+            browser,
+            .Type { text: " ", time_ns: time_ns, mods: mods },
+        )
+    }
+    match key {
+        ui.KeyIn.Char { ch } => {
+            if !mods.cmd && !mods.ctrl && !mods.opt && ch >= 32u32 {
+                return player_field_op_reply(
+                    browser,
+                    .Type {
+                        text: std.text.from_scalar(ch)
+                        time_ns: time_ns
+                        mods: mods
+                    },
+                )
+            }
+        }
+        _ => ()
+    }
+    if !tab_handoff
+        && !repeat
+        && (pending_activate || !player_modal_shortcut_mods_allowed(mods)) {
+        if browser {
+            return .Send(PlayerMsg.BrowserRawKey { key: key, mods: mods })
+        }
+        return .Send(PlayerMsg.PaletteRawKey { key: key, mods: mods })
+    }
+    .Pass
+}
+
+/// Intercepts pre-paint modal clicks so a newly opened query field keeps focus until it is laid out.
+priv fn player_root_on_input(
+    state: PlayerState,
+    move ev: ui.InputEvent,
+) -> ui.Reply<PlayerMsg> {
+    match ev.kind {
+        ui.InputKind.Key { key, repeat } => {
+            if !state.pending_modal_ops.is_empty() {
+                let no_command_mods: bool = !ev.mods.cmd
+                    && !ev.mods.ctrl
+                    && !ev.mods.opt
+                if key is ui.KeyIn.Tab && no_command_mods {
+                    match state.overlays.topmost() {
+                        .Some(.FileBrowser) => {
+                            if ev.mods.shift {
+                                return .Send(PlayerMsg.BrowserShiftTabHandoff)
+                            }
+                            return .Send(PlayerMsg.BrowserTabHandoff)
+                        }
+                        .Some(.Palette) => {
+                            if ev.mods.shift {
+                                return .Send(PlayerMsg.PaletteShiftTabHandoff)
+                            }
+                            return .Send(PlayerMsg.PaletteTabHandoff)
+                        }
+                        .Some(.Menu) => {
+                            if ev.mods.shift {
+                                return .Send(PlayerMsg.ShortcutsShiftTabHandoff)
+                            }
+                            return .Send(PlayerMsg.ShortcutsTabHandoff)
+                        }
+                        _ => ()
+                    }
+                }
+                if player_shortcuts_panel_active(state) {
+                    if key is ui.KeyIn.Escape && player_mods_none(ev.mods) {
+                        return .Send(PlayerMsg.Escape)
+                    }
+                    if key is ui.KeyIn.Enter && player_mods_none(ev.mods) {
+                        return .Send(PlayerMsg.ShortcutsActivate)
+                    }
+                    if key is ui.KeyIn.Space && player_mods_none(ev.mods) {
+                        return .Send(PlayerMsg.ShortcutsSpace)
+                    }
+                    if player_shortcuts_pending_nav_key(key)
+                        && player_mods_none(ev.mods) {
+                        return .Pass
+                    }
+                    return .Send(PlayerMsg.ShortcutCaptureKey {
+                        key: key
+                        mods: ev.mods
+                    })
+                }
+                match state.overlays.topmost() {
+                    .Some(.FileBrowser) => {
+                        if key is ui.KeyIn.Enter && player_mods_none(ev.mods) {
+                            return .Send(PlayerMsg.BrowserActivate)
+                        }
+                        return player_modal_field_key_reply(
+                            true,
+                            key,
+                            repeat,
+                            ev.mods,
+                            ev.time_ns,
+                            player_has_pending_browser_activate(state),
+                        )
+                    }
+                    .Some(.Palette) => {
+                        if key is ui.KeyIn.Enter && player_mods_none(ev.mods) {
+                            return .Send(PlayerMsg.PaletteActivate)
+                        }
+                        return player_modal_field_key_reply(
+                            false,
+                            key,
+                            repeat,
+                            ev.mods,
+                            ev.time_ns,
+                            player_has_pending_palette_activate(state),
+                        )
+                    }
+                    _ => ()
+                }
+            }
+        }
+        ui.InputKind.Text { text } => {
+            if !state.pending_modal_ops.is_empty()
+                && !text.is_empty()
+                && !ev.mods.cmd
+                && !ev.mods.ctrl {
+                if player_shortcuts_panel_active(state) {
+                    return .Send(PlayerMsg.ShortcutCaptureText {
+                        text: text.clone()
+                        mods: ev.mods
+                    })
+                }
+                if state.overlays.topmost() is .Some(.FileBrowser) {
+                    return player_field_op_reply(
+                        true,
+                        .Type {
+                            text: text.clone()
+                            time_ns: ev.time_ns
+                            mods: ev.mods
+                        },
+                    )
+                }
+                if state.overlays.topmost() is .Some(.Palette) {
+                    return player_field_op_reply(
+                        false,
+                        .Type {
+                            text: text.clone()
+                            time_ns: ev.time_ns
+                            mods: ev.mods
+                        },
+                    )
+                }
+            }
+        }
+        _ => ()
+    }
+    match ev.kind {
+        ui.InputKind.Down { button, clicks } => {
+            if state.shortcuts.is_capturing() {
+                return .Send(PlayerMsg.FocusTopOverlay)
+            }
+            if !(button is .Left) {
+                return .Pass
+            }
+            let top = state.overlays.topmost()
+            let palette_active: bool = state.palette_opened_in_batch
+                && top is .Some(.Palette)
+            let browser_active: bool = state.browser_opened_in_batch
+                && top is .Some(.FileBrowser)
+            if !palette_active && !browser_active {
+                return .Pass
+            }
+            let is_browser: bool = browser_active
+            let (_dialog, field, pad_left) =
+                player_modal_query_field_rect(state.vp_w, state.vp_h, is_browser)
+            let win_x: f32 = ev.rect.x + ev.x
+            let win_y: f32 = ev.rect.y + ev.y
+            let inside: bool = win_x >= field.x
+                && win_x <= field.x + field.w
+                && win_y >= field.y
+                && win_y <= field.y + field.h
+            if !inside {
+                return .Take
+            }
+            let local_x: f32 = win_x - field.x - pad_left
+            let field_w: f32 = if field.w > pad_left * 2.0f32 {
+                field.w - pad_left * 2.0f32
+            } else {
+                0.0f32
+            }
+            let was_focused: bool = if is_browser {
+                state.browser_query_focused
+            } else {
+                state.palette_query_focused
+            }
+            return player_field_op_reply(is_browser, .PointerClick {
+                local_x: local_x
+                extend: ev.mods.shift
+                clicks: clicks
+                field_w: field_w
+                time_ns: ev.time_ns
+                was_focused: was_focused
+            })
+        }
+        ui.InputKind.Move => {
+            let is_browser: bool = state.browser_pointer_dragging
+            if !is_browser && !state.palette_pointer_dragging {
+                return .Pass
+            }
+            let (_dialog, field, pad_left) =
+                player_modal_query_field_rect(state.vp_w, state.vp_h, is_browser)
+            let win_x: f32 = ev.rect.x + ev.x
+            let local_x: f32 = win_x - field.x - pad_left
+            let field_w: f32 = if field.w > pad_left * 2.0f32 {
+                field.w - pad_left * 2.0f32
+            } else {
+                0.0f32
+            }
+            return player_field_op_reply(
+                is_browser,
+                .PointerDrag { local_x: local_x, field_w: field_w },
+            )
+        }
+        ui.InputKind.Up { button } => {
+            if button is .Left && state.browser_pointer_dragging {
+                return .Send(PlayerMsg.BrowserPointerUp)
+            }
+            if button is .Left && state.palette_pointer_dragging {
+                return .Send(PlayerMsg.PalettePointerUp)
+            }
+            .Pass
+        }
+        ui.InputKind.Cancel => {
+            if state.browser_pointer_dragging {
+                return .Send(PlayerMsg.BrowserPointerUp)
+            }
+            if state.palette_pointer_dragging {
+                return .Send(PlayerMsg.PalettePointerUp)
+            }
+            .Pass
+        }
+        _ => .Pass,
+    }
+}

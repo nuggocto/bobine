@@ -1,0 +1,461 @@
+namespace bobine.pipeline
+
+priv fn player_reset_palette_query(mut state: PlayerState) {
+    state.palette_query_field = ui.TextField {}
+    state.palette_committed_field = ui.TextField {}
+    state.palette_committed_query = ""
+}
+
+priv fn player_palette_field_focus_changed(mut state: PlayerState, focused: bool) {
+    state.palette_query_focused = focused
+    state.query_blurred_in_batch = !focused
+}
+
+priv fn player_palette_move_page_up(mut state: PlayerState) {
+    let step: u64 = player_palette_visible_rows_for_state(state)
+    let amount: u64 = if step == 0u64 { 1u64 } else { step }
+    if amount >= state.palette.selected {
+        state.palette.selected = 0u64
+    } else {
+        state.palette.selected -= amount
+    }
+    state.palette_scroll_detached = false
+    player_palette_sync_scroll(mut state)
+}
+
+priv fn player_palette_move_page_down(mut state: PlayerState) {
+    let total: u64 = state.palette.matches.len()
+    let step: u64 = player_palette_visible_rows_for_state(state)
+    let amount: u64 = if step == 0u64 { 1u64 } else { step }
+    if total == 0u64 {
+        state.palette.selected = 0u64
+    } else {
+        let max_index: u64 = total - 1u64
+        let next: u64 = std.u64.saturating_add(state.palette.selected, amount)
+        state.palette.selected = if next > max_index { max_index } else { next }
+    }
+    state.palette_scroll_detached = false
+    player_palette_sync_scroll(mut state)
+}
+
+priv fn player_palette_field_op(
+    mut state: PlayerState,
+    move op: PlayerFieldOp,
+) {
+    player_apply_field_op(mut state.palette_query_field, op.clone())
+    state.pending_modal_ops.push(.Palette { op: .FieldOp { op: op } })
+}
+
+priv fn player_palette_raw_key(
+    mut state: PlayerState,
+    key: ui.KeyIn,
+    mods: ui.Mods,
+) {
+    if !(state.overlays.topmost() is .Some(.Palette)) {
+        return
+    }
+    state.pending_modal_ops.push(.Palette { op: .RawKey { key: key, mods: mods } })
+}
+
+priv fn player_has_pending_palette_activate(state: PlayerState) -> bool {
+    if !(state.palette.open && state.overlays.topmost() is .Some(.Palette)) {
+        return false
+    }
+    for i in 0..state.pending_modal_ops.len() {
+        let op: PlayerModalOp = state.pending_modal_ops[i].clone()
+        match move op {
+            .Palette { op: palette_op } => {
+                if palette_op is .ActivateSelected
+                    || player_palette_op_is_space(palette_op) {
+                    return true
+                }
+            }
+            .PaletteActivateCommand { cmd: _, session_id: _, target_session_id: _ } => {
+                return true
+            }
+            _ => ()
+        }
+    }
+    false
+}
+
+priv fn player_palette_field_changed(
+    mut state: PlayerState,
+    change: ui.FieldChange,
+) {
+    let operation: ui.FieldOperation = change.operation
+    let selection: ui.doc.Selection = change.selection
+    let text: str = change.text.clone()
+    let time_ns: u64 = change.time_ns
+    let _ = state.palette_query_field.apply_change(change)
+    state.pending_modal_ops.push(.Palette {
+        op: .FieldOp {
+            op: .NativeChange { operation, selection, text, time_ns }
+        }
+    })
+}
+
+priv fn player_palette_up(mut state: PlayerState) {
+    if !(state.overlays.topmost() is .Some(.Palette)) {
+        return
+    }
+    if !state.pending_modal_ops.is_empty() {
+        state.pending_modal_ops.push(.Palette { op: .MoveUp })
+        return
+    }
+    state.palette.move_up()
+    state.palette_scroll_detached = false
+    player_palette_sync_scroll(mut state)
+}
+
+priv fn player_palette_down(mut state: PlayerState) {
+    if !(state.overlays.topmost() is .Some(.Palette)) {
+        return
+    }
+    if !state.pending_modal_ops.is_empty() {
+        state.pending_modal_ops.push(.Palette { op: .MoveDown })
+        return
+    }
+    state.palette.move_down()
+    state.palette_scroll_detached = false
+    player_palette_sync_scroll(mut state)
+}
+
+priv fn player_palette_home(mut state: PlayerState) {
+    if !(state.overlays.topmost() is .Some(.Palette)) {
+        return
+    }
+    if !state.pending_modal_ops.is_empty() {
+        state.pending_modal_ops.push(.Palette { op: .MoveHome })
+        return
+    }
+    state.palette.move_home()
+    state.palette_scroll_top = 0u64
+    state.palette_scroll_detached = false
+}
+
+priv fn player_palette_end(mut state: PlayerState) {
+    if !(state.overlays.topmost() is .Some(.Palette)) {
+        return
+    }
+    if !state.pending_modal_ops.is_empty() {
+        state.pending_modal_ops.push(.Palette { op: .MoveEnd })
+        return
+    }
+    state.palette.move_end()
+    state.palette_scroll_detached = false
+    player_palette_sync_scroll(mut state)
+}
+
+priv fn player_palette_page_up(mut state: PlayerState) {
+    if !(state.overlays.topmost() is .Some(.Palette)) {
+        return
+    }
+    if !state.pending_modal_ops.is_empty() {
+        state.pending_modal_ops.push(.Palette { op: .PageUp })
+        return
+    }
+    player_palette_move_page_up(mut state)
+}
+
+priv fn player_palette_page_down(mut state: PlayerState) {
+    if !(state.overlays.topmost() is .Some(.Palette)) {
+        return
+    }
+    if !state.pending_modal_ops.is_empty() {
+        state.pending_modal_ops.push(.Palette { op: .PageDown })
+        return
+    }
+    player_palette_move_page_down(mut state)
+}
+
+priv fn player_palette_activate(mut state: PlayerState) {
+    if !(state.overlays.topmost() is .Some(.Palette)) {
+        return
+    }
+    state.pending_modal_ops.push(.Palette { op: .ActivateSelected })
+}
+
+priv struct PlayerPaletteStepResult {
+    changed: bool
+    cmd: Option<bobine.controls.CommandId>
+    trailing_browser_ops: Vec<PlayerBrowserDeferredOp>
+}
+
+priv fn player_palette_op_is_pointer_click(
+    op: PlayerPaletteDeferredOp,
+) -> bool {
+    match op {
+        .FieldOp { op: field_op } => match field_op {
+            .PointerClick { .. } => true
+            _ => false
+        }
+        _ => false
+    }
+}
+
+priv fn player_palette_op_to_browser(
+    move op: PlayerPaletteDeferredOp,
+) -> Option<PlayerBrowserDeferredOp> {
+    match move op {
+        .FieldOp { op: field_op } => {
+            match move field_op {
+                .NativeChange { operation, selection, text, time_ns } => {
+                    if operation is .Select {
+                        .None
+                    } else {
+                        .Some(.FieldOp {
+                            op: .NativeChange {
+                                operation: operation
+                                selection: selection
+                                text: text
+                                time_ns: time_ns
+                            }
+                        })
+                    }
+                }
+                other => .Some(.FieldOp { op: other })
+            }
+        }
+        .MoveUp => .Some(.MoveUp)
+        .MoveDown => .Some(.MoveDown)
+        .MoveHome => .Some(.MoveHome)
+        .MoveEnd => .Some(.MoveEnd)
+        .PageUp => .Some(.PageUp)
+        .PageDown => .Some(.PageDown)
+        .ActivateSelected => .Some(.ActivateSelected)
+        .Scroll { delta } => .Some(.Scroll { delta: delta })
+        .RawKey { key, mods } => .Some(.RawKey { key: key, mods: mods })
+        .ShiftTab => .Some(.ShiftTab)
+        .Tab => .Some(.Tab)
+    }
+}
+
+priv fn player_field_op_to_canvas_key(
+    move field_op: PlayerFieldOp,
+) -> Option<(ui.KeyIn, ui.Mods)> {
+    match move field_op {
+        .Copy { key, mods } => .Some((key, mods))
+        .Cut { time_ns: _, key, mods } => .Some((key, mods))
+        .PasteClipboard { time_ns: _, key, mods } => .Some((key, mods))
+        .SelectAll { key, mods } => .Some((key, mods))
+        .Undo { time_ns: _, key, mods } => .Some((key, mods))
+        .Redo { time_ns: _, key, mods } => .Some((key, mods))
+        .Backspace { time_ns: _, mods } => .Some((ui.KeyIn.Backspace, mods))
+        .ForwardDelete { time_ns: _, mods } => .Some((ui.KeyIn.Delete, mods))
+        .Type { text, time_ns: _, mods } => {
+            if text == " " {
+                .Some((ui.KeyIn.Space, mods))
+            } else {
+                let decoded = std.text.decode_char(text, 0u64)
+                if decoded.c != 0u32 && decoded.len == text.len() {
+                    .Some((ui.KeyIn.Char { ch: decoded.c }, mods))
+                } else {
+                    .None
+                }
+            }
+        }
+        .MoveCaret { right, extend: _, unit, mods } => {
+            if unit is .Line {
+                let key: ui.KeyIn = if right {
+                    .End
+                } else {
+                    .Home
+                }
+                .Some((key, mods))
+            } else {
+                let key: ui.KeyIn = if right {
+                    .Right
+                } else {
+                    .Left
+                }
+                .Some((key, mods))
+            }
+        }
+        .DeleteUnit { right, unit: _, time_ns: _, mods } => {
+            let key: ui.KeyIn = if right {
+                .Delete
+            } else {
+                .Backspace
+            }
+            .Some((key, mods))
+        }
+        .NativeChange { operation, selection: _, text, time_ns: _ } => {
+            match operation {
+                .Type | .Commit => {
+                    if text == " " {
+                        .Some((ui.KeyIn.Space, ui.Mods {}))
+                    } else {
+                        let decoded = std.text.decode_char(text, 0u64)
+                        if decoded.c != 0u32 && decoded.len == text.len() {
+                            let mods: ui.Mods = if decoded.c >= 65u32
+                                && decoded.c <= 90u32 {
+                                ui.Mods { shift: true }
+                            } else {
+                                ui.Mods {}
+                            }
+                            .Some((ui.KeyIn.Char { ch: decoded.c }, mods))
+                        } else {
+                            .None
+                        }
+                    }
+                }
+                .Backspace => .Some((ui.KeyIn.Backspace, ui.Mods {})),
+                .ForwardDelete => .Some((ui.KeyIn.Delete, ui.Mods {})),
+                _ => .None,
+            }
+        }
+        _ => .None
+    }
+}
+
+priv fn player_palette_handoff_key(
+    move op: PlayerPaletteDeferredOp,
+) -> Option<(ui.KeyIn, ui.Mods)> {
+    match move op {
+        .FieldOp { op: field_op } => player_field_op_to_canvas_key(move field_op),
+        .RawKey { key, mods } => .Some((key, mods)),
+        .MoveUp => .Some((ui.KeyIn.Up, ui.Mods {})),
+        .MoveDown => .Some((ui.KeyIn.Down, ui.Mods {})),
+        .MoveHome => .Some((ui.KeyIn.Home, ui.Mods {})),
+        .MoveEnd => .Some((ui.KeyIn.End, ui.Mods {})),
+        .PageUp => .Some((ui.KeyIn.PageUp, ui.Mods {})),
+        .PageDown => .Some((ui.KeyIn.PageDown, ui.Mods {})),
+        .ActivateSelected => .Some((ui.KeyIn.Enter, ui.Mods {})),
+        .ShiftTab => .Some((ui.KeyIn.Tab, ui.Mods { shift: true })),
+        .Tab => .Some((ui.KeyIn.Tab, ui.Mods {})),
+        .Scroll { delta: _ } => .None
+    }
+}
+
+priv fn player_browser_op_to_canvas_key(
+    move op: PlayerBrowserDeferredOp,
+) -> Option<(ui.KeyIn, ui.Mods)> {
+    match move op {
+        .FieldOp { op: field_op } => player_field_op_to_canvas_key(move field_op),
+        .RawKey { key, mods } => .Some((key, mods)),
+        .MoveUp => .Some((ui.KeyIn.Up, ui.Mods {})),
+        .MoveDown => .Some((ui.KeyIn.Down, ui.Mods {})),
+        .MoveHome => .Some((ui.KeyIn.Home, ui.Mods {})),
+        .MoveEnd => .Some((ui.KeyIn.End, ui.Mods {})),
+        .PageUp => .Some((ui.KeyIn.PageUp, ui.Mods {})),
+        .PageDown => .Some((ui.KeyIn.PageDown, ui.Mods {})),
+        .ActivateSelected => .Some((ui.KeyIn.Enter, ui.Mods {})),
+        .ShiftTab => .Some((ui.KeyIn.Tab, ui.Mods { shift: true })),
+        .Tab => .Some((ui.KeyIn.Tab, ui.Mods {})),
+        .Refresh { session_id: _ }
+        | .Parent { session_id: _ }
+        | .ToggleHidden { session_id: _ }
+        | .ActivateEntry { entry: _ }
+        | .Scroll { delta: _ } => .None
+    }
+}
+
+priv fn player_browser_op_to_palette(
+    move op: PlayerBrowserDeferredOp,
+) -> Option<PlayerPaletteDeferredOp> {
+    match move op {
+        .FieldOp { op: field_op } => .Some(.FieldOp { op: field_op }),
+        .RawKey { key, mods } => .Some(.RawKey { key: key, mods: mods }),
+        .ShiftTab => .Some(.ShiftTab),
+        .Tab => .Some(.Tab),
+        .MoveUp => .Some(.MoveUp),
+        .MoveDown => .Some(.MoveDown),
+        .MoveHome => .Some(.MoveHome),
+        .MoveEnd => .Some(.MoveEnd),
+        .PageUp => .Some(.PageUp),
+        .PageDown => .Some(.PageDown),
+        .ActivateSelected => .Some(.ActivateSelected),
+        .Scroll { delta } => .Some(.Scroll { delta: delta }),
+        .Refresh { session_id: _ }
+        | .Parent { session_id: _ }
+        | .ToggleHidden { session_id: _ }
+        | .ActivateEntry { entry: _ } => .None
+    }
+}
+
+priv fn player_step_palette_ops(
+    mut state: PlayerState,
+) -> PlayerPaletteStepResult needs { bobine.browser.DirReader } {
+    let probe_slot = std.sync.Shared.new_mutex<PlayerProbeSlot>(PlayerProbeSlot {})
+    defer std.sync.Shared.release_mutex<PlayerProbeSlot>(move probe_slot)
+    let probe_req_ch = std.sync.Channel.new<u8>(1u64)
+    defer std.sync.Channel.release<u8>(move probe_req_ch)
+    let cfg = PlayerConfig { path: std.path.OsPath.from_str(".") }
+    let result = player_step_modal_ops(
+        mut state,
+        probe_slot,
+        probe_req_ch,
+        0u64,
+        cfg,
+    )
+    PlayerPaletteStepResult {
+        changed: result.changed
+        cmd: result.palette_cmd
+        trailing_browser_ops: []
+    }
+}
+
+priv fn player_palette_reset_for_close(
+    mut state: PlayerState,
+    had_pending: bool,
+) {
+    if had_pending {
+        state.palette_query_field = ui.TextField {}
+    } else {
+        player_reset_palette_query(mut state)
+    }
+}
+
+priv fn player_palette_select_and_activate(
+    mut state: PlayerState,
+    cmd: bobine.controls.CommandId,
+    session_id: u64,
+    mut cmds: ui.Cmds<PlayerMsg>,
+) {
+    if session_id != 0u64 && session_id != state.palette_session_id {
+        return
+    }
+    if !(state.overlays.topmost() is .Some(.Palette)) {
+        return
+    }
+    cmds.focus(player_palette_query_id())
+    state.pending_modal_ops.push(.PaletteActivateCommand {
+        cmd: cmd
+        session_id: session_id
+    })
+}
+
+priv fn player_palette_close(
+    mut state: PlayerState,
+    session_id: u64,
+    mut cmds: ui.Cmds<PlayerMsg>,
+) {
+    if session_id != 0u64 && session_id != state.palette_session_id {
+        return
+    }
+    if !state.pending_modal_ops.is_empty() {
+        player_clear_pointer_drags(mut state)
+        state.pending_modal_ops.push(.PaletteDismiss {
+            cancels_pending: true
+            session_id: session_id
+        })
+        return
+    }
+    if !(state.overlays.topmost() is .Some(.Palette)) {
+        return
+    }
+    player_clear_pointer_drags(mut state)
+    state.palette.close_palette()
+    state.palette_scroll_top = 0u64
+    state.palette_scroll_detached = false
+    state.overlays.close(.Palette)
+    state.palette_opened_in_batch = false
+    state.palette_query_focused = false
+    player_palette_reset_for_close(mut state, false)
+    state.pending_modal_ops.push(.PaletteDismiss {
+        cancels_pending: true
+        session_id: session_id
+    })
+    player_focus_top_overlay(state, mut cmds)
+}

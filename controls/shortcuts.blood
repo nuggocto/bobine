@@ -1,0 +1,566 @@
+/// Rebindable player shortcuts, chord normalization, and focus-aware key dispatch.
+namespace bobine.controls
+
+// Canonical modifier bits, matching ui.tokens.MOD_{SHIFT,ALT,CTRL,SUPER}.
+priv const SC_MOD_SHIFT: u16 = 1u16
+priv const SC_MOD_ALT: u16 = 2u16
+priv const SC_MOD_CTRL: u16 = 4u16
+priv const SC_MOD_SUPER: u16 = 8u16
+priv const SC_MOD_MASK: u16 = 15u16
+priv const SC_MOD_COMMAND: u16 = 14u16
+
+@derive(Copy, Eq, Hash, Show)
+pub enum CommandId {
+    TogglePause
+    SeekBack
+    SeekForward
+    SeekBackLong
+    SeekForwardLong
+    StepFrame
+    VolumeUp
+    VolumeDown
+    ToggleMute
+    ToggleFullscreen
+    SpeedUp
+    SpeedDown
+    SpeedReset
+    NextAudioTrack
+    OpenFileBrowser
+    OpenCommandPalette
+    OpenShortcuts
+    CycleTheme
+    ToggleReducedMotion
+    Quit
+}
+
+@derive(Copy, Eq, Show)
+pub enum InputFocus {
+    Canvas
+    TextField
+}
+
+@derive(Copy, Eq, Show)
+pub enum RebindConflictPolicy {
+    Reject
+    ClearExisting
+    Swap
+}
+
+@derive(Copy, Eq, Show)
+pub enum RebindOutcome {
+    Bound
+    Conflict { existing: CommandId }
+    RejectedReserved
+    InvalidChord
+}
+
+@derive(Copy, Eq, Show)
+pub enum KeyDispatch {
+    Command { id: CommandId }
+    Captured { target: CommandId, outcome: RebindOutcome }
+    CaptureCancelled
+    TextFieldConsumed
+    Escape
+    Unhandled
+}
+
+@derive(Copy, Eq, Show)
+pub struct ShortcutBinding {
+    pub command: CommandId
+    pub primary: ui.KeyChord
+    pub secondary: Option<ui.KeyChord> = .None
+}
+
+pub struct ShortcutMap {
+    pub bindings: Vec<ShortcutBinding>
+    pub capture_target: Option<CommandId> = .None
+}
+
+priv fn sc_unbound() -> ui.KeyChord {
+    ui.KeyChord { key_code: 0u32, mods: 0u16 }
+}
+
+priv fn sc_chord(key_code: u32) -> ui.KeyChord {
+    ui.KeyChord { key_code: key_code, mods: 0u16 }
+}
+
+priv fn sc_chord_mod(key_code: u32, mods: u16) -> ui.KeyChord {
+    ui.KeyChord { key_code: key_code, mods: mods }
+}
+
+priv fn sc_char_chord(ch: u32) -> ui.KeyChord {
+    ui.KeyChord { key_code: ch, mods: 0u16 }
+}
+
+/// Blood's Linux decoder maps physical Ctrl to `Mods.cmd` and Super to `Mods.ctrl`
+/// so one binding table serves all hosts; translate between fields and physical labels.
+pub fn host_mods_to_physical_bits(m: ui.Mods) -> u16 {
+    let bits: u16 = 0u16
+    if m.cmd { bits = bits | SC_MOD_CTRL }
+    if m.ctrl { bits = bits | SC_MOD_SUPER }
+    if m.opt { bits = bits | SC_MOD_ALT }
+    if m.shift { bits = bits | SC_MOD_SHIFT }
+    bits
+}
+
+pub fn physical_bits_to_host_mods(bits: u16) -> ui.Mods {
+    let b: u16 = bits & SC_MOD_MASK
+    ui.Mods {
+        cmd: (b & SC_MOD_CTRL) != 0u16
+        ctrl: (b & SC_MOD_SUPER) != 0u16
+        opt: (b & SC_MOD_ALT) != 0u16
+        shift: (b & SC_MOD_SHIFT) != 0u16
+    }
+}
+
+/// Normalizes a chord to canonical modifier bits and lowercase ASCII letters.
+pub fn normalize_chord(chord: ui.KeyChord) -> ui.KeyChord {
+    let mods: u16 = chord.mods & SC_MOD_MASK
+    let code: u32 = if chord.key_code >= 65u32 && chord.key_code <= 90u32 {
+        chord.key_code + 32u32
+    } else {
+        chord.key_code
+    }
+    ui.KeyChord { key_code: code, mods: mods }
+}
+
+pub fn format_chord(chord: ui.KeyChord) -> str {
+    if chord.key_code == 0u32 {
+        return ""
+    }
+    let out: str = ""
+    let mods: u16 = chord.mods & SC_MOD_MASK
+    if (mods & SC_MOD_CTRL) != 0u16 { out.push("Ctrl+") }
+    if (mods & SC_MOD_ALT) != 0u16 { out.push("Alt+") }
+    if (mods & SC_MOD_SHIFT) != 0u16 { out.push("Shift+") }
+    if (mods & SC_MOD_SUPER) != 0u16 { out.push("Super+") }
+    sc_push_key_name(mut out, chord.key_code)
+    out
+}
+
+priv fn sc_push_key_name(mut out: str, key_code: u32) {
+    if key_code == 32u32 {
+        out.push("Space")
+    } else if key_code == ui.tokens.KEY_ENTER {
+        out.push("Enter")
+    } else if key_code == ui.tokens.KEY_ESCAPE {
+        out.push("Esc")
+    } else if key_code == ui.tokens.KEY_TAB {
+        out.push("Tab")
+    } else if key_code == ui.tokens.KEY_BACKSPACE {
+        out.push("Backspace")
+    } else if key_code == ui.tokens.KEY_INSERT {
+        out.push("Insert")
+    } else if key_code == ui.tokens.KEY_DELETE {
+        out.push("Delete")
+    } else if key_code == ui.tokens.KEY_LEFT {
+        out.push("Left")
+    } else if key_code == ui.tokens.KEY_RIGHT {
+        out.push("Right")
+    } else if key_code == ui.tokens.KEY_UP {
+        out.push("Up")
+    } else if key_code == ui.tokens.KEY_DOWN {
+        out.push("Down")
+    } else if key_code == ui.tokens.KEY_HOME {
+        out.push("Home")
+    } else if key_code == ui.tokens.KEY_END {
+        out.push("End")
+    } else if key_code == ui.tokens.KEY_PAGE_UP {
+        out.push("PageUp")
+    } else if key_code == ui.tokens.KEY_PAGE_DOWN {
+        out.push("PageDown")
+    } else if key_code >= ui.tokens.KEY_F1 && key_code < ui.tokens.KEY_F1 + 12u32 {
+        out.push("F")
+        out.push_u64((key_code - ui.tokens.KEY_F1 + 1u32).to_u64())
+    } else if key_code >= 65u32 && key_code <= 90u32 {
+        out.push_char(std.text.Char(key_code))
+    } else if key_code >= 97u32 && key_code <= 122u32 {
+        out.push_char(std.text.Char(key_code - 32u32))
+    } else if key_code >= 33u32 && key_code <= 126u32 {
+        out.push_char(std.text.Char(key_code))
+    } else if key_code >= 160u32
+        && key_code < 1_114_112u32
+        && !(key_code >= 55_296u32 && key_code <= 63_743u32) {
+        out.push(std.text.from_scalar(key_code))
+    } else {
+        out.push("Key")
+    }
+}
+
+priv fn sc_defaults_into(mut out: Vec<ShortcutBinding>) {
+    out.push(ShortcutBinding {
+        command: .TogglePause,
+        primary: sc_chord(32u32),
+        secondary: .Some(sc_char_chord('k'))
+    })
+    out.push(ShortcutBinding {
+        command: .SeekBack,
+        primary: sc_chord(ui.tokens.KEY_LEFT),
+        secondary: .Some(sc_char_chord('j'))
+    })
+    out.push(ShortcutBinding {
+        command: .SeekForward,
+        primary: sc_chord(ui.tokens.KEY_RIGHT),
+        secondary: .Some(sc_char_chord('l'))
+    })
+    out.push(ShortcutBinding {
+        command: .SeekBackLong,
+        primary: sc_chord_mod(ui.tokens.KEY_LEFT, SC_MOD_SHIFT)
+    })
+    out.push(ShortcutBinding {
+        command: .SeekForwardLong,
+        primary: sc_chord_mod(ui.tokens.KEY_RIGHT, SC_MOD_SHIFT)
+    })
+    out.push(ShortcutBinding {
+        command: .StepFrame,
+        primary: sc_char_chord('.')
+    })
+    out.push(ShortcutBinding {
+        command: .VolumeUp,
+        primary: sc_chord(ui.tokens.KEY_UP)
+    })
+    out.push(ShortcutBinding {
+        command: .VolumeDown,
+        primary: sc_chord(ui.tokens.KEY_DOWN)
+    })
+    out.push(ShortcutBinding {
+        command: .ToggleMute,
+        primary: sc_char_chord('m')
+    })
+    out.push(ShortcutBinding {
+        command: .ToggleFullscreen,
+        primary: sc_char_chord('f')
+    })
+    out.push(ShortcutBinding {
+        command: .SpeedUp,
+        primary: sc_char_chord(']')
+    })
+    out.push(ShortcutBinding {
+        command: .SpeedDown,
+        primary: sc_char_chord('[')
+    })
+    out.push(ShortcutBinding {
+        command: .SpeedReset,
+        primary: sc_chord(ui.tokens.KEY_BACKSPACE)
+    })
+    out.push(ShortcutBinding {
+        command: .NextAudioTrack,
+        primary: sc_char_chord('a')
+    })
+    out.push(ShortcutBinding {
+        command: .OpenFileBrowser,
+        primary: sc_chord_mod('o', SC_MOD_CTRL)
+    })
+    out.push(ShortcutBinding {
+        command: .OpenCommandPalette,
+        primary: sc_chord_mod('k', SC_MOD_CTRL),
+        secondary: .Some(sc_chord_mod('p', SC_MOD_CTRL))
+    })
+    out.push(ShortcutBinding {
+        command: .OpenShortcuts,
+        primary: sc_chord_mod(',', SC_MOD_CTRL)
+    })
+    out.push(ShortcutBinding {
+        command: .CycleTheme,
+        primary: sc_chord_mod('t', SC_MOD_CTRL | SC_MOD_SHIFT)
+    })
+    out.push(ShortcutBinding {
+        command: .ToggleReducedMotion,
+        primary: sc_chord_mod('m', SC_MOD_CTRL | SC_MOD_SHIFT)
+    })
+    out.push(ShortcutBinding {
+        command: .Quit,
+        primary: sc_char_chord('q'),
+        secondary: .Some(sc_chord_mod('q', SC_MOD_CTRL))
+    })
+}
+
+pub fn ShortcutMap.defaults() -> ShortcutMap {
+    let bindings: Vec<ShortcutBinding> = []
+    sc_defaults_into(mut bindings)
+    ShortcutMap { bindings: bindings, capture_target: .None }
+}
+
+pub fn ShortcutMap.reset_defaults(mut map: ShortcutMap) {
+    let bindings: Vec<ShortcutBinding> = []
+    sc_defaults_into(mut bindings)
+    map.bindings = bindings
+    map.capture_target = .None
+}
+
+priv fn sc_binding_index(map: ShortcutMap, cmd: CommandId) -> Option<u64> {
+    for i in 0..map.bindings.len() {
+        if map.bindings[i].command == cmd {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn ShortcutMap.find_command(map: ShortcutMap, chord: ui.KeyChord) -> Option<CommandId> {
+    let norm = normalize_chord(chord)
+    if norm.key_code == 0u32 {
+        return .None
+    }
+    for i in 0..map.bindings.len() {
+        let b = map.bindings[i]
+        if b.primary == norm {
+            return .Some(b.command)
+        }
+        if b.secondary is .Some(sec) && sec == norm {
+            return .Some(b.command)
+        }
+    }
+    .None
+}
+
+pub fn ShortcutMap.binding_for(map: ShortcutMap, cmd: CommandId) -> Option<ShortcutBinding> {
+    for i in 0..map.bindings.len() {
+        if map.bindings[i].command == cmd {
+            return .Some(map.bindings[i])
+        }
+    }
+    .None
+}
+
+pub fn ShortcutMap.primary_label(map: ShortcutMap, cmd: CommandId) -> str {
+    if map.binding_for(cmd) is .Some(binding) {
+        return format_chord(binding.primary)
+    }
+    ""
+}
+
+pub fn ShortcutMap.begin_capture(mut map: ShortcutMap, target: CommandId) {
+    map.capture_target = .Some(target)
+}
+
+pub fn ShortcutMap.cancel_capture(mut map: ShortcutMap) {
+    map.capture_target = .None
+}
+
+pub fn ShortcutMap.is_capturing(map: ShortcutMap) -> bool {
+    map.capture_target is .Some(_)
+}
+
+priv fn sc_is_reserved_chord(norm: ui.KeyChord) -> bool {
+    let bare_escape: bool = norm.key_code == ui.tokens.KEY_ESCAPE && norm.mods == 0u16
+    let bare_tab: bool = norm.key_code == ui.tokens.KEY_TAB
+        && (norm.mods == 0u16 || norm.mods == SC_MOD_SHIFT)
+    let shell_ctrl_q: bool = norm.key_code == 'q'
+        && (norm.mods & SC_MOD_CTRL) != 0u16
+        && (norm.mods & SC_MOD_SUPER) == 0u16
+    let shell_f11: bool = norm.key_code == ui.tokens.KEY_F1 + 10u32
+        && norm.mods == 0u16
+    let shell_ctrl_super_f: bool = norm.key_code == 'f'
+        && (norm.mods & (SC_MOD_CTRL | SC_MOD_SUPER))
+            == (SC_MOD_CTRL | SC_MOD_SUPER)
+    bare_escape || bare_tab || shell_ctrl_q || shell_f11 || shell_ctrl_super_f
+}
+
+pub fn ShortcutMap.rebind(
+    mut map: ShortcutMap,
+    target: CommandId,
+    chord: ui.KeyChord,
+    policy: RebindConflictPolicy,
+) -> RebindOutcome {
+    let norm = normalize_chord(chord)
+    if sc_is_reserved_chord(norm) {
+        return .RejectedReserved
+    }
+    if norm.key_code == 0u32 {
+        return .InvalidChord
+    }
+
+    let has_conflict: bool = false
+    let conflict_ix: u64 = 0u64
+    let conflict_cmd: CommandId = target
+    let conflict_primary: bool = false
+    for i in 0..map.bindings.len() {
+        let b = map.bindings[i]
+        if b.command == target {
+            continue
+        }
+        if b.primary == norm {
+            has_conflict = true
+            conflict_ix = i
+            conflict_cmd = b.command
+            conflict_primary = true
+            break
+        }
+        if b.secondary is .Some(sec) && sec == norm {
+            has_conflict = true
+            conflict_ix = i
+            conflict_cmd = b.command
+            conflict_primary = false
+            break
+        }
+    }
+
+    if has_conflict && policy is .Reject {
+        return .Conflict { existing: conflict_cmd }
+    }
+
+    let found_target = sc_binding_index(map, target)
+    let target_ix: u64 = if found_target is .Some(ix) {
+        ix
+    } else {
+        map.bindings.push(ShortcutBinding { command: target, primary: sc_unbound() })
+        map.bindings.len() - 1u64
+    }
+
+    if !has_conflict {
+        map.bindings[target_ix].primary = norm
+        if map.bindings[target_ix].secondary is .Some(sec) && sec == norm {
+            map.bindings[target_ix].secondary = .None
+        }
+        return .Bound
+    }
+
+    if policy is .ClearExisting {
+        if conflict_primary {
+            if map.bindings[conflict_ix].secondary is .Some(next_primary) {
+                if sc_is_reserved_chord(next_primary) {
+                    map.bindings[conflict_ix].primary = sc_unbound()
+                } else {
+                    map.bindings[conflict_ix].primary = next_primary
+                    map.bindings[conflict_ix].secondary = .None
+                }
+            } else {
+                map.bindings[conflict_ix].primary = sc_unbound()
+                map.bindings[conflict_ix].secondary = .None
+            }
+        } else {
+            map.bindings[conflict_ix].secondary = .None
+        }
+        map.bindings[target_ix].primary = norm
+        if map.bindings[target_ix].secondary is .Some(sec) && sec == norm {
+            map.bindings[target_ix].secondary = .None
+        }
+        return .Bound
+    }
+
+    let old_target_primary = map.bindings[target_ix].primary
+    let old_target_unusable: bool = old_target_primary.key_code == 0u32
+        || sc_is_reserved_chord(old_target_primary)
+    if conflict_primary {
+        if old_target_unusable {
+            if map.bindings[conflict_ix].secondary is .Some(next_primary) {
+                if sc_is_reserved_chord(next_primary) {
+                    map.bindings[conflict_ix].primary = sc_unbound()
+                } else {
+                    map.bindings[conflict_ix].primary = next_primary
+                    map.bindings[conflict_ix].secondary = .None
+                }
+            } else {
+                map.bindings[conflict_ix].primary = sc_unbound()
+                map.bindings[conflict_ix].secondary = .None
+            }
+        } else {
+            map.bindings[conflict_ix].primary = old_target_primary
+            if map.bindings[conflict_ix].secondary is .Some(sec) && sec == old_target_primary {
+                map.bindings[conflict_ix].secondary = .None
+            }
+        }
+    } else if !old_target_unusable
+        && old_target_primary != map.bindings[conflict_ix].primary {
+        map.bindings[conflict_ix].secondary = .Some(old_target_primary)
+    } else {
+        map.bindings[conflict_ix].secondary = .None
+    }
+    map.bindings[target_ix].primary = norm
+    if map.bindings[target_ix].secondary is .Some(sec)
+        && (sec == norm || sec == old_target_primary) {
+        map.bindings[target_ix].secondary = .None
+    }
+    .Bound
+}
+
+/// Converts a stored key chord back into a `ui.KeyIn` and `ui.Mods` pair for `View.key` registration.
+pub fn chord_to_key_in_mods(chord: ui.KeyChord) -> Option<(ui.KeyIn, ui.Mods)> {
+    if chord.key_code == 0u32 {
+        return .None
+    }
+    let mods: ui.Mods = physical_bits_to_host_mods(chord.mods & SC_MOD_MASK)
+    let key: ui.KeyIn = if chord.key_code == ui.tokens.KEY_TAB {
+        .Tab
+    } else if chord.key_code == ui.tokens.KEY_ENTER {
+        .Enter
+    } else if chord.key_code == ui.tokens.KEY_ESCAPE {
+        .Escape
+    } else if chord.key_code == ui.tokens.KEY_BACKSPACE {
+        .Backspace
+    } else if chord.key_code == ui.tokens.KEY_INSERT {
+        .Insert
+    } else if chord.key_code == ui.tokens.KEY_DELETE {
+        .Delete
+    } else if chord.key_code == ui.tokens.KEY_LEFT {
+        .Left
+    } else if chord.key_code == ui.tokens.KEY_RIGHT {
+        .Right
+    } else if chord.key_code == ui.tokens.KEY_UP {
+        .Up
+    } else if chord.key_code == ui.tokens.KEY_DOWN {
+        .Down
+    } else if chord.key_code == ui.tokens.KEY_HOME {
+        .Home
+    } else if chord.key_code == ui.tokens.KEY_END {
+        .End
+    } else if chord.key_code == ui.tokens.KEY_PAGE_UP {
+        .PageUp
+    } else if chord.key_code == ui.tokens.KEY_PAGE_DOWN {
+        .PageDown
+    } else if chord.key_code == 32u32 {
+        .Space
+    } else if chord.key_code >= ui.tokens.KEY_F1 && chord.key_code < ui.tokens.KEY_F1 + 35u32 {
+        let n: u8 = (chord.key_code - ui.tokens.KEY_F1 + 1u32).to_u8()
+        .F { n: n }
+    } else {
+        .Char { ch: chord.key_code }
+    }
+    .Some((key, mods))
+}
+
+pub fn ShortcutMap.dispatch_key(
+    mut map: ShortcutMap,
+    key: ui.KeyIn,
+    mods: ui.Mods,
+    focus: InputFocus,
+) -> KeyDispatch {
+    let .Some(raw_key) = ui.KeyChord.from_key_in(key, ui.Mods {}) else {
+        return .Unhandled
+    }
+    let raw = ui.KeyChord {
+        key_code: raw_key.key_code
+        mods: host_mods_to_physical_bits(mods)
+    }
+    let norm = normalize_chord(raw)
+
+    if map.capture_target is .Some(target) {
+        if norm.key_code == ui.tokens.KEY_ESCAPE && norm.mods == 0u16 {
+            map.capture_target = .None
+            return .CaptureCancelled
+        }
+        map.capture_target = .None
+        let outcome: RebindOutcome = map.rebind(target, norm, .ClearExisting)
+        return .Captured { target: target, outcome: outcome }
+    }
+
+    if norm.key_code == ui.tokens.KEY_ESCAPE && norm.mods == 0u16 {
+        return .Escape
+    }
+
+    if focus is .TextField {
+        if (norm.mods & SC_MOD_COMMAND) == 0u16 {
+            return .TextFieldConsumed
+        }
+        if map.find_command(norm) is .Some(id) {
+            return .Command { id: id }
+        }
+        return .TextFieldConsumed
+    }
+
+    if map.find_command(norm) is .Some(id) {
+        return .Command { id: id }
+    }
+    .Unhandled
+}

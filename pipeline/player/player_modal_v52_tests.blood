@@ -1,0 +1,466 @@
+namespace bobine.pipeline
+
+priv fn player_v52_cfg() -> PlayerConfig {
+    PlayerConfig {
+        path: std.path.OsPath.from_str("/dir/film.mkv")
+        headless: true
+    }
+}
+
+priv fn player_v52_next(
+    mut runner: ui.app.Runner<PlayerWinId, PlayerMsg>,
+    mut state: PlayerState,
+) needs { ui.WindowHost } {
+    assert runner.next(
+        mut state,
+        player_declare_shell,
+        player_regression_runner_draw,
+        player_handle_msg,
+    )
+}
+
+priv fn player_v52_step(
+    mut runner: ui.app.Runner<PlayerWinId, PlayerMsg>,
+    mut state: PlayerState,
+    cfg: PlayerConfig,
+) needs { ui.WindowHost, bobine.browser.DirReader } {
+    player_v52_next(mut runner, mut state)
+    player_review_control_turn(mut runner, mut state, cfg)
+    player_post_nav_repaint(mut runner, mut state)
+}
+
+priv fn player_v52_state_has_name(
+    state: bobine.browser.FileBrowserState,
+    name: [u8],
+) -> bool {
+    for pos in 0..state.filtered_indices.len() {
+        let entry_index: u64 = state.filtered_indices[pos]
+        if entry_index < state.entries.len()
+            && std.bytes.eq(
+                state.entries[entry_index].name_bytes.view_of(),
+                name,
+            ) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn player_v52_focused_id(
+    mut runner: ui.app.Runner<PlayerWinId, PlayerMsg>,
+) -> ui.Id {
+    let slot_index_opt = runner.find_slot(.Main)
+    let .Some(slot_index) = slot_index_opt else {
+        assert false
+        return ui.Id.none()
+    }
+    let leased = runner.take_slot(slot_index)
+    let .Some(slot) = move leased else {
+        assert false
+        return ui.Id.none()
+    }
+    let focused: ui.Id = slot.session.scene.focused()
+    runner.restore_slot(slot_index, move slot)
+    focused
+}
+
+priv fn player_v52_memory_dir(
+    path: [u8],
+    move entries: Vec<bobine.browser.MemoryDirEntry>,
+) -> bobine.browser.MemoryDir {
+    let path_bytes: Vec<u8> = Vec.with_capacity(path.len())
+    path_bytes.push_bytes(path)
+    bobine.browser.MemoryDir {
+        path_bytes: path_bytes
+        entries: entries
+    }
+}
+
+priv fn player_v52_relative_locked_tree() -> bobine.browser.MemoryDirTree {
+    let root_entries: Vec<bobine.browser.MemoryDirEntry> = []
+    root_entries.push(player_regression_entry("locked", .Directory, 0u64))
+    root_entries.push(player_regression_entry("clip.mkv", .RegularFile, 1u64))
+    let locked_path: Vec<u8> = Vec.with_capacity(6u64)
+    locked_path.push_bytes(b"locked")
+    let dirs: Vec<bobine.browser.MemoryDir> = []
+    dirs.push(player_v52_memory_dir(b".", move root_entries))
+    dirs.push(bobine.browser.MemoryDir {
+        path_bytes: locked_path
+        entries: []
+        error: .Some(.PermissionDenied)
+    })
+    bobine.browser.MemoryDirTree { dirs: dirs }
+}
+
+test "v52 memory relative locked dir climbs up to working directory" {
+    let tree = player_v52_relative_locked_tree()
+    provide { bobine.browser.DirReader.Memory(tree) } {
+        let initial_dir: std.path.OsPath = player_browser_initial_dir(
+            std.path.OsPath.from_str("locked/film.mkv"),
+        )
+        assert std.bytes.eq(initial_dir.view_of(), b"locked")
+        let parent_opt = bobine.browser.browser_parent_dir(initial_dir)
+        let .Some(parent) = parent_opt else {
+            assert false
+            return
+        }
+        assert std.bytes.eq(parent.view_of(), b".")
+        let state = bobine.browser.FileBrowserState.new(initial_dir)
+        state.open_dir(initial_dir)
+        assert state.open
+        assert state.error_message is .Some(_)
+        assert state.entries.len() == 0u64
+        assert std.bytes.eq(state.current_dir.view_of(), b"locked")
+        state.go_parent()
+        assert state.error_message is .None
+        assert std.bytes.eq(state.current_dir.view_of(), b".")
+        assert state.entries.len() == 2u64
+        assert player_v52_state_has_name(state, b"clip.mkv")
+    }
+}
+
+priv fn player_v52_two_unreadable_tree() -> bobine.browser.MemoryDirTree {
+    let root_entries: Vec<bobine.browser.MemoryDirEntry> = []
+    root_entries.push(player_regression_entry("root.mkv", .RegularFile, 1u64))
+    let a_path: Vec<u8> = Vec.with_capacity(6u64)
+    a_path.push_bytes(b"/root/a")
+    let b_path: Vec<u8> = Vec.with_capacity(8u64)
+    b_path.push_bytes(b"/root/a/b")
+    let dirs: Vec<bobine.browser.MemoryDir> = []
+    dirs.push(player_v52_memory_dir(b"/root", move root_entries))
+    dirs.push(bobine.browser.MemoryDir {
+        path_bytes: a_path
+        entries: []
+        error: .Some(.PermissionDenied)
+    })
+    dirs.push(bobine.browser.MemoryDir {
+        path_bytes: b_path
+        entries: []
+        error: .Some(.PermissionDenied)
+    })
+    bobine.browser.MemoryDirTree { dirs: dirs }
+}
+
+test "v52 memory two unreadable dirs climb out cleanly" {
+    let tree = player_v52_two_unreadable_tree()
+    provide { bobine.browser.DirReader.Memory(tree) } {
+        let start = std.path.OsPath.from_str("/root/a/b")
+        let state = bobine.browser.FileBrowserState.new(start)
+        state.open_dir(start)
+        assert state.error_message is .Some(_)
+        assert state.entries.len() == 0u64
+        state.go_parent()
+        assert state.error_message is .Some(_)
+        assert state.entries.len() == 0u64
+        assert std.bytes.eq(state.current_dir.view_of(), b"/root/a")
+        state.go_parent()
+        assert state.error_message is .None
+        assert std.bytes.eq(state.current_dir.view_of(), b"/root")
+        assert state.entries.len() == 1u64
+        assert player_v52_state_has_name(state, b"root.mkv")
+    }
+}
+
+@target(os: "linux")
+test "v52 live relative execute-only dir climbs up to readable parent" {
+    provide {
+        std.os.Libc,
+        std.sys.FsSys,
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        bobine.browser.DirReader.Live,
+    } {
+        let temp = std.test.TempDir.with_prefix("bobine-v52-locked")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let root_path: str = std.test.TempDir.path(temp)
+        let cwd: str = std.sys.cwd()?
+        let root_rel: str = std.path.relative(cwd, root_path)
+        let root_os = std.path.OsPath.from_str(root_rel)
+        let locked_os = bobine.browser.os_path_join_bytes(root_os, b"locked")
+        std.sys.Fs.create_dir_os(locked_os)?
+        std.sys.Fs.write_os(
+            bobine.browser.os_path_join_bytes(locked_os, b"film.mkv"),
+            std.bytes.of_str("film"),
+        )?
+        std.sys.Fs.write_os(
+            bobine.browser.os_path_join_bytes(root_os, b"visible.mkv"),
+            std.bytes.of_str("visible"),
+        )?
+        let locked_fd = std.os.DirFd.open_dir_bytes(locked_os.view_of())?
+        defer std.os.DirFd.close_quiet(move locked_fd)
+        std.os.fchmod(locked_fd.raw_fd(), 73u32)?
+        let film_path = bobine.browser.os_path_join_bytes(locked_os, b"film.mkv")
+        let initial_dir: std.path.OsPath = player_browser_initial_dir(film_path)
+        assert std.bytes.eq(initial_dir.view_of(), locked_os.view_of())
+        let state = bobine.browser.FileBrowserState.new(initial_dir)
+        state.open_dir(initial_dir)
+        assert state.error_message is .Some(_)
+        assert state.entries.len() == 0u64
+        state.go_parent()
+        std.os.fchmod(locked_fd.raw_fd(), 448u32)?
+        assert state.error_message is .None
+        assert std.bytes.eq(
+            state.current_dir.view_of(),
+            std.path.OsPath.from_str(root_path).view_of(),
+        )
+        assert player_v52_state_has_name(state, b"visible.mkv")
+        assert player_v52_state_has_name(state, b"locked")
+    }
+}
+
+@target(os: "linux")
+test "v52 live two unreadable dirs climb out cleanly" {
+    provide {
+        std.os.Libc,
+        std.sys.FsSys,
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        bobine.browser.DirReader.Live,
+    } {
+        let temp = std.test.TempDir.with_prefix("bobine-v52-chain")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let root_path: str = std.test.TempDir.path(temp)
+        let root_os = std.path.OsPath.from_str(root_path)
+        let a_os = bobine.browser.os_path_join_bytes(root_os, b"a")
+        let b_os = bobine.browser.os_path_join_bytes(a_os, b"b")
+        std.sys.Fs.create_dir_os(a_os)?
+        std.sys.Fs.create_dir_os(b_os)?
+        std.sys.Fs.write_os(
+            bobine.browser.os_path_join_bytes(root_os, b"root.mkv"),
+            std.bytes.of_str("root"),
+        )?
+        let fd_b = std.os.DirFd.open_dir_bytes(b_os.view_of())?
+        defer std.os.DirFd.close_quiet(move fd_b)
+        let fd_a = std.os.DirFd.open_dir_bytes(a_os.view_of())?
+        defer std.os.DirFd.close_quiet(move fd_a)
+        std.os.fchmod(fd_b.raw_fd(), 0u32)?
+        std.os.fchmod(fd_a.raw_fd(), 0u32)?
+        let state = bobine.browser.FileBrowserState.new(b_os)
+        state.open_dir(b_os)
+        assert state.error_message is .Some(_)
+        assert state.entries.len() == 0u64
+        state.go_parent()
+        assert state.error_message is .Some(_)
+        assert state.entries.len() == 0u64
+        assert std.bytes.eq(state.current_dir.view_of(), a_os.view_of())
+        state.go_parent()
+        std.os.fchmod(fd_a.raw_fd(), 448u32)?
+        std.os.fchmod(fd_b.raw_fd(), 448u32)?
+        assert state.error_message is .None
+        assert std.bytes.eq(state.current_dir.view_of(), root_os.view_of())
+        assert player_v52_state_has_name(state, b"root.mkv")
+    }
+}
+
+priv fn player_v52_host_pointer(
+    host: u64,
+    kind: u64,
+    x: f32,
+    y: f32,
+) needs { ui.WindowHost } {
+    let ax: i64 = (x * 16.0f32).to_i32().to_i64()
+    let by: i64 = (y * 16.0f32).to_i32().to_i64()
+    assert ui.WindowHost.post_event(host, kind, 0u64, ax, by) == 1u64
+}
+
+priv fn player_v52_host_wheel(
+    host: u64,
+    x: f32,
+    y: f32,
+    dy: f32,
+) needs { ui.WindowHost } {
+    player_v52_host_pointer(host, ui.engine.EV_MOVE.to_u64(), x, y)
+    let wy: i64 = (0.0f32 - dy * 16.0f32).to_i32().to_i64()
+    assert ui.WindowHost.post_event(
+        host,
+        ui.engine.EV_SCROLL.to_u64(),
+        0u64,
+        0i64,
+        wy,
+    ) == 1u64
+}
+
+priv fn player_v52_browser_wheel_case(
+    vp_w: f32,
+    vp_h: f32,
+) needs { ui.WindowHost } {
+    let tree = player_regression_tree_with_entries(b"/dir", 26u64)
+    provide { bobine.browser.DirReader.Memory(tree) } {
+        let state = player_browser_queue_state()
+        state.vp_w = vp_w
+        state.vp_h = vp_h
+        let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+        defer runner.close()
+        let cfg = player_v52_cfg()
+        player_review_open_dialog(mut runner, mut state, cfg, true)
+        assert state.file_browser.open
+        assert state.browser_scroll_top == 0u64
+        let open_id: ui.Id = player_controls_browser_row_id(state, 0u64)
+            .child("browser-open")
+        let (cx, cy) = player_edge_button_center(mut runner, open_id)
+        let host: u64 = runner.window_handle(.Main)
+        player_v52_host_wheel(host, cx, cy, 96.0f32)
+        player_v52_step(mut runner, mut state, cfg)
+        assert state.browser_scroll_top == 4u64
+        assert state.file_browser.selected == 0u64
+    }
+}
+
+test "v52 wheel over browser open button scrolls compact and wide" {
+    provide { ui.WindowHost } {
+        player_v52_browser_wheel_case(320.0f32, 180.0f32)
+        player_v52_browser_wheel_case(960.0f32, 540.0f32)
+    }
+}
+
+priv fn player_v52_palette_wheel_case(
+    vp_w: f32,
+    vp_h: f32,
+) needs { ui.WindowHost } {
+    let tree = bobine.browser.MemoryDirTree { dirs: [] }
+    provide { bobine.browser.DirReader.Memory(tree) } {
+        let state = player_browser_queue_state()
+        state.vp_w = vp_w
+        state.vp_h = vp_h
+        let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+        defer runner.close()
+        let cfg = player_v52_cfg()
+        player_review_open_dialog(mut runner, mut state, cfg, false)
+        assert state.palette.open
+        assert state.palette_scroll_top == 0u64
+        let run_id: ui.Id = player_controls_palette_row_id(
+            state,
+            state.palette.matches[0u64].command,
+        ).child("palette-pick")
+        let (cx, cy) = player_edge_button_center(mut runner, run_id)
+        let host: u64 = runner.window_handle(.Main)
+        player_v52_host_wheel(host, cx, cy, 96.0f32)
+        player_v52_step(mut runner, mut state, cfg)
+        assert state.palette_scroll_top == 4u64
+        assert state.palette.selected == 0u64
+    }
+}
+
+test "v52 wheel over palette run button scrolls compact and wide" {
+    provide { ui.WindowHost } {
+        player_v52_palette_wheel_case(320.0f32, 180.0f32)
+        player_v52_palette_wheel_case(960.0f32, 540.0f32)
+    }
+}
+
+priv fn player_v52_shortcuts_wheel_case(
+    vp_w: f32,
+    vp_h: f32,
+) needs { ui.WindowHost } {
+    let tree = bobine.browser.MemoryDirTree { dirs: [] }
+    provide { bobine.browser.DirReader.Memory(tree) } {
+        let state = player_browser_queue_state()
+        state.vp_w = vp_w
+        state.vp_h = vp_h
+        let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+        defer runner.close()
+        let cfg = player_v52_cfg()
+        player_provenance_open_runner(mut runner, mut state)
+        let host: u64 = runner.window_handle(.Main)
+        player_post_nav_host_key(host, 44i32, 1u32)
+        player_v52_step(mut runner, mut state, cfg)
+        assert state.shortcuts_panel_open
+        assert state.shortcuts_scroll_top == 0u64
+        let rebind_id: ui.Id = player_controls_shortcuts_dialog_id()
+            .child("shortcuts-list")
+            .index(state.shortcuts_session_id * 32u64)
+            .child("shortcut-rebind")
+        let (rx, ry) = player_edge_button_center(mut runner, rebind_id)
+        player_v52_host_wheel(host, rx, ry, 96.0f32)
+        player_v52_step(mut runner, mut state, cfg)
+        assert state.shortcuts_scroll_top == 4u64
+        assert state.shortcuts_selected == 0u64
+    }
+}
+
+test "v52 wheel over shortcuts rebind button scrolls compact and wide" {
+    provide { ui.WindowHost } {
+        player_v52_shortcuts_wheel_case(320.0f32, 180.0f32)
+        player_v52_shortcuts_wheel_case(960.0f32, 540.0f32)
+    }
+}
+
+priv fn player_v52_palette_run_close(
+    query: str,
+    use_space: bool,
+    vp_w: f32,
+    vp_h: f32,
+) needs { ui.WindowHost } {
+    let tree = bobine.browser.MemoryDirTree { dirs: [] }
+    provide { bobine.browser.DirReader.Memory(tree) } {
+        let state = player_browser_queue_state()
+        state.vp_w = vp_w
+        state.vp_h = vp_h
+        let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+        defer runner.close()
+        let cfg = player_v52_cfg()
+        player_edge_open_palette_with_query(mut runner, mut state, cfg, query)
+        let host: u64 = runner.window_handle(.Main)
+        player_post_nav_host_key(host, ui.engine.HOST_KEY_TAB, 0u32)
+        player_post_nav_host_key(host, ui.engine.HOST_KEY_TAB, 0u32)
+        player_v52_step(mut runner, mut state, cfg)
+        assert state.palette.open
+        let run_id: ui.Id = if query == "file" {
+            player_controls_palette_row_id(state, .OpenFileBrowser)
+                .child("palette-pick")
+        } else {
+            player_controls_palette_row_id(state, .OpenShortcuts)
+                .child("palette-pick")
+        }
+        assert player_v52_focused_id(mut runner) == run_id
+        let close_id: ui.Id = player_controls_palette_header_action_id(
+            state,
+            "palette-close",
+        )
+        let (cx, cy) = player_edge_button_center(mut runner, close_id)
+        let key_code: i32 = if use_space {
+            ui.engine.HOST_KEY_SPACE
+        } else {
+            ui.engine.HOST_KEY_ENTER
+        }
+        player_post_nav_host_key(host, key_code, 0u32)
+        player_post_nav_host_click(host, cx, cy)
+        player_v52_next(mut runner, mut state)
+        assert state.palette.open
+        assert !state.pending_modal_ops.is_empty()
+        assert !state.file_browser.open
+        assert !state.shortcuts_panel_open
+        player_review_control_turn(mut runner, mut state, cfg)
+        player_post_nav_repaint(mut runner, mut state)
+        assert !state.quitting
+        assert !state.file_browser.open
+        assert !state.shortcuts_panel_open
+        assert !state.palette.open
+        assert !state.overlays.is_open(.Palette)
+        assert state.overlays.topmost() is .None
+    }
+}
+
+test "v52 file run enter close cancels compact" {
+    provide { ui.WindowHost } {
+        player_v52_palette_run_close("file", false, 320.0f32, 180.0f32)
+    }
+}
+
+test "v52 file run space close cancels wide" {
+    provide { ui.WindowHost } {
+        player_v52_palette_run_close("file", true, 960.0f32, 540.0f32)
+    }
+}
+
+test "v52 shortcuts run enter close cancels compact" {
+    provide { ui.WindowHost } {
+        player_v52_palette_run_close("shortcuts", false, 320.0f32, 180.0f32)
+    }
+}
+
+test "v52 shortcuts run space close cancels wide" {
+    provide { ui.WindowHost } {
+        player_v52_palette_run_close("shortcuts", true, 960.0f32, 540.0f32)
+    }
+}
