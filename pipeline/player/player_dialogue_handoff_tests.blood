@@ -1,0 +1,140 @@
+namespace bobine.pipeline
+
+test "dialogue opening batch routes reverse Tab, loop activation and replay from the palette and browser" {
+    provide { ui.WindowHost, bobine.browser.DirReader.Memory(player_v4_empty_tree()) } {
+        for browser in [false, true] {
+            for target in ["close", "loop", "space", "replay", "rebound"] {
+                let state = dialogue_test_state()
+                dialogue_bind(mut state, .OpenDialoguePanel, "Alt+D")
+                if target == "rebound" { dialogue_bind(mut state, .ReplayLine, "Shift+Y") }
+                let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+                defer runner.close()
+                player_transport_test_open_runner(mut runner, mut state)
+                let host = runner.window_handle(.Main)
+
+                if browser {
+                    player_transport_test_key(host, 111, 1)
+                    player_transport_test_post(host, ui.engine.EV_TEXT, 4, 0, 'd')
+                } else {
+                    player_transport_test_key(host, 107, 1)
+                    player_v8_text(host, "dialogue")
+                    player_v10_settle(mut runner, mut state)
+                    assert state.palette.selected_command() == .Some(.OpenDialoguePanel)
+                    player_transport_test_key(host, ui.engine.HOST_KEY_ENTER, 0)
+                }
+
+                player_transport_test_key(host, ui.engine.HOST_KEY_TAB, if target == "close" { 2u32 } else { 0u32 })
+                if target == "loop" || target == "space" {
+                    player_transport_test_key(host, ui.engine.HOST_KEY_TAB, 0)
+                }
+                match target {
+                    "replay" => player_transport_test_key(host, 114, 0)
+                    "rebound" => player_transport_test_key(host, 89, 2)
+                    "space" => player_transport_test_key(host, ui.engine.HOST_KEY_SPACE, 0)
+                    _ => player_transport_test_key(host, ui.engine.HOST_KEY_ENTER, 0)
+                }
+                player_v10_settle(mut runner, mut state)
+                assert state.study.query.is_empty()
+                if target == "close" {
+                    assert !state.overlays.has_any() && !state.study.panel_open && state.pending_seek_abs_ns.is_none()
+                    continue
+                }
+                assert state.study.panel_open && state.pending_seek_abs_ns == .Some(50_000_000i64)
+                let looped = target == "loop" || target == "space"
+                assert (state.study.loop_mode is .CueFinite { remaining: 2, .. }) == looped
+                let name = if looped { "Loop ×2" } else { "Replay" }
+                assert player_transport_test_focus(mut runner) == player_dialogue_id().child("actions-0").child(name)
+            }
+        }
+    }
+}
+
+test "deferred dialogue row arrows follow the focused row and activation returns to search" {
+    for activate in [false, true] {
+        let state = dialogue_test_state()
+        player_overlay_test_resize(mut state, 960.0, 540.0)
+        state.pending_modal_ops.push(.RunCommand { cmd: .OpenDialoguePanel })
+        for i in 0..2 { state.pending_modal_ops.push(.Palette { op: .ShiftTab }) }
+        state.pending_modal_ops.push(.Palette { op: .MoveUp })
+        if activate { state.pending_modal_ops.push(.Palette { op: .ActivateSelected }) }
+        let result = player_controls_drain_modal_ops(mut state, 1)
+        assert state.dialogue_selected == 2 && state.study.selected_cue_id == .Some(2u64)
+        if activate {
+            assert result.focus_target_id == .Some(player_dialogue_query_id())
+            assert state.pending_seek_abs_ns == .Some(650_000_000i64)
+        } else {
+            assert result.focus_target_id == .Some(player_dialogue_row_id(state, 2))
+            assert state.pending_seek_abs_ns.is_none()
+        }
+    }
+}
+
+test "Shortcuts suppresses repeated commands after mouse opening or switching from held replay" {
+    provide { ui.WindowHost, bobine.browser.DirReader.Memory(player_v4_empty_tree()) } {
+        for mouse in [true, false] {
+            let state = dialogue_test_state()
+            player_overlay_test_resize(mut state, 960.0, 540.0)
+            state.clock.last_media_ns = 1_100_000_000
+            dialogue_bind(mut state, .ReplayLine, "Ctrl+R")
+            let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+            defer runner.close()
+            player_transport_test_open_runner(mut runner, mut state)
+            let host = runner.window_handle(.Main)
+
+            if mouse {
+                player_v4_open_modal_via_overflow(mut runner, mut state, "menu-shortcuts")
+            } else {
+                player_transport_test_key(host, 114, 1)
+                player_v10_settle(mut runner, mut state)
+                assert state.held_study_key.is_some() && state.pending_seek_abs_ns.is_some()
+                state.pending_seek_abs_ns = .None
+                player_v10_open_shortcuts(mut runner, mut state, host)
+            }
+            assert player_shortcuts_panel_active(state) && state.held_study_key.is_none()
+            let session = state.shortcuts_session_id
+            for key in [114i32, 107, 111, 44] {
+                player_transport_test_key(host, key, 1 | ui.engine.MOD_REPEAT)
+                player_v10_settle(mut runner, mut state)
+                assert state.pending_seek_abs_ns.is_none()
+                assert player_shortcuts_panel_active(state) && state.shortcuts_session_id == session
+                assert !state.palette.open && !state.file_browser.open
+            }
+
+            player_transport_test_key(host, ui.engine.HOST_KEY_TAB, 0)
+            player_v10_settle(mut runner, mut state)
+            assert player_transport_test_focus(mut runner) == player_handoff_shortcuts_header_id(session, "shortcuts-reset")
+            player_transport_test_key(host, ui.engine.HOST_KEY_TAB, 2)
+            player_transport_test_key(host, ui.engine.HOST_KEY_TAB, 2)
+            player_v10_settle(mut runner, mut state)
+            let (_, end) = player_handoff_shortcuts_window(state, false)
+            assert player_transport_test_focus(mut runner) == player_handoff_shortcuts_rebind_id(state, end - 1)
+        }
+    }
+}
+
+test "deferred dialogue Tab order matches mounted controls with and without timed cues" {
+    for size in [(320.0f32, 180.0f32), (960.0, 540.0)] {
+        for timed in [true, false] {
+            let initial = if timed { dialogue_test_state() } else { player_transport_test_state(true) }
+            player_overlay_test_resize(mut initial, size.0, size.1)
+            let live = initial.clone()
+            let scene = player_controls_scene_open(live)
+            dialogue_key(mut scene, mut live, .Char { ch: 'd' })
+
+            for shift in [false, true] {
+                for steps in 1u64..=20 {
+                    dialogue_chord(mut scene, mut live, .Tab, ui.Mods { shift })
+                    let deferred = initial.clone()
+                    deferred.pending_modal_ops.push(.RunCommand { cmd: .OpenDialoguePanel })
+                    for i in 0..steps {
+                        deferred.pending_modal_ops.push(.Palette { op: if shift { .ShiftTab } else { .Tab } })
+                    }
+                    let result = player_controls_drain_modal_ops(mut deferred, 1)
+                    assert result.focus_target_id == .Some(scene.focused())
+                    if scene.focused() == player_dialogue_query_id() { break }
+                }
+                assert scene.focused() == player_dialogue_query_id()
+            }
+        }
+    }
+}

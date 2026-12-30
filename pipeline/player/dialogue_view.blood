@@ -1,0 +1,262 @@
+namespace bobine.pipeline
+
+priv fn player_dialogue_id() -> ui.Id {
+    player_overlays_id().child("dialogue-modal").child("dialogue-dialog")
+}
+
+priv fn player_dialogue_query_id() -> ui.Id {
+    player_dialogue_id().child("dialogue-query")
+}
+
+priv fn player_dialogue_row_id(state: PlayerState, pos: u64) -> ui.Id {
+    let index = state.dialogue_matches[pos]
+    player_dialogue_id().child("dialogue-list").child("line-${state.dialogue_session_id}-$index")
+}
+
+priv fn player_dialogue_metrics(state: PlayerState) -> PlayerDialogMetrics {
+    player_dialog_metrics(state.vp_w, player_modal_vp_h(state), 840.0, 620.0)
+}
+
+priv fn player_dialogue_columns(m: PlayerDialogMetrics) -> u64 {
+    if m.dlg_w < 760.0 { 4 } else { 8 }
+}
+
+priv fn player_dialogue_visible_rows(state: PlayerState) -> u64 {
+    let m = player_dialogue_metrics(state)
+    let bars: f32 = if player_dialogue_columns(m) == 4 { 2.0 } else { 1.0 }
+    let available = m.dlg_h - m.pad * 2.0 - player_dialog_header_h(m) - player_dialog_field_h(m)
+        - (bars + 2.0) * m.gap - bars * player_dialog_button_h(m.compact)
+    let gap = player_dialog_list_gap(m)
+    std.num.max(1u64, (ui.nonneg_f32(available + gap) / (player_dialog_row_h(m) + gap)).to_u64())
+}
+
+priv fn player_dialogue_badge(study: bobine.playback.StudyState) -> str {
+    match study.loop_mode {
+        .CueFinite { .. } => "Loop ×2"
+        .CueContinuous { .. } => "Loop ∞"
+        .AbRepeat { .. } => "A-B"
+        .Off => if study.ab_point_a.is_some() { "A set" } else { "" }
+    }
+}
+
+priv fn player_dialogue_secondary(state: PlayerState, start: i64, end: i64) -> str {
+    if state.secondary_subtitle_track_key.is_empty() { return "" }
+    for track in state.subtitles.tracks {
+        if track.data.key != state.secondary_subtitle_track_key { continue }
+        let active: Vec<u64> = []
+        track.index.active_cue_indices_into(start, track.delay_ms, mut active, 1)
+        let cues = track.index.cue_view()
+        if !active.is_empty() { return cues[active[0]].plain_text.replace("\n", " ") }
+
+        // A translation may start a little later than the primary line.
+        let pos = std.slice.partition_point(cues) { cue =>
+            bobine.playback.adjusted_cue_window(cue, track.delay_ms).0 < start
+        }
+        if pos < cues.len() && bobine.playback.adjusted_cue_window(cues[pos], track.delay_ms).0 < end {
+            return cues[pos].plain_text.replace("\n", " ")
+        }
+    }
+    ""
+}
+
+priv fn player_dialogue_line(state: PlayerState, index: u64) -> (str, str, str) {
+    let time: i64 = 0
+    let text = ""
+    let other = ""
+    let marked = true
+    if player_dialogue_times_only(state) {
+        time = state.bookmarks[index].time_ns
+        text = state.bookmarks[index].cue_text.clone()
+        if text.is_empty() { text = "Bookmark" }
+    } else if player_primary_track(state) is .Some(i) {
+        let cue: view bobine.subtitles.SubtitleCue = state.subtitles.tracks[i].index.cue_view()[index]
+        let (start, end) = bobine.playback.adjusted_cue_window(cue, state.subtitle_delay_ms)
+        time = start
+        text = if cue.plain_text.is_empty() { "Bitmap cue" } else { cue.plain_text.replace("\n", " ") }
+        other = player_dialogue_secondary(state, start, end)
+        let label = player_mark_label(state.subtitle_track_key, cue.id)
+        marked = state.bookmarks.any { mark => mark.label == label }
+    }
+    let marker = if marked { "★ " } else { "" }
+    ("$marker${player_format_time_ns(time)}.${time / 100_000_000 % 10}", text, other)
+}
+
+priv fn player_dialogue_window(state: PlayerState) -> (u64, u64) {
+    let visible = player_dialogue_visible_rows(state)
+    let total = state.dialogue_matches.len()
+    let top = player_modal_window_start(state.dialogue_scroll_top, total, visible)
+    (top, std.num.min(total, top + visible))
+}
+
+priv fn player_draw_dialogue_rows(
+    state: PlayerState,
+    m: PlayerDialogMetrics,
+    styles: PlayerDialogStyles,
+    mut v: ui.View<PlayerMsg>,
+) {
+    let (top, end) = player_dialogue_window(state)
+    let session_id = state.dialogue_session_id
+    let font = ui.Font.sized(if m.compact { 12.0 } else { 14.0 }, ui.FACE_REGULAR)
+    let width = m.dlg_w - m.pad * 2.0 - 14.0
+
+    v.col("dialogue-list", ui.Box {
+        w: .Fill, h: .Fill, gap: player_dialog_list_gap(m), style: styles.list
+    }) { mut v =>
+        if state.dialogue_matches.is_empty() {
+            let empty = if state.study.bookmarks_only { "No matching bookmarks" }
+                else if player_dialogue_times_only(state) { "No subtitle timings available" }
+                else { "No matching lines" }
+            v.text("empty", empty, styles.text)
+        }
+        for pos in top..end {
+            let index = state.dialogue_matches[pos]
+            let (time, text, other) = player_dialogue_line(state, index)
+            let prefix = "$time   "
+            let budget = width - v.measure_text(prefix, font)
+            let title = player_fit_single_line_font(mut v, text, font, if other.is_empty() { budget } else { budget * 0.62 })
+            let label = "$prefix$title"
+            if !other.is_empty() {
+                let left = width - v.measure_text("$label   ", font)
+                label.push("   ${player_fit_single_line_font(mut v, other, font, left)}")
+            }
+            let key = "line-$session_id-$index"
+            let base = if state.dialogue_selected == pos { styles.selected } else { styles.row }
+            let style = v.style(v.lookup_style(base)
+                .with_font(font)
+                .with_pad_xy(6.0, 1.0)
+                .with_focus_for(v.scope_id().child(key)))
+            v.button_box(key, label, .Fill, .Fixed { pt: player_dialog_row_h(m) }, style,
+                .Dialogue { session_id, action: .Activate(index) })
+            v.describe_label("$prefix$text $other")
+            player_dialogue_keys(mut v, state, false, .Some(pos))
+        }
+    }
+}
+
+priv fn player_dialogue_keys(
+    mut v: ui.View<PlayerMsg>,
+    state: PlayerState,
+    query: bool,
+    row: Option<u64> = .None,
+) {
+    let session_id = state.dialogue_session_id
+    for key in [ui.KeyIn.Up, .Down, .PageUp, .PageDown, .Home, .End] {
+        v.on_key(key, ui.Mods {}, .Dialogue { session_id, action: .Navigate { key, row } })
+    }
+    v.on_input { move ev =>
+        if player_modal_consume_repeat_key(ev.kind) { return .Take }
+        let reply = player_study_repeat(state, ev, query)
+        if !(reply is .Pass) { return reply }
+        if query {
+            let shortcut = player_query_shortcut_reply(state, ev)
+            if !(shortcut is .Pass) { return shortcut }
+        }
+        if query && ev.kind is .Key { key: .Enter, repeat: false } && player_mods_none(ev.mods) {
+            if !player_dialogue_can_replay(state) { return .Take }
+            return .Send(PlayerMsg.Dialogue { session_id, action: .Command(.ReplayLine) })
+        }
+        if ev.kind is .Wheel { dy, .. } {
+            return .Send(PlayerMsg.Dialogue { session_id, action: .Scroll(player_wheel_scroll_delta(dy)) })
+        }
+        .Pass
+    }
+}
+
+priv fn player_dialogue_buttons(state: PlayerState) -> [(str, DialogueAction, bool); 8] {
+    let replayable = player_dialogue_can_replay(state)
+    let timed = !player_dialogue_times_only(state)
+    let cue = replayable && timed
+    [
+        ("Replay", .Command(.ReplayLine), replayable),
+        ("Loop ×2", .Command(.LoopCueTwice), cue),
+        ("Loop ∞", .Command(.ToggleLoopCue), cue || state.study.loop_mode != .Off),
+        ("Pause End", .Command(.TogglePauseAtCueEnd), timed),
+        ("A-B", .Command(.ToggleAbRepeat), true),
+        ("Bookmarks", .Filter, true),
+        ("Copy", .Command(.CopySubtitleLine), cue && !player_dialogue_bitmap(state)),
+        ("Bookmark", .Command(.AddBookmark), true),
+    ]
+}
+
+priv fn player_draw_dialogue_actions(
+    state: PlayerState,
+    m: PlayerDialogMetrics,
+    styles: PlayerDialogStyles,
+    mut v: ui.View<PlayerMsg>,
+) {
+    let session_id = state.dialogue_session_id
+    let buttons = player_dialogue_buttons(state)
+    let cols = player_dialogue_columns(m)
+    let h = player_dialog_button_h(m.compact)
+    let font = ui.Font.aligned(if m.dlg_w < 400.0 { 10.0 } else { 13.0 }, ui.FACE_MEDIUM, .Center)
+    for row in 0..(buttons.len() / cols) {
+        v.row("actions-$row", ui.Box { w: .Fill, h: .Fixed { pt: h }, gap: 3.0 }) { mut v =>
+            for i in row * cols..(row + 1) * cols {
+                let (name, action, enabled) = buttons[i].clone()
+                let active = match action {
+                    .Filter => state.study.bookmarks_only
+                    .Command(.TogglePauseAtCueEnd) => state.study.pause_at_cue_end
+                    .Command(.ToggleLoopCue) => state.study.loop_mode is .CueContinuous
+                    .Command(.LoopCueTwice) => state.study.loop_mode is .CueFinite
+                    .Command(.ToggleAbRepeat) => state.study.ab_point_a.is_some() || state.study.loop_mode is .AbRepeat
+                    _ => false
+                }
+                let base = if active { styles.primary } else { styles.button }
+                let style = v.style(v.lookup_style(base)
+                    .with_font(font)
+                    .with_pad_xy(2.0, 1.0)
+                    .with_focus_for(v.scope_id().child(name)))
+                if !enabled {
+                    let inactive = v.style(v.lookup_style(styles.text).with_font(font))
+                    v.text_box(name, name, .Fill, .Fixed { pt: h }, inactive)
+                    v.describe(ui.DISABLED, "Unavailable")
+                    continue
+                }
+                let switch = action is .Filter || action is .Command(.TogglePauseAtCueEnd)
+                v.button_box(name, name, .Fill, .Fixed { pt: h }, style, .Dialogue { session_id, action })
+                if switch { v.describe_switch(active) }
+                player_dialogue_keys(mut v, state, false)
+            }
+        }
+    }
+}
+
+priv fn player_draw_dialogue_modal(state: PlayerState, spec: bobine.controls.ThemeSpec, mut v: ui.View<PlayerMsg>) {
+    let m = player_dialogue_metrics(state)
+    let styles = player_dialog_styles(mut v, spec, m.compact)
+    let session_id = state.dialogue_session_id
+    let scrim = v.style(ui.Style.plain().with_bg(spec.to_ui_theme().bg.with_alpha(0.72)))
+    let input = v.style(spec.input_style().with_pad_xy(6.0, 2.0))
+
+    v.col("dialogue-modal", ui.Box {
+        w: .Fill, h: .Fill, align: .Center, justify: .Center, style: scrim
+    }) { mut v =>
+        v.col("dialogue-dialog", ui.Box {
+            w: .Fixed { pt: m.dlg_w }, h: .Fixed { pt: m.dlg_h },
+            gap: m.gap, pad: ui.Insets.all(m.pad), style: styles.panel
+        }) { mut v =>
+            v.describe_dialog()
+            v.key(.Escape, ui.Mods {}, .Escape)
+            player_register_modal_shortcuts(mut v, state.shortcuts, true)
+            v.row("header", ui.Box {
+                w: .Fill, h: .Fixed { pt: player_dialog_header_h(m) }, gap: 8.0, align: .Center
+            }) { mut v =>
+                v.text_box("heading", "Dialogue", .Fill, .Hug, styles.heading)
+                let badge = player_dialogue_badge(state.study)
+                if !badge.is_empty() { v.text("loop", badge, styles.highlight) }
+                let close = player_focus_style(mut v, "close", styles.button)
+                v.button_box("close", "Close", .Hug, .Fixed { pt: player_dialog_button_h(m.compact) },
+                    close, .Dialogue { session_id, action: .Close })
+                player_dialogue_keys(mut v, state, false)
+            }
+
+            let field_style = player_focus_style(mut v, "dialogue-query", input)
+            v.text_field("dialogue-query", "Search dialogue", state.dialogue_query_field, ui.FieldSpec {
+                h: .Fixed { pt: player_dialog_field_h(m) }, style: field_style
+            }) { move change => PlayerMsg.Dialogue { session_id, action: .Edit(move change) } }
+            player_dialogue_keys(mut v, state, true)
+            player_draw_dialogue_actions(state, m, styles, mut v)
+            player_draw_dialogue_rows(state, m, styles, mut v)
+        }
+    }
+}

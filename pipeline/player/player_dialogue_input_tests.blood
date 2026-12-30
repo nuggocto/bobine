@@ -1,0 +1,392 @@
+namespace bobine.pipeline
+
+priv fn dialogue_chord(mut scene: ui.Scene<PlayerMsg>, mut state: PlayerState, key: ui.KeyIn, mods: ui.Mods) {
+    scene.input_with(mut state, .Key { key, mods }, player_controls_scene_draw, player_controls_scene_on)
+    player_controls_scene_settle(mut scene, state)
+}
+
+test "dialogue row arrows move focus and Enter follows the selected virtual row" {
+    let state = player_transport_test_state(true)
+    state.clock.last_media_ns = 550_000_000
+    state.subtitle_track_key = "sub:1"
+    let cues: Vec<bobine.subtitles.SubtitleCue> = []
+    for i in 0u64..100 {
+        let start = 500_000_000 + i.to_i64() * 50_000_000
+        cues.push(bobine.subtitles.SubtitleCue {
+            id: i + 1, start_ns: start, end_ns: start + 40_000_000, plain_text: "Row $i"
+        })
+    }
+    subtitle_add(mut state.subtitles, bobine.subtitles.SubtitleTrackData { key: "sub:1", format: .Ass, cues })
+    let scene = player_controls_scene_open(state)
+    dialogue_key(mut scene, mut state, .Char { ch: 'd' })
+    for goal in [1u64, 75] {
+        assert state.dialogue_selected == 1
+        for i in 0..12 {
+            if scene.focused() == player_dialogue_row_id(state, 0) { break }
+            dialogue_key(mut scene, mut state, .Tab)
+        }
+        assert scene.focused() == player_dialogue_row_id(state, 0)
+        for pos in 1..=goal {
+            dialogue_key(mut scene, mut state, .Down)
+            assert state.dialogue_selected == pos
+            assert scene.focused() == player_dialogue_row_id(state, pos)
+            assert scene.rect_of(scene.focused()).is_some()
+        }
+        dialogue_key(mut scene, mut state, .Up)
+        assert scene.focused() == player_dialogue_row_id(state, goal - 1)
+        dialogue_key(mut scene, mut state, .Down)
+        dialogue_key(mut scene, mut state, .Enter)
+        assert state.pending_seek_abs_ns == .Some(250_000_000 + goal.to_i64() * 50_000_000)
+    }
+}
+
+test "dialogue Tab and reverse Tab visit only visible controls in every layout" {
+    for size in [(320.0f32, 180.0f32), (640.0, 360.0), (960.0, 540.0)] {
+        for theme in [bobine.controls.ThemeKind.Dark, .Light, .HighContrast] {
+            for notice in [false, true] {
+                let state = dialogue_test_state()
+                if notice { state.storage_notice = .Some("Profile warning") }
+                state.theme = theme
+                player_overlay_test_resize(mut state, size.0, size.1)
+                let scene = player_controls_scene_open(state)
+                dialogue_key(mut scene, mut state, .Char { ch: 'd' })
+                for shift in [false, true] {
+                    let visited: Vec<ui.Id> = []
+                    for i in 0..20 {
+                        let id = scene.focused()
+                        assert !id.is_none() && scene.focus_visible() && scene.a11y.speak(id) != "group"
+                        assert !visited.contains(id)
+                        visited.push(id)
+                        dialogue_chord(mut scene, mut state, .Tab, ui.Mods { shift })
+                        if scene.focused() == player_dialogue_query_id() { break }
+                    }
+                    assert visited.contains(player_dialogue_id().child("header").child("close"))
+                    assert visited.contains(player_dialogue_row_id(state, 0))
+                    assert visited.len() == 10 + std.num.min(4u64, player_dialogue_visible_rows(state))
+                }
+            }
+        }
+    }
+}
+
+test "dialogue replay bindings respect typing and button activation" {
+    for chord in ["Shift+Y", "Ctrl+Y"] {
+        let state = dialogue_test_state()
+        let binding = bobine.controls.parse_chord(chord) ?? ui.KeyChord { key_code: 0, mods: 0 }
+        let _ = state.shortcuts.rebind(.ReplayLine, binding, .ClearExisting)
+        let scene = player_controls_scene_open(state)
+        dialogue_key(mut scene, mut state, .Char { ch: 'd' })
+        dialogue_chord(mut scene, mut state, .Char { ch: 'Y' }, ui.Mods { shift: true })
+        assert state.study.query == "Y" && state.pending_seek_abs_ns.is_none()
+        dialogue_key(mut scene, mut state, .Backspace)
+        dialogue_key(mut scene, mut state, .Tab)
+        if chord == "Shift+Y" {
+            dialogue_chord(mut scene, mut state, .Char { ch: 'Y' }, ui.Mods { shift: true })
+        } else {
+            dialogue_chord(mut scene, mut state, .Char { ch: 'y' }, ui.Mods { cmd: true })
+        }
+        assert state.pending_seek_abs_ns == .Some(50_000_000i64)
+    }
+    for key in [ui.KeyIn.Space, .Enter] {
+        let state = dialogue_test_state()
+        let .Some(chord) = ui.KeyChord.from_key_in(key, ui.Mods {}) else { assert false; return }
+        let _ = state.shortcuts.rebind(.ReplayLine, chord, .ClearExisting)
+        assert state.shortcuts.find_command(chord) == .Some(.ReplayLine)
+        let scene = player_controls_scene_open(state)
+        dialogue_key(mut scene, mut state, .Char { ch: 'd' })
+        dialogue_key(mut scene, mut state, .Tab)
+        dialogue_key(mut scene, mut state, .Tab)
+        dialogue_key(mut scene, mut state, key)
+        assert state.study.loop_mode is .CueFinite { remaining: 2, .. }
+        dialogue_chord(mut scene, mut state, .Tab, ui.Mods { shift: true })
+        dialogue_chord(mut scene, mut state, .Tab, ui.Mods { shift: true })
+        dialogue_chord(mut scene, mut state, .Tab, ui.Mods { shift: true })
+        dialogue_key(mut scene, mut state, key)
+        assert !state.study.panel_open
+    }
+}
+
+test "untimed dialogue skips unavailable controls but supports media marks and A-B" {
+    for bitmap in [false, true] {
+        let state = player_transport_test_state(true)
+        if bitmap {
+            subtitle_add(mut state.subtitles, bobine.subtitles.SubtitleTrackData {
+                key: "sub:1", format: .BitmapPgs, is_bitmap: true, searchable: false
+            })
+            player_select_subtitle(mut state, .Some(0), false)
+        }
+        let scene = player_controls_scene_open(state)
+        dialogue_key(mut scene, mut state, .Char { ch: 'd' })
+        dialogue_key(mut scene, mut state, .Enter)
+        assert !state.transport.live_status.contains("No subtitle cue")
+        let actions = player_dialogue_id().child("actions-0")
+        for name in ["Replay", "Loop ×2", "Loop ∞", "Pause End"] {
+            assert scene.a11y.speak(actions.child(name)).contains("dimmed")
+        }
+        dialogue_key(mut scene, mut state, .Tab)
+        assert scene.focused() == player_dialogue_id().child("actions-1").child("A-B")
+        dialogue_key(mut scene, mut state, .Enter)
+        assert state.study.ab_point_a.is_some()
+        state.clock.last_media_ns = 2_000_000_000
+        player_study_command(mut state, .AddBookmark)
+        dialogue_key(mut scene, mut state, .Tab)
+        dialogue_key(mut scene, mut state, .Enter)
+        assert state.study.bookmarks_only
+        dialogue_chord(mut scene, mut state, .Tab, ui.Mods { shift: true })
+        dialogue_chord(mut scene, mut state, .Tab, ui.Mods { shift: true })
+        assert scene.focused() == actions.child("Replay")
+        dialogue_key(mut scene, mut state, .Enter)
+        assert state.pending_seek_abs_ns == .Some(2_000_000_000i64)
+    }
+}
+
+test "deferred browser, palette and shortcuts input stays in the revealed dialogue panel" {
+    for cmd in [bobine.controls.CommandId.OpenFileBrowser, .OpenCommandPalette, .OpenShortcuts] {
+        let state = dialogue_test_state()
+        state.fullscreen = true
+        let cmds = ui.Cmds.new<PlayerMsg>()
+        player_execute_command(mut state, .OpenDialoguePanel, mut cmds)
+        player_execute_command(mut state, cmd, mut cmds)
+        let _ = player_controls_drain_modal_ops(mut state, 1)
+        state.pending_modal_ops.push(.ModalEscape)
+        if cmd is .OpenFileBrowser {
+            state.pending_modal_ops.push(.Browser { op: .MoveDown })
+            state.pending_modal_ops.push(.Browser { op: .ActivateSelected })
+            state.pending_modal_ops.push(.Browser { op: .FieldOp { op: .Type { text: "q", time_ns: 2 } } })
+        } else if cmd is .OpenCommandPalette {
+            state.pending_modal_ops.push(.Palette { op: .MoveDown })
+            state.pending_modal_ops.push(.Palette { op: .ActivateSelected })
+            state.pending_modal_ops.push(.Palette { op: .FieldOp { op: .Type { text: "q", time_ns: 2 } } })
+        } else {
+            state.pending_modal_ops.push(.ShortcutsNav { op: .Down })
+            state.pending_modal_ops.push(.ShortcutsNav { op: .Activate })
+            state.pending_modal_ops.push(.ShortcutsNav { op: .Text { text: "q", mods: ui.Mods {} } })
+            state.pending_modal_ops.push(.ShortcutsNav { op: .Escape })
+        }
+        let result = player_controls_drain_modal_ops(mut state, 3)
+        assert !result.need_quit && !result.need_toggle_fullscreen
+        assert state.pending_seek_abs_ns == .Some(650_000_000i64)
+        assert state.study.query == "q" && state.study.selected_cue_id == .Some(2u64)
+        assert state.study.panel_open == !(cmd is .OpenShortcuts)
+    }
+}
+
+test "held Enter in dialogue search and held replay on the canvas do not seek twice" {
+    provide { ui.WindowHost } {
+        let state = dialogue_test_state()
+        state.clock.last_media_ns = 1_100_000_000
+        let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+        defer runner.close()
+        player_transport_test_open_runner(mut runner, mut state)
+        let host = runner.window_handle(.Main)
+        player_v8_text(host, "r")
+        let _ = player_transport_test_turn(mut runner, mut state)
+        assert state.pending_seek_abs_ns == .Some(650_000_000i64)
+        state.pending_seek_abs_ns = .None
+        player_transport_test_key(host, 114, ui.engine.MOD_REPEAT)
+        player_transport_test_post(host, ui.engine.EV_TEXT, ui.engine.MOD_REPEAT.to_u64(), 0, 114)
+        let _ = player_transport_test_turn(mut runner, mut state)
+        assert state.pending_seek_abs_ns.is_none()
+        player_v8_text(host, "d")
+        let _ = player_transport_test_turn(mut runner, mut state)
+        player_transport_test_redraw(mut runner, mut state)
+        player_transport_test_key(host, ui.engine.HOST_KEY_ENTER, 0)
+        let _ = player_transport_test_turn(mut runner, mut state)
+        assert state.pending_seek_abs_ns == .Some(650_000_000i64)
+        state.pending_seek_abs_ns = .None
+        player_transport_test_key(host, ui.engine.HOST_KEY_ENTER, ui.engine.MOD_REPEAT)
+        let _ = player_transport_test_turn(mut runner, mut state)
+        assert state.pending_seek_abs_ns.is_none()
+    }
+}
+
+test "held dialogue shortcut cannot type into search or reopen after Escape or mouse Close" {
+    provide { ui.WindowHost } {
+        for code in [100i32, 121] {
+            let state = dialogue_test_state()
+            if code != 100 {
+                let _ = state.shortcuts.rebind(.OpenDialoguePanel, ui.KeyChord {
+                    key_code: code.to_u32(), mods: 0
+                }, .ClearExisting)
+            }
+            let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+            defer runner.close()
+            player_transport_test_open_runner(mut runner, mut state)
+            let host = runner.window_handle(.Main)
+            player_transport_test_post(host, ui.engine.EV_TEXT, 0, 0, code.to_i64())
+            let _ = player_transport_test_turn(mut runner, mut state)
+            player_transport_test_redraw(mut runner, mut state)
+            for pass in 0..2 {
+                player_transport_test_key(host, code, ui.engine.MOD_REPEAT)
+                player_transport_test_post(host, ui.engine.EV_TEXT, ui.engine.MOD_REPEAT.to_u64(), 0, code.to_i64())
+                let _ = player_transport_test_turn(mut runner, mut state)
+                assert state.study.panel_open == (pass == 0)
+                assert state.study.query.is_empty()
+                if pass != 0 { break }
+                if code == 100 {
+                    player_transport_test_key(host, ui.engine.HOST_KEY_ESCAPE, 0)
+                    let _ = player_transport_test_turn(mut runner, mut state)
+                } else {
+                    player_transport_test_click_id(mut runner, mut state, player_dialogue_id().child("header").child("close"))
+                }
+                player_transport_test_redraw(mut runner, mut state)
+                assert !state.study.panel_open
+            }
+            player_transport_test_post(host, ui.engine.EV_KEY_UP, 0, code.to_i64(), 0)
+            player_transport_test_post(host, ui.engine.EV_TEXT, 0, 0, code.to_i64())
+            let _ = player_transport_test_turn(mut runner, mut state)
+            player_transport_test_redraw(mut runner, mut state)
+            assert state.study.panel_open
+            player_transport_test_post(host, ui.engine.EV_KEY_UP, 0, code.to_i64(), 0)
+            player_transport_test_post(host, ui.engine.EV_TEXT, 0, 0, code.to_i64())
+            let _ = player_transport_test_turn(mut runner, mut state)
+            assert state.study.query == std.text.from_scalar(code.to_u32())
+            player_transport_test_key(host, code, 0)
+            let _ = player_transport_test_turn(mut runner, mut state)
+            assert state.study.query.len() == 2
+        }
+    }
+}
+
+test "opening dialogue from a deferred command transfers navigation and escape to its query" {
+    let state = dialogue_test_state()
+    state.fullscreen = true
+    state.pending_modal_ops.push(.RunCommand { cmd: .OpenDialoguePanel })
+    state.pending_modal_ops.push(.Palette { op: .MoveDown })
+    state.pending_modal_ops.push(.Palette { op: .MoveDown })
+    state.pending_modal_ops.push(.Palette { op: .MoveUp })
+    state.pending_modal_ops.push(.Palette { op: .ActivateSelected })
+    state.pending_modal_ops.push(.Palette { op: .RawKey { key: .Char { ch: 'q' }, mods: ui.Mods {} } })
+    state.pending_modal_ops.push(.ModalEscape)
+    let result = player_controls_drain_modal_ops(mut state, 1)
+    assert !result.need_quit && !result.need_toggle_fullscreen && !state.study.panel_open
+    assert state.pending_volume_pct.is_none()
+    assert state.pending_seek_abs_ns == .Some(650_000_000i64) && state.study.query == "q"
+}
+
+test "text-only presses immediately after a shortcut type day and advance three cues" {
+    provide { ui.WindowHost } {
+        let state = dialogue_test_state()
+        let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+        defer runner.close()
+        player_transport_test_open_runner(mut runner, mut state)
+        let host = runner.window_handle(.Main)
+        for start in [300_000_000i64, 900_000_000, 3_000_000_000] {
+            player_v8_text(host, "]")
+            let _ = player_transport_test_turn(mut runner, mut state)
+            assert state.pending_seek_abs_ns == .Some(start)
+        }
+
+        for mods in [ui.Mods {}, ui.Mods { cmd: true }, ui.Mods { opt: true }] {
+            let chord = ui.KeyChord { key_code: 'd', mods: bobine.controls.host_mods_to_physical_bits(mods) }
+            let _ = state.shortcuts.rebind(.OpenDialoguePanel, chord, .ClearExisting)
+            player_transport_test_redraw(mut runner, mut state)
+            if mods.cmd {
+                player_transport_test_key(host, 100, 1)
+            } else {
+                player_transport_test_post(host, ui.engine.EV_TEXT, if mods.opt { 4u64 } else { 0u64 }, 0, 100)
+            }
+            let _ = player_transport_test_turn(mut runner, mut state)
+            player_transport_test_redraw(mut runner, mut state)
+            player_v8_text(host, "day")
+            let _ = player_transport_test_turn(mut runner, mut state)
+            assert state.study.query == "day" && state.study.panel_open
+            player_transport_test_key(host, ui.engine.HOST_KEY_ESCAPE, 0)
+            let _ = player_transport_test_turn(mut runner, mut state)
+            assert !state.study.panel_open
+        }
+    }
+}
+
+test "a repeated D across dialogue focus and Escape never types or reopens the panel" {
+    provide { ui.WindowHost } {
+        let state = dialogue_test_state()
+        let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+        defer runner.close()
+        player_transport_test_open_runner(mut runner, mut state)
+        let host = runner.window_handle(.Main)
+        player_transport_test_key(host, 100, 0)
+        let _ = player_transport_test_turn(mut runner, mut state)
+        player_transport_test_redraw(mut runner, mut state)
+        player_transport_test_key(host, 100, ui.engine.MOD_REPEAT)
+        let _ = player_transport_test_turn(mut runner, mut state)
+        assert state.study.panel_open && state.study.query.is_empty()
+        player_transport_test_key(host, ui.engine.HOST_KEY_ESCAPE, 0)
+        let _ = player_transport_test_turn(mut runner, mut state)
+        player_transport_test_redraw(mut runner, mut state)
+        player_transport_test_key(host, 100, ui.engine.MOD_REPEAT)
+        let _ = player_transport_test_turn(mut runner, mut state)
+        assert !state.study.panel_open
+
+        player_v8_text(host, "d")
+        let _ = player_transport_test_turn(mut runner, mut state)
+        player_transport_test_redraw(mut runner, mut state)
+        assert state.study.panel_open
+        player_transport_test_post(host, ui.engine.EV_KEY_UP, 0, 100, 0)
+        let _ = player_transport_test_turn(mut runner, mut state)
+        assert state.held_study_key.is_none()
+    }
+}
+
+test "modified Enter and Space remain available to dialogue replay bindings" {
+    for pair in [(ui.KeyIn.Enter, ui.Mods { cmd: true }), (.Space, ui.Mods { opt: true })] {
+        let state = dialogue_test_state()
+        let .Some(raw) = ui.KeyChord.from_key_in(pair.0, ui.Mods {}) else { assert false; return }
+        let chord = ui.KeyChord { key_code: raw.key_code, mods: bobine.controls.host_mods_to_physical_bits(pair.1) }
+        let _ = state.shortcuts.rebind(.ReplayLine, chord, .ClearExisting)
+        let scene = player_controls_scene_open(state)
+        dialogue_key(mut scene, mut state, .Char { ch: 'd' })
+        dialogue_key(mut scene, mut state, .Tab)
+        dialogue_key(mut scene, mut state, .Tab)
+        dialogue_chord(mut scene, mut state, pair.0, pair.1)
+        assert state.pending_seek_abs_ns == .Some(50_000_000i64) && state.study.loop_mode == .Off
+    }
+}
+
+test "rebound dialogue shortcuts replace each active modal both live and during handoff" {
+    for opener in "ok,".chars() {
+        for mods in [ui.Mods { opt: true }, ui.Mods { cmd: true }] {
+            for deferred in [false, true] {
+                let state = dialogue_test_state()
+                let chord = ui.KeyChord { key_code: 'd', mods: bobine.controls.host_mods_to_physical_bits(mods) }
+                let _ = state.shortcuts.rebind(.OpenDialoguePanel, chord, .ClearExisting)
+                let scene = player_controls_scene_open(state)
+                dialogue_chord(mut scene, mut state, .Char { ch: opener }, ui.Mods { cmd: true })
+                assert state.overlays.has_any()
+                if !deferred {
+                    player_controls_drain_modal_ops_focus(mut scene, mut state, 1)
+                    player_controls_scene_settle(mut scene, state)
+                }
+                dialogue_chord(mut scene, mut state, .Char { ch: 'd' }, mods)
+                player_controls_drain_modal_ops_focus(mut scene, mut state, 2)
+                player_controls_scene_settle(mut scene, state)
+                assert state.overlays.topmost() is .Some(.DialoguePanel)
+                assert scene.focused() == player_dialogue_query_id()
+                dialogue_key(mut scene, mut state, .Escape)
+                assert !state.overlays.has_any()
+            }
+        }
+    }
+}
+
+test "deferred dialogue raw keys preserve speed and browser and palette shortcuts" {
+    for ch in "ok]".chars() {
+        let state = dialogue_test_state()
+        state.pending_modal_ops.push(.RunCommand { cmd: .OpenDialoguePanel })
+        state.pending_modal_ops.push(.Palette { op: .RawKey {
+            key: .Char { ch }, mods: ui.Mods { cmd: true }
+        } })
+        let result = player_controls_drain_modal_ops(mut state, 1)
+        if ch == 'o' {
+            assert state.overlays.topmost() is .Some(.FileBrowser)
+            assert result.focus_target_id == .Some(player_browser_query_id())
+        } else if ch == 'k' {
+            assert state.overlays.topmost() is .Some(.Palette)
+            assert result.focus_target_id == .Some(player_palette_query_id())
+        } else {
+            assert state.overlays.topmost() is .Some(.DialoguePanel)
+            assert player_transport_effective_speed_milli(state) > 1000
+        }
+        assert state.study.query.is_empty()
+    }
+}

@@ -1,0 +1,230 @@
+namespace bobine.pipeline
+
+test "Shortcuts capture returns to the overlay before two Tabs and Enter in either input timing" {
+    provide { ui.WindowHost, bobine.browser.DirReader.Memory(player_v4_empty_tree()) } {
+        for via_palette in [false, true] {
+            for separated in [true, false] {
+                let (runner, state, host, cfg) = player_v53_open_empty_surface(960.0, 540.0)
+                defer runner.close()
+                dialogue_bind(mut state, .ToggleMute, "Ctrl+Y")
+                let (_, end) = player_handoff_shortcuts_window(state, false)
+
+                if via_palette {
+                    player_post_nav_host_key(host, 107, 1)
+                    player_v8_text(host, "shortcuts")
+                    player_v54_step(mut runner, mut state, cfg)
+                    assert state.palette.selected_command() == .Some(.OpenShortcuts)
+                    player_v54_key(mut runner, mut state, cfg, host, ui.engine.HOST_KEY_ENTER, 0, separated)
+                } else {
+                    player_v54_key(mut runner, mut state, cfg, host, 44, 1, separated)
+                }
+
+                player_v54_key(mut runner, mut state, cfg, host, ui.engine.HOST_KEY_TAB, 2, separated)
+                player_v54_key(mut runner, mut state, cfg, host, ui.engine.HOST_KEY_ENTER, 0, separated)
+                player_v54_text(mut runner, mut state, cfg, host, 'x', separated)
+                for _ in 0..2 {
+                    player_v54_key(mut runner, mut state, cfg, host, ui.engine.HOST_KEY_TAB, 0, separated)
+                }
+                player_post_nav_host_key(host, ui.engine.HOST_KEY_ENTER, 0)
+                player_v54_step(mut runner, mut state, cfg)
+
+                assert !state.shortcuts_panel_open && !state.overlays.is_open(.Menu)
+                assert bobine.controls.format_chord(state.shortcuts.bindings[end - 1].primary) == "X"
+                let .Some(mute) = state.shortcuts.binding_for(.ToggleMute) else { assert false; return }
+                assert bobine.controls.format_chord(mute.primary) == "Ctrl+Y"
+            }
+        }
+    }
+}
+
+test "Shortcuts capture cancellation focuses Close on Escape and the overlay on host close" {
+    for escape in [true, false] {
+        let state = player_browser_queue_state()
+        state.pending_modal_ops.push(.ShortcutsOpen { session_id: 1 })
+        state.pending_modal_ops.push(.ShortcutsNav { op: .ShiftTab })
+        state.pending_modal_ops.push(.ShortcutsNav { op: .Activate })
+        if escape {
+            state.pending_modal_ops.push(.ShortcutsNav { op: .Escape })
+        } else {
+            state.pending_modal_ops.push(.HostClose)
+        }
+
+        let result = player_controls_drain_modal_ops(mut state, 1)
+        assert !result.need_quit && player_shortcuts_panel_active(state)
+        assert !state.shortcuts.is_capturing()
+        let expected = if escape { player_shortcuts_close_id(1) } else { player_overlays_id() }
+        assert result.focus_target_id == .Some(expected)
+    }
+}
+
+test "Reopening Shortcuts from the palette keeps header focus when PageDown hides the previous row" {
+    provide { ui.WindowHost, bobine.browser.DirReader.Memory(player_v4_empty_tree()) } {
+        for dismiss in [true, false] {
+            for tabs in [2u64, 1] {
+                let (runner, state, host, cfg) = player_v53_open_empty_surface(960.0, 540.0)
+                defer runner.close()
+                player_v54_key(mut runner, mut state, cfg, host, 44, 1, true)
+                for _ in 0..4 {
+                    player_post_nav_host_key(host, ui.engine.HOST_KEY_TAB, 0)
+                }
+                player_v54_step(mut runner, mut state, cfg)
+                assert player_v54_focused_id(mut runner) == player_handoff_shortcuts_rebind_id(state, 0)
+
+                if dismiss {
+                    player_v54_key(mut runner, mut state, cfg, host, ui.engine.HOST_KEY_ESCAPE, 0, true)
+                }
+                player_post_nav_host_key(host, 107, 1)
+                player_v8_text(host, "shortcuts")
+                player_v54_step(mut runner, mut state, cfg)
+                assert state.palette.selected_command() == .Some(.OpenShortcuts)
+                player_v54_key(mut runner, mut state, cfg, host, ui.engine.HOST_KEY_ENTER, 0, true)
+                for _ in 0..tabs {
+                    player_post_nav_host_key(host, ui.engine.HOST_KEY_TAB, 0)
+                }
+                player_v54_step(mut runner, mut state, cfg)
+
+                let header: PlayerHandoffFocus = if tabs == 2 { .ShortcutsClose } else { .ShortcutsReset }
+                let expected = player_handoff_focus_target_id(state, header)
+                assert player_v54_focused_id(mut runner) == expected
+                player_v54_key(mut runner, mut state, cfg, host, ui.engine.HOST_KEY_PAGE_DOWN, 0, true)
+                assert state.shortcuts_scroll_top > 0
+                assert player_v54_focused_id(mut runner) == expected
+                if tabs == 2 {
+                    player_v54_key(mut runner, mut state, cfg, host, ui.engine.HOST_KEY_ENTER, 0, true)
+                    assert !state.shortcuts_panel_open && !state.overlays.is_open(.Menu)
+                }
+            }
+        }
+    }
+}
+
+test "Live Shortcuts capture synchronously restores overlay focus for same-batch Tabs" {
+    provide { ui.WindowHost, bobine.browser.DirReader.Memory(player_v4_empty_tree()) } {
+        for via_palette in [false, true] {
+            let (runner, state, host, cfg) = player_v53_open_empty_surface(960.0, 540.0)
+            defer runner.close()
+            dialogue_bind(mut state, .ToggleMute, "Ctrl+Y")
+            let (_, end) = player_handoff_shortcuts_window(state, false)
+
+            if via_palette {
+                player_post_nav_host_key(host, 107, 1)
+                player_v8_text(host, "shortcuts")
+                player_v54_step(mut runner, mut state, cfg)
+                assert state.palette.selected_command() == .Some(.OpenShortcuts)
+                player_v54_key(mut runner, mut state, cfg, host, ui.engine.HOST_KEY_ENTER, 0, true)
+            } else {
+                player_v54_key(mut runner, mut state, cfg, host, 44, 1, true)
+            }
+            assert player_shortcuts_panel_active(state)
+
+            player_post_nav_host_key(host, ui.engine.HOST_KEY_TAB, 2)
+            player_post_nav_host_key(host, ui.engine.HOST_KEY_ENTER, 0)
+            player_v8_text(host, "x")
+            player_post_nav_host_key(host, ui.engine.HOST_KEY_TAB, 0)
+            player_post_nav_host_key(host, ui.engine.HOST_KEY_TAB, 0)
+            player_post_nav_host_key(host, ui.engine.HOST_KEY_ENTER, 0)
+            player_v54_step(mut runner, mut state, cfg)
+
+            assert !state.shortcuts_panel_open && !state.overlays.is_open(.Menu)
+            assert bobine.controls.format_chord(state.shortcuts.bindings[end - 1].primary) == "X"
+            let .Some(mute) = state.shortcuts.binding_for(.ToggleMute) else { assert false; return }
+            assert bobine.controls.format_chord(mute.primary) == "Ctrl+Y"
+        }
+    }
+}
+
+test "Live Shortcuts capture synchronously suppresses same-batch repeat of newly bound chord" {
+    provide { ui.WindowHost, bobine.browser.DirReader.Memory(player_v4_empty_tree()) } {
+        let (runner, state, host, cfg) = player_v53_open_empty_surface(960.0, 540.0)
+        defer runner.close()
+        player_v54_key(mut runner, mut state, cfg, host, 44, 1, true)
+        assert player_shortcuts_panel_active(state)
+
+        let palette_idx: u64 = {
+            let found: u64 = state.shortcuts.bindings.len()
+            for i in 0..state.shortcuts.bindings.len() {
+                if state.shortcuts.bindings[i].command == .OpenCommandPalette {
+                    found = i
+                    break
+                }
+            }
+            found
+        }
+        assert palette_idx < state.shortcuts.bindings.len()
+        for _ in 0..palette_idx {
+            player_v54_key(mut runner, mut state, cfg, host, ui.engine.HOST_KEY_DOWN, 0, true)
+        }
+        let (start, end) = player_handoff_shortcuts_window(state, false)
+        assert palette_idx >= start && palette_idx < end
+
+        for _ in 0..(4 + (palette_idx - start)) {
+            player_v54_key(mut runner, mut state, cfg, host, ui.engine.HOST_KEY_TAB, 0, true)
+        }
+        assert player_v54_focused_id(mut runner) == player_handoff_shortcuts_rebind_id(state, palette_idx)
+
+        player_post_nav_host_key(host, ui.engine.HOST_KEY_ENTER, 0)
+        player_post_nav_host_key(host, 120, 1)
+        player_post_nav_host_key(host, 120, 1 | ui.engine.MOD_REPEAT)
+        player_v54_step(mut runner, mut state, cfg)
+
+        assert player_shortcuts_panel_active(state)
+        assert !state.palette.open
+        let .Some(binding) = state.shortcuts.binding_for(.OpenCommandPalette) else { assert false; return }
+        assert bobine.controls.format_chord(binding.primary) == "Ctrl+X"
+    }
+}
+
+test "Live Shortcuts Escape cancellation keeps Close focus across repaint without resetting bindings" {
+    provide { ui.WindowHost, bobine.browser.DirReader.Memory(player_v4_empty_tree()) } {
+        for via_palette in [false, true] {
+            let (runner, state, host, cfg) = player_v53_open_empty_surface(960.0, 540.0)
+            defer runner.close()
+            dialogue_bind(mut state, .ToggleMute, "Ctrl+Y")
+
+            if via_palette {
+                player_post_nav_host_key(host, 107, 1)
+                player_v8_text(host, "shortcuts")
+                player_v54_step(mut runner, mut state, cfg)
+                assert state.palette.selected_command() == .Some(.OpenShortcuts)
+                player_v54_key(mut runner, mut state, cfg, host, ui.engine.HOST_KEY_ENTER, 0, true)
+            } else {
+                player_v54_key(mut runner, mut state, cfg, host, 44, 1, true)
+            }
+            assert player_shortcuts_panel_active(state)
+
+            player_v54_key(mut runner, mut state, cfg, host, ui.engine.HOST_KEY_TAB, 2, true)
+            player_v54_key(mut runner, mut state, cfg, host, ui.engine.HOST_KEY_ENTER, 0, true)
+            assert state.shortcuts.is_capturing()
+            player_v54_key(mut runner, mut state, cfg, host, ui.engine.HOST_KEY_ESCAPE, 0, true)
+            assert !state.shortcuts.is_capturing()
+            assert player_v54_focused_id(mut runner) == player_shortcuts_close_id(state.shortcuts_session_id)
+
+            player_v54_key(mut runner, mut state, cfg, host, ui.engine.HOST_KEY_TAB, 0, true)
+            player_v54_key(mut runner, mut state, cfg, host, ui.engine.HOST_KEY_ENTER, 0, true)
+            let .Some(mute) = state.shortcuts.binding_for(.ToggleMute) else { assert false; return }
+            assert bobine.controls.format_chord(mute.primary) == "Ctrl+Y"
+        }
+    }
+}
+
+test "Live Shortcuts capture of modified Escape focuses the overlay like batched capture" {
+    provide { ui.WindowHost, bobine.browser.DirReader.Memory(player_v4_empty_tree()) } {
+        let (runner, state, host, cfg) = player_v53_open_empty_surface(960.0, 540.0)
+        defer runner.close()
+        let (_, end) = player_handoff_shortcuts_window(state, false)
+        player_v54_key(mut runner, mut state, cfg, host, 44, 1, true)
+        player_v54_key(mut runner, mut state, cfg, host, ui.engine.HOST_KEY_TAB, 2, true)
+        player_v54_key(mut runner, mut state, cfg, host, ui.engine.HOST_KEY_ENTER, 0, true)
+        assert state.shortcuts.is_capturing()
+
+        player_v54_key(mut runner, mut state, cfg, host, ui.engine.HOST_KEY_ESCAPE, 2, true)
+        assert !state.shortcuts.is_capturing()
+        assert bobine.controls.format_chord(state.shortcuts.bindings[end - 1].primary) == "Shift+Esc"
+        assert player_v54_focused_id(mut runner) == player_overlays_id()
+
+        player_v54_key(mut runner, mut state, cfg, host, ui.engine.HOST_KEY_TAB, 0, true)
+        player_v54_key(mut runner, mut state, cfg, host, ui.engine.HOST_KEY_TAB, 0, true)
+        player_v54_key(mut runner, mut state, cfg, host, ui.engine.HOST_KEY_ENTER, 0, true)
+        assert !state.shortcuts_panel_open && !state.overlays.is_open(.Menu)
+    }
+}

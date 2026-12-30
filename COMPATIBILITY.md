@@ -109,6 +109,28 @@ image rendering, OCR, text search or timing-based navigation. Synthetic
 Matroska blocks exercise both codecs and the menu test covers the PGS
 warning.
 
+### Dialogue and repeat
+
+`pipeline/player/player_dialogue_tests.blood` opens the ASS fixture with
+French and Japanese tracks. The keyboard test enters fullscreen at 0.75×,
+searches for `quai`, checks the 00:01.2 result and starts two passes at
+00:00.950. It copies the French text, bookmarks the line and checks that
+Escape restores 1× speed without leaving fullscreen. The test drives the
+playback boundaries with supplied media times.
+
+Headless scenes exercise IME commits for `café`, `où`, `駅` and `待って`,
+selection across filtering, overlapping starts, ±500 ms offsets, bitmap
+fallback, keyboard and wheel navigation, and row clicks. The layout and
+contrast checks cover Dark, Light and High Contrast at 320×180, 640×360
+and 960×540 with a storage notice. These tests use the headless clipboard
+and simulated input. They do not measure a desktop IME or font coverage.
+
+The playback tests cover pause at cue end, replay from pause, A-B repeat
+and manual seeks out of a loop. The bookmark worker test reopens a saved
+profile and checks that private sessions leave the database unchanged.
+`playback/study_verify_tests.blood` runs 512 seeded `verify` trials of up
+to 96 actions, including manual seeks within and outside loop boundaries.
+
 ## Reference fixture specification
 
 `fixtures/reference-h264-aac.mkv` is the redistributable baseline for SDR
@@ -400,7 +422,7 @@ access denied.
 | Check | Result |
 | --- | --- |
 | Custom TOML theme | A raw non-UTF-8 theme path loads. The empty canvas, transport, menu, browser, palette and shortcut views pass the contrast audit. Cycling restores a built-in theme. |
-| Preference edits | Theme, reduced motion and a rebound pause key survive reopening. All 30 commands have shortcut entries. The initially unbound subtitle delay action round-trips as `Alt+X`. Comments survive edits. Missing saved themes fall back and malformed preferences stay intact. |
+| Preference edits | Theme, reduced motion and a rebound pause key survive reopening. All 40 commands have shortcut entries. The initially unbound subtitle delay action round-trips as `Alt+X`. Comments survive edits. Missing saved themes fall back and malformed preferences stay intact. |
 | Storage worker | Playback presents frames while a 250 KB commented preferences edit waits in the queue. Closing the queue and joining the worker preserves the comment and the change. A failed save produces a visible warning, a live announcement and a stderr line. |
 | Profile permissions | A pre-existing `0755` directory becomes `0700`. The SQLite database, staged preferences and published `prefs.toml` are `0600`. New SQLite sidecars inherit the database mode. |
 | Path identity | A symlink followed by `..` selects the kernel-resolved directory. Headless CLI runs in directories named `\xff` and `\xfe` produced distinct SQLite BLOB keys for `ep.mp4` in the same profile. |
@@ -438,4 +460,4 @@ audio interruption on resume, so the benchmark remains incomplete.
 
 With `BOBINE_FFMPEG_LIB_DIR=/tmp/bobine-ffmpeg-lgpl-prefix/lib`, both
 `blood test` and `BLOOD_THREADS=1 blood test` reported
-`listed=0 picked=1160 executed=1160 passed=1160 failed=0 skipped=0 refused=0`.
+`listed=0 picked=1223 executed=1223 passed=1223 failed=0 skipped=0 refused=0`.

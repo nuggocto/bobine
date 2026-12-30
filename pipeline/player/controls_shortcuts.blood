@@ -50,34 +50,12 @@ priv fn player_shortcuts_move_scroll(mut state: PlayerState, delta: i64) {
     }
 }
 
-priv fn player_shortcuts_scroll(mut state: PlayerState, delta: i64) {
-    if !player_shortcuts_panel_active(state) {
-        return
-    }
-    if !state.pending_modal_ops.is_empty() {
-        state.pending_modal_ops.push(.ShortcutsNav { op: .Scroll { delta: delta } })
-        return
-    }
-    player_shortcuts_move_scroll(mut state, delta)
-}
-
 priv fn player_shortcuts_move_up(mut state: PlayerState) {
     if state.shortcuts_selected > 0u64 {
         state.shortcuts_selected -= 1u64
     }
     state.shortcuts_scroll_detached = false
     player_shortcuts_sync_scroll(mut state)
-}
-
-priv fn player_shortcuts_up(mut state: PlayerState) {
-    if !player_shortcuts_panel_active(state) {
-        return
-    }
-    if !state.pending_modal_ops.is_empty() {
-        state.pending_modal_ops.push(.ShortcutsNav { op: .Up })
-        return
-    }
-    player_shortcuts_move_up(mut state)
 }
 
 priv fn player_shortcuts_move_down(mut state: PlayerState) {
@@ -87,17 +65,6 @@ priv fn player_shortcuts_move_down(mut state: PlayerState) {
     }
     state.shortcuts_scroll_detached = false
     player_shortcuts_sync_scroll(mut state)
-}
-
-priv fn player_shortcuts_down(mut state: PlayerState) {
-    if !player_shortcuts_panel_active(state) {
-        return
-    }
-    if !state.pending_modal_ops.is_empty() {
-        state.pending_modal_ops.push(.ShortcutsNav { op: .Down })
-        return
-    }
-    player_shortcuts_move_down(mut state)
 }
 
 priv fn player_shortcuts_page_move(mut state: PlayerState, down: bool) {
@@ -111,43 +78,10 @@ priv fn player_shortcuts_page_move(mut state: PlayerState, down: bool) {
     player_shortcuts_sync_scroll(mut state)
 }
 
-priv fn player_shortcuts_page_up(mut state: PlayerState) {
-    if !player_shortcuts_panel_active(state) {
-        return
-    }
-    if !state.pending_modal_ops.is_empty() {
-        state.pending_modal_ops.push(.ShortcutsNav { op: .PageUp })
-        return
-    }
-    player_shortcuts_page_move(mut state, false)
-}
-
-priv fn player_shortcuts_page_down(mut state: PlayerState) {
-    if !player_shortcuts_panel_active(state) {
-        return
-    }
-    if !state.pending_modal_ops.is_empty() {
-        state.pending_modal_ops.push(.ShortcutsNav { op: .PageDown })
-        return
-    }
-    player_shortcuts_page_move(mut state, true)
-}
-
 priv fn player_shortcuts_move_home(mut state: PlayerState) {
     state.shortcuts_selected = 0u64
     state.shortcuts_scroll_detached = false
     player_shortcuts_sync_scroll(mut state)
-}
-
-priv fn player_shortcuts_home(mut state: PlayerState) {
-    if !player_shortcuts_panel_active(state) {
-        return
-    }
-    if !state.pending_modal_ops.is_empty() {
-        state.pending_modal_ops.push(.ShortcutsNav { op: .Home })
-        return
-    }
-    player_shortcuts_move_home(mut state)
 }
 
 priv fn player_shortcuts_move_end(mut state: PlayerState) {
@@ -157,15 +91,35 @@ priv fn player_shortcuts_move_end(mut state: PlayerState) {
     player_shortcuts_sync_scroll(mut state)
 }
 
-priv fn player_shortcuts_end(mut state: PlayerState) {
-    if !player_shortcuts_panel_active(state) {
-        return
-    }
+priv fn player_shortcuts_navigate(
+    mut state: PlayerState,
+    move op: PlayerShortcutsNavOp,
+    mut cmds: ui.Cmds<PlayerMsg>,
+) {
+    if !player_shortcuts_panel_active(state) { return }
     if !state.pending_modal_ops.is_empty() {
-        state.pending_modal_ops.push(.ShortcutsNav { op: .End })
+        state.pending_modal_ops.push(.ShortcutsNav { op: move op })
         return
     }
-    player_shortcuts_move_end(mut state)
+
+    match move op {
+        .Up => player_shortcuts_move_up(mut state)
+        .Down => player_shortcuts_move_down(mut state)
+        .PageUp => player_shortcuts_page_move(mut state, false)
+        .PageDown => player_shortcuts_page_move(mut state, true)
+        .Home => player_shortcuts_move_home(mut state)
+        .End => player_shortcuts_move_end(mut state)
+        .Scroll { delta } => player_shortcuts_move_scroll(mut state, delta)
+        _ => return
+    }
+
+    // The next key can arrive before the idle loop sees the unmounted button.
+    let .Some(index) = state.shortcuts_focused_rebind else { return }
+    let (start, end) = player_handoff_shortcuts_window(state, false)
+    if index < start || index >= end {
+        state.shortcuts_focused_rebind = .None
+        cmds.focus(player_overlays_id())
+    }
 }
 
 priv fn player_shortcut_capture_id() -> ui.Id {
@@ -176,6 +130,27 @@ priv fn player_shortcut_capture_id() -> ui.Id {
         .child("shortcuts-center")
         .child("shortcuts-dialog")
         .child("shortcut-capture")
+}
+
+priv fn player_show_shortcuts_panel(mut state: PlayerState, reset_scroll: bool) {
+    state.shortcuts_focused_rebind = .None
+    state.shortcuts_pending_close_focus = false
+    state.shortcuts_panel_open = true
+    if reset_scroll {
+        state.shortcuts_selected = 0u64
+        state.shortcuts_scroll_top = 0u64
+        state.shortcuts_scroll_detached = false
+    }
+    state.overlays.open(.Menu)
+}
+
+priv fn player_hide_shortcuts_panel(mut state: PlayerState) {
+    state.shortcuts_focused_rebind = .None
+    state.shortcuts_pending_close_focus = false
+    state.shortcuts_panel_open = false
+    state.shortcuts.cancel_capture()
+    state.overlays.close(.ShortcutCapture)
+    state.overlays.close(.Menu)
 }
 
 priv fn player_open_shortcuts_begin(
@@ -189,13 +164,7 @@ priv fn player_open_shortcuts_begin(
     let session_id: u64 = state.shortcuts_next_session_id
     state.shortcuts_next_session_id += 1u64
     state.shortcuts_session_id = session_id
-    state.shortcuts_panel_open = true
-    if !had_pending {
-        state.shortcuts_selected = 0u64
-        state.shortcuts_scroll_top = 0u64
-        state.shortcuts_scroll_detached = false
-    }
-    state.overlays.open(.Menu)
+    player_show_shortcuts_panel(mut state, !had_pending)
     state.pending_modal_ops.push(.ShortcutsOpen { session_id: session_id })
     cmds.focus(player_overlays_id())
 }
@@ -218,10 +187,16 @@ priv fn player_shortcut_begin_capture(
         })
         return
     }
+    player_start_shortcut_capture(mut state, cmd)
+    cmds.focus(player_shortcut_capture_id())
+}
+
+priv fn player_start_shortcut_capture(mut state: PlayerState, cmd: bobine.controls.CommandId) {
+    state.shortcuts_focused_rebind = .None
+    state.shortcuts_pending_close_focus = false
     state.shortcuts.begin_capture(cmd)
     state.overlays.open(.ShortcutCapture)
     player_shortcuts_reclamp(mut state)
-    cmds.focus(player_shortcut_capture_id())
 }
 
 priv fn player_shortcut_capture_key(mut state: PlayerState, key: ui.KeyIn, mods: ui.Mods) {
@@ -234,16 +209,12 @@ priv fn player_shortcut_capture_key(mut state: PlayerState, key: ui.KeyIn, mods:
     match state.shortcuts.dispatch_key(key, mods, .Canvas) {
         .Captured { target: _, outcome } => {
             if outcome is .Bound { state.prefs_dirty = true }
-            state.overlays.close(.ShortcutCapture)
             state.palette.refresh_bindings(state.shortcuts)
-            player_shortcuts_reclamp(mut state)
         }
-        .CaptureCancelled => {
-            state.overlays.close(.ShortcutCapture)
-            player_shortcuts_reclamp(mut state)
-        }
-        _ => ()
+        .CaptureCancelled => ()
+        _ => return
     }
+    player_close_shortcut_capture(mut state)
 }
 
 priv fn player_shortcut_capture_text(mut state: PlayerState, text: str, mods: ui.Mods) {
@@ -269,7 +240,6 @@ priv fn player_shortcut_cancel_capture(mut state: PlayerState) {
         return
     }
     player_close_shortcut_capture(mut state)
-    player_shortcuts_reclamp(mut state)
 }
 
 priv fn player_shortcut_reset_defaults(mut state: PlayerState, session_id: u64) {
@@ -316,10 +286,7 @@ priv fn player_shortcut_close(
         return
     }
     player_clear_pointer_drags(mut state)
-    state.shortcuts.cancel_capture()
-    state.shortcuts_panel_open = false
-    state.overlays.close(.ShortcutCapture)
-    state.overlays.close(.Menu)
+    player_hide_shortcuts_panel(mut state)
     state.pending_modal_ops.push(.ShortcutsDismiss)
     player_focus_top_overlay(mut state, mut cmds)
 }

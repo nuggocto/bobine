@@ -1,0 +1,386 @@
+namespace bobine.pipeline
+
+priv fn dialogue_key(mut scene: ui.Scene<PlayerMsg>, mut state: PlayerState, key: ui.KeyIn) {
+    scene.input_with(mut state, .Key { key, mods: ui.Mods {} }, player_controls_scene_draw, player_controls_scene_on)
+    player_controls_scene_settle(mut scene, state)
+}
+
+priv fn dialogue_test_state() -> PlayerState {
+    let state = player_transport_test_state(true)
+    state.subtitle_track_key = "sub:3"
+    subtitle_add(mut state.subtitles, bobine.subtitles.SubtitleTrackData {
+        key: "sub:3", format: .Ass, cues: [
+            bobine.subtitles.SubtitleCue { id: 1, start_ns: 300_000_000, end_ns: 1_000_000_000, plain_text: "Où ?" },
+            bobine.subtitles.SubtitleCue { id: 2, start_ns: 900_000_000, end_ns: 2_500_000_000, plain_text: "Café du quai" },
+            bobine.subtitles.SubtitleCue { id: 3, start_ns: 900_000_000, end_ns: 1_500_000_000, plain_text: "次の駅で待って" },
+            bobine.subtitles.SubtitleCue { id: 4, start_ns: 3_000_000_000, end_ns: 4_000_000_000, plain_text: "駅" },
+        ]
+    })
+    state
+}
+
+test "quai dialogue loop in fullscreen runs twice, copies, bookmarks and exits at normal speed" {
+    let wake = bobine.audio.FakeWakeState.new()
+    provide {
+        std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Fixed, bobine.codec.FfmpegRaw,
+        ui.WindowHost, std.sys.HostTelemetry.Live, bobine.audio.AudioWake.Fake(move wake),
+    } {
+        let dir = player_test_env_lib_dir()
+        if dir.is_empty() { return }
+        let path = std.path.OsPath.from_str(ASS_FILM)
+        let film = player_probe_film(path, dir)?
+        let state = player_transport_test_state(false)
+        state.prefs.default_subtitle_lang = "fr"
+        state.prefs.secondary_subtitle_lang = "ja"
+        let _ = player_apply_film_settings(mut state, PlayerFilmSettings { file: path.clone() }, move film, false)
+        let scene = player_controls_scene_open(state)
+        let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+        defer runner.close()
+
+        dialogue_key(mut scene, mut state, .Char { ch: 'f' })
+        player_set_pending_speed(mut state, 750)
+        assert player_v10_process_pending(runner, mut state) == .Ok
+        assert state.speed_milli == 750 && state.fullscreen
+
+        dialogue_key(mut scene, mut state, .Char { ch: 'D' })
+        assert state.study.panel_open && scene.focused() == player_dialogue_query_id()
+        for ch in "quai".chars() { dialogue_key(mut scene, mut state, .Char { ch }) }
+        assert !state.quitting && state.study.query == "quai"
+        assert state.dialogue_matches.len() == 1 && state.study.selected_cue_id == .Some(2u64)
+        let (stamp, text, other) = player_dialogue_line(state, state.dialogue_matches[0])
+        assert stamp == "00:01.2"
+        assert text == "On se retrouve sur le quai du café ?" && other == "次の駅で待って"
+
+        dialogue_key(mut scene, mut state, .Tab)
+        dialogue_key(mut scene, mut state, .Tab)
+        dialogue_key(mut scene, mut state, .Enter)
+        assert state.study.loop_mode is .CueFinite { remaining: 2, .. }
+        for pass in 0..2 {
+            assert player_v10_process_pending(runner, mut state) == (.Seek { target_ns: 950_000_000 })
+            assert state.session.intent is .Play
+            assert bobine.playback.complete_seek(mut state.session, state.session.generation, state.seek_target_ns)
+            player_study_step(mut state, 3_699_999_999)
+            assert state.pending_seek_abs_ns.is_none()
+            player_study_step(mut state, 3_700_000_000)
+        }
+        assert state.study.loop_mode == .Off && state.pending_seek_abs_ns.is_none()
+        for i in 0..5 { dialogue_key(mut scene, mut state, .Tab) }
+        dialogue_key(mut scene, mut state, .Enter)
+        let _ = player_controls_drain_modal_ops(mut state, 1)
+        assert state.clipboard_text == .Some(text.clone()) && state.transport.live_status == "Subtitle copied"
+        dialogue_key(mut scene, mut state, .Tab)
+        dialogue_key(mut scene, mut state, .Enter)
+        assert state.bookmarks.len() == 1
+        assert state.bookmarks[0].cue_text == text && state.bookmarks[0].time_ns == 1_200_000_000
+
+        player_study_command(mut state, .TogglePauseAtCueEnd)
+        player_study_command(mut state, .ToggleLoopCue)
+        assert state.study.pause_at_cue_end && state.study.loop_mode is .CueContinuous
+        dialogue_key(mut scene, mut state, .Escape)
+        assert !state.study.panel_open && state.fullscreen && !state.overlays.has_any()
+        assert state.study.loop_mode == .Off && !state.study.pause_at_cue_end
+        assert scene.focused() == player_root_id()
+        let _ = player_v10_process_pending(runner, mut state)
+        assert state.speed_milli == 1000 && state.session.intent is .Play
+    }
+}
+
+test "dialogue commits preserve French accents, Japanese selection and typing precedence" {
+    for pair in [("駅", 3u64), ("待って", 3), ("café", 2), ("où", 1)] {
+        let state = dialogue_test_state()
+        let scene = player_controls_scene_open(state)
+        dialogue_key(mut scene, mut state, .Char { ch: 'd' })
+        scene.input_with(mut state, .Commit { text: pair.0.clone() }, player_controls_scene_draw, player_controls_scene_on)
+        player_controls_scene_settle(mut scene, state)
+        assert state.study.query == pair.0 && state.study.selected_cue_id == .Some(pair.1)
+        if pair.0 == "駅" {
+            assert state.dialogue_matches.len() == 2
+            dialogue_key(mut scene, mut state, .Down)
+            dialogue_key(mut scene, mut state, .Backspace)
+            assert state.study.query.is_empty() && state.study.selected_cue_id == .Some(4u64)
+            dialogue_key(mut scene, mut state, .Enter)
+            assert state.pending_seek_abs_ns == .Some(2_750_000_000i64)
+        } else {
+            assert state.dialogue_matches.len() == 1
+        }
+        dialogue_key(mut scene, mut state, .Char { ch: 'r' })
+        assert state.study.query.ends_with("r")
+        dialogue_key(mut scene, mut state, .Char { ch: 'q' })
+        assert !state.quitting && state.study.query.ends_with("q")
+    }
+}
+
+test "dialogue fits compact and wide windows with storage notices, active badges and bitmap tracks" {
+    for bitmap in [false, true] {
+        let state = dialogue_test_state()
+        state.storage_notice = .Some("Profile warning")
+        if bitmap {
+            subtitle_add(mut state.subtitles, bobine.subtitles.SubtitleTrackData {
+                key: "sub:4", format: .BitmapPgs, is_bitmap: true, searchable: false
+            })
+            player_select_subtitle(mut state, .Some(1), false)
+        }
+        player_study_command(mut state, .OpenDialoguePanel)
+        player_study_command(mut state, .TogglePauseAtCueEnd)
+        player_study_command(mut state, .AddBookmark)
+        for size in [(320.0f32, 180.0f32), (640.0, 360.0), (960.0, 540.0)] {
+            player_overlay_test_resize(mut state, size.0, size.1)
+            for theme in [bobine.controls.ThemeKind.Dark, .Light, .HighContrast] {
+                state.theme = theme
+                for badge in [bobine.controls.CommandId.LoopCueTwice, .ToggleLoopCue, .ToggleAbRepeat] {
+                    state.study.loop_mode = .Off
+                    state.study.ab_point_a = .None
+                    player_study_command(mut state, badge)
+                    let scene = player_controls_scene_open(state)
+                    let findings: Vec<ui.LayoutFinding> = []
+                    ui.lint_contrast(scene, ui.ContrastConfig {
+                        theme: theme.tokens_theme(), min_text: if theme is .HighContrast { 7.0 } else { 4.5 }
+                    }, mut findings)
+                    assert findings.is_empty()
+                    for finding in ui.lint_layout(scene, ui.LayoutLintConfig { overflow_tol_pt: 0.0 }) {
+                        if finding.rule is .ContentOverflow || finding.rule is .AuditDefect { kind: .TextOverflow } {
+                            assert false
+                        }
+                    }
+                    if bitmap { assert scene.a11y.speak(player_dialogue_query_id()).contains("no searchable text") }
+                }
+            }
+        }
+    }
+}
+
+test "replay and navigation share adjusted windows, source order and clamped lead-in" {
+    let state = dialogue_test_state()
+    let cmds = ui.Cmds.new<PlayerMsg>()
+    player_execute_command(mut state, .ReplayLine, mut cmds)
+    assert state.pending_seek_abs_ns.is_none() && state.transport.live_status.contains("No subtitle")
+    state.clock.last_media_ns = 950_000_000
+    player_execute_command(mut state, .CopySubtitleLine, mut cmds)
+    let _ = player_controls_drain_modal_ops(mut state, 1)
+    assert state.clipboard_text == .Some("Café du quai")
+    player_execute_command(mut state, .OpenDialoguePanel, mut cmds)
+    assert state.study.selected_cue_id == .Some(2u64)
+    player_dialogue_select(mut state, 0)
+    player_execute_command(mut state, .LoopCueTwice, mut cmds)
+    for i in 0..5 { player_execute_command(mut state, .SubtitleDelayEarlier, mut cmds) }
+    assert player_dialogue_line(state, 0).0 == "00:00.0"
+    assert state.study.loop_mode == (.CueFinite { cue_id: 1, cue_start_ns: 0, start_ns: 0, end_ns: 500_000_000, remaining: 2 })
+    player_execute_command(mut state, .ReplayLine, mut cmds)
+    assert state.pending_seek_abs_ns == .Some(0i64)
+    for i in 0..10 { player_execute_command(mut state, .SubtitleDelayLater, mut cmds) }
+    assert player_dialogue_line(state, 0).0 == "00:00.8"
+    assert state.study.loop_mode == (.CueFinite { cue_id: 1, cue_start_ns: 800_000_000, start_ns: 550_000_000, end_ns: 1_500_000_000, remaining: 2 })
+    player_execute_command(mut state, .ReplayLine, mut cmds)
+    assert state.pending_seek_abs_ns == .Some(550_000_000i64)
+    assert state.subtitles.tracks[0].index.cue_view()[0].start_ns == 300_000_000
+    player_handle_escape(mut state, mut cmds)
+    let scene = player_controls_scene_open(state)
+    dialogue_key(mut scene, mut state, .Char { ch: ']' })
+    assert state.pending_seek_abs_ns == .Some(800_000_000i64)
+    dialogue_key(mut scene, mut state, .Char { ch: ']' })
+    assert state.pending_seek_abs_ns == .Some(1_400_000_000i64)
+    dialogue_key(mut scene, mut state, .Char { ch: '[' })
+    assert state.pending_seek_abs_ns == .Some(800_000_000i64)
+}
+
+test "dialogue palette opens with query focus, wheel and keyboard navigate, and a clicked row replays" {
+    let state = dialogue_test_state()
+    let cmds = ui.Cmds.new<PlayerMsg>()
+    player_execute_command(mut state, .OpenCommandPalette, mut cmds)
+    let _ = player_controls_drain_modal_ops(mut state, 1)
+    player_palette_select_and_activate(mut state, .OpenDialoguePanel, state.palette_session_id, mut cmds)
+    let result = player_controls_drain_modal_ops(mut state, 2)
+    assert result.focus_target_id == .Some(player_dialogue_query_id())
+    assert state.study.panel_open && !state.palette.open
+    let scene = player_controls_scene_open(state)
+    scene.input_with(mut state, .Focus { id: player_dialogue_query_id() }, player_controls_scene_draw, player_controls_scene_on)
+    dialogue_key(mut scene, mut state, .End)
+    assert state.study.selected_cue_id == .Some(4u64) && state.dialogue_scroll_top > 0
+    dialogue_key(mut scene, mut state, .Home)
+    dialogue_key(mut scene, mut state, .PageDown)
+    assert state.dialogue_selected == player_dialogue_visible_rows(state)
+    dialogue_key(mut scene, mut state, .PageUp)
+    assert state.dialogue_selected == 0 && state.dialogue_scroll_top == 0
+    let list = player_overlays_id().child("dialogue-modal").child("dialogue-dialog").child("dialogue-list")
+    let rect = scene.rect_of(list) ?? ui.Rect.zero()
+    scene.input_with(mut state, .Wheel { x: rect.x + 8.0, y: rect.y + 8.0, dy: 96.0 },
+        player_controls_scene_draw, player_controls_scene_on)
+    player_controls_scene_settle(mut scene, state)
+    assert state.dialogue_scroll_top > 0
+    let .Some(row) = scene.rect_of(list.child("line-${state.dialogue_session_id}-3")) else { assert false; return }
+    scene.input_with(mut state, .Down { x: row.x + 8.0, y: row.y + 8.0 }, player_controls_scene_draw, player_controls_scene_on)
+    scene.input_with(mut state, .Up { x: row.x + 8.0, y: row.y + 8.0 }, player_controls_scene_draw, player_controls_scene_on)
+    assert state.study.selected_cue_id == .Some(4u64) && state.pending_seek_abs_ns == .Some(2_750_000_000i64)
+    player_execute_command(mut state, .AddBookmark, mut cmds)
+    player_dialogue_action(mut state, .Filter, mut cmds)
+    assert state.dialogue_matches == [3u64] && player_dialogue_line(state, 3).0.contains("★")
+    player_execute_command(mut state, .AddBookmark, mut cmds)
+    assert state.dialogue_matches.is_empty() && state.bookmarks.is_empty()
+    player_dialogue_action(mut state, .Close, mut cmds)
+    assert !state.study.panel_open
+}
+
+test "bitmap without timings still supports time bookmarks and A-B repeat, and scrubbing exits the loop" {
+    let state = player_transport_test_state(true)
+    let cmds = ui.Cmds.new<PlayerMsg>()
+    subtitle_add(mut state.subtitles, bobine.subtitles.SubtitleTrackData {
+        key: "sub:3", format: .BitmapPgs, is_bitmap: true, searchable: false
+    })
+    player_select_subtitle(mut state, .Some(0), false)
+    player_execute_command(mut state, .OpenDialoguePanel, mut cmds)
+    let scene = player_controls_scene_open(state)
+    scene.input_with(mut state, .Focus { id: player_dialogue_query_id() }, player_controls_scene_draw, player_controls_scene_on)
+    scene.input_with(mut state, .Commit { text: "quai" }, player_controls_scene_draw, player_controls_scene_on)
+    assert state.study.query.is_empty() && state.dialogue_matches.is_empty()
+    player_execute_command(mut state, .ReplayLine, mut cmds)
+    assert state.pending_seek_abs_ns.is_none() && state.transport.live_status.contains("No subtitle")
+    state.clock.last_media_ns = 3_000_000_000
+    player_execute_command(mut state, .AddBookmark, mut cmds)
+    player_dialogue_action(mut state, .Filter, mut cmds)
+    assert state.dialogue_matches.len() == 1 && player_dialogue_line(state, 0).0.contains("00:03.0")
+    player_execute_command(mut state, .ToggleAbRepeat, mut cmds)
+    assert state.study.ab_point_a == .Some(3_000_000_000i64)
+    state.clock.last_media_ns = 5_000_000_000
+    player_execute_command(mut state, .ToggleAbRepeat, mut cmds)
+    assert state.pending_seek_abs_ns == .Some(3_000_000_000i64)
+    state.pending_seek_abs_ns = .None
+    player_study_step(mut state, 5_000_000_000)
+    assert state.pending_seek_abs_ns == .Some(3_000_000_000i64)
+    player_handle_escape(mut state, mut cmds)
+    assert state.study.loop_mode == .Off && state.study.ab_point_a.is_none()
+
+    player_execute_command(mut state, .ToggleAbRepeat, mut cmds)
+    state.pending_seek_abs_ns = .None
+    player_execute_command(mut state, .ToggleAbRepeat, mut cmds)
+    assert state.study.loop_mode is .AbRepeat
+    player_handle_msg(mut state, .TransportSeekRatio { ratio: 0.9 }, mut cmds)
+    assert state.study.loop_mode == .Off
+}
+
+test "the playback step pauses at the end of a cue, replay resumes and a relative seek cancels looping" {
+    let wake = bobine.audio.FakeWakeState.new()
+    provide {
+        ui.WindowHost, std.sys.HostTelemetry.Live, bobine.audio.AudioWake.Fake(move wake),
+        bobine.codec.FfmpegRaw,
+    } {
+        let state = dialogue_test_state()
+        state.audio_worker_stopped = true
+        state.clock.paused = true
+        let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+        defer runner.close()
+        let bridge = std.sync.Shared.new_mutex<PlayerShared>(PlayerShared { generation: state.session.generation })
+        defer std.sync.Shared.release_mutex<PlayerShared>(move bridge)
+        let cmd = std.sync.Channel.new<PlayerAudioCmd>(1)
+        defer std.sync.Channel.release(move cmd)
+        let reply = std.sync.Channel.new<PlayerAudioReply>(1)
+        defer std.sync.Channel.release(move reply)
+        let pics = match player_picture_queue(2, 8, 4) {
+            .Ok(q) => q
+            .Err(_) => { assert false; return }
+        }
+        defer BoundedQueue.release(move pics)
+        let packets: Option<BoundedQueue<PlayerPacket>> = .None
+        defer player_release_optional_queue(move packets)
+        let film = player_controls_test_film(state.film_path)
+        player_study_command(mut state, .TogglePauseAtCueEnd)
+        for t in [3_100_000_000i64, 4_000_000_000] {
+            state.clock.last_media_ns = t
+            assert player_step(mut runner, mut state, bridge, cmd, reply, pics, packets, film, PlayerConfig {}) == .Ok
+            assert state.phase_paused == (t == 4_000_000_000)
+        }
+        assert state.session.state is .Paused && state.transport.live_status == "Paused at end of cue"
+        let scene = player_controls_scene_open(state)
+        dialogue_key(mut scene, mut state, .Char { ch: 'r' })
+        assert player_v10_process_pending(runner, mut state) == (.Seek { target_ns: 2_750_000_000 })
+        assert state.session.intent is .Play
+        player_study_command(mut state, .ToggleLoopCue)
+        assert state.study.loop_mode is .CueContinuous
+        let _ = player_v10_process_pending(runner, mut state)
+        player_queue_relative_seek(mut state, 5_000_000_000)
+        assert player_v10_process_pending(runner, mut state) is .Seek
+        assert state.study.loop_mode == .Off
+    }
+}
+
+priv fn dialogue_worker_roundtrip(cfg: PlayerConfig, expected: u64, change: bool)
+    needs { std.sys.Fs, std.os.Libc, std.tasks.Tasks, std.sys.Stdio } {
+    let storage = player_storage_new()
+    defer player_storage_release(move storage)
+    let requests: view std.sync.Channel<PlayerStorageRequest> = storage.requests
+    let replies: view std.sync.Channel<PlayerStorageResult> = storage.replies
+    scope {
+        let worker = fork { player_storage_worker(requests, replies, cfg) }
+        assert (try storage.replies.recv()).is_ok()
+        let state = player_transport_test_state(true)
+        let _ = player_restore_film(mut state, storage, player_controls_test_film(cfg.path), false)
+        assert state.bookmarks.len() == expected
+        if change {
+            state.clock.last_media_ns = 500_000_000
+            for i in 0..3 { player_study_command(mut state, .AddBookmark) }
+            player_finish_saves(mut state, storage, cfg)
+            assert state.storage_notice.is_none()
+            player_study_command(mut state, .OpenDialoguePanel)
+            player_study_command(mut state, .ToggleAbRepeat)
+            let other = player_controls_test_film(std.path.OsPath.from_str("fixtures/reference-h264-aac.mkv"))
+            let restored = player_restore_film(mut state, storage, move other, false)
+            let _ = player_begin_replaced_film(mut state, move restored)
+            assert state.bookmarks.is_empty() && !state.study.panel_open && state.study.ab_point_a.is_none()
+            let _ = player_restore_film(mut state, storage, player_controls_test_film(cfg.path), false)
+            assert state.bookmarks.len() == 1 - expected
+        }
+        std.sync.Channel.close(storage.requests)
+        std.tasks.Task.join_ok(move worker)
+    }
+}
+
+test "bookmark worker persists normal edits and keeps private edits in memory across film changes" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc, std.tasks.PoolTasks, std.sys.Stdio.Null } {
+        let temp = std.test.TempDir.with_prefix("bobine-study")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let path = std.path.OsPath.from_str(ASS_FILM)
+        let cfg = PlayerConfig { path: path.clone(), config_dir: temp.path().clone() }
+        dialogue_worker_roundtrip(cfg, 0, true)
+        let db = std.path.join(cfg.config_dir, "bobine.sqlite")
+        let before = std.sys.Fs.read(db)?
+        cfg.private_mode = true
+        dialogue_worker_roundtrip(cfg, 0, true)
+        dialogue_worker_roundtrip(cfg, 0, false)
+        assert std.sys.Fs.read(db)? == before
+        cfg.config_dir = temp.join("private")?
+        dialogue_worker_roundtrip(cfg, 0, true)
+        assert !std.sys.Fs.exists(cfg.config_dir)?
+        cfg.private_mode = false
+        cfg.config_dir = temp.path().clone()
+        dialogue_worker_roundtrip(cfg, 1, true)
+        dialogue_worker_roundtrip(cfg, 0, false)
+    }
+}
+
+test "typing immediately after palette activation goes to dialogue search before canvas shortcuts" {
+    let state = dialogue_test_state()
+    let cmds = ui.Cmds.new<PlayerMsg>()
+    player_execute_command(mut state, .OpenCommandPalette, mut cmds)
+    let _ = player_controls_drain_modal_ops(mut state, 1)
+    player_palette_select_and_activate(mut state, .OpenDialoguePanel, state.palette_session_id, mut cmds)
+    for ch in ["q", "u", "a", "i"] {
+        player_palette_field_op(mut state, .Type { text: ch.clone(), time_ns: 2 })
+    }
+    let _ = player_controls_drain_modal_ops(mut state, 3)
+    assert !state.quitting && state.study.query == "quai"
+    assert state.study.selected_cue_id == .Some(2u64)
+}
+
+test "dialogue uses the configured lead-in and pause preference and replays with R outside search" {
+    let state = dialogue_test_state()
+    state.prefs.replay_lead_in_ms = 100
+    state.prefs.pause_at_cue_end = true
+    let scene = player_controls_scene_open(state)
+    dialogue_key(mut scene, mut state, .Char { ch: 'd' })
+    assert state.study.pause_at_cue_end
+    dialogue_key(mut scene, mut state, .Down)
+    dialogue_key(mut scene, mut state, .Tab)
+    dialogue_key(mut scene, mut state, .Char { ch: 'r' })
+    assert state.pending_seek_abs_ns == .Some(800_000_000i64)
+    dialogue_key(mut scene, mut state, .Escape)
+    assert !state.study.pause_at_cue_end
+}

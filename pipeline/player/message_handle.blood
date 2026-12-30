@@ -5,6 +5,7 @@ priv fn player_handle_msg(
     move msg: PlayerMsg,
     mut cmds: ui.Cmds<PlayerMsg>,
 ) {
+    state.study_key_echo = .None
     match move msg {
         .FrameTick => {
             state.next_frame_deadline_ns = .None
@@ -191,9 +192,22 @@ priv fn player_handle_msg(
             }
         }
         .ShortcutCommand { id } => player_execute_command(mut state, id, mut cmds)
+        .StudyKeyEcho { key } => state.study_key_echo = key
         .ShortcutKey { id, key } => {
             player_transport_clear_key_repeat_for(mut state, key)
+            state.held_study_key = .None
+            if player_study_shortcut(id) {
+                state.held_study_key = .Some(key)
+                if state.overlays.topmost().is_none() && state.transport.focused_control.is_none() {
+                    cmds.focus(player_root_id())
+                }
+            }
             player_execute_command(mut state, id, mut cmds)
+        }
+        .Dialogue { session_id, action } => {
+            if state.overlays.topmost() is .Some(.DialoguePanel) && session_id == state.dialogue_session_id {
+                player_dialogue_action(mut state, move action, mut cmds)
+            }
         }
         .BrowserFieldChanged { change } => player_browser_field_changed(mut state, change)
         .BrowserFieldOp { op } => {
@@ -396,13 +410,14 @@ priv fn player_handle_msg(
             }
         }
         .PaletteScroll { delta } => player_palette_scroll(mut state, delta)
-        .ShortcutsUp => player_shortcuts_up(mut state)
-        .ShortcutsDown => player_shortcuts_down(mut state)
-        .ShortcutsPageUp => player_shortcuts_page_up(mut state)
-        .ShortcutsPageDown => player_shortcuts_page_down(mut state)
-        .ShortcutsHome => player_shortcuts_home(mut state)
-        .ShortcutsEnd => player_shortcuts_end(mut state)
-        .ShortcutsScroll { delta } => player_shortcuts_scroll(mut state, delta)
+        .ShortcutsRebindFocus { index } => { state.shortcuts_focused_rebind = index }
+        .ShortcutsUp => player_shortcuts_navigate(mut state, .Up, mut cmds)
+        .ShortcutsDown => player_shortcuts_navigate(mut state, .Down, mut cmds)
+        .ShortcutsPageUp => player_shortcuts_navigate(mut state, .PageUp, mut cmds)
+        .ShortcutsPageDown => player_shortcuts_navigate(mut state, .PageDown, mut cmds)
+        .ShortcutsHome => player_shortcuts_navigate(mut state, .Home, mut cmds)
+        .ShortcutsEnd => player_shortcuts_navigate(mut state, .End, mut cmds)
+        .ShortcutsScroll { delta } => player_shortcuts_navigate(mut state, .Scroll { delta }, mut cmds)
         .ShortcutsTabHandoff => {
             if player_shortcuts_panel_active(state)
                 && !state.pending_modal_ops.is_empty() {
@@ -431,20 +446,39 @@ priv fn player_handle_msg(
             player_shortcut_begin_capture(mut state, cmd, session_id, mut cmds)
         }
         .ShortcutCaptureKey { key, mods } => {
+            let was_capturing = state.shortcuts.is_capturing()
             player_shortcut_capture_key(mut state, key, mods)
-            if key is ui.KeyIn.Escape
+            if was_capturing
                 && state.shortcuts_panel_open
                 && !state.shortcuts.is_capturing()
                 && state.overlays.topmost() is .Some(.Menu) {
-                cmds.focus(player_shortcuts_close_id(state.shortcuts_session_id))
+                let is_cancel = key is ui.KeyIn.Escape && player_mods_none(mods)
+                state.shortcuts_pending_close_focus = is_cancel
+                let target = if is_cancel {
+                    player_shortcuts_close_id(state.shortcuts_session_id)
+                } else {
+                    player_overlays_id()
+                }
+                cmds.focus(target)
             }
         }
-        .ShortcutCaptureText { text, mods } => player_shortcut_capture_text(mut state, text, mods)
+        .ShortcutCaptureText { text, mods } => {
+            let was_capturing = state.shortcuts.is_capturing()
+            player_shortcut_capture_text(mut state, text, mods)
+            if was_capturing
+                && state.shortcuts_panel_open
+                && !state.shortcuts.is_capturing()
+                && state.overlays.topmost() is .Some(.Menu) {
+                state.shortcuts_pending_close_focus = false
+                cmds.focus(player_overlays_id())
+            }
+        }
         .ShortcutCancelCapture => {
             player_shortcut_cancel_capture(mut state)
             if state.shortcuts_panel_open
                 && !state.shortcuts.is_capturing()
                 && state.overlays.topmost() is .Some(.Menu) {
+                state.shortcuts_pending_close_focus = true
                 cmds.focus(player_shortcuts_close_id(state.shortcuts_session_id))
             }
         }

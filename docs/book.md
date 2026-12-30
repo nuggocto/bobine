@@ -131,7 +131,7 @@ point.
   shell-owned chords.
 - `controls/palette.blood`: fuzzy `CommandPaletteState`, default action
   catalog, and `OverlayStack` Escape dismissal priority
-  (`ShortcutCapture -> Menu -> Palette -> FileBrowser`).
+  (`ShortcutCapture -> Menu -> Palette -> FileBrowser -> DialoguePanel`).
 - `controls/themes.blood`: flat `ThemeSpec` for Dark (deep black `#050507`/
   `#0C0C0F` with Blood crimson `#E8605B`), Light (`#FFFFFF`/`#F7F7F8` with
   Blood crimson `#C52B30`), and WCAG-AAA High Contrast (`#000000` with
@@ -147,7 +147,7 @@ or relative XDG variables use the home directory defaults.
 | Contents | XDG location | Default |
 | --- | --- | --- |
 | Appearance, shortcuts and language defaults | `$XDG_CONFIG_HOME/bobine/prefs.toml` | `~/.config/bobine/prefs.toml` |
-| Series folders, file languages and subtitle delays | `$XDG_DATA_HOME/bobine/bobine.sqlite` | `~/.local/share/bobine/bobine.sqlite` |
+| Series folders, file languages, subtitle delays and bookmarks | `$XDG_DATA_HOME/bobine/bobine.sqlite` | `~/.local/share/bobine/bobine.sqlite` |
 
 `--config-dir DIR` puts both files in one directory. Choose a directory
 dedicated to Bobine. On Linux, Bobine sets new and existing profile
@@ -173,6 +173,8 @@ motion = "system"
 default_audio_lang = "fra"
 default_subtitle_lang = "eng"
 secondary_subtitle_lang = "jpn"
+replay_lead_in_ms = 250
+pause_at_cue_end = false
 
 [shortcuts]
 toggle_pause = "Alt+P"
@@ -273,6 +275,76 @@ unsupported ASS effects and bitmap limits. See [decision 0014](decisions/0014-st
 for storage and [decision 0015](decisions/0015-subtitles-parsers-rendering-and-tracks.md)
 for parser limits and rendering tradeoffs.
 
+### Dialogue and study state
+
+`playback/study.blood` takes media timestamps from the caller and returns
+seek or pause requests. Search matches Unicode text case-insensitively and
+keeps the selected track and cue ID when the row still matches. Replay uses
+that selection, then the latest active cue, then the last cue that started.
+Equal starts follow file order. The default `replay_lead_in_ms` is 250.
+With **Pause End** on, replay pauses at the selected line’s adjusted end,
+even if the lead-in starts inside another cue.
+
+Cue loops include the lead-in on each pass. Changing the delay recomputes
+their bounds from the source timestamps and keeps the remaining play count.
+A-B points stay on the media timeline. A manual seek before the start or
+at or beyond the end cancels either loop. Closing the panel clears repeat
+and automatic pause and restores normal speed, including on film replacement.
+If the last frame outlasts a study boundary, the player wakes at that
+boundary. A line that overlaps the end of the film counts that pass there.
+If the adjusted line starts at or beyond the end, the loop stops even
+when its lead-in still fits. Restarting after natural end preserves the
+**Pause End** setting and forgets the previous replay target.
+
+Press `S` to pick a primary track and `D` to open Dialogue. Search takes
+keyboard input and IME commits. The browser, palette and Dialogue search
+fields recognize bound Alt shortcuts, including Alt+Space, even in the
+same input batch that opens a field. Unbound AltGr characters still type
+normally. Opening Dialogue closes the other panels and focuses search.
+Even before the first repaint, `Shift+Tab` goes to Close and `Tab` visits
+enabled actions and visible rows. `Enter` or `Space` activates the focused
+button or row. Without a film, Dialogue stays closed and the visible
+panel receives the remaining input.
+
+Keyboard Shortcuts starts with focus on the overlay, even if you press
+`Tab` before the first repaint. One `Tab` reaches Reset, two reach Close,
+and four reach the first visible Rebind button. `Shift+Tab` reaches the
+last visible Rebind button. Assigning a shortcut returns focus to the
+overlay. Pressing `Esc` during capture cancels it and focuses Close.
+Scrolling keeps focus on Reset or Close, even after reopening the panel.
+If scrolling hides the focused Rebind button, focus returns to the
+overlay before the next key is handled.
+
+Bobine ignores explicit study shortcut repeats across menu and shortcut
+capture focus changes. Keyboard Shortcuts also suppresses repeated panel
+openers, even when opened with the mouse. Linux can send printable text without
+repeat information, so each text-only press counts, including rapid
+cue steps and the first letter of a search such as `day`.
+
+Use `Up`, `Down`, `PageUp`, `PageDown`, `Home` or `End` to move the selection.
+After `Tab` focuses a row, navigation starts from that row. The wheel
+scrolls without changing the selection. Press `Enter` or click a row to
+replay. Outside the field, `R` replays a line. On the canvas, `[` and `]` jump
+between adjusted cue starts and `Ctrl+[` and `Ctrl+]` change speed. Saved
+bindings take precedence.
+
+`pipeline/player/dialogue_view.blood` draws a window of results with
+adjusted timestamps, bookmark markers and overlapping secondary text.
+`dialogue_wire.blood` routes panel actions, shortcuts and palette commands
+through the same player operations. **Loop ×2** counts the initial pass.
+**Loop ∞** repeats until cancelled. Choose **A-B** twice to set both
+points and a third time to clear them. Set `pause_at_cue_end = true` to
+enable **Pause End** when opening Dialogue. Closing the panel leaves the
+fullscreen setting alone.
+
+The storage worker loads bookmarks with the film's language choices and
+delays. **Bookmark** toggles the selected line or the current position if
+no cue is available. **Bookmarks** shows marked cues on the primary track.
+When a track has no timings it shows saved positions instead. Selecting
+one enables **Replay**. **A-B** works without subtitles. The panel
+never runs a storage query during playback. See
+[decision 0016](decisions/0016-dialogue-panel-line-replay-and-ab-loop.md).
+
 ### Film playback pipeline and UI (`pipeline/player/`)
 
 - **Workers and media core:**
@@ -336,7 +408,7 @@ for parser limits and rendering tradeoffs.
 - `.github/workflows/ci.yml`: Linux x86_64 check, lint, build, pattern check,
   headless tests and playback checks, shellcheck, desktop entry validation, and
   offline `nix build` audit.
-- `docs/decisions/`: accepted architecture decision records (`0001`–`0013`).
+- `docs/decisions/`: accepted architecture decision records (`0001`–`0016`).
 
 ## Diagnostic commands
 

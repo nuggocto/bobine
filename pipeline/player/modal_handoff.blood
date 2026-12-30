@@ -6,6 +6,7 @@ priv enum PlayerHandoffTarget {
     Browser
     Palette
     Shortcuts
+    Dialogue
     Canvas
 }
 
@@ -87,7 +88,8 @@ priv fn player_shortcuts_close_id(session_id: u64) -> ui.Id {
 }
 
 priv fn player_modal_command_changes_modal(cmd: bobine.controls.CommandId) -> bool {
-    cmd is .OpenFileBrowser
+    cmd is .OpenDialoguePanel
+        || cmd is .OpenFileBrowser
         || cmd is .OpenCommandPalette
         || cmd is .OpenShortcuts
         || cmd is .Quit
@@ -118,13 +120,17 @@ priv fn player_modal_retarget_after_close(
         r.handoff_focus = .BrowserQuery
     } else if r.shortcuts_session_open {
         r.handoff_target = .Shortcuts
-        r.handoff_focus = .ShortcutsNone
+        r.handoff_focus = .Overlays
+    } else if state.overlays.topmost() is .Some(.DialoguePanel) {
+        r.handoff_target = .Dialogue
+        r.handoff_focus = .DialogueQuery
     } else {
         r.handoff_target = .Canvas
         r.handoff_focus = .Default
     }
     if r.handoff_focus is .PaletteQuery
         || r.handoff_focus is .BrowserQuery
+        || r.handoff_target is .Dialogue
         || r.handoff_target is .Canvas
     {
         r.suppress_space_repeat = true
@@ -168,10 +174,7 @@ priv fn player_modal_close_shortcuts_in_replay(
     mut r: PlayerModalReplayState,
 ) {
     r.shortcuts_session_open = false
-    state.shortcuts.cancel_capture()
-    state.shortcuts_panel_open = false
-    state.overlays.close(.ShortcutCapture)
-    state.overlays.close(.Menu)
+    player_hide_shortcuts_panel(mut state)
     player_clear_pointer_drags(mut state)
     player_modal_retarget_after_close(mut state, mut r)
     if r.handoff_focus is .PaletteQuery {
@@ -254,7 +257,16 @@ priv fn player_modal_button_on_input(
         }
         _ => ()
     }
+    let repeat = player_study_repeat(state, ev, true)
+    if !(repeat is .Pass) { return repeat }
     let has_pending: bool = !state.pending_modal_ops.is_empty()
+    if ev.kind is .Blur && button_focus is .ShortcutsRebind { .. } {
+        return .Send(PlayerMsg.ShortcutsRebindFocus { index: .None })
+    }
+    if !has_pending && ev.kind is .Focus && player_handoff_focus_is_shortcuts_button(button_focus) {
+        let row: Option<u64> = if button_focus is .ShortcutsRebind { index } { .Some(index) } else { .None }
+        return .Send(PlayerMsg.ShortcutsRebindFocus { index: row })
+    }
     if has_pending && ev.kind is ui.InputKind.Focus {
         return .Send(PlayerMsg.ModalButtonFocus {
             focus: button_focus
@@ -443,6 +455,13 @@ priv fn player_root_on_input(
     state: PlayerState,
     move ev: ui.InputEvent,
 ) -> ui.Reply<PlayerMsg> {
+    let reply = player_study_repeat(state, ev, state.overlays.has_any())
+    if !(reply is .Pass) { return reply }
+    if !state.pending_modal_ops.is_empty() && (state.overlays.topmost() is .Some(.FileBrowser)
+        || state.overlays.topmost() is .Some(.Palette)) {
+        let shortcut = player_query_shortcut_reply(state, ev)
+        if !(shortcut is .Pass) { return shortcut }
+    }
     match ev.kind {
         ui.InputKind.Key { key, repeat } => {
             if key is ui.KeyIn.Escape && repeat {
@@ -559,12 +578,6 @@ priv fn player_root_on_input(
                 return .Send(PlayerMsg.FocusNode {
                     id: player_menu_first_item_id(state.transport.active_menu, state)
                 })
-            }
-        }
-        ui.InputKind.KeyUp { key } => {
-            let keyup_gate = player_transport_keyup_gate_reply(state, key)
-            if !(keyup_gate is .Pass) {
-                return keyup_gate
             }
         }
         ui.InputKind.Text { text } => {
