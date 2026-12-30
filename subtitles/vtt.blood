@@ -1,0 +1,52 @@
+namespace bobine.subtitles
+
+pub fn parse_vtt(bytes: [u8]) -> Result<SubtitleTrackData, SubtitleError> {
+    try parse_blocks(bytes, .WebVtt)
+}
+
+priv fn vtt_keyword(line: str, word: str) -> bool {
+    line == word || line.starts_with("$word ") || line.starts_with("$word\t")
+}
+
+priv fn vtt_metadata(line: str) -> bool {
+    vtt_keyword(line, "NOTE") || line == "STYLE" || line == "REGION"
+}
+
+priv fn skip_block(source: str, mut at: u64) fails { SubtitleError } {
+    while at < source.len() {
+        if next_line(source, mut at)?.trim().is_empty() { break }
+    }
+}
+
+priv fn vtt_align(settings: Vec<str>) -> SubtitleAlign {
+    let top = false
+    let middle = false
+    let left = false
+    let right = false
+    for setting in settings {
+        if setting.starts_with("line:") {
+            let parts = setting[5..].clone().splitn(",", 2)
+            let percent = parts[0].ends_with("%")
+            let line = std.num.parse_i64(parts[0].trim_matches("%")) catch { std.Malformed { .. } | std.Overflow { .. } => continue }
+            middle = percent && line == 50
+            top = line >= 0 && (!percent || line < 50)
+        } else if setting.starts_with("align:") {
+            left = setting == "align:start" || setting == "align:left"
+            right = setting == "align:end" || setting == "align:right"
+        }
+    }
+
+    if middle { return .MiddleCenter }
+    if top {
+        if left { .TopLeft } else if right { .TopRight } else { .TopCenter }
+    } else {
+        if left { .BottomLeft } else if right { .BottomRight } else { .BottomCenter }
+    }
+}
+
+// Decode only text runs, with ampersand last so escaped references stay literal.
+priv fn vtt_text(text: str) -> str {
+    if !text.contains("&") { return text.clone() }
+    text.replace("&lt;", "<").replace("&gt;", ">").replace("&nbsp;", "\u{00A0}")
+        .replace("&lrm;", "\u{200E}").replace("&rlm;", "\u{200F}").replace("&amp;", "&")
+}

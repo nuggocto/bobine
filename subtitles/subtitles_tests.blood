@@ -1,0 +1,225 @@
+namespace bobine.subtitles
+
+priv fn active_ids(index: SubtitleIndex, now: i64, delay: i64) -> Vec<u64> {
+    let positions: Vec<u64> = []
+    index.active_cue_indices_into(now, delay, mut positions)
+    let ids: Vec<u64> = []
+    for pos in positions { ids.push(index.cue_view()[pos].id) }
+    ids
+}
+
+test "SRT handles BOM CRLF styling unknown tags and stable source order" {
+    let source = "﻿20\r\n00:00:01,200 --> 00:00:03.700\r\nOn <i>se <u>retrouve</u></i><br>sur le <b>quai</b> du <font color=\"#11AAee\">café</font> ?\r\n\r\n00:00:00.300 --> 00:00:02.000\r\n<x>次の駅で待って</x>\r\nici"
+    let track = parse_srt(source)?
+    assert track.format == .Srt && track.searchable && !track.is_bitmap
+    assert track.cues.len() == 2
+    let cue = track.cues[0]
+    assert cue.id == 1 && cue.start_ns == 1_200_000_000 && cue.end_ns == 3_700_000_000
+    assert cue.plain_text == "On se retrouve\nsur le quai du café ?"
+    assert cue.spans[1].italic && !cue.spans[1].underline
+    assert cue.spans[2].underline && cue.spans[2].italic
+    assert cue.spans[4].bold && cue.spans[4].text == "quai"
+    assert cue.spans[6].color_rgb == .Some(0x11AAEE)
+    assert track.cues[1].id == 2 && track.cues[1].plain_text == "次の駅で待って\nici"
+
+    let index = SubtitleIndex.new(track.cues.clone())
+    let active = active_ids(index, 1_200_000_000, 0)
+    assert active == [2u64, 1]
+    assert cue_by_id(index, 1) == .Some(cue.clone())
+    assert cue_by_id(index, 0).is_none() && cue_by_id(index, 3).is_none()
+}
+
+test "WebVTT skips metadata and keeps speaker dialogue and cue settings" {
+    let source = "﻿WEBVTT lecture\r\n\r\nNOTE test\n00:01.000 --> 00:02.000\nignored\n\nSTYLE\n::cue {color:red}\n\nREGION\nid:a\n\ntrain\n00:00.200 --> 00:02.300 align:right line:10%\n<v Léon><c.fr><i>Où</i></c> <b>être</b> ?</v>\n\n00:00:01.000 --> 00:00:03.000 align:start line:-1\n<u>駅</u>で待って"
+    let track = parse_vtt(source)?
+    assert track.format == .WebVtt && track.cues.len() == 2
+    assert track.cues[0].plain_text == "Où être ?" && track.cues[0].align == .TopRight
+    assert track.cues[0].spans[0].italic && track.cues[0].spans[2].bold
+    assert track.cues[1].align == .BottomLeft && track.cues[1].spans[0].underline
+    let index = SubtitleIndex.new(track.cues.clone())
+    assert active_ids(index, 1_000_000_000, 0).len() == 2
+    assert search_cues(index, "OÙ") == [1u64]
+    assert search_cues(index, "ÊTRE") == [1u64]
+    assert search_cues(index, "駅") == [2u64]
+    assert search_cues(index, "待って") == [2u64]
+    assert search_cues(index, "Léon").is_empty()
+}
+
+test "reference sidecars agree on searchable dialogue and original timing" {
+    provide { std.sys.SystemFs } {
+        let srt = parse_srt(std.sys.Fs.read("fixtures/reference-subtitles.srt")?)?
+        let vtt = parse_vtt(std.sys.Fs.read("fixtures/reference-subtitles.vtt")?)?
+        assert srt.cues.len() == 4 && vtt.cues.len() == 4
+        for i in 0..4 {
+            assert srt.cues[i].plain_text == vtt.cues[i].plain_text
+            assert srt.cues[i].start_ns == vtt.cues[i].start_ns
+            assert srt.cues[i].end_ns == vtt.cues[i].end_ns
+        }
+        let index = SubtitleIndex.new(srt.cues.clone())
+        assert search_cues(index, "QUAI") == [2u64]
+        assert search_cues(index, "CAFÉ") == [2u64]
+        assert search_cues(index, "駅") == [3u64]
+        assert active_ids(index, 0, -300).len() == 1
+    }
+}
+
+test "delay shifts both boundaries and navigation without changing source time" {
+    let track = parse_vtt("WEBVTT\n\n00:00.200 --> 00:01.000\nA\n\n00:01.000 --> 00:03.000\nB")?
+    let index = SubtitleIndex.new(track.cues.clone())
+    let active = active_ids(index, 0, -500)
+    assert active == [1u64]
+    assert active_ids(index, 499_999_999, -500)[0] == 1
+    let shifted = active_ids(index, 500_000_000, -500)
+    assert shifted == [2u64] && index.cue_view()[1].start_ns == 1_000_000_000
+    assert active_ids(index, 2_500_000_000, -500).is_empty()
+    assert active_ids(index, 0, 500).is_empty()
+    assert active_ids(index, 700_000_000, 500)[0] == 1
+    assert active_ids(index, 3_500_000_000, 500).is_empty()
+    assert active_ids(index, 0, std.i64.MIN).is_empty()
+    assert active_ids(index, 0, std.i64.MAX).is_empty()
+    assert prev_cue_at(index, 0, 500).is_none()
+    assert prev_cue_at(index, 0, -500) is .Some(c) && c.id == 1
+    assert next_cue_at(index, 0, -500) is .Some(c) && c.id == 2
+    assert next_cue_at(index, 1_500_000_000, 500).is_none()
+    assert prev_cue_at(index, 4_000_000_000, 500) is .Some(c) && c.id == 2
+}
+
+test "replay handles ties by source order and finds long cues behind ended overlaps" {
+    let track = parse_vtt("WEBVTT\n\n00:00.000 --> 00:10.000\nA\n\n00:01.000 --> 00:04.000\nB\n\n00:01.000 --> 00:03.000\nC")?
+    let index = SubtitleIndex.new(track.cues.clone())
+    let active = active_ids(index, 1_500_000_000, 0)
+    assert active == [1u64, 3, 2]
+    assert index.next_change_ns(1_500_000_000, -300) == .Some(2_700_000_000)
+    assert index.next_change_ns(3_300_000_000, 300) == .Some(4_300_000_000)
+    assert index.next_change_ns(10_000_000_000, 0).is_none()
+    assert prev_cue_at(index, 1_500_000_000, 0) is .Some(c) && c.id == 2
+    assert prev_cue_at(index, 5_000_000_000, 0) is .Some(c) && c.id == 1
+    assert active_ids(index, 5_000_000_000, 0)[0] == 1
+}
+
+test "ASS reads reordered columns secure style keys line breaks colors and reset" {
+    provide { std.sys.Random.Fixed } {
+        let header = "[Script Info]\nTitle: train\n[V4+ Styles]\nFormat: Alignment, Name, Italic, Underline, Bold, PrimaryColour\nStyle: 7,駅-é,-1,0,-1,&H80112233\n"
+        let events = "[Events]\nFormat: End, Text, Style, Start\nDialogue: 0:00:03.21,bonjour, {\\b0\\i0\\u1\\1c&HCCDDEE&}café{\\r}\\N駅\\nA\\hB,駅-é,0:00:01.23"
+        let track = parse_ass_document("$header$events")?
+        assert track.title == "train"
+        let cue = track.cues[0]
+        assert cue.start_ns == 1_230_000_000 && cue.end_ns == 3_210_000_000
+        assert cue.style_name == "駅-é" && cue.align == .TopLeft
+        assert cue.plain_text == "bonjour, café\n駅\nA B"
+        assert cue.spans.len() == 3
+        assert cue.spans[0].bold && cue.spans[0].italic && cue.spans[0].color_rgb == .Some(0x332211)
+        assert !cue.spans[1].bold && !cue.spans[1].italic && cue.spans[1].underline
+        assert cue.spans[1].color_rgb == .Some(0xEEDDCC)
+        assert cue.spans[2].italic && cue.spans[2].color_rgb == .Some(0x332211)
+    }
+}
+
+test "SSA packet overrides report skipped effects once and hide drawing coordinates" {
+    provide { std.sys.Random.Fixed } {
+        let header = parse_ass_header("[V4 Styles]\nFormat: Name, Alignment, PrimaryColour\nStyle: A,6,255\n")?
+        let first = parse_ass_mkv_event(mut header, "0,0,A,,0,0,0,,plain", 100, 200, 1)?
+        assert first.align == .TopCenter && first.spans[0].color_rgb == .Some(0xFF0000)
+        let tags = r"{\move(1,2,3,4)\pos(0,1)\org(2,3)\k20\kf5\ko2\clip(1,2,3,4)\iclip(2,3,4,5)\t(\b1)\fad(0,1)\fade(1,2,3,4,5,6,7)\frx1\fry2\frz3\blur1\be2}"
+        let text = r"{\p1}m 1 2 l 3 4{\p0\an9\c&HAA00FF&}駅,{\b1\i1\u1}待って"
+        let cue = parse_ass_mkv_event(mut header, "1,0,A,,0,0,0,,$tags$text", 123, 456, 2)?
+        assert cue.id == 2 && cue.start_ns == 123 && cue.end_ns == 579
+        assert cue.plain_text == "駅,待って" && cue.align == .TopRight
+        assert !cue.spans[0].bold && cue.spans[0].color_rgb == .Some(0xFF00AA)
+        assert cue.spans[1].bold && cue.spans[1].italic && cue.spans[1].underline
+        let _ = parse_ass_mkv_event(mut header, "2,0,A,,0,0,0,,$tags!", 0, 1, 3)?
+        let names = ["move", "pos", "org", "k", "kf", "ko", "clip", "iclip", "t", "fad", "fade", "frx", "fry", "frz", "blur", "be", "p"]
+        assert header.unsupported.effects.len() == names.len()
+        for name in names { assert header.unsupported.effects.contains(name) }
+        assert parse_ass_mkv_event(mut header, "bad", 0, 1, 4) is .Err(.Malformed)
+        assert parse_ass_mkv_event(mut header, "bad", std.i64.MAX, 1, 4) is .Err(.Malformed)
+    }
+}
+
+test "malformed and non UTF-8 subtitles fail cleanly" {
+    assert parse_srt([]) is .Err(.Empty)
+    assert parse_srt([0xC0, 0x80]) is .Err(.InvalidUtf8)
+    assert parse_vtt([0xFF]) is .Err(.InvalidUtf8)
+    assert parse_vtt("WEBVTTbad\n\n00:00.000 --> 00:01.000\nx") is .Err(.Malformed)
+    assert parse_srt("-01:02:03,000 --> 01:03:00,000\nx") is .Err(.Malformed)
+    assert parse_srt("00:01:00,000 --> 00:00:01,000\nx") is .Err(.Malformed)
+    assert parse_vtt("WEBVTT\n\n00:60.000 --> 01:01.000\nx") is .Err(.Malformed)
+    provide { std.sys.Random.Fixed } {
+        assert parse_ass_document([0xFF]) is .Err(.InvalidUtf8)
+        assert parse_ass_document("[Events]\nDialogue: bad") is .Err(.Malformed)
+        assert parse_ass_document("[Events]\nFormat: Start,End,Text\nDialogue: 0:00:00.00,0:00:03.00,{\\k1}a{\\k2}b") is .Ok(t) && t.unsupported_effects == ["k"]
+    }
+}
+
+test "input cue text span and style limits refuse excess data" {
+    let large = Vec.filled<u8>(8_388_609, 0)
+    assert parse_srt(large) is .Err(.TooLarge)
+    assert parse_vtt(large) is .Err(.TooLarge)
+    let timing = "00:00:00,000 --> 00:00:01,000\n"
+    let long = "x".repeat(4097)
+    assert parse_srt("$timing$long") is .Err(.TooLarge)
+    let spans = "<b>x</b>y".repeat(33)
+    assert parse_srt("$timing$spans") is .Err(.TooLarge)
+    provide { std.sys.Random.Fixed } {
+        assert parse_ass_document(large) is .Err(.TooLarge)
+        let styles = "[V4+ Styles]\nFormat: Name, Bold\n"
+        for i in 0..257 { styles.push("Style: $i,0\n") }
+        assert parse_ass_header(styles) is .Err(.TooLarge)
+    }
+}
+
+test "subtitles reject cue 50001" {
+    let file = "00:00:00,000 --> 00:00:01,000\nx\n\n".repeat(50_001)
+    assert parse_srt(file) is .Err(.TooManyCues)
+}
+
+test "ASS style reset keeps drawings hidden until p0 and uppercase primary colors work" {
+    provide { std.sys.Random.Fixed } {
+        let header = parse_ass_header("")?
+        let packet = r"0,0,Default,,0,0,0,,{\p1}m 0 0 l 1 1{\r}l 2 2{\p0}Text"
+        let cue = parse_ass_mkv_event(mut header, packet, 0, 100, 1)?
+        assert cue.plain_text == "Text"
+        let green = parse_ass_mkv_event(mut header, r"1,0,Default,,0,0,0,,{\1C&H00FF00&}Green", 0, 100, 2)?
+        assert green.spans[0].color_rgb == .Some(0x00FF00)
+    }
+}
+
+test "external and embedded ASS report normalized event effects without their parameters" {
+    provide { std.sys.Random.Fixed } {
+        let source = "[Events]\nFormat: Effect, Start, End, Text\nDialogue: Banner;20;0,0:00:00.00,0:00:01.00,Train"
+        let track = parse_ass_document(source)?
+        assert track.unsupported_effects == ["banner"] && track.cues[0].plain_text == "Train"
+
+        let header = parse_ass_header("")?
+        let packet = "0,0,Default,,0,0,0, Scroll up ;0;100;10,quai"
+        let cue = parse_ass_mkv_event(mut header, packet, 0, 100, 1)?
+        assert header.unsupported.effects == ["scroll up"] && cue.plain_text == "quai"
+    }
+}
+
+test "WebVTT references decode once and escaped markup remains visible" {
+    let text = "A &amp; B &lt; C &gt; D&nbsp;!<b>&lrm;&lt;i&gt;&rlm;&amp;lt;</b>"
+    let track = parse_vtt("WEBVTT\n\n00:00.000 --> 00:01.000\n$text")?
+    let cue = track.cues[0]
+    assert cue.plain_text == "A & B < C > D\u{00A0}!\u{200E}<i>\u{200F}&lt;"
+    assert cue.spans[1].bold && cue.spans[1].text == "\u{200E}<i>\u{200F}&lt;"
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn lookup_french_cues(index: SubtitleIndex, mut active: Vec<u64>) {
+    index.active_cue_indices_into(1_100_000_000, -100, mut active)
+}
+
+test "warmed French overlap lookup borrows text and reuses the result buffer" {
+    let text = "WEBVTT\n\n00:00.500 --> 00:02.000\nOn se retrouve sur le quai du café ?\n\n00:01.200 --> 00:03.000\nJe suis déjà là !"
+    let track = parse_vtt(text)?
+    let index = SubtitleIndex.new(move track.cues)
+    let active: Vec<u64> = []
+    index.active_cue_indices_into(1_500_000_000, 0, mut active)
+    lookup_french_cues(index, mut active)
+    assert active.len() == 2
+    assert index.cue_view()[active[0]].plain_text == "On se retrouve sur le quai du café ?"
+    assert index.cue_view()[active[1]].plain_text == "Je suis déjà là !"
+    index.active_cue_indices_into(3_000_000_000, 0, mut active)
+    assert active.is_empty()
+}

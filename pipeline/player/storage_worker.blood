@@ -4,7 +4,7 @@ priv const PLAYER_SAVE_BATCHES: u64 = 8
 
 priv enum PlayerStorageRequest {
     Save(Vec<PlayerStorageEdit>)
-    Restore { path: std.path.OsPath, prefs: bobine.storage.BobinePrefs }
+    Restore { path: std.path.OsPath, keys: Vec<str>, prefs: bobine.storage.BobinePrefs }
 }
 
 priv struct PlayerStorageResult {
@@ -55,16 +55,28 @@ priv fn player_write_storage_edit(
             }
             if saved.is_err() { result.warning = "Cannot mark series. Check folder access." }
         }
-        .Languages(choice) => {
+        .Languages { choice, subtitles_only, announce } => {
             let saved = try {
-                store.set_file_languages(choice)?
-                if store.resolve_series_for_file(choice.file_bytes)? is .Some(series) {
-                    player_mark_series(mut store, series.folder_bytes, choice)?
+                let series = store.resolve_series_for_file(choice.file_bytes)?
+                let file = choice.clone()
+                // File and series audio preferences can differ. A subtitle edit
+                // leaves both intact, even when playback fell back to another track.
+                if subtitles_only {
+                    if store.get_file_languages(choice.file_bytes)? is .Some(previous) {
+                        file.audio_lang = previous.audio_lang.clone()
+                    } else if series is .Some(folder) {
+                        file.audio_lang = folder.audio_lang.clone()
+                    }
+                }
+                store.set_file_languages(file)?
+                if series is .Some(folder) {
+                    if subtitles_only { file.audio_lang = folder.audio_lang.clone() }
+                    player_mark_series(mut store, folder.folder_bytes, file)?
                 }
             }
             if saved.is_err() {
                 result.warning = "Cannot save languages. Check storage."
-            } else {
+            } else if announce {
                 result.status = "Language preferences saved"
             }
         }
@@ -129,8 +141,8 @@ priv fn player_storage_worker(
         let request = requests.recv() catch { std.sync.ChannelClosed {} => break }
         let result = match move request {
             .Save(edits) => player_write_storage_batch(mut store, edits, cfg.config_dir),
-            .Restore { path, prefs } => {
-                let settings = player_read_film_settings(mut store, prefs, path)
+            .Restore { path, keys, prefs } => {
+                let settings = player_read_film_settings(mut store, prefs, path, keys)
                 player_log_storage_warning(settings.warning)
                 PlayerStorageResult { settings: .Some(move settings) }
             },
@@ -201,12 +213,19 @@ priv fn player_restore_film(
     move film: PlayerFilm,
     explicit_track: bool,
 ) -> PlayerFilm {
-    let request = PlayerStorageRequest.Restore { path: film.path.clone(), prefs: state.prefs.clone() }
+    let request = PlayerStorageRequest.Restore {
+        path: film.path.clone()
+        keys: subtitle_keys(film.subtitles)
+        prefs: state.prefs.clone()
+    }
     if storage.requests.send(move request).is_ok()
         && (try storage.replies.recv()) is .Ok(reply)
         && reply.settings is .Some(settings) {
         return player_apply_film_settings(mut state, settings, move film, explicit_track)
     }
-    player_show_storage_warning(mut state, "Storage stopped. Restart to restore settings.")
-    film
+    let fallback = PlayerFilmSettings {
+        file: std.path.OsPath.new()
+        warning: "Storage stopped. Restart to restore settings."
+    }
+    player_apply_film_settings(mut state, fallback, move film, explicit_track)
 }

@@ -1,0 +1,172 @@
+namespace bobine.subtitles
+
+pub const MAX_SUBTITLE_BYTES: u64 = 8_388_608
+pub const MAX_CUES: u64 = 50_000
+pub const MAX_TEXT_BYTES: u64 = 4096
+priv const MAX_SPANS: u64 = 64
+priv const MAX_STYLES: u64 = 256
+
+@derive(Copy, Eq, Show)
+pub enum SubtitleFormat {
+    Srt
+    WebVtt
+    Ass
+    BitmapPgs
+    BitmapVobSub
+    Unsupported
+}
+
+@derive(Copy, Eq, Show)
+pub enum SubtitleAlign {
+    BottomCenter
+    TopCenter
+    MiddleCenter
+    BottomLeft
+    BottomRight
+    TopLeft
+    TopRight
+}
+
+@derive(Copy, Eq, Show)
+pub enum SubtitleError {
+    TooLarge
+    TooManyCues
+    InvalidUtf8
+    Malformed
+    Empty
+    RandomUnavailable
+}
+
+@derive(Eq)
+pub struct SubtitleSpan {
+    pub text: str
+    pub bold: bool = false
+    pub italic: bool = false
+    pub underline: bool = false
+    pub color_rgb: Option<u32> = .None
+}
+
+@derive(Eq)
+pub struct SubtitleCue {
+    pub id: u64
+    pub start_ns: i64
+    pub end_ns: i64
+    pub align: SubtitleAlign = .BottomCenter
+    pub style_name: str = ""
+    pub plain_text: str = ""
+    pub spans: Vec<SubtitleSpan> = []
+}
+
+pub struct SubtitleUnsupportedReport {
+    pub effects: Vec<str> = []
+}
+
+pub struct SubtitleTrackData {
+    pub key: str = ""
+    pub title: str = ""
+    pub language: str = "und"
+    pub format: SubtitleFormat
+    pub is_bitmap: bool = false
+    pub searchable: bool = true
+    pub cues: Vec<SubtitleCue> = []
+    pub unsupported_effects: Vec<str> = []
+    pub warning: Option<str> = .None
+}
+
+@derive(Copy, Eq)
+priv struct Style {
+    bold: bool = false
+    italic: bool = false
+    underline: bool = false
+    color: Option<u32> = .None
+    align: SubtitleAlign = .BottomCenter
+}
+
+priv fn append_text(mut cue: SubtitleCue, style: Style, text: str) fails { SubtitleError } {
+    if text.is_empty() { return }
+    if text.len() > MAX_TEXT_BYTES - cue.plain_text.len() { fail .TooLarge }
+
+    cue.plain_text.push(text)
+    let count = cue.spans.len()
+    if count > 0 {
+        let i = count - 1
+        if cue.spans[i].bold == style.bold && cue.spans[i].italic == style.italic
+            && cue.spans[i].underline == style.underline && cue.spans[i].color_rgb == style.color {
+            cue.spans[i].text.push(text)
+            return
+        }
+    }
+
+    if count >= MAX_SPANS { fail .TooLarge }
+    cue.spans.push(SubtitleSpan {
+        text: text.clone()
+        bold: style.bold
+        italic: style.italic
+        underline: style.underline
+        color_rgb: style.color
+    })
+}
+
+priv fn decode(bytes: [u8]) -> str fails { SubtitleError } {
+    if bytes.len() > MAX_SUBTITLE_BYTES { fail .TooLarge }
+    let bom = bytes.len() >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF
+    let start: u64 = if bom { 3 } else { 0 }
+    std.text.from_utf8_slice(bytes[start..]) catch {
+        std.Malformed { .. } => fail .InvalidUtf8
+    }
+}
+
+// Scanning a line at a time avoids allocating millions of entries for blank lines.
+priv fn next_line(source: str, mut at: u64) -> str fails { SubtitleError } {
+    let start = at
+    let end = std.text.find_byte_in(source, start, source.len(), '\n')
+    if end - start > 8192 { fail .TooLarge }
+    at = if end < source.len() { end + 1 } else { end }
+    let stop = if end > start && source.byte(end - 1) == '\r' { end - 1 } else { end }
+    source[start..stop]
+}
+
+priv fn number(value: str) -> u64 fails { SubtitleError } {
+    if value.is_empty() { fail .Malformed }
+    for i in 0..value.len() {
+        if !std.text.is_ascii_digit(value.byte(i)) { fail .Malformed }
+    }
+    std.num.parse_u64(value) catch { _ => fail .Malformed }
+}
+
+priv fn timestamp(value: str, format: SubtitleFormat) -> i64 fails { SubtitleError } {
+    if value.len() > 18 { fail .Malformed }
+    let fields = value.split(":")
+    let hours: u64 = 0
+    if fields.len() == 3 {
+        hours = number(fields[0])?
+        if hours > 999_999 { fail .Malformed }
+    } else if fields.len() != 2 || format != .WebVtt {
+        fail .Malformed
+    }
+
+    let minutes = fields[fields.len() - 2]
+    let tail = fields[fields.len() - 1]
+    let separator = if format == .Srt && tail.contains(",") { "," } else { "." }
+    let parts = tail.split(separator)
+    if minutes.len() != 2 || parts.len() != 2 || parts[0].len() != 2 { fail .Malformed }
+
+    let mins = number(minutes)?
+    let seconds = number(parts[0])?
+    let fraction = number(parts[1])?
+    if mins >= 60 || seconds >= 60 { fail .Malformed }
+    let millis = if format == .Ass && parts[1].len() == 2 {
+        fraction * 10
+    } else if parts[1].len() == 3 {
+        fraction
+    } else {
+        fail .Malformed
+    }
+    (((hours * 60 + mins) * 60 + seconds) * 1000 + millis).to_i64() * 1_000_000
+}
+
+priv fn packet_end(start_ns: i64, duration_ns: i64, id: u64) -> i64 fails { SubtitleError } {
+    if duration_ns <= 0 || id == 0 { fail .Malformed }
+    if id > MAX_CUES { fail .TooManyCues }
+    std.i64.checked_add(start_ns, duration_ns) catch { _ => fail .Malformed }
+}

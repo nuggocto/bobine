@@ -1,0 +1,120 @@
+namespace bobine.subtitles
+
+pub struct SubtitleIndex {
+    priv cues: Vec<SubtitleCue>
+    priv max_end_ns: Vec<i64>
+    priv end_times: Vec<i64>
+    priv positions: Vec<u64>
+}
+
+pub fn SubtitleIndex.new(move cues: Vec<SubtitleCue>) -> SubtitleIndex {
+    cues.sort_by { a, b => {
+        if a.start_ns != b.start_ns {
+            a.start_ns.cmp(b.start_ns)
+        } else if a.end_ns != b.end_ns {
+            a.end_ns.cmp(b.end_ns)
+        } else {
+            a.id.cmp(b.id)
+        }
+    } }
+
+    let ends: Vec<i64> = []
+    let end_times: Vec<i64> = []
+    let positions = Vec.filled<u64>(cues.len(), cues.len())
+    let latest = std.i64.MIN
+    for i in 0..cues.len() {
+        latest = std.num.max(latest, cues[i].end_ns)
+        ends.push(latest)
+        end_times.push(cues[i].end_ns)
+        let id = cues[i].id
+        if id > 0 && id <= cues.len() { positions[id - 1] = i }
+    }
+    end_times.sort()
+    SubtitleIndex { cues, max_end_ns: ends, end_times, positions }
+}
+
+priv fn source_time(media_time_ns: i64, delay_ms: i64) -> i64 {
+    std.i64.saturating_sub(media_time_ns, std.i64.saturating_mul(delay_ms, 1_000_000))
+}
+
+priv fn after_start(index: SubtitleIndex, time: i64) -> u64 {
+    std.slice.partition_point(index.cues.view_of()) { cue => cue.start_ns <= time }
+}
+
+// A short reply may end while an earlier line remains active. Prefix maxima
+// alone cannot tell the player when to redraw a held video frame.
+pub fn SubtitleIndex.next_change_ns(index: SubtitleIndex, now: i64, delay_ms: i64) -> Option<i64> {
+    let time = source_time(now, delay_ms)
+    let start = after_start(index, time)
+    let end = std.slice.partition_point(index.end_times.view_of()) { t => t <= time }
+    if start == index.cues.len() && end == index.end_times.len() { return .None }
+
+    let next = if start < index.cues.len() { index.cues[start].start_ns } else { std.i64.MAX }
+    if end < index.end_times.len() { next = std.num.min(next, index.end_times[end]) }
+    .Some(std.i64.saturating_add(next, std.i64.saturating_mul(delay_ms, 1_000_000)))
+}
+
+pub fn SubtitleIndex.cue_view(index: SubtitleIndex) -> [SubtitleCue] {
+    index.cues.view_of()
+}
+
+pub fn SubtitleIndex.active_cue_indices_into(
+    index: SubtitleIndex,
+    media_time_ns: i64,
+    delay_ms: i64,
+    mut out: Vec<u64>,
+    limit: u64 = MAX_CUES,
+) {
+    out.clear()
+    let time = source_time(media_time_ns, delay_ms)
+    let stop = after_start(index, time)
+    let start = std.slice.partition_point(index.max_end_ns.view_of()[0..stop]) { end => end <= time }
+
+    for i in start..stop {
+        if out.len() == limit { break }
+        if index.cues[i].end_ns > time { out.push(i) }
+    }
+}
+
+priv fn cue_by_id(index: SubtitleIndex, id: u64) -> Option<SubtitleCue> {
+    if id == 0 || id > index.positions.len() { return .None }
+    index.cues.get_cloned(index.positions[id - 1])
+}
+
+// Replay favors the latest active start, then the earliest source ID at that start.
+priv fn prev_cue_at(index: SubtitleIndex, media_time_ns: i64, delay_ms: i64) -> Option<SubtitleCue> {
+    let time = source_time(media_time_ns, delay_ms)
+    let stop = after_start(index, time)
+    if stop == 0 { return .None }
+
+    let best = stop - 1
+    let active = index.max_end_ns[best] > time
+    if active {
+        while best > 0 && index.cues[best].end_ns <= time { best -= 1 }
+    }
+
+    let i = best
+    while i > 0 && index.cues[i - 1].start_ns == index.cues[best].start_ns {
+        i -= 1
+        if (!active || index.cues[i].end_ns > time) && index.cues[i].id < index.cues[best].id {
+            best = i
+        }
+    }
+    index.cues.get_cloned(best)
+}
+
+priv fn next_cue_at(index: SubtitleIndex, media_time_ns: i64, delay_ms: i64) -> Option<SubtitleCue> {
+    let pos = after_start(index, source_time(media_time_ns, delay_ms))
+    index.cues.get_cloned(pos)
+}
+
+priv fn search_cues(index: SubtitleIndex, query: str) -> Vec<u64> {
+    let needle = std.text.lower(query)
+    let ids: Vec<u64> = []
+    for cue in index.cues {
+        if needle.is_empty() || std.text.lower(cue.plain_text).contains(needle) {
+            ids.push(cue.id)
+        }
+    }
+    ids
+}

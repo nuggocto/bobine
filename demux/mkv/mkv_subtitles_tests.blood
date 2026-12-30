@@ -1,0 +1,206 @@
+namespace bobine.demux
+
+test "indexed CC0 MKV extracts both ASS tracks and preserves playback after audio selection" {
+    provide { std.sys.SystemFs, std.sys.Random.Fixed } {
+        let bytes = std.sys.Fs.read("fixtures/reference-h264-aac-ass.mkv")?
+        provide { bobine.io.MediaReader.Memory(bytes) } {
+            let d = MkvDemuxer.open(DemuxLimits {})?
+            assert primary_video_track(d) == .Some(1) && primary_audio_track(d) == .Some(2)
+            assert cue_count(d) > 0 && track_count(d) == 4
+            assert tracks(d)[2].track_number == 3 && tracks(d)[2].subtitle_codec == .Ass
+            assert tracks(d)[3].track_number == 4 && tracks(d)[3].kind == .Subtitle
+            d.select_audio_track(2)?
+            let _ = next_packet(mut d)?
+            let control = d.clone()
+            let extracted = d.extract_subtitle_tracks()?
+            assert extracted.len() == 2
+
+            let fr = extracted[0]
+            assert fr.key == "sub:3" && fr.title == "Français" && fr.language == "fre"
+            assert fr.format == .Ass && fr.searchable && fr.warning.is_none()
+            assert fr.cues.len() == 4 && fr.cues[0].start_ns == 300_000_000
+            assert fr.cues[0].end_ns == 1_000_000_000 && fr.cues[0].plain_text == "Où es-tu ?"
+            assert fr.cues[0].align == .TopCenter && fr.cues[0].spans[0].italic
+            assert fr.cues[0].spans[0].color_rgb == .Some(0xFFC080)
+            assert fr.cues[1].plain_text == "On se retrouve sur le quai du café ?"
+            assert fr.cues[1].spans[1].bold && fr.cues[1].spans[1].text == "quai"
+            assert fr.cues[2].plain_text == "Je suis déjà là !"
+            assert fr.cues[3].id == 4 && fr.cues[3].plain_text == "Je devrais être là\nà temps."
+            assert fr.unsupported_effects == ["move", "k"]
+            let index = bobine.subtitles.SubtitleIndex.new(fr.cues.clone())
+            let active: Vec<u64> = []
+            index.active_cue_indices_into(3_200_000_000, 0, mut active)
+            assert active.len() == 2
+
+            let ja = extracted[1]
+            assert ja.key == "sub:4" && ja.title == "日本語" && ja.language == "jpn"
+            assert ja.cues.len() == 4 && ja.unsupported_effects.is_empty()
+            assert ja.cues[0].plain_text == "どこ？" && ja.cues[1].plain_text == "次の駅で待って"
+            assert ja.cues[2].plain_text == "もう着いたよ！" && ja.cues[3].plain_text == "間に合うよ。"
+            for i in 0..4 {
+                assert ja.cues[i].start_ns == fr.cues[i].start_ns
+                assert ja.cues[i].end_ns == fr.cues[i].end_ns
+            }
+
+            let actual = next_packet(mut d)?
+            let expected = next_packet(mut control)?
+            assert actual is .Some(a) && expected is .Some(b)
+                && a.pts_ns == b.pts_ns && a.track_number == b.track_number
+                && a.data.view_of().to_vec() == b.data.view_of().to_vec()
+        }
+    }
+}
+
+priv fn subtitle_fixture_tracks(name: str) -> std.bytes.Bytes {
+    let tracks = std.bytes.Bytes.new()
+    append_default_tracks(mut tracks)
+    let number: u64 = 3
+    for codec in ["S_TEXT/UTF8", "S_HDMV/PGS", "S_VOBSUB", "S_TEXT/SSA", "S_UNKNOWN"] {
+        let entry = std.bytes.Bytes.new()
+        append_uint(mut entry, TID_TRACK_NUMBER, number)
+        append_uint(mut entry, TID_TRACK_TYPE, 17)
+        append_str(mut entry, TID_CODEC_ID, codec)
+        append_str(mut entry, 0x536E, name)
+        append_uint(mut entry, TID_DEFAULT_DURATION, 2_000_000_000)
+        append_elem(mut tracks, TID_TRACK_ENTRY, entry.view_of())
+        number += 1
+    }
+    let out = std.bytes.Bytes.new()
+    append_elem(mut out, TID_TRACKS, tracks.view_of())
+    out
+}
+
+test "text extraction skips oversized bitmap blocks and isolates bad SSA" {
+    let blocks = std.bytes.Bytes.new()
+    append_simple_block(mut blocks, 4, 0, 0, "x".repeat(70_000))
+    append_simple_block(mut blocks, 6, 0, 0, [0xFF])
+    append_simple_block(mut blocks, 3, 250, 0, "<i>café</i>\n駅")
+    let data = fixture_from_block(subtitle_fixture_tracks("字幕"), blocks)
+    provide { bobine.io.MediaReader.Memory(data), std.sys.Random.Fixed } {
+        let d = MediaDemuxer.open(DemuxLimits { max_packet_bytes: 64 })?
+        let subtitles = media_extract_subtitle_tracks(mut d)?
+        assert subtitles.len() == 5
+        let text = subtitles[0]
+        assert text.searchable && text.cues.len() == 1 && text.title == "字幕"
+        assert text.cues[0].start_ns == 250_000_000 && text.cues[0].end_ns == 2_250_000_000
+        assert text.cues[0].plain_text == "café\n駅" && text.cues[0].spans[0].italic
+        assert subtitles[1].format == .BitmapPgs && subtitles[2].format == .BitmapVobSub
+        for i in 1..3 {
+            assert subtitles[i].is_bitmap && !subtitles[i].searchable && subtitles[i].cues.is_empty()
+            assert subtitles[i].warning == .Some("Bitmap subtitle track (PGS/VobSub): image rendering and text search are unsupported")
+        }
+        assert !subtitles[3].searchable && subtitles[3].warning.is_some()
+        assert subtitles[4].format == .Unsupported && subtitles[4].warning.is_some()
+        assert media_primary_video_track(d) == .Some(1)
+    }
+}
+
+test "subtitle scan restores the next packet even after a truncated block" {
+    let blocks = std.bytes.Bytes.new()
+    append_simple_block(mut blocks, 1, 25, 0x80, "ok")
+    append_elem(mut blocks, TID_SIMPLE_BLOCK, [0x83])
+    let data = fixture_from_block(subtitle_fixture_tracks(""), blocks)
+    provide { bobine.io.MediaReader.Memory(data), std.sys.Random.Fixed } {
+        let d = MkvDemuxer.open(DemuxLimits {})?
+        let tracks = d.extract_subtitle_tracks()?
+        assert !tracks[0].searchable && tracks[0].warning.is_some()
+        assert next_packet(mut d)? is .Some(packet) && packet.pts_ns == .Some(25_000_000)
+    }
+}
+
+test "BlockDuration before a UTF8 block overrides DefaultDuration" {
+    let group = std.bytes.Bytes.new()
+    append_uint(mut group, 0x9B, 800)
+    let block = make_block_payload(3, 150, 0, "quai")
+    append_elem(mut group, TID_BLOCK, block.view_of())
+    let blocks = std.bytes.Bytes.new()
+    append_elem(mut blocks, TID_BLOCK_GROUP, group.view_of())
+    let data = fixture_from_block(subtitle_fixture_tracks("French"), blocks)
+    provide { bobine.io.MediaReader.Memory(data), std.sys.Random.Fixed } {
+        let d = MkvDemuxer.open(DemuxLimits {})?
+        let subtitles = d.extract_subtitle_tracks()?
+        let cue = subtitles[0].cues[0]
+        assert cue.start_ns == 150_000_000 && cue.end_ns == 950_000_000
+    }
+}
+
+test "tiny subtitle events cannot bypass the metadata budget" {
+    let blocks = std.bytes.Bytes.new()
+    for i in 0..1000 { append_simple_block(mut blocks, 3, i.to_i64(), 0, "X") }
+    let data = fixture_from_block(subtitle_fixture_tracks("Tiny"), blocks)
+    provide { bobine.io.MediaReader.Memory(data), std.sys.Random.Fixed } {
+        let d = MkvDemuxer.open(DemuxLimits { max_metadata_bytes: 32_768 })?
+        let subtitles = d.extract_subtitle_tracks()?
+        assert !subtitles[0].searchable && subtitles[0].warning.is_some() && subtitles[0].cues.is_empty()
+        assert primary_video_track(d) == .Some(1)
+    }
+}
+
+test "an oversized SSA BlockDuration leaves UTF-8 subtitles available" {
+    let group = std.bytes.Bytes.new()
+    let block = make_block_payload(6, 0, 0, "0,0,Default,,0,0,0,,SSA")
+    append_elem(mut group, TID_BLOCK, block.view_of())
+    append_elem(mut group, 0x9B, [1, 0, 0, 0, 0, 0, 0, 0, 0])
+    let blocks = std.bytes.Bytes.new()
+    append_elem(mut blocks, TID_BLOCK_GROUP, group.view_of())
+    append_simple_block(mut blocks, 3, 0, 0, "café")
+    let data = fixture_from_block(subtitle_fixture_tracks(""), blocks)
+
+    provide { bobine.io.MediaReader.Memory(data), std.sys.Random.Fixed } {
+        let d = MkvDemuxer.open(DemuxLimits {})?
+        let tracks = d.extract_subtitle_tracks()?
+        assert tracks[0].searchable && tracks[0].warning.is_none()
+        assert tracks[0].cues.len() == 1 && tracks[0].cues[0].plain_text == "café"
+        assert tracks[3].warning is .Some(message) && message.contains("duration")
+    }
+}
+
+test "the subtitle index shares the 32768 byte header and seek index budget" {
+    let blocks = std.bytes.Bytes.new()
+    let cost = std.mem.size_of<bobine.subtitles.SubtitleCue>() + std.mem.size_of<bobine.subtitles.SubtitleSpan>()
+    let count = 32_768u64 / cost
+    for i in 0..count { append_simple_block(mut blocks, 3, i.to_i64(), 0, "X") }
+    let data = fixture_from_block(subtitle_fixture_tracks("Tiny"), blocks)
+    provide { bobine.io.MediaReader.Memory(data), std.sys.Random.Fixed } {
+        let d = MkvDemuxer.open(DemuxLimits { max_metadata_bytes: 32_768 })?
+        assert d.metadata_charged + count * cost > 32_768
+        let tracks = d.extract_subtitle_tracks()?
+        assert tracks[0].warning is .Some(message) && message.contains("metadata")
+        let large = MkvDemuxer.open(DemuxLimits {})?
+        assert large.extract_subtitle_tracks()?[0].cues.len() == count
+    }
+}
+
+test "retained ASS style names and cue text count against the metadata budget" {
+    let style = "S".repeat(120)
+    let blocks = std.bytes.Bytes.new()
+    for i in 0..180u64 {
+        append_simple_block(mut blocks, 6, i.to_i64(), 0, "$i,0,$style,,0,0,0,,Line $i")
+    }
+    let data = fixture_from_block(subtitle_fixture_tracks("Tiny"), blocks)
+    provide { bobine.io.MediaReader.Memory(data), std.sys.Random.Fixed } {
+        let d = MkvDemuxer.open(DemuxLimits { max_metadata_bytes: 32_768 })?
+        let tracks = d.extract_subtitle_tracks()?
+        assert !tracks[3].searchable
+        assert tracks[3].warning is .Some(message) && message.contains("metadata")
+    }
+}
+
+test "disabling a malformed subtitle track refunds its metadata budget to sibling tracks" {
+    let style = "S".repeat(120)
+    let blocks = std.bytes.Bytes.new()
+    for i in 0..105u64 {
+        append_simple_block(mut blocks, 6, i.to_i64(), 0, "$i,0,$style,,0,0,0,,Line $i")
+    }
+    let bad: [u8; 5] = [0x86u8, 0x00u8, 0x6Au8, 0x00u8, 0xFFu8]
+    append_elem(mut blocks, ID_SIMPLE_BLOCK, bad)
+    append_simple_block(mut blocks, 3, 200, 0, "OK")
+    let data = fixture_from_block(subtitle_fixture_tracks("Tiny"), blocks)
+    provide { bobine.io.MediaReader.Memory(data), std.sys.Random.Fixed } {
+        let d = MkvDemuxer.open(DemuxLimits { max_metadata_bytes: 32_768 })?
+        let tracks = d.extract_subtitle_tracks()?
+        assert !tracks[3].searchable && tracks[3].warning is .Some(_)
+        assert tracks[0].searchable && tracks[0].warning.is_none()
+        assert tracks[0].cues.len() == 1 && tracks[0].cues[0].plain_text == "OK"
+    }
+}

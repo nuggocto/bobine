@@ -671,11 +671,11 @@ return to fullscreen without reading a guide.
 
 ### Phase 3 · One line again · `0.0.3`
 
-- [ ] Introduce persistent and private in-memory storage providers (`toml`
+- [x] Introduce persistent and private in-memory storage providers (`toml`
       preferences and custom `.toml` color themes, `bsqlite` state). Let
       users mark a series folder, save both language choices and adjust
       the delay for each subtitle track within a file.
-- [ ] Parse external SRT/WebVTT and embedded ASS in Blood. Implement
+- [x] Parse external SRT/WebVTT and embedded ASS in Blood. Implement
       basic styling, line breaks, size, placement, contrast and delay.
       Evaluate a shaping fallback only against failing real-world samples.
 - [ ] Build the dialogue panel: text search, line replay with lead-in,

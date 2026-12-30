@@ -1,0 +1,293 @@
+namespace bobine.demux
+
+priv struct SubtitleStream {
+    number: u64
+    default_ns: Option<u64>
+    delay_ns: u64
+    retained_bytes: u64 = 0
+    header: Option<bobine.subtitles.AssHeader> = .None
+    track: bobine.subtitles.SubtitleTrackData
+}
+
+priv struct SubtitleScan {
+    streams: Vec<SubtitleStream> = []
+    remaining: u64 = bobine.subtitles.MAX_SUBTITLE_BYTES
+    metadata_left: u64
+}
+
+priv fn disable_subtitles(mut stream: SubtitleStream, reason: str) {
+    stream.track.cues = []
+    stream.header = .None
+    stream.track.searchable = false
+    stream.track.warning = .Some(reason.clone())
+}
+
+priv fn disable_subtitles_refund(mut stream: SubtitleStream, mut metadata_left: u64, reason: str) {
+    metadata_left += stream.retained_bytes
+    stream.retained_bytes = 0
+    disable_subtitles(mut stream, reason)
+}
+
+priv fn subtitle_stream(track: TrackInfo, mut remaining: u64) -> SubtitleStream needs { std.sys.Random } {
+    let format: bobine.subtitles.SubtitleFormat = match track.subtitle_codec {
+        .Utf8 => .Srt
+        .Ass | .Ssa => .Ass
+        .Pgs => .BitmapPgs
+        .VobSub => .BitmapVobSub
+        .Unsupported => .Unsupported
+    }
+    let stream = SubtitleStream {
+        number: track.track_number
+        default_ns: track.default_duration_ns
+        delay_ns: track.codec_delay_ns
+        track: bobine.subtitles.SubtitleTrackData {
+            key: "sub:${track.track_number}"
+            title: track.track_name.clone()
+            language: track.language.clone()
+            format: format
+        }
+    }
+
+    if format == .BitmapPgs || format == .BitmapVobSub {
+        stream.track.is_bitmap = true
+        disable_subtitles(mut stream, "Bitmap subtitle track (PGS/VobSub): image rendering and text search are unsupported")
+    } else if format == .Unsupported {
+        disable_subtitles(mut stream, "Unsupported Matroska subtitle codec")
+    } else if track.codec_private.len() > remaining {
+        disable_subtitles(mut stream, "Subtitle data exceeds the 8 MiB limit")
+    } else {
+        remaining -= track.codec_private.len()
+        if format == .Ass {
+            match move bobine.subtitles.parse_ass_header(track.codec_private.view_of()) {
+                .Ok(header) => stream.header = .Some(header)
+                .Err(err) => disable_subtitles(mut stream, "ASS header: $err")
+            }
+        }
+    }
+    stream
+}
+
+priv fn add_subtitle(
+    mut stream: SubtitleStream,
+    bytes: [u8],
+    timestamp_ns: i64,
+    duration_ns: Option<u64>,
+    mut metadata_left: u64,
+) {
+    let duration = duration_ns ?? stream.default_ns ?? 0u64
+    if duration == 0 || duration > std.i64.MAX.to_u64() || stream.delay_ns > std.i64.MAX.to_u64() {
+        disable_subtitles_refund(mut stream, mut metadata_left, "Missing or invalid subtitle duration or delay")
+        return
+    }
+    let start = std.i64.checked_sub(timestamp_ns, stream.delay_ns.to_i64()) catch {
+        std.Overflow { .. } => {
+            disable_subtitles_refund(mut stream, mut metadata_left, "Subtitle timestamp overflow")
+            return
+        }
+    }
+
+    let id = stream.track.cues.len() + 1
+    let result = match move std.mem.take(mut stream.header) {
+        .Some(header) => {
+            let event = bobine.subtitles.parse_ass_mkv_event(mut header, bytes, start, duration.to_i64(), id)
+            stream.header = .Some(header)
+            event
+        }
+        .None => bobine.subtitles.parse_utf8_mkv_event(bytes, start, duration.to_i64(), id)
+    }
+    match move result {
+        .Ok(cue) => {
+            if cue.plain_text.is_empty() { return }
+
+            // Charge both struct overhead and retained cue strings against the metadata budget.
+            let text_bytes: u64 = cue.plain_text.len() + cue.style_name.len()
+            for span in cue.spans { text_bytes += span.text.len() }
+            let cost = std.mem.size_of<bobine.subtitles.SubtitleCue>()
+                + cue.spans.len() * std.mem.size_of<bobine.subtitles.SubtitleSpan>()
+                + text_bytes
+            if cost > metadata_left {
+                disable_subtitles_refund(mut stream, mut metadata_left, "Subtitle index exceeds the metadata limit")
+                return
+            }
+            metadata_left -= cost
+            stream.retained_bytes += cost
+            stream.track.cues.push(move cue)
+        }
+        .Err(err) => disable_subtitles_refund(mut stream, mut metadata_left, "Subtitle event: $err")
+    }
+}
+
+priv fn subtitle_block(
+    mut d: MkvDemuxer,
+    mut scan: SubtitleScan,
+    end: u64,
+    cluster_time: Option<u64>,
+    duration_ticks: Option<u64>,
+) needs { bobine.io.MediaReader } fails { DemuxError } {
+    // Identify the stream before allocating anything for a video or bitmap block.
+    if d.pos >= end { return }
+    let size = end - d.pos
+    let prefix: [u8; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+    prefix[0] = read_u8(mut d)?
+    let width = read_vint_width(prefix[0]).to_u64()
+    if width > 8 || size < width {
+        d.pos = end
+        return
+    }
+    for i in 1..width { prefix[i] = read_u8(mut d)? }
+    let vint = parse_vint_u64(prefix[0..width]) catch { err => fail map_block_vint(err) }
+
+    for stream in mut scan.streams {
+        if stream.number != vint.value || !stream.track.searchable { continue }
+        if size < width + 3 {
+            disable_subtitles_refund(mut stream, mut scan.metadata_left, "Truncated subtitle block")
+            break
+        }
+        let length = size - width - 3
+        if size > d.limits.max_packet_bytes || length > 8192 || length > scan.remaining {
+            disable_subtitles_refund(mut stream, mut scan.metadata_left, "Subtitle packet or total byte limit exceeded")
+            break
+        }
+        let high = read_u8(mut d)?
+        let low = read_u8(mut d)?
+        let flags = read_u8(mut d)?
+        if (flags & 0x06) != 0 {
+            disable_subtitles_refund(mut stream, mut scan.metadata_left, "Laced subtitles are unsupported")
+            break
+        }
+        let ticks = std.bytes.load_i16_be([high, low], 0)
+        let timestamp = block_timestamp_ns(mut d, cluster_time, ticks) catch {
+            err => {
+                disable_subtitles_refund(mut stream, mut scan.metadata_left, "Invalid subtitle timestamp: $err")
+                break
+            }
+        }
+        let duration: Option<u64> = .None
+        if duration_ticks is .Some(value) {
+            duration = .Some(std.u64.saturating_mul(value, d.timestamp_scale_ns))
+        }
+        scan.remaining -= length
+        let payload = read_exact_payload(mut d, length, end)?
+        add_subtitle(mut stream, payload.view_of(), timestamp, duration, mut scan.metadata_left)
+        break
+    }
+    d.pos = end
+}
+
+priv fn subtitle_group(
+    mut d: MkvDemuxer,
+    mut scan: SubtitleScan,
+    end: u64,
+    cluster_time: Option<u64>,
+) needs { bobine.io.MediaReader } fails { DemuxError } {
+    // BlockDuration may follow Block. Retain the range until both are known.
+    let start: Option<u64> = .None
+    let stop: u64 = 0
+    let duration: Option<u64> = .None
+    while d.pos < end {
+        let field = read_child_header(mut d, end, 4)?
+        if field.id == ID_BLOCK {
+            if start.is_some() { fail .InvalidElement }
+            start = .Some(d.pos)
+            skip_element(mut d, field, end, 4)?
+            stop = d.pos
+        } else if field.id == 0x9B {
+            // Zero is invalid even when the track supplies a default duration.
+            if require_known_size(field)? > 8 {
+                skip_element(mut d, field, end, 4)?
+                duration = .Some(0)
+            } else {
+                duration = .Some(read_uint_body(mut d, field, end)?)
+            }
+        } else {
+            skip_element(mut d, field, end, 4)?
+        }
+    }
+    if start is .Some(pos) {
+        d.pos = pos
+        subtitle_block(mut d, mut scan, stop, cluster_time, duration)?
+        d.pos = end
+    }
+}
+
+priv fn scan_subtitles(
+    mut d: MkvDemuxer,
+    mut scan: SubtitleScan,
+) needs { bobine.io.MediaReader } fails { DemuxError } {
+    d.pos = d.first_cluster_offset ?? d.segment_data_offset
+    while d.pos < d.segment_end {
+        let hdr = read_child_header(mut d, d.segment_end, 2)?
+        if hdr.id != ID_CLUSTER {
+            skip_element(mut d, hdr, d.segment_end, 2)?
+            continue
+        }
+
+        let end = match hdr.size {
+            .Some(size) => element_end(mut d, size, d.segment_end)?
+            .None => d.segment_end
+        }
+        let time: Option<u64> = .None
+        while d.pos < end {
+            let offset = d.pos
+            let field = read_child_header(mut d, end, 3)?
+            if hdr.size.is_none() && is_top_level_segment_child(field.id) {
+                d.pos = offset
+                break
+            }
+            if field.id == ID_CLUSTER_TIMESTAMP {
+                time = .Some(read_uint_body(mut d, field, end)?)
+            } else if field.id == ID_SIMPLE_BLOCK || field.id == ID_BLOCK_GROUP {
+                let stop = element_end(mut d, require_known_size(field)?, end)?
+                if field.id == ID_SIMPLE_BLOCK {
+                    subtitle_block(mut d, mut scan, stop, time, .None)?
+                } else {
+                    subtitle_group(mut d, mut scan, stop, time)?
+                }
+            } else {
+                skip_element(mut d, field, end, 3)?
+            }
+        }
+    }
+}
+
+pub fn MkvDemuxer.extract_subtitle_tracks(
+    mut d: MkvDemuxer,
+) -> Result<Vec<bobine.subtitles.SubtitleTrackData>, DemuxError> needs { bobine.io.MediaReader, std.sys.Random } {
+    let scan = SubtitleScan {
+        metadata_left: std.u64.saturating_sub(d.limits.max_metadata_bytes, d.metadata_charged)
+    }
+    let has_text = false
+    for track in d.tracks {
+        if track.kind == .Subtitle {
+            let stream = subtitle_stream(track, mut scan.remaining)
+            has_text = has_text || stream.track.searchable
+            scan.streams.push(move stream)
+        }
+    }
+
+    if has_text {
+        let saved = d.pos
+        let result: Result<(), DemuxError> = try scan_subtitles(mut d, mut scan)
+        d.pos = saved
+        if result is .Err(err) { return .Err(err) }
+    }
+
+    let tracks: Vec<bobine.subtitles.SubtitleTrackData> = []
+    for stream in move scan.streams {
+        if stream.header is .Some(header) {
+            let effect_cost: u64 = 0
+            for effect in header.unsupported.effects {
+                effect_cost += std.mem.size_of<str>() + effect.len()
+            }
+            if effect_cost > scan.metadata_left {
+                disable_subtitles_refund(mut stream, mut scan.metadata_left, "Subtitle index exceeds the metadata limit")
+            } else {
+                scan.metadata_left -= effect_cost
+                stream.retained_bytes += effect_cost
+                stream.track.unsupported_effects = header.unsupported.effects.clone()
+            }
+        }
+        tracks.push(move stream.track)
+    }
+    .Ok(tracks)
+}

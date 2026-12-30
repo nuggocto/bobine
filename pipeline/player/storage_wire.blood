@@ -97,7 +97,7 @@ priv fn player_show_storage_warning(mut state: PlayerState, message: str) {
 
 priv struct PlayerFilmSettings {
     file: std.path.OsPath
-    delay_ms: i64 = 0
+    delays: Vec<i64> = []
     languages: Option<bobine.storage.FileLanguageChoice> = .None
     warning: str = ""
 }
@@ -106,15 +106,19 @@ priv fn player_read_film_settings(
     mut store: bobine.storage.BobineStore,
     prefs: bobine.storage.BobinePrefs,
     path: std.path.OsPath,
+    keys: Vec<str>,
 ) -> PlayerFilmSettings needs { std.os.Libc, std.sys.Fs } {
     let file = player_storage_key(path, false, store.is_private())
     let settings = PlayerFilmSettings { file: file.clone() }
-    settings.delay_ms = match try store.get_track_delay(file.view_of(), "sub:0") {
-        .Ok(delay) => delay,
-        .Err(_) => {
-            settings.warning = "Cannot read subtitle delay. Check storage."
-            0
-        },
+    for key in keys {
+        let delay = match try store.get_track_delay(file.view_of(), key) {
+            .Ok(saved) => saved
+            .Err(_) => {
+                settings.warning = "Cannot read subtitle delay. Check storage."
+                0i64
+            }
+        }
+        settings.delays.push(delay)
     }
     settings.languages = (try bobine.storage.resolve_effective_languages(mut store, prefs, file.view_of())).ok()
     if settings.languages.is_none() {
@@ -147,26 +151,34 @@ priv fn player_apply_film_settings(
 ) -> PlayerFilm {
     state.storage_file = settings.file.clone()
     state.pending_audio_fallback = false
-    state.subtitle_track_key = "sub:0"
-    state.subtitle_delay_ms = settings.delay_ms
-    state.subtitle_lang = state.prefs.default_subtitle_lang.clone()
-    state.secondary_subtitle_lang = state.prefs.secondary_subtitle_lang.clone()
+    if settings.languages is .Some(langs) {
+        state.subtitle_lang = langs.subtitle_lang.clone()
+        state.secondary_subtitle_lang = langs.secondary_subtitle_lang.clone()
+    } else {
+        state.subtitle_lang = state.prefs.default_subtitle_lang.clone()
+        state.secondary_subtitle_lang = state.prefs.secondary_subtitle_lang.clone()
+    }
+    player_restore_subtitles(mut state, std.mem.replace(mut film.subtitles, PlayerSubtitles {}), settings.delays)
     if !settings.warning.is_empty() {
         state.pending_audio_fallback = true
         player_show_storage_warning(mut state, settings.warning)
     }
     let .Some(langs) = settings.languages else { return film }
-    state.subtitle_lang = langs.subtitle_lang.clone()
-    state.secondary_subtitle_lang = langs.secondary_subtitle_lang.clone()
     if explicit_track || langs.audio_lang.is_empty() { return film }
 
-    for track in film.audio_tracks {
-        if std.text.eq_ignore_ascii_case(track.language, langs.audio_lang) {
-            return player_film_apply_audio_action(film, .Track { track_number: track.track_number })
+    for i in 0..film.audio_tracks.len() {
+        if std.text.eq_ignore_ascii_case(film.audio_tracks[i].language, langs.audio_lang) {
+            let number = film.audio_tracks[i].track_number
+            return player_film_apply_audio_action(move film, .Track { track_number: number })
         }
     }
+    let audio_notice = "Preferred audio unavailable. Using the default track."
+    if state.pending_audio_fallback {
+        state.transport.live_status.push(" · $audio_notice")
+    } else {
+        state.transport.live_status = audio_notice
+    }
     state.pending_audio_fallback = true
-    state.transport.live_status = "Preferred audio unavailable. Using the default track."
     film
 }
 
@@ -210,6 +222,12 @@ priv fn player_mark_series(
     })?
 }
 
+priv fn player_queue_languages(mut state: PlayerState, subtitles_only: bool, announce: bool) {
+    let choice = player_language_choice(state)
+    if subtitles_only { choice.audio_lang = state.prefs.default_audio_lang.clone() }
+    state.storage_commands.push(.Languages { choice, subtitles_only, announce })
+}
+
 priv fn player_queue_storage_edit(mut state: PlayerState, cmd: bobine.controls.CommandId) {
     if cmd is .ToggleSeriesFolder {
         let folder = if state.has_film && !state.storage_file.view_of().is_empty() {
@@ -224,11 +242,14 @@ priv fn player_queue_storage_edit(mut state: PlayerState, cmd: bobine.controls.C
         return
     }
     if cmd is .SaveLanguagePreferences {
-        let choice = player_language_choice(state)
-        state.storage_commands.push(.Languages(choice))
+        player_queue_languages(mut state, false, true)
         return
     }
 
+    if state.subtitle_track_key.is_empty() {
+        state.transport.live_status = "No subtitle track active"
+        return
+    }
     let current = state.subtitle_delay_ms
     let delay: i64 = match cmd {
         .SubtitleDelayEarlier => std.num.max(-600_000, current - 100),
@@ -236,6 +257,9 @@ priv fn player_queue_storage_edit(mut state: PlayerState, cmd: bobine.controls.C
         _ => 0,
     }
     state.subtitle_delay_ms = delay
+    for track in mut state.subtitles.tracks {
+        if track.data.key == state.subtitle_track_key { track.delay_ms = delay }
+    }
     let sign = if delay > 0 { "+" } else { "" }
     state.transport.live_status = "Subtitle delay: $sign$delay ms"
     state.storage_commands.push(.Delay {

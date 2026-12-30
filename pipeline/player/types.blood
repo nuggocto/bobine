@@ -182,6 +182,9 @@ pub enum PlayerError {
     ThemeRead { kind: std.sys.IoKind }
     ThemeInvalid
     ThemeContrast
+    SubtitleRead { kind: std.sys.IoKind }
+    SubtitleInvalid { err: bobine.subtitles.SubtitleError }
+    SubtitleMissing
     StoreUnavailable
     SeekTimedOut
     Aborted
@@ -227,6 +230,8 @@ pub struct PlayerConfig {
     pub script_step_at_ms: Option<u64> = .None
     pub script_step_count: u64 = 1u64
 
+    pub sub_file: Option<std.path.OsPath> = .None
+    pub initial_subtitle_track: Option<str> = .None
     pub initial_audio_track: Option<u64> = .None
     pub script_audio_track_at_ms: Option<u64> = .None
     pub script_audio_track_number: Option<u64> = .None
@@ -281,6 +286,10 @@ pub struct PlayerReport {
     pub audio_track_switch_rejected: bool = false
     pub speed_milli: u32 = 1000u32
     pub speed_changes: u64 = 0u64
+    pub subtitle_count: u64 = 0
+    pub subtitle_track_key: str = ""
+    pub secondary_subtitle_track_key: str = ""
+    pub subtitle_warning: str = ""
     pub paused_step_pts_ns: Vec<i64> = []
 }
 
@@ -311,6 +320,9 @@ pub fn player_error_message(err: PlayerError) -> str {
         .ThemeRead { kind } => "--theme-file: ${kind.message()}. Use a readable regular file up to 64 KiB."
         .ThemeInvalid => "--theme-file: invalid UTF-8 TOML theme. Start with --export-theme dark."
         .ThemeContrast => "--theme-file: insufficient contrast. Check text and background colors."
+        .SubtitleRead { kind } => "--sub-file: ${kind.message()}. Use a readable regular file up to 8 MiB."
+        .SubtitleInvalid { err: reason } => "--sub-file: $reason. Use UTF-8 SRT, WebVTT or ASS."
+        .SubtitleMissing => "--sub-track: no matching subtitle track"
         .StoreUnavailable => "could not open the in-memory playback store"
         .SeekTimedOut => "the seek target frame did not arrive in time"
         .Aborted => "playback was aborted"
@@ -357,7 +369,8 @@ pub fn format_player_report(r: PlayerReport) -> str {
     let audio_line: str = "audio: has_audio=${r.has_audio} sample_rate=${r.audio_sample_rate} active_track=$active_track track_switches=${r.audio_track_switches} switch_rejected=${r.audio_track_switch_rejected} frames_played=${r.audio_frames_played} device_frames_consumed=${r.device_frames_consumed} underruns=${r.underruns} audio_eof=${r.audio_eof} audio_interrupted=${r.audio_interrupted} silent_fallback=${r.silent_fallback} volume=${r.volume_percent}% muted=${r.muted}"
     let av_line: str = "sync: $sync_label, abs_max_ns=${r.av_offset_abs_max_ns}, n=${stats.count} min=${stats.min} median=${stats.median} p95=${stats.p95} max=${stats.max} ns"
     let cpu_line: str = "cpu: ${r.cpu_percent}%"
-    "${header}\n${timing_line}\n${video_line}\n${state_line}\n${audio_line}\n${av_line}\n${cpu_line}"
+    let subtitles = "subtitles: tracks=${r.subtitle_count} primary=${r.subtitle_track_key} secondary=${r.secondary_subtitle_track_key} ${r.subtitle_warning}"
+    "${header}\n${subtitles}\n${timing_line}\n${video_line}\n${state_line}\n${audio_line}\n${av_line}\n${cpu_line}"
 }
 
 @derive(std.Eq)
@@ -390,6 +403,7 @@ pub enum PlayerPacket {
 }
 
 priv struct PlayerFilm {
+    subtitles: PlayerSubtitles = PlayerSubtitles {}
     display_path: str
     path: std.path.OsPath
     width: u64

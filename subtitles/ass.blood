@@ -1,0 +1,227 @@
+namespace bobine.subtitles
+
+pub struct AssHeader {
+    priv styles: std.SecureMap<str, Style>
+    pub unsupported: SubtitleUnsupportedReport = SubtitleUnsupportedReport {}
+}
+
+@derive(Copy)
+priv enum Section {
+    Other
+    Info
+    Styles
+    Events
+}
+
+priv fn alignment(value: str, ssa: bool) -> SubtitleAlign {
+    if ssa {
+        return match value {
+            "1" => .BottomLeft
+            "3" => .BottomRight
+            "5" => .TopLeft
+            "6" => .TopCenter
+            "7" => .TopRight
+            "9" | "10" | "11" => .MiddleCenter
+            _ => .BottomCenter
+        }
+    }
+    match value {
+        "1" => .BottomLeft
+        "3" => .BottomRight
+        "4" | "5" | "6" => .MiddleCenter
+        "7" => .TopLeft
+        "8" => .TopCenter
+        "9" => .TopRight
+        _ => .BottomCenter
+    }
+}
+
+priv fn ass_color(value: str) -> Option<u32> {
+    let bgr: u32 = 0
+    if value.starts_with("&H") || value.starts_with("&h") {
+        let hex = value[2..].clone().trim_matches("&")
+        if hex.is_empty() || hex.len() > 8 { return .None }
+        for i in 0..hex.len() {
+            let .Some(nibble) = std.enc.hex_nibble(hex.byte(i)) else { return .None }
+            bgr = (bgr << 4) | nibble.to_u32()
+        }
+    } else {
+        let n = std.num.parse_i64(value) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+        bgr = (n & 0xFFFFFF).to_u32()
+    }
+    .Some(((bgr & 0xFF) << 16) | (bgr & 0xFF00) | ((bgr >> 16) & 0xFF))
+}
+
+priv fn columns(line: str) -> Vec<str> fails { SubtitleError } {
+    let names = std.text.ascii_lower_str(line).splitn(",", 33)
+    if names.len() > 32 { fail .TooLarge }
+    for name in mut names { name = name.trim() }
+    names
+}
+
+priv fn add_style(mut header: AssHeader, names: Vec<str>, row: str, ssa: bool) fails { SubtitleError } {
+    let fields = row.splitn(",", names.len())
+    if fields.len() != names.len() { fail .Malformed }
+    let style = Style {}
+    let name = ""
+    for i in 0..names.len() {
+        let value = fields[i].trim()
+        match names[i] {
+            "name" => name = value
+            "primarycolour" => style.color = ass_color(value)
+            "bold" => style.bold = value != "0"
+            "italic" => style.italic = value != "0"
+            "underline" => style.underline = value != "0"
+            "alignment" => style.align = alignment(value, ssa)
+            _ => ()
+        }
+    }
+    if name.is_empty() { fail .Malformed }
+    if name.len() > 128 || (header.styles.len() >= MAX_STYLES && !header.styles.contains(name)) {
+        fail .TooLarge
+    }
+    header.styles.insert(move name, style)
+}
+
+// Only Text can contain commas. A custom Format may place other fields after it.
+priv fn dialogue_fields(names: Vec<str>, row: str) -> Vec<str> fails { SubtitleError } {
+    let count = names.len()
+    if count == 0 { fail .Malformed }
+    if names[count - 1] == "text" { return row.splitn(",", count) }
+
+    let fields = row.split(",")
+    if fields.len() <= count { return fields }
+    let result: Vec<str> = []
+    let pos: u64 = 0
+    for name in names {
+        if name == "text" {
+            let stop = pos + fields.len() - count + 1
+            if stop > fields.len() { fail .Malformed }
+            result.push(std.text.join(fields.slice(pos, stop), ","))
+            pos = stop
+        } else {
+            if pos >= fields.len() { fail .Malformed }
+            result.push(fields[pos].clone())
+            pos += 1
+        }
+    }
+    result
+}
+
+priv fn record_effect(mut header: AssHeader, field: str) {
+    let end = std.text.find_byte_in(field, 0, field.len(), ';')
+    let name = field[0..end].trim()
+    if !name.is_empty() { record(mut header.unsupported, std.text.ascii_lower_str(name)) }
+}
+
+priv fn dialogue(
+    mut header: AssHeader,
+    names: Vec<str>,
+    row: str,
+    id: u64,
+) -> SubtitleCue fails { SubtitleError } {
+    let fields = dialogue_fields(names, row)?
+    if fields.len() != names.len() { fail .Malformed }
+    let start: i64 = -1
+    let end: i64 = -1
+    let style = "Default"
+    let text = ""
+    for i in 0..names.len() {
+        match names[i] {
+            "start" => start = timestamp(fields[i].trim(), .Ass)?
+            "end" => end = timestamp(fields[i].trim(), .Ass)?
+            "style" => style = fields[i].trim()
+            "effect" => record_effect(mut header, fields[i])
+            "text" => text = fields[i].clone()
+            _ => ()
+        }
+    }
+    if start < 0 || end <= start || text.is_empty() { fail .Malformed }
+    ass_cue(mut header, style, text, start, end, id)?
+}
+
+priv fn read_ass(
+    bytes: [u8],
+    header_only: bool,
+    mut track: SubtitleTrackData,
+) -> AssHeader needs { std.sys.Random } fails { SubtitleError } {
+    let source = decode(bytes)?
+    let styles = std.SecureMap.new<str, Style>() catch { _ => fail .RandomUnavailable }
+    let header = AssHeader { styles: styles }
+    let section: Section = .Other
+    let ssa = false
+    let names: Vec<str> = []
+    let at: u64 = 0
+    while at < source.len() {
+        let line = next_line(source, mut at)?.trim()
+        if line.is_empty() || line.starts_with(";") { continue }
+        if line.starts_with("[") {
+            let title = std.text.ascii_lower_str(line)
+            ssa = title == "[v4 styles]"
+            if title == "[script info]" {
+                section = .Info
+            } else if ssa || title == "[v4+ styles]" {
+                section = .Styles
+                names = if ssa {
+                    columns("Name,Fontname,Fontsize,PrimaryColour,SecondaryColour,TertiaryColour,BackColour,Bold,Italic,BorderStyle,Outline,Shadow,Alignment,MarginL,MarginR,MarginV,AlphaLevel,Encoding")?
+                } else {
+                    columns("Name,Fontname,Fontsize,PrimaryColour,SecondaryColour,OutlineColour,BackColour,Bold,Italic,Underline,StrikeOut,ScaleX,ScaleY,Spacing,Angle,BorderStyle,Outline,Shadow,Alignment,MarginL,MarginR,MarginV,Encoding")?
+                }
+            } else if title == "[events]" {
+                section = .Events
+                names = columns("Layer,Start,End,Style,Name,MarginL,MarginR,MarginV,Effect,Text")?
+            } else {
+                section = .Other
+            }
+            continue
+        }
+
+        if section is .Other { continue }
+        let pair = line.splitn(":", 2)
+        if pair.len() != 2 { continue }
+        let key = std.text.ascii_lower_str(pair[0])
+        if section is .Info {
+            if key == "title" && !header_only {
+                track.title = pair[1].trim()
+            }
+        } else if key == "format" {
+            names = columns(pair[1])?
+        } else if section is .Styles && key == "style" {
+            add_style(mut header, names, pair[1], ssa)?
+        } else if !header_only && section is .Events && key == "dialogue" {
+            if track.cues.len() >= MAX_CUES { fail .TooManyCues }
+            let cue = dialogue(mut header, names, pair[1].trim_start(), track.cues.len() + 1)?
+            if !cue.plain_text.is_empty() { track.cues.push(move cue) }
+        }
+    }
+    header
+}
+
+pub fn parse_ass_header(bytes: [u8]) -> Result<AssHeader, SubtitleError> needs { std.sys.Random } {
+    let track = SubtitleTrackData { format: .Ass }
+    try read_ass(bytes, true, mut track)
+}
+
+pub fn parse_ass_document(bytes: [u8]) -> Result<SubtitleTrackData, SubtitleError> needs { std.sys.Random } {
+    let track = SubtitleTrackData { format: .Ass }
+    let header = read_ass(bytes, false, mut track) catch { err => return .Err(err) }
+    if track.cues.is_empty() && header.unsupported.effects.is_empty() { return .Err(.Empty) }
+    track.unsupported_effects = header.unsupported.effects
+    .Ok(track)
+}
+
+pub fn parse_ass_mkv_event(
+    mut header: AssHeader,
+    packet_bytes: [u8],
+    start_ns: i64,
+    duration_ns: i64,
+    next_id: u64,
+) -> Result<SubtitleCue, SubtitleError> {
+    if packet_bytes.len() > 8192 { return .Err(.TooLarge) }
+    let end_ns = packet_end(start_ns, duration_ns, next_id) catch { err => return .Err(err) }
+    let line = decode(packet_bytes) catch { err => return .Err(err) }
+    let fields = line.splitn(",", 9)
+    if fields.len() != 9 { return .Err(.Malformed) }
+    record_effect(mut header, fields[7])
+    try ass_cue(mut header, fields[2].trim(), fields[8], start_ns, end_ns, next_id)
+}

@@ -1,0 +1,256 @@
+namespace bobine.pipeline
+
+priv const SUBTITLE_BG: u32 = 0x101010
+priv const SUBTITLE_ROWS: u64 = 12
+
+priv struct SubtitleRun {
+    text: str
+    font: ui.Font
+    rgb: u32
+    underline: bool
+    width: f32
+}
+
+priv struct SubtitleLine {
+    runs: Vec<SubtitleRun> = []
+    width: f32 = 0.0
+    align: ui.Align = .Center
+}
+
+priv struct SubtitleLayout {
+    top: Vec<SubtitleLine> = []
+    middle: Vec<SubtitleLine> = []
+    bottom: Vec<SubtitleLine> = []
+}
+
+priv fn subtitle_ink(color: Option<u32>) -> u32 {
+    if color is .Some(rgb) && ui.tokens.contrast_ratio(rgb, SUBTITLE_BG) >= 7.0 { return rgb }
+    0xFFFFFF
+}
+
+priv fn subtitle_font(span: bobine.subtitles.SubtitleSpan, pt: f32) -> ui.Font {
+    let face = if span.italic {
+        if span.bold { ui.FACE_USER + 1 } else { ui.FACE_USER }
+    } else if span.bold {
+        ui.FACE_BOLD
+    } else {
+        ui.FACE_REGULAR
+    }
+    ui.Font.sized(pt, face)
+}
+
+// Break at whitespace when possible. A UTF-8 boundary also permits wrapping
+// Japanese dialogue and long words without splitting a code point.
+priv fn subtitle_fit(mut v: ui.View<PlayerMsg>, text: str, font: ui.Font, width: f32) -> u64 {
+    if v.measure_text(text, font) <= width { return text.len() }
+    let lo: u64 = 0
+    let hi = text.len()
+    while lo + 1 < hi {
+        let mid = text.floor_char_boundary(lo + (hi - lo) / 2)
+        if mid == lo {
+            let next = lo + 1
+            while next < hi && !text.is_char_boundary(next) { next += 1 }
+            if next == hi { break }
+            mid = next
+        }
+        if v.measure_bytes(text[0..mid], font) <= width { lo = mid } else { hi = mid }
+    }
+    let end = lo
+    while end > 0 && text.byte(end - 1) != ' ' { end -= 1 }
+    if end > 0 { end } else { lo }
+}
+
+priv fn subtitle_lines(
+    mut v: ui.View<PlayerMsg>,
+    cue: bobine.subtitles.SubtitleCue,
+    pt: f32,
+    width: f32,
+    limit: u64,
+) -> Vec<SubtitleLine> {
+    let align: ui.Align = match cue.align {
+        .TopLeft | .BottomLeft => .Start
+        .TopRight | .BottomRight => .End
+        _ => .Center
+    }
+    let lines: Vec<SubtitleLine> = []
+    let line = SubtitleLine { align }
+    for span in cue.spans {
+        let font = subtitle_font(span, pt)
+        let at: u64 = 0
+        while at < span.text.len() && lines.len() < limit {
+            let end = std.text.find_byte_in(span.text, at, span.text.len(), '\n')
+            if end > at {
+                let part: str = span.text[at..end]
+                let count = subtitle_fit(mut v, part, font, width - line.width)
+                if count == 0 && line.runs.is_empty() { return lines }
+                if count > 0 {
+                    let text = part[0..count].clone()
+                    let advance = v.measure_text(text, font)
+                    line.runs.push(SubtitleRun {
+                        text, font, rgb: subtitle_ink(span.color_rgb),
+                        underline: span.underline, width: advance,
+                    })
+                    line.width += advance
+                    at += count
+                }
+            }
+            if at < end || end < span.text.len() {
+                if at == end { at += 1 }
+                lines.push(move line)
+                line = SubtitleLine { align }
+            }
+        }
+    }
+    if !line.runs.is_empty() && lines.len() < limit { lines.push(move line) }
+    lines
+}
+
+// A track or delay edit can trigger a draw before the next clock update.
+priv fn subtitle_indices(
+    track: PlayerSubtitleTrack,
+    now: i64,
+    mut scratch: Vec<u64>,
+) -> [u64] {
+    if track.active_at == .Some((now, track.delay_ms)) { return track.active.view_of() }
+    track.index.active_cue_indices_into(now, track.delay_ms, mut scratch, SUBTITLE_ROWS)
+    scratch.view_of()
+}
+
+priv fn subtitle_layout(
+    mut v: ui.View<PlayerMsg>,
+    state: PlayerState,
+    pt: f32,
+    width: f32,
+    capacity: u64,
+) -> SubtitleLayout {
+    let layout = SubtitleLayout {}
+    let now = state.clock.last_media_ns
+    let tracks = state.subtitles.tracks.view_of()
+    let primary: Option<u64> = .None
+    let secondary: Option<u64> = .None
+    for i in 0..tracks.len() {
+        if tracks[i].data.key == state.subtitle_track_key { primary = .Some(i) }
+        if tracks[i].data.key == state.secondary_subtitle_track_key { secondary = .Some(i) }
+    }
+
+    let scratch: Vec<u64> = []
+    let active = if primary is .Some(i) {
+        subtitle_indices(tracks[i], now, mut scratch)
+    } else {
+        scratch.view_of()
+    }
+    if secondary is .Some(i) {
+        let other: Vec<u64> = []
+        let remaining = if active.is_empty() { capacity } else { capacity / 2 }
+        for pos in subtitle_indices(tracks[i], now, mut other) {
+            let cue: view bobine.subtitles.SubtitleCue = tracks[i].index.cue_view()[pos]
+            let lines = subtitle_lines(mut v, cue, pt, width, remaining)
+            remaining -= lines.len()
+            for line in move lines { layout.top.push(move line) }
+            if remaining == 0 { break }
+        }
+    }
+
+    let .Some(i) = primary else { return layout }
+    let remaining = capacity - layout.top.len()
+    for pos in active {
+        let cue: view bobine.subtitles.SubtitleCue = tracks[i].index.cue_view()[pos]
+        let lines = subtitle_lines(mut v, cue, pt, width, remaining)
+        remaining -= lines.len()
+        for line in move lines {
+            match cue.align {
+                .TopLeft | .TopRight | .TopCenter => layout.top.push(move line)
+                .MiddleCenter => layout.middle.push(move line)
+                _ => layout.bottom.push(move line)
+            }
+        }
+        if remaining == 0 { break }
+    }
+    layout
+}
+
+priv fn draw_subtitle_lines(
+    mut v: ui.View<PlayerMsg>,
+    key: str,
+    lines: Vec<SubtitleLine>,
+    y: f32,
+    pitch: f32,
+) {
+    if lines.is_empty() { return }
+    let pad = ui.Insets.xy(6.0, 0.0)
+    pad.top = y
+    let bg = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(SUBTITLE_BG, 1.0))
+        radius: 4.0
+        clip_children: true
+        blocks_input: false
+    })
+    v.col(key, ui.Box { pad, w: .Fill, h: .Fill, gap: 2.0 }) { mut v =>
+        for i in 0..lines.len() {
+            let line: view SubtitleLine = lines[i]
+            let height = pitch - 2.0
+            let row = ui.Box { w: .Fill, h: .Fixed { pt: height }, align: line.align }
+            v.col("line-$i", row) { mut v =>
+                v.row("pill", ui.Box {
+                    w: .Fixed { pt: line.width + 10.0 }
+                    h: .Fill
+                    style: bg
+                    pad: ui.Insets.xy(5.0, 0.0)
+                    align: .Center
+                }) { mut v =>
+                    let x: f32 = 5.0
+                    for j in 0..line.runs.len() {
+                        let run: view SubtitleRun = line.runs[j]
+                        let ink = ui.Color.from_rgb(run.rgb, 1.0)
+                        let style = v.style(ui.Style { color: .Some(ink), font: run.font })
+                        if run.underline {
+                            let _ = v.paint_rect(ui.PaintRect {
+                                at: ui.Rect.new(x, height - 2.0, run.width, 1.0)
+                                fill: ink
+                            })
+                        }
+                        v.text_box("span-$j", run.text, .Fixed { pt: run.width }, .Fixed { pt: height }, style)
+                        x += run.width
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn player_draw_subtitles(state: PlayerState, mut v: ui.View<PlayerMsg>) {
+    if !state.has_film || (state.subtitle_track_key.is_empty() && state.secondary_subtitle_track_key.is_empty()) {
+        return
+    }
+    let top = player_storage_notice_h(state) + 4.0
+    let bottom = if state.transport.visible { player_transport_bar_rect(state).y } else { state.vp_h }
+    let height = bottom - top - 4.0
+    let width = state.vp_w - 24.0
+    if height < 30.0 || width < 40.0 { return }
+
+    let base = std.num.clamp(state.vp_h / 24.0, 12.0f32, 48.0f32)
+    let pt = base * state.prefs.subtitle_scale_pct.to_f32() / 100.0
+    let capacity = std.num.min(SUBTITLE_ROWS, (height / 15.0).to_u64())
+    let layout = subtitle_layout(mut v, state, pt, width, capacity)
+    let count = layout.top.len() + layout.middle.len() + layout.bottom.len()
+    if count == 0 { return }
+
+    // Reflow once if large text or overlapping dialogue needs more vertical space.
+    let fit = (height / count.to_f32() - 4.0) / 1.45
+    if pt > fit {
+        pt = fit
+        layout = subtitle_layout(mut v, state, pt, width, count)
+    }
+    let pitch = pt * 1.45 + 4.0
+    let end = top + height - pitch * layout.bottom.len().to_f32()
+    let middle_h = pitch * layout.middle.len().to_f32()
+    let middle = std.num.max(top + pitch * layout.top.len().to_f32(),
+        std.num.min(top + (height - middle_h) * 0.5, end - middle_h))
+
+    v.stack("subtitles", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        draw_subtitle_lines(mut v, "top", layout.top, top, pitch)
+        draw_subtitle_lines(mut v, "middle", layout.middle, middle, pitch)
+        draw_subtitle_lines(mut v, "bottom", layout.bottom, end, pitch)
+    }
+    v.decorative()
+}
