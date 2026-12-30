@@ -1,0 +1,539 @@
+namespace bobine.pipeline
+
+priv fn player_v4_empty_tree() -> bobine.browser.MemoryDirTree {
+    let dirs: Vec<bobine.browser.MemoryDir> = []
+    bobine.browser.MemoryDirTree { dirs: dirs }
+}
+
+priv fn player_v4_control_turn(
+    mut runner: ui.app.Runner<PlayerWinId, PlayerMsg>,
+    mut state: PlayerState,
+) needs { ui.WindowHost, bobine.browser.DirReader } {
+    let probe_slot = std.sync.Shared.new_mutex<PlayerProbeSlot>(PlayerProbeSlot {})
+    defer std.sync.Shared.release_mutex<PlayerProbeSlot>(move probe_slot)
+    let probe_req_ch = std.sync.Channel.new<u8>(1u64)
+    defer std.sync.Channel.release<u8>(move probe_req_ch)
+    let cfg = PlayerConfig {
+        path: state.film_path.clone()
+        headless: true
+    }
+    let _ = player_runner_control_turn(
+        mut runner,
+        mut state,
+        probe_slot,
+        probe_req_ch,
+        cfg,
+    )
+}
+
+priv fn player_v4_measured_width(text: str, font: ui.Font) -> f32 {
+    let bytes: Vec<u8> = std.bytes.of_str(text)
+    let len: u32 = bytes.len().to_u32()
+    let metrics = ui.engine.TextSystem.line(
+        ui.OutlineText {},
+        font,
+        bytes,
+        0u32,
+        len,
+    )
+    metrics.w
+}
+
+priv fn player_v4_check_button(
+    w: ui.Scene<PlayerMsg>,
+    id: ui.Id,
+    label: str,
+    vp_w: f32,
+    vp_h: f32,
+) {
+    let r = w.rect_of(id) ?? ui.Rect.zero()
+    assert r.w > 0.0f32 && r.h > 0.0f32
+    assert player_transport_test_inside(r, vp_w, vp_h)
+    let font: ui.Font = if player_transport_is_compact(vp_w, vp_h) {
+        ui.Font.sized(9.0, ui.FACE_MEDIUM)
+    } else {
+        ui.Font.body()
+    }
+    let text_w: f32 = player_v4_measured_width(label, font)
+    assert r.w > text_w
+}
+
+priv fn player_v4_layout_case(vp_w: f32, vp_h: f32, long_film: bool) {
+    let state = player_transport_test_state(false)
+    state.vp_w = vp_w
+    state.vp_h = vp_h
+    if long_film {
+        state.duration_ns = .Some(4_200_000_000_000u64)
+        state.last_shown_pts_ns = .Some(3_600_000_000_000i64)
+    } else {
+        state.duration_ns = .Some(3_000_000_000u64)
+        state.last_shown_pts_ns = .Some(2_000_000_000i64)
+    }
+    let w = ui.Scene.open<PlayerMsg>(256u64, vp_w, vp_h)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(state, mut sh, ui.OutlineText {}, player_controls_scene_draw)
+    let controls = player_transport_controls_id()
+    player_v4_check_button(w, player_transport_play_id(), "Pause", vp_w, vp_h)
+    player_v4_check_button(
+        w,
+        controls.child("transport-mute"),
+        "Vol 100%",
+        vp_w,
+        vp_h,
+    )
+    player_v4_check_button(
+        w,
+        player_transport_speed_btn_id(),
+        "1.0x",
+        vp_w,
+        vp_h,
+    )
+    player_v4_check_button(
+        w,
+        player_transport_audio_btn_id(),
+        "Audio Off",
+        vp_w,
+        vp_h,
+    )
+    player_v4_check_button(
+        w,
+        player_transport_overflow_btn_id(),
+        "...",
+        vp_w,
+        vp_h,
+    )
+    player_v4_check_button(
+        w,
+        controls.child("transport-fullscreen"),
+        "Full",
+        vp_w,
+        vp_h,
+    )
+    let extended: bool = player_transport_shows_extended_controls(vp_w, vp_h)
+    if vp_w == 540.0f32 || vp_w == 600.0f32 || vp_w == 740.0f32 {
+        assert !extended
+    }
+    if vp_w == 760.0f32 || vp_w == 960.0f32 {
+        assert extended
+    }
+    let step_id = controls.child("transport-step")
+    if extended {
+        player_v4_check_button(w, step_id, "Step", vp_w, vp_h)
+        player_v4_check_button(
+            w,
+            controls.child("transport-vol-down"),
+            "-",
+            vp_w,
+            vp_h,
+        )
+        player_v4_check_button(
+            w,
+            controls.child("transport-vol-up"),
+            "+",
+            vp_w,
+            vp_h,
+        )
+        let vol_id = controls.child("transport-volume")
+        let vol = w.rect_of(vol_id) ?? ui.Rect.zero()
+        assert vol.w > 0.0f32 && player_transport_test_inside(vol, vp_w, vp_h)
+        if vp_w >= 820.0f32 {
+            assert vol.w == 80.0f32
+        } else {
+            assert vol.w == 56.0f32
+        }
+        let full = w.rect_of(controls.child("transport-fullscreen"))
+            ?? ui.Rect.zero()
+        assert full.x + full.w <= vp_w
+    } else {
+        assert w.rect_of(step_id) is .None
+        assert w.rect_of(controls.child("transport-vol-down")) is .None
+        assert w.rect_of(controls.child("transport-vol-up")) is .None
+        assert w.rect_of(controls.child("transport-volume")) is .None
+    }
+    let time_label: str = if long_film {
+        "1:00:00 / 1:10:00"
+    } else {
+        "00:02 / 00:03"
+    }
+    if player_transport_is_compact(vp_w, vp_h) {
+        let time_id = player_transport_scrubber_row_id().child("transport-time")
+        let time_r = w.rect_of(time_id) ?? ui.Rect.zero()
+        assert time_r.w > 0.0f32
+        let time_w: f32 = player_v4_measured_width(
+            time_label,
+            ui.Font.sized(9.0f32, ui.FACE_TABULAR_MONO),
+        )
+        assert time_r.w + 0.01f32 >= time_w
+    } else {
+        let time_box_id = controls.child("transport-time-box")
+        let time_box_r = w.rect_of(time_box_id) ?? ui.Rect.zero()
+        assert time_box_r.w > 0.0f32
+        let time_w: f32 = player_v4_measured_width(
+            time_label,
+            ui.Font.sized(12.0f32, ui.FACE_TABULAR_MONO),
+        )
+        assert time_box_r.w > time_w
+    }
+}
+
+priv fn player_v4_wait_hide_deadline(
+    mut runner: ui.app.Runner<PlayerWinId, PlayerMsg>,
+    state: PlayerState,
+) {
+    let now_ns: u64 = player_current_runner_ns(runner)
+    match state.transport.hide_deadline_ns {
+        .Some(deadline) => {
+            assert deadline >= now_ns
+            assert deadline <= now_ns + 3_100_000_000u64
+            assert deadline >= now_ns + 2_900_000_000u64
+        }
+        .None => assert false
+    }
+}
+
+priv fn player_v4_open_modal_via_overflow(
+    mut runner: ui.app.Runner<PlayerWinId, PlayerMsg>,
+    mut state: PlayerState,
+    item_name: str,
+) needs { ui.WindowHost, bobine.browser.DirReader } {
+    player_transport_test_click_id(
+        mut runner,
+        mut state,
+        player_transport_overflow_btn_id(),
+    )
+    assert state.transport.active_menu is .Overflow
+    player_transport_test_click_id(
+        mut runner,
+        mut state,
+        player_menu_content_id().child(item_name),
+    )
+    player_v4_control_turn(mut runner, mut state)
+    player_transport_test_redraw(mut runner, mut state)
+}
+
+priv fn player_v4_tab_to_focus(
+    mut runner: ui.app.Runner<PlayerWinId, PlayerMsg>,
+    mut state: PlayerState,
+    target: ui.Id,
+) needs { ui.WindowHost } {
+    let host: u64 = runner.window_handle(.Main)
+    let found: bool = false
+    for _ in 0..160u64 {
+        if player_transport_test_focus(mut runner) == target {
+            found = true
+            break
+        }
+        player_transport_test_key(host, ui.engine.HOST_KEY_TAB, 0u32)
+        let _ = player_transport_test_turn(mut runner, mut state)
+        let _ = player_transport_test_turn(mut runner, mut state)
+    }
+    assert found
+    assert player_transport_test_focus(mut runner) == target
+}
+
+priv fn player_v4_close_modal_focus_id(
+    state: PlayerState,
+    modal: u64,
+) -> ui.Id {
+    if modal == 0u64 {
+        return player_palette_close_id(state.palette_session_id)
+    }
+    if modal == 1u64 {
+        return player_browser_close_id(state.browser_session_id)
+    }
+    player_shortcuts_close_id(state.shortcuts_session_id)
+}
+
+priv fn player_v4_modal_space_case(modal: u64)
+    needs { ui.WindowHost, bobine.browser.DirReader } {
+    let state = player_transport_test_state(false)
+    let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+    defer runner.close()
+    player_transport_test_open_runner(mut runner, mut state)
+    let item_name: str = if modal == 0u64 {
+        "menu-palette"
+    } else if modal == 1u64 {
+        "menu-open-file"
+    } else {
+        "menu-shortcuts"
+    }
+    player_v4_open_modal_via_overflow(
+        mut runner,
+        mut state,
+        item_name,
+    )
+    assert state.overlays.has_any()
+    let close_id: ui.Id = player_v4_close_modal_focus_id(state, modal)
+    player_v4_tab_to_focus(mut runner, mut state, close_id)
+    let host: u64 = runner.window_handle(.Main)
+    player_transport_test_key(host, ui.engine.HOST_KEY_SPACE, 0u32)
+    let _ = player_transport_test_turn(mut runner, mut state)
+    assert !state.overlays.has_any()
+    player_v4_control_turn(mut runner, mut state)
+    player_transport_test_redraw(mut runner, mut state)
+    assert player_transport_test_focus(mut runner) == player_root_id()
+    assert !state.pending_toggle_pause
+    assert !state.pending_pause && !state.pending_resume
+    player_transport_test_key(host, ui.engine.HOST_KEY_SPACE, ui.engine.MOD_REPEAT)
+    let _ = player_transport_test_turn(mut runner, mut state)
+    assert !state.pending_toggle_pause
+    assert !state.pending_pause && !state.pending_resume
+}
+
+test "v4 finding 1 drag off bar and modal dismissal clear hover and arm auto hide" {
+    provide { ui.WindowHost } {
+        provide { bobine.browser.DirReader.Memory(player_v4_empty_tree()) } {
+            let scrub_state = player_transport_test_state(false)
+            let scrub_runner =
+                ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+            defer scrub_runner.close()
+            player_transport_test_open_runner(mut scrub_runner, mut scrub_state)
+            let scrub_host: u64 = scrub_runner.window_handle(.Main)
+            let scr = player_transport_test_rect(
+                mut scrub_runner,
+                player_transport_scrubber_id(),
+            ) ?? ui.Rect.zero()
+            let sx: f32 = scr.x + scr.w * 0.5f32
+            let sy: f32 = scr.y + scr.h * 0.5f32
+            player_transport_test_move(scrub_host, sx, sy)
+            player_transport_test_down(scrub_host, sx, sy)
+            let _ = player_transport_test_turn(mut scrub_runner, mut scrub_state)
+            assert scrub_state.transport.scrubbing
+            player_transport_test_move(scrub_host, sx, 20.0f32)
+            let _ = player_transport_test_turn(mut scrub_runner, mut scrub_state)
+            player_transport_test_up(scrub_host, sx, 20.0f32)
+            let _ = player_transport_test_turn(mut scrub_runner, mut scrub_state)
+            assert !scrub_state.transport.scrubbing
+            assert !scrub_state.transport.pointer_hovered
+            assert scrub_state.transport.pointer_inside
+            player_v4_wait_hide_deadline(mut scrub_runner, scrub_state)
+            assert scrub_runner.send(
+                mut scrub_state,
+                .Main,
+                .TransportHide,
+                player_handle_msg,
+            )
+            assert !scrub_state.transport.visible
+
+            let vol_state = player_transport_test_state(false)
+            let vol_runner =
+                ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+            defer vol_runner.close()
+            player_transport_test_open_runner(mut vol_runner, mut vol_state)
+            let vol_host: u64 = vol_runner.window_handle(.Main)
+            let vol_id = player_transport_controls_id().child("transport-volume")
+            let vol = player_transport_test_rect(mut vol_runner, vol_id)
+                ?? ui.Rect.zero()
+            let vx: f32 = vol.x + vol.w * 0.5f32
+            let vy: f32 = vol.y + vol.h * 0.5f32
+            player_transport_test_move(vol_host, vx, vy)
+            player_transport_test_down(vol_host, vx, vy)
+            let _ = player_transport_test_turn(mut vol_runner, mut vol_state)
+            assert vol_state.transport.volume_dragging
+            player_transport_test_move(vol_host, vx, 20.0f32)
+            let _ = player_transport_test_turn(mut vol_runner, mut vol_state)
+            player_transport_test_up(vol_host, vx, 20.0f32)
+            let _ = player_transport_test_turn(mut vol_runner, mut vol_state)
+            assert !vol_state.transport.volume_dragging
+            assert !vol_state.transport.pointer_hovered
+            assert vol_state.transport.pointer_inside
+            player_v4_wait_hide_deadline(mut vol_runner, vol_state)
+            assert vol_runner.send(
+                mut vol_state,
+                .Main,
+                .TransportHide,
+                player_handle_msg,
+            )
+            assert !vol_state.transport.visible
+
+            let modal_state = player_transport_test_state(false)
+            let modal_runner =
+                ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+            defer modal_runner.close()
+            player_transport_test_open_runner(mut modal_runner, mut modal_state)
+            let modal_host: u64 = modal_runner.window_handle(.Main)
+            let bar = player_transport_test_rect(
+                mut modal_runner,
+                player_transport_bar_id(),
+            ) ?? ui.Rect.zero()
+            player_transport_test_move(
+                modal_host,
+                bar.x + bar.w * 0.5f32,
+                bar.y + bar.h * 0.5f32,
+            )
+            let _ = player_transport_test_turn(mut modal_runner, mut modal_state)
+            assert modal_state.transport.pointer_hovered
+            player_transport_test_key(modal_host, 107i32, 1u32)
+            let _ = player_transport_test_turn(mut modal_runner, mut modal_state)
+            player_v4_control_turn(mut modal_runner, mut modal_state)
+            assert modal_state.palette.open
+            assert modal_state.overlays.topmost() is .Some(.Palette)
+            assert modal_state.transport.last_had_overlay
+            player_transport_test_move(
+                modal_host,
+                modal_state.vp_w * 0.5f32,
+                modal_state.vp_h * 0.25f32,
+            )
+            let _ = player_transport_test_turn(mut modal_runner, mut modal_state)
+            assert !modal_state.transport.pointer_hovered
+            player_transport_test_key(
+                modal_host,
+                ui.engine.HOST_KEY_ESCAPE,
+                0u32,
+            )
+            let _ = player_transport_test_turn(mut modal_runner, mut modal_state)
+            assert !modal_state.overlays.has_any()
+            assert !modal_state.transport.pointer_hovered
+            player_v4_wait_hide_deadline(mut modal_runner, modal_state)
+            assert modal_runner.send(
+                mut modal_state,
+                .Main,
+                .TransportHide,
+                player_handle_msg,
+            )
+            assert !modal_state.transport.visible
+        }
+    }
+}
+
+test "v4 finding 2 transport controls keep full glyph widths at narrow and wide sizes" {
+    player_v4_layout_case(540.0f32, 360.0f32, false)
+    player_v4_layout_case(540.0f32, 360.0f32, true)
+    player_v4_layout_case(600.0f32, 360.0f32, false)
+    player_v4_layout_case(600.0f32, 360.0f32, true)
+    player_v4_layout_case(740.0f32, 420.0f32, false)
+    player_v4_layout_case(740.0f32, 420.0f32, true)
+    player_v4_layout_case(760.0f32, 420.0f32, false)
+    player_v4_layout_case(760.0f32, 420.0f32, true)
+    player_v4_layout_case(960.0f32, 540.0f32, false)
+    player_v4_layout_case(960.0f32, 540.0f32, true)
+}
+
+test "v4 finding 3 replacing ended film clears playback ended announcement" {
+    provide { ui.WindowHost } {
+        let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+        defer runner.close()
+        let state = player_transport_test_state(false)
+        state.film_path = std.path.OsPath.from_str("fixtures/silent-h264.mp4")
+        state.display_path = "fixtures/silent-h264.mp4"
+        state.speed_milli = 4000u32
+        state.duration_ns = .Some(3_000_000_000u64)
+        state.has_audio = false
+        state.video_eof = true
+        state.audio_eof = true
+        state.last_shown_pts_ns = .Some(2_966_666_667i64)
+        state.last_shown_end_ns = .Some(3_000_000_000i64)
+        state.clock_anchored = true
+        state.clock.last_media_ns = 2_966_666_667i64
+        state.clock.paused = true
+        let gen: u64 = state.session.generation
+        assert bobine.playback.report_eof_input(mut state.session, gen)
+        let outcome = player_check_drain_end(runner, mut state, false)
+        assert outcome is .Ok
+        assert state.reached_ended
+        assert state.transport.live_status == "Playback ended"
+        let w = ui.Scene.open<PlayerMsg>(256u64, state.vp_w, state.vp_h)
+        w.prefer(.Instant)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(state, mut sh, ui.OutlineText {}, player_controls_scene_draw)
+        let live = player_transport_live_id()
+        assert w.a11y.speak(live) == "Playback ended, text"
+        let film = player_controls_test_film(
+            std.path.OsPath.from_str("fixtures/reference-h264-aac.mkv"),
+        )
+        let started = player_begin_replaced_film(mut state, film)
+        assert started.display_path.contains("reference-h264-aac.mkv")
+        assert state.transport.live_status == "Playing"
+        assert state.transport.needs_repaint
+        w.invalidate()
+        let _ = w.step_with(state, mut sh, ui.OutlineText {}, player_controls_scene_draw)
+        assert w.a11y.speak(live) == "Playing, text"
+    }
+}
+
+test "v4 finding 4 overflow step frame pauses button and live announcement" {
+    let wake = bobine.audio.FakeWakeState.new()
+    provide {
+        ui.WindowHost,
+        std.sys.HostTelemetry.Live,
+        bobine.audio.AudioWake.Fake(move wake),
+    } {
+        let state = player_transport_test_state(false)
+        let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+        defer runner.close()
+        player_transport_test_open_runner(mut runner, mut state)
+        player_transport_test_click_id(
+            mut runner,
+            mut state,
+            player_transport_overflow_btn_id(),
+        )
+        assert state.transport.active_menu is .Overflow
+        player_transport_test_click_id(
+            mut runner,
+            mut state,
+            player_menu_content_id().child("menu-step"),
+        )
+        assert state.transport.active_menu is .None
+        assert state.pending_pause
+        assert state.transport.live_status == "Paused"
+        let outcome = player_v1b_process_pending(runner, mut state)
+        assert outcome is .Ok
+        assert state.session.state is .Paused
+        assert state.phase_paused
+        player_transport_test_redraw(mut runner, mut state)
+        assert player_transport_test_speak(mut runner, player_transport_play_id())
+            == "Play, button"
+        assert player_transport_test_speak(mut runner, player_transport_live_id())
+            == "Paused, text"
+    }
+}
+
+test "v4 finding 5 held activation keys are swallowed after modal dismissal" {
+    provide { ui.WindowHost } {
+        provide { bobine.browser.DirReader.Memory(player_v4_empty_tree()) } {
+            player_v4_modal_space_case(0u64)
+            player_v4_modal_space_case(1u64)
+            player_v4_modal_space_case(2u64)
+
+            let state = player_transport_test_state(false)
+            let chord = ui.KeyChord { key_code: 13u32, mods: 0u16 }
+            assert state.shortcuts.rebind(.Quit, chord, .ClearExisting) is .Bound
+            let runner =
+                ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+            defer runner.close()
+            player_transport_test_open_runner(mut runner, mut state)
+            player_v4_open_modal_via_overflow(
+                mut runner,
+                mut state,
+                "menu-palette",
+            )
+            assert state.palette.open
+            assert state.overlays.topmost() is .Some(.Palette)
+            player_v4_tab_to_focus(
+                mut runner,
+                mut state,
+                player_palette_close_id(state.palette_session_id),
+            )
+            let host: u64 = runner.window_handle(.Main)
+            player_transport_test_key(host, ui.engine.HOST_KEY_ENTER, 0u32)
+            let _ = player_transport_test_turn(mut runner, mut state)
+            assert !state.palette.open
+            assert !state.overlays.has_any()
+            assert !state.quitting
+            player_v4_control_turn(mut runner, mut state)
+            player_transport_test_redraw(mut runner, mut state)
+            assert player_transport_test_focus(mut runner) == player_root_id()
+            player_transport_test_key(
+                host,
+                ui.engine.HOST_KEY_ENTER,
+                ui.engine.MOD_REPEAT,
+            )
+            let _ = player_transport_test_turn(mut runner, mut state)
+            assert !state.quitting
+            player_transport_test_key(host, ui.engine.HOST_KEY_ENTER, 0u32)
+            let _ = player_transport_test_turn(mut runner, mut state)
+            assert state.quitting
+        }
+    }
+}

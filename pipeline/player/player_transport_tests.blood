@@ -1,0 +1,779 @@
+namespace bobine.pipeline
+
+priv fn player_transport_test_state(compact: bool) -> PlayerState {
+    let state = player_controls_test_state()
+    state.vp_w = if compact { 320.0f32 } else { 960.0f32 }
+    state.vp_h = if compact { 180.0f32 } else { 540.0f32 }
+    state.has_film = true
+    state.duration_ns = .Some(10_000_000_000u64)
+    state.last_shown_pts_ns = .Some(2_000_000_000i64)
+    state.transport.live_status = "Playing"
+    let id = bobine.playback.begin_open(mut state.session)
+    assert bobine.playback.probe_succeeded(mut state.session, id, 0i64)
+    let gen: u64 = state.session.generation
+    assert bobine.playback.buffering_ready(mut state.session, gen)
+    assert state.session.state is .Playing
+    state
+}
+
+priv fn player_transport_test_add_tracks(mut state: PlayerState) {
+    state.available_audio_tracks.push(PlayerAudioTrackInfo {
+        track_number: 2u64, language: "eng", sample_rate: 48_000u32,
+        channels: 2u16, codec_private: []
+    })
+    state.available_audio_tracks.push(PlayerAudioTrackInfo {
+        track_number: 3u64, language: "fra", sample_rate: 44_100u32,
+        channels: 2u16, codec_private: []
+    })
+    state.active_audio_track = .Some(2u64)
+}
+priv fn player_transport_test_turn(
+    mut runner: ui.app.Runner<PlayerWinId, PlayerMsg>,
+    mut state: PlayerState,
+) -> bool needs { ui.WindowHost } {
+    let alive = runner.next(mut state, player_declare_shell, player_draw_window, player_handle_msg)
+    if alive { player_sync_transport_after_turn(mut runner, mut state) }
+    alive
+}
+priv fn player_transport_test_redraw(
+    mut runner: ui.app.Runner<PlayerWinId, PlayerMsg>,
+    mut state: PlayerState,
+) needs { ui.WindowHost } {
+    runner.invalidate(.Main)
+    let _ = player_transport_test_turn(mut runner, mut state)
+}
+
+priv fn player_transport_test_rect(
+    mut runner: ui.app.Runner<PlayerWinId, PlayerMsg>,
+    id: ui.Id,
+) -> Option<ui.Rect> {
+    let .Some(slot_index) = runner.find_slot(.Main) else { return .None }
+    let .Some(slot) = runner.take_slot(slot_index) else { return .None }
+    let r = slot.session.scene.rect_of(id)
+    runner.restore_slot(slot_index, move slot)
+    r
+}
+
+priv fn player_transport_test_focus(
+    mut runner: ui.app.Runner<PlayerWinId, PlayerMsg>,
+) -> ui.Id {
+    let .Some(slot_index) = runner.find_slot(.Main) else { return ui.Id.none() }
+    let .Some(slot) = runner.take_slot(slot_index) else { return ui.Id.none() }
+    let focused = slot.session.scene.focused()
+    runner.restore_slot(slot_index, move slot)
+    focused
+}
+
+priv fn player_transport_test_speak(
+    mut runner: ui.app.Runner<PlayerWinId, PlayerMsg>,
+    id: ui.Id,
+) -> str {
+    let .Some(slot_index) = runner.find_slot(.Main) else { return "" }
+    let .Some(slot) = runner.take_slot(slot_index) else { return "" }
+    let spoken = slot.session.scene.a11y.speak(id)
+    runner.restore_slot(slot_index, move slot)
+    spoken
+}
+
+priv fn player_transport_test_post(
+    host: u64, kind: u32, mods: u64, a: i64, b: i64,
+) needs { ui.WindowHost } {
+    assert ui.WindowHost.post_event(host, kind.to_u64(), mods, a, b) == 1u64
+}
+priv fn player_transport_test_move(host: u64, x: f32, y: f32) needs { ui.WindowHost } {
+    player_transport_test_post(host, ui.engine.EV_MOVE, 0u64, (x * 16.0f32).to_i32().to_i64(), (y * 16.0f32).to_i32().to_i64())
+}
+priv fn player_transport_test_down(host: u64, x: f32, y: f32) needs { ui.WindowHost } {
+    player_transport_test_post(host, ui.engine.EV_DOWN, 0u64, (x * 16.0f32).to_i32().to_i64(), (y * 16.0f32).to_i32().to_i64())
+}
+priv fn player_transport_test_up(host: u64, x: f32, y: f32) needs { ui.WindowHost } {
+    player_transport_test_post(host, ui.engine.EV_UP, 0u64, (x * 16.0f32).to_i32().to_i64(), (y * 16.0f32).to_i32().to_i64())
+}
+priv fn player_transport_test_key(host: u64, code: i32, mods: u32) needs { ui.WindowHost } {
+    player_transport_test_post(host, ui.engine.EV_KEY, mods.to_u64(), code.to_i64(), 0i64)
+}
+priv fn player_transport_test_click_at(
+    mut runner: ui.app.Runner<PlayerWinId, PlayerMsg>,
+    mut state: PlayerState,
+    x: f32, y: f32,
+) needs { ui.WindowHost } {
+    let host: u64 = runner.window_handle(.Main)
+    player_transport_test_move(host, x, y)
+    player_transport_test_down(host, x, y)
+    player_transport_test_up(host, x, y)
+    let _ = player_transport_test_turn(mut runner, mut state)
+    player_transport_test_redraw(mut runner, mut state)
+}
+
+priv fn player_transport_test_click_id(
+    mut runner: ui.app.Runner<PlayerWinId, PlayerMsg>,
+    mut state: PlayerState,
+    id: ui.Id,
+) needs { ui.WindowHost } {
+    let r = player_transport_test_rect(mut runner, id) ?? ui.Rect.zero()
+    assert r.w > 0.0f32 && r.h > 0.0f32
+    player_transport_test_click_at(mut runner, mut state, r.x + r.w * 0.5f32, r.y + r.h * 0.5f32)
+}
+
+priv fn player_transport_test_click_menu(
+    mut runner: ui.app.Runner<PlayerWinId, PlayerMsg>,
+    mut state: PlayerState,
+    name: str,
+) needs { ui.WindowHost } {
+    player_transport_test_click_id(mut runner, mut state, player_menu_content_id().child(name))
+}
+
+priv fn player_transport_test_click_speed(
+    mut runner: ui.app.Runner<PlayerWinId, PlayerMsg>,
+    mut state: PlayerState,
+    rate: u32,
+) needs { ui.WindowHost } {
+    player_transport_test_click_id(mut runner, mut state, player_transport_test_speed_item_id(state, rate))
+}
+
+priv fn player_transport_test_speak_menu(
+    mut runner: ui.app.Runner<PlayerWinId, PlayerMsg>,
+    name: str,
+) -> str {
+    player_transport_test_speak(mut runner, player_menu_content_id().child(name))
+}
+
+priv fn player_transport_test_open_runner(
+    mut runner: ui.app.Runner<PlayerWinId, PlayerMsg>,
+    mut state: PlayerState,
+) needs { ui.WindowHost } {
+    runner.set_idle_wait_ms(0u64)
+    runner.wake_now()
+    let _ = player_transport_test_turn(mut runner, mut state)
+    player_transport_test_redraw(mut runner, mut state)
+}
+
+priv fn player_transport_test_inside(r: ui.Rect, vp_w: f32, vp_h: f32) -> bool {
+    r.w > 0.0f32 && r.h > 0.0f32 && r.x >= 0.0f32 && r.y >= 0.0f32
+        && r.x + r.w <= vp_w + 0.01f32 && r.y + r.h <= vp_h + 0.01f32
+}
+
+priv fn player_transport_test_speed_item_id(state: PlayerState, rate: u32) -> ui.Id {
+    let content = player_menu_content_id()
+    if player_menu_speed_grid(state) {
+        for i in 0..PLAYER_SPEED_MENU_PRESETS.len() {
+            if PLAYER_SPEED_MENU_PRESETS[i] == rate {
+                return content.child("menu-speed-row-${i / 3u64}").child("menu-speed-${rate}")
+            }
+        }
+    }
+    content.child("menu-speed-${rate}")
+}
+
+test "player transport auto-hide arms hover reveal and focus keep-alive through runner host events" {
+    provide { ui.WindowHost } {
+        let state = player_transport_test_state(false)
+        let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+        defer runner.close()
+        runner.set_idle_wait_ms(0u64)
+        runner.wake_now()
+        let _ = player_transport_test_turn(mut runner, mut state)
+        assert state.transport.visible
+        assert state.transport.hide_deadline_ns is .Some(_)
+        let armed_now: u64 = player_current_runner_ns(runner)
+        match state.transport.hide_deadline_ns {
+            .Some(deadline) => assert deadline >= armed_now
+                && deadline <= armed_now + PLAYER_TRANSPORT_HIDE_DELAY_NS
+                && deadline + 1_000_000_000u64 >= armed_now + PLAYER_TRANSPORT_HIDE_DELAY_NS,
+            .None => assert false
+        }
+        assert runner.send(mut state, .Main, .TransportHide, player_handle_msg)
+        assert !state.transport.visible && state.transport.hide_deadline_ns is .None
+        let host: u64 = runner.window_handle(.Main)
+        player_transport_test_move(host, 480.0f32, 200.0f32)
+        let _ = player_transport_test_turn(mut runner, mut state)
+        player_transport_test_redraw(mut runner, mut state)
+        assert state.transport.visible && !state.transport.reveal_requested
+        assert !state.transport.pointer_hovered && state.transport.hide_deadline_ns is .Some(_)
+        let bar_r = player_transport_test_rect(mut runner, player_transport_bar_id()) ?? ui.Rect.zero()
+        assert bar_r.w > 0.0f32 && bar_r.h > 0.0f32
+        player_transport_test_move(host, bar_r.x + bar_r.w * 0.5f32, bar_r.y + bar_r.h * 0.5f32)
+        let _ = player_transport_test_turn(mut runner, mut state)
+        assert state.transport.pointer_hovered && state.transport.hide_deadline_ns is .None
+        assert runner.send(mut state, .Main, .TransportHide, player_handle_msg)
+        assert state.transport.visible && state.transport.hide_deadline_ns is .None
+        player_transport_test_move(host, 480.0f32, 120.0f32)
+        let _ = player_transport_test_turn(mut runner, mut state)
+        assert !state.transport.pointer_hovered && state.transport.visible
+        assert state.transport.hide_deadline_ns is .Some(_)
+        assert bobine.playback.PlaybackSession.pause(mut state.session)
+        assert state.session.state is .Paused
+        let _ = player_transport_test_turn(mut runner, mut state)
+        assert state.transport.visible && state.transport.hide_deadline_ns is .None
+        assert runner.send(mut state, .Main, .TransportHide, player_handle_msg)
+        assert state.transport.visible && state.transport.hide_deadline_ns is .None
+        assert bobine.playback.PlaybackSession.resume(mut state.session)
+        assert state.session.state is .Playing
+        let _ = player_transport_test_turn(mut runner, mut state)
+        assert state.transport.hide_deadline_ns is .Some(_)
+        for _ in 0..5 {
+            player_transport_test_key(host, ui.engine.HOST_KEY_TAB, 0u32)
+            let _ = player_transport_test_turn(mut runner, mut state)
+            let _ = player_transport_test_turn(mut runner, mut state)
+        }
+        assert state.transport.focused_control is .Some("transport-mute")
+        assert state.transport.visible && state.transport.hide_deadline_ns is .None
+        assert runner.send(mut state, .Main, .TransportHide, player_handle_msg)
+        assert state.transport.visible
+    }
+}
+
+test "player transport scrubber drag coalesces seeks while keyboard steps the timeline" {
+    provide { ui.WindowHost } {
+        let state = player_transport_test_state(false)
+        let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+        defer runner.close()
+        player_transport_test_open_runner(mut runner, mut state)
+        let host: u64 = runner.window_handle(.Main)
+        let scr_r = player_transport_test_rect(mut runner, player_transport_scrubber_id()) ?? ui.Rect.zero()
+        assert scr_r.w > 0.0f32
+        let y: f32 = scr_r.y + scr_r.h * 0.5f32
+        let x25: f32 = scr_r.x + scr_r.w * 0.25f32
+        let x50: f32 = scr_r.x + scr_r.w * 0.50f32
+        let x75: f32 = scr_r.x + scr_r.w * 0.75f32
+        player_transport_test_move(host, x25, y)
+        player_transport_test_down(host, x25, y)
+        let _ = player_transport_test_turn(mut runner, mut state)
+        assert state.transport.scrubbing && state.transport.scrub_preview_ns is .Some(_)
+        assert state.pending_seek_abs_ns is .None && state.transport.hide_deadline_ns is .None
+        player_transport_test_move(host, x50, y)
+        let _ = player_transport_test_turn(mut runner, mut state)
+        assert state.transport.scrubbing && state.pending_seek_abs_ns is .None
+        let mid = state.transport.scrub_preview_ns ?? -1i64
+        assert mid > 4_500_000_000i64 && mid < 5_500_000_000i64
+        player_transport_test_move(host, x75, y)
+        let _ = player_transport_test_turn(mut runner, mut state)
+        assert state.transport.scrubbing && state.pending_seek_abs_ns is .None
+        assert state.transport.hide_deadline_ns is .None
+        let late = state.transport.scrub_preview_ns ?? -1i64
+        assert late > 7_000_000_000i64 && late < 8_000_000_000i64
+        player_transport_test_up(host, x75, y)
+        let _ = player_transport_test_turn(mut runner, mut state)
+        assert !state.transport.scrubbing && state.transport.scrub_preview_ns is .None
+        let qx: f32 = ((x75 * 16.0f32).to_i32().to_f32()) / 16.0f32
+        let expected: i64 = player_scrub_ratio_to_ns((qx - scr_r.x) / scr_r.w, state.duration_ns)
+        match state.pending_seek_abs_ns {
+            .Some(target) => assert target == expected,
+            .None => assert false
+        }
+        state.pending_seek_abs_ns = .None
+        let x30: f32 = scr_r.x + scr_r.w * 0.30f32
+        let x40: f32 = scr_r.x + scr_r.w * 0.40f32
+        player_transport_test_down(host, x30, y)
+        let _ = player_transport_test_turn(mut runner, mut state)
+        player_transport_test_move(host, x40, y)
+        let _ = player_transport_test_turn(mut runner, mut state)
+        assert state.transport.scrubbing && state.transport.scrub_preview_ns is .Some(_)
+        player_transport_test_post(host, ui.engine.EV_BLUR, 0u64, 0i64, 0i64)
+        let _ = player_transport_test_turn(mut runner, mut state)
+        assert !state.transport.scrubbing && state.transport.scrub_preview_ns is .None
+        assert state.pending_seek_abs_ns is .None
+        assert runner.send(mut state, .Main, .FocusNode { id: player_transport_scrubber_id() }, player_handle_msg)
+        player_transport_test_redraw(mut runner, mut state)
+        state.pending_seek_abs_ns = .None
+        state.pending_seek_delta_ns = 0i64
+        player_transport_test_key(host, ui.engine.HOST_KEY_LEFT, 0u32)
+        let _ = player_transport_test_turn(mut runner, mut state)
+        assert state.pending_seek_delta_ns == -5_000_000_000i64
+        player_transport_test_key(host, ui.engine.HOST_KEY_RIGHT, 0u32)
+        let _ = player_transport_test_turn(mut runner, mut state)
+        assert state.pending_seek_delta_ns == 0i64
+        player_transport_test_key(host, ui.engine.HOST_KEY_RIGHT, 2u32)
+        let _ = player_transport_test_turn(mut runner, mut state)
+        assert state.pending_seek_delta_ns == 30_000_000_000i64
+        player_transport_test_key(host, ui.engine.HOST_KEY_HOME, 0u32)
+        let _ = player_transport_test_turn(mut runner, mut state)
+        assert state.pending_seek_abs_ns is .Some(target) && target == 0i64
+        state.pending_seek_abs_ns = .None
+        player_transport_test_key(host, ui.engine.HOST_KEY_END, 0u32)
+        let _ = player_transport_test_turn(mut runner, mut state)
+        assert state.pending_seek_abs_ns is .Some(target) && target == 10_000_000_000i64
+    }
+}
+
+priv fn player_transport_test_speed_menu_case(compact: bool) needs { ui.WindowHost } {
+    let state = player_transport_test_state(compact)
+    let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+    defer runner.close()
+    player_transport_test_open_runner(mut runner, mut state)
+    let panel_id = player_menu_panel_id()
+    assert player_transport_test_rect(mut runner, panel_id) is .None
+    player_transport_test_click_id(mut runner, mut state, player_transport_speed_btn_id())
+    assert state.transport.active_menu is .Speed
+    assert state.overlays.topmost() is .Some(.Menu)
+    assert state.transport.hide_deadline_ns is .None
+    assert player_transport_test_focus(mut runner) == player_menu_first_item_id(.Speed, state)
+    let vp_w: f32 = state.vp_w
+    let vp_h: f32 = state.vp_h
+    let panel_r = player_transport_test_rect(mut runner, panel_id) ?? ui.Rect.zero()
+    assert player_transport_test_inside(panel_r, vp_w, vp_h)
+    for i in 0..PLAYER_SPEED_MENU_PRESETS.len() {
+        let id = player_transport_test_speed_item_id(state, PLAYER_SPEED_MENU_PRESETS[i])
+        let r = player_transport_test_rect(mut runner, id) ?? ui.Rect.zero()
+        assert player_transport_test_inside(r, vp_w, vp_h)
+    }
+    for name in ["menu-speed-reset", "menu-close"] {
+        let r = player_transport_test_rect(mut runner, player_menu_content_id().child(name)) ?? ui.Rect.zero()
+        assert player_transport_test_inside(r, vp_w, vp_h)
+    }
+    let id_2000 = player_transport_test_speed_item_id(state, 2000u32)
+    let id_025 = player_transport_test_speed_item_id(state, 250u32)
+    let id_reset = player_menu_content_id().child("menu-speed-reset")
+    player_transport_test_click_speed(mut runner, mut state, 2000u32)
+    assert state.pending_speed_milli is .Some(rate) && rate == 2000u32
+    assert state.transport.active_menu is .None && state.overlays.topmost() is .None
+    player_transport_test_click_id(mut runner, mut state, player_transport_speed_btn_id())
+    assert state.transport.active_menu is .Speed
+    assert player_transport_test_speak(mut runner, id_2000).contains("2.0x, radio button, checked")
+    assert player_transport_test_speak(mut runner, id_025).contains("radio button")
+    assert !player_transport_test_speak(mut runner, id_025).contains("checked")
+    player_transport_test_click_speed(mut runner, mut state, 250u32)
+    assert state.pending_speed_milli is .Some(rate) && rate == 250u32
+    assert state.transport.active_menu is .None
+    player_transport_test_click_id(mut runner, mut state, player_transport_speed_btn_id())
+    player_transport_test_click_id(mut runner, mut state, id_reset)
+    assert state.pending_speed_milli is .Some(rate) && rate == 1000u32
+    assert state.transport.active_menu is .None
+}
+
+test "player transport speed menu fits both viewports and selects reset speeds" {
+    provide { ui.WindowHost } {
+        player_transport_test_speed_menu_case(false)
+        player_transport_test_speed_menu_case(true)
+    }
+}
+
+test "player transport audio menu switches tracks and effective pending selection" {
+    provide { ui.WindowHost } {
+        let state = player_transport_test_state(false)
+        player_transport_test_add_tracks(mut state)
+        let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+        defer runner.close()
+        player_transport_test_open_runner(mut runner, mut state)
+        let audio_btn = player_transport_audio_btn_id()
+        player_transport_test_click_id(mut runner, mut state, audio_btn)
+        assert state.transport.active_menu is .AudioTracks
+        assert player_transport_test_speak_menu(mut runner, "menu-audio-2").contains("radio button, checked")
+        assert player_transport_test_speak_menu(mut runner, "menu-audio-3").contains("fra")
+        assert !player_transport_test_speak_menu(mut runner, "menu-audio-3").contains("checked")
+        assert !player_transport_test_speak_menu(mut runner, "menu-audio-off").contains("checked")
+        player_transport_test_click_menu(mut runner, mut state, "menu-audio-3")
+        assert player_transport_effective_audio_track(state) is .Some(number) && number == 3u64
+        assert state.transport.active_menu is .None && state.transport.live_status == "Audio: Track 3"
+        player_transport_test_click_id(mut runner, mut state, audio_btn)
+        assert player_transport_test_speak_menu(mut runner, "menu-audio-3").contains("radio button, checked")
+        assert !player_transport_test_speak_menu(mut runner, "menu-audio-2").contains("checked")
+        player_transport_test_click_menu(mut runner, mut state, "menu-audio-off")
+        assert state.pending_audio_track is .Some(.Off)
+        assert state.transport.live_status == "Audio: Off"
+        player_transport_test_click_id(mut runner, mut state, audio_btn)
+        assert player_transport_test_speak_menu(mut runner, "menu-audio-off").contains("radio button, checked")
+        player_transport_test_click_menu(mut runner, mut state, "menu-audio-2")
+        assert player_transport_effective_audio_track(state) is .Some(number) && number == 2u64
+    }
+}
+
+test "player transport overflow menu themes motion commands scrim and escape ordering" {
+    provide { ui.WindowHost } {
+        let state = player_transport_test_state(false)
+        let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+        defer runner.close()
+        player_transport_test_open_runner(mut runner, mut state)
+        let host: u64 = runner.window_handle(.Main)
+        let overflow_btn = player_transport_overflow_btn_id()
+        player_transport_test_click_id(mut runner, mut state, overflow_btn)
+        assert state.transport.active_menu is .Overflow && state.transport.hide_deadline_ns is .None
+        for name in [
+            "menu-open-file", "menu-palette", "menu-shortcuts", "menu-step",
+            "menu-theme-dark", "menu-theme-light", "menu-theme-hc",
+            "menu-reduced-motion", "menu-close",
+        ] {
+            let r = player_transport_test_rect(mut runner, player_menu_content_id().child(name)) ?? ui.Rect.zero()
+            assert player_transport_test_inside(r, state.vp_w, state.vp_h)
+        }
+        player_transport_test_click_menu(mut runner, mut state, "menu-theme-light")
+        assert state.theme is .Light && state.transport.live_status == "Theme: Light"
+        assert state.transport.active_menu is .Overflow
+        assert player_transport_test_speak_menu(mut runner, "menu-theme-light").contains("radio button, checked")
+        player_transport_test_click_menu(mut runner, mut state, "menu-theme-hc")
+        assert state.theme is .HighContrast
+        player_transport_test_click_menu(mut runner, mut state, "menu-theme-dark")
+        assert state.theme is .Dark
+        player_transport_test_click_menu(mut runner, mut state, "menu-reduced-motion")
+        assert state.motion is .Reduced && state.transport.live_status == "Motion: Reduced"
+        assert player_transport_test_speak_menu(mut runner, "menu-reduced-motion").contains("switch, checked")
+        player_transport_test_click_menu(mut runner, mut state, "menu-reduced-motion")
+        assert state.motion is .Full
+        let panel_r = player_transport_test_rect(mut runner, player_menu_panel_id()) ?? ui.Rect.zero()
+        assert panel_r.w > 0.0f32 && panel_r.h > 0.0f32
+        player_transport_test_click_at(mut runner, mut state, panel_r.x + 2.0f32, panel_r.y + 2.0f32)
+        assert state.transport.active_menu is .Overflow
+        player_transport_test_click_at(mut runner, mut state, panel_r.x + panel_r.w + 20.0f32, panel_r.y + 20.0f32)
+        assert state.transport.active_menu is .None && state.overlays.topmost() is .None
+        state.fullscreen = true
+        player_transport_test_click_id(mut runner, mut state, overflow_btn)
+        assert state.transport.active_menu is .Overflow
+        player_transport_test_key(host, ui.engine.HOST_KEY_ESCAPE, 0u32)
+        let _ = player_transport_test_turn(mut runner, mut state)
+        assert state.transport.active_menu is .None && state.overlays.topmost() is .None && state.fullscreen
+        player_transport_test_key(host, ui.engine.HOST_KEY_ESCAPE, 0u32)
+        let _ = player_transport_test_turn(mut runner, mut state)
+        assert !state.fullscreen
+        player_transport_test_click_id(mut runner, mut state, overflow_btn)
+        player_transport_test_click_menu(mut runner, mut state, "menu-open-file")
+        assert state.transport.active_menu is .None && state.file_browser.open
+        assert state.overlays.topmost() is .Some(.FileBrowser)
+        state.pending_modal_ops.clear()
+        state.browser_opened_in_batch = false
+        state.file_browser.close()
+        state.overlays.clear()
+        player_transport_test_redraw(mut runner, mut state)
+        player_transport_test_click_id(mut runner, mut state, overflow_btn)
+        player_transport_test_click_menu(mut runner, mut state, "menu-palette")
+        assert state.transport.active_menu is .None && state.palette.open
+        assert state.overlays.topmost() is .Some(.Palette)
+        state.pending_modal_ops.clear()
+        state.palette_opened_in_batch = false
+        state.palette.close_palette()
+        state.overlays.clear()
+        player_transport_test_redraw(mut runner, mut state)
+        player_transport_test_click_id(mut runner, mut state, overflow_btn)
+        player_transport_test_click_menu(mut runner, mut state, "menu-shortcuts")
+        assert state.transport.active_menu is .None && state.shortcuts_panel_open
+        assert state.overlays.topmost() is .Some(.Menu)
+    }
+}
+
+test "player transport compact controls fit within viewport width" {
+    provide { ui.WindowHost } {
+        let state = player_transport_test_state(true)
+        player_transport_test_add_tracks(mut state)
+        let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+        defer runner.close()
+        player_transport_test_open_runner(mut runner, mut state)
+        for id in [
+            player_transport_bar_id(), player_transport_scrubber_id(),
+            player_transport_controls_id(), player_transport_play_id(),
+            player_transport_controls_id().child("transport-mute"),
+            player_transport_speed_btn_id(), player_transport_audio_btn_id(),
+            player_transport_overflow_btn_id(),
+            player_transport_controls_id().child("transport-fullscreen"),
+        ] {
+            let r = player_transport_test_rect(mut runner, id) ?? ui.Rect.zero()
+            assert player_transport_test_inside(r, 320.0f32, 180.0f32)
+        }
+    }
+}
+
+test "player transport modal blockers and rounded volume guard transport actions" {
+    for blocker in 0..3u64 {
+        let state = player_transport_test_state(false)
+        state.transport.visible = false
+        state.transport.active_menu = .None
+        match blocker {
+            0u64 => { state.overlays.open(.FileBrowser); state.file_browser.open = true }
+            1u64 => { state.overlays.open(.Palette); state.palette.open = true }
+            _ => state.pending_modal_ops.push(.RunCommand { cmd: .TogglePause })
+        }
+        let cmds = ui.Cmds.new<PlayerMsg>()
+        player_handle_msg(mut state, .TransportToggleMenu { menu: .Speed }, mut cmds)
+        assert state.transport.active_menu is .None && cmds.is_empty()
+        player_handle_msg(mut state, .TransportScrubStart { ratio: 0.5f32 }, mut cmds)
+        player_handle_msg(mut state, .TransportScrubMove { ratio: 0.75f32, x: 480.0f32, y: 500.0f32 }, mut cmds)
+        player_handle_msg(mut state, .TransportScrubEnd { ratio: 1.0f32, x: 480.0f32, y: 500.0f32 }, mut cmds)
+        assert !state.transport.scrubbing && state.transport.scrub_preview_ns is .None
+        assert state.pending_seek_abs_ns is .None
+        player_handle_msg(mut state, .TransportRevealAndFocus, mut cmds)
+        assert !state.transport.visible && !state.transport.reveal_requested
+        assert state.transport.focused_control is .None && cmds.is_empty()
+    }
+    let state = player_transport_test_state(false)
+    let cmds = ui.Cmds.new<PlayerMsg>()
+    player_handle_msg(mut state, .TransportSetVolume { percent: 33.7f32 }, mut cmds)
+    assert state.pending_volume_pct is .Some(pct) && pct == 34u8
+    assert state.transport.live_status == "Volume 34%"
+    player_handle_msg(mut state, .TransportSetVolume { percent: 100.9f32 }, mut cmds)
+    assert state.pending_volume_pct is .Some(pct) && pct == 100u8
+    player_handle_msg(mut state, .TransportSetVolume { percent: -4.0f32 }, mut cmds)
+    assert state.pending_volume_pct is .Some(pct) && pct == 0u8
+    player_handle_msg(mut state, .TransportSetVolume { percent: 0.49f32 }, mut cmds)
+    assert state.pending_volume_pct is .Some(pct) && pct == 0u8
+    player_handle_msg(mut state, .TransportSetVolume { percent: 0.5f32 }, mut cmds)
+    assert state.pending_volume_pct is .Some(pct) && pct == 1u8
+}
+
+test "player transport effective state drives labels and menu radio selection" {
+    let state = player_transport_test_state(false)
+    player_transport_test_add_tracks(mut state)
+    state.pending_speed_milli = .Some(2000u32)
+    state.pending_audio_track = .Some(.Track { track_number: 3u64 })
+    state.pending_pause = true
+    assert !player_transport_effective_playing(state)
+    assert player_transport_effective_speed_milli(state) == 2000u32
+    assert player_transport_effective_audio_track(state) is .Some(number) && number == 3u64
+    state.pending_audio_track = .Some(.Off)
+    assert player_transport_effective_audio_track(state) is .None
+    state.pending_pause = false
+    state.pending_toggle_pause = true
+    assert !player_transport_effective_playing(state)
+    state.pending_toggle_pause = false
+    let w = ui.Scene.open<PlayerMsg>(256u64, state.vp_w, state.vp_h)
+    w.prefer(.Instant)
+    let shell = ui.FakeShell {}
+    let _ = w.step_with(state, mut shell, ui.OutlineText {}, player_controls_scene_draw)
+    assert w.a11y.speak(player_transport_play_id()) == "Pause, button"
+    state.pending_pause = true
+    w.invalidate()
+    let _ = w.step_with(state, mut shell, ui.OutlineText {}, player_controls_scene_draw)
+    assert w.a11y.speak(player_transport_play_id()) == "Play, button"
+    state.pending_pause = false
+    state.transport.active_menu = .Speed
+    state.overlays.open(.Menu)
+    w.invalidate()
+    let _ = w.step_with(state, mut shell, ui.OutlineText {}, player_controls_scene_draw)
+    let speed_2000 = player_transport_test_speed_item_id(state, 2000u32)
+    let speed_1000 = player_transport_test_speed_item_id(state, 1000u32)
+    assert w.a11y.speak(speed_2000).contains("radio button, checked")
+    assert !w.a11y.speak(speed_1000).contains("checked")
+    state.transport.active_menu = .AudioTracks
+    w.invalidate()
+    let _ = w.step_with(state, mut shell, ui.OutlineText {}, player_controls_scene_draw)
+    let content = player_menu_content_id()
+    assert w.a11y.speak(content.child("menu-audio-off")).contains("radio button, checked")
+    assert !w.a11y.speak(content.child("menu-audio-2")).contains("checked")
+}
+
+@timeout(ms: 12000)
+test "player live fixture audio metadata drives menu switches and scripted playback" {
+    provide {
+        std.sys.SystemFs, std.sys.SystemEnv, ui.WindowHost, std.tasks.PoolTasks,
+        std.sys.HostTelemetry.Live, bobine.codec.FfmpegRaw,
+    } {
+        let env_dir = player_test_env_lib_dir()
+        if env_dir.len() == 0u64 {
+            assert env_dir.len() == 0u64
+        } else {
+            let fixture: str = "fixtures/multi-audio-mixed-sr.mp4"
+            let film = player_probe_film(std.path.OsPath.from_str(fixture), env_dir)?
+            assert film.audio_tracks.len() == 2u64
+            let state = player_transport_test_state(false)
+            player_apply_film_metadata(mut state, film)
+            assert state.available_audio_tracks.len() == 2u64
+            assert state.available_audio_tracks[0u64].language == "eng"
+            assert state.available_audio_tracks[0u64].sample_rate == 48_000u32
+            assert state.available_audio_tracks[1u64].language == "fra"
+            assert state.available_audio_tracks[1u64].sample_rate == 44_100u32
+            assert state.active_audio_track is .Some(track) && track == 2u64
+            let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+            defer runner.close()
+            player_transport_test_open_runner(mut runner, mut state)
+            player_transport_test_click_id(mut runner, mut state, player_transport_audio_btn_id())
+            assert player_transport_test_speak_menu(mut runner, "menu-audio-2").contains("Track 2")
+            assert player_transport_test_speak_menu(mut runner, "menu-audio-2").contains("eng")
+            assert player_transport_test_speak_menu(mut runner, "menu-audio-2").contains("48 kHz")
+            assert player_transport_test_speak_menu(mut runner, "menu-audio-2").contains("checked")
+            assert player_transport_test_speak_menu(mut runner, "menu-audio-3").contains("Track 3")
+            assert player_transport_test_speak_menu(mut runner, "menu-audio-3").contains("fra")
+            assert player_transport_test_speak_menu(mut runner, "menu-audio-3").contains("44.1 kHz")
+            let r3 = player_transport_test_rect(mut runner, player_menu_content_id().child("menu-audio-3")) ?? ui.Rect.zero()
+            assert player_transport_test_inside(r3, state.vp_w, state.vp_h)
+            player_transport_test_click_menu(mut runner, mut state, "menu-audio-3")
+            assert player_transport_effective_audio_track(state) is .Some(number) && number == 3u64
+            player_transport_test_click_id(mut runner, mut state, player_transport_speed_btn_id())
+            player_transport_test_click_speed(mut runner, mut state, 250u32)
+            assert state.pending_speed_milli is .Some(rate) && rate == 250u32
+            player_transport_test_click_id(mut runner, mut state, player_transport_speed_btn_id())
+            player_transport_test_click_speed(mut runner, mut state, 2000u32)
+            assert state.pending_speed_milli is .Some(rate) && rate == 2000u32
+            let report = run_player_fake_headless(PlayerConfig {
+                path: std.path.OsPath.from_str(fixture)
+                ffmpeg_lib_dir: env_dir
+                headless: true
+                initial_speed_milli: 250u32
+                script_speed_at_ms: .Some(200u64)
+                script_speed_milli: 2000u32
+                script_audio_track_at_ms: .Some(200u64)
+                script_audio_track_number: .Some(3u64)
+                duration_ms: 900u64
+            })?
+            assert report.active_audio_track is .Some(track) && track == 3u64
+            assert report.audio_track_switches == 1u64
+            assert report.speed_milli == 2000u32 && report.speed_changes >= 1u64
+            assert report.frames_rendered > 0u64 && report.audio_frames_played > 0u64
+            assert !report.audio_track_switch_rejected && !report.silent_fallback
+        }
+    }
+}
+
+priv fn player_transport_empty_tree() -> bobine.browser.MemoryDirTree {
+    let entries: Vec<bobine.browser.MemoryDirEntry> = []
+    entries.push(player_controls_test_entry(b"reference-h264-aac.mkv", .RegularFile, 24832u64))
+    let path: Vec<u8> = Vec.with_capacity(8u64)
+    path.push_bytes(b"fixtures")
+    let dirs: Vec<bobine.browser.MemoryDir> = []
+    dirs.push(bobine.browser.MemoryDir { path_bytes: path, entries: entries })
+    bobine.browser.MemoryDirTree { dirs: dirs }
+}
+
+priv fn player_transport_empty_state(cfg: PlayerConfig) -> PlayerState
+    needs { std.sys.HostTelemetry, bobine.browser.DirReader } {
+    let session = bobine.playback.PlaybackSession.new()
+    let baseline = std.sys.HostTelemetry.sample()
+    let baseline_wall: u64 = std.perf.now_ns()
+    let clock = player_make_media_clock(0i64, baseline_wall, 48_000u32, .MonotonicFallback)
+    clock.rate_milli = cfg.initial_speed_milli
+    clock.paused = true
+    let browser = bobine.browser.FileBrowserState.new(std.path.OsPath.from_str("fixtures"))
+    browser.open_dir(std.path.OsPath.from_str("fixtures"))
+    let overlays = bobine.controls.OverlayStack.new()
+    overlays.open(.FileBrowser)
+    let initial_volume = bobine.audio.VolumeControl.new(cfg.initial_volume, cfg.initial_mute)
+    PlayerState {
+        session: session
+        clock: clock
+        theme: cfg.initial_theme
+        motion: if cfg.initial_reduced_motion { .Reduced } else { .System }
+        shortcuts: bobine.controls.ShortcutMap.defaults()
+        palette: bobine.controls.CommandPaletteState.new(bobine.controls.ShortcutMap.defaults())
+        overlays: overlays
+        file_browser: browser
+        speed_milli: cfg.initial_speed_milli
+        vp_w: 960.0f32
+        vp_h: 540.0f32
+        scale: 1.0f32
+        volume: initial_volume
+        volume_pct: initial_volume.percent
+        last_cpu_ns: baseline.proc_cpu_ns
+        last_wall_ns: baseline_wall
+        has_film: false
+        browser_committed_open: true
+        browser_session_id: 1u64
+        browser_committed_session_id: 1u64
+        browser_next_session_id: 2u64
+        browser_query_focused: true
+    }
+}
+
+@timeout(ms: 15000)
+test "player empty launch opens browser probes fixture plays and quits headless" {
+    provide {
+        std.sys.SystemFs, std.sys.SystemEnv, ui.WindowHost, std.tasks.PoolTasks,
+        std.sys.HostTelemetry.Live, bobine.codec.FfmpegRaw,
+        bobine.browser.DirReader.Memory(player_transport_empty_tree()),
+    } {
+        let env_dir = player_test_env_lib_dir()
+        if env_dir.len() == 0u64 {
+            assert env_dir.len() == 0u64
+        } else {
+            let wake = bobine.audio.FakeWakeState.new()
+            let wake_output = wake.share()
+            provide {
+                bobine.audio.AudioOutput.Fake(move wake_output),
+                bobine.audio.AudioWake.Fake(move wake),
+            } {
+                bobine.audio.FakeAudio.set_realtime_pacing(true)
+                let cfg = PlayerConfig { open_empty: true, ffmpeg_lib_dir: env_dir, headless: true }
+                let state = player_transport_empty_state(cfg)
+                assert state.file_browser.open && state.file_browser.filtered_indices.len() == 1u64
+                assert state.overlays.topmost() is .Some(.FileBrowser)
+                let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+                defer runner.close()
+                runner.set_idle_wait_ms(0u64)
+                runner.wake_now()
+                let probe_slot = std.sync.Shared.new_mutex<PlayerProbeSlot>(PlayerProbeSlot {})
+                defer std.sync.Shared.release_mutex<PlayerProbeSlot>(move probe_slot)
+                let probe_req_ch = std.sync.Channel.new<u8>(1u64)
+                defer std.sync.Channel.release<u8>(move probe_req_ch)
+                let bridge = std.sync.Shared.new_mutex<PlayerShared>(PlayerShared {
+                    volume: state.volume, speed_milli: cfg.initial_speed_milli
+                })
+                defer std.sync.Shared.release_mutex<PlayerShared>(move bridge)
+                let replaced = false
+                scope {
+                    let probe_task = fork {
+                        player_probe_worker(probe_slot, probe_req_ch, cfg.ffmpeg_lib_dir.clone())
+                    }
+                    let sent_enter = false
+                    let turns: u64 = 0u64
+                    while player_transport_test_turn(mut runner, mut state) {
+                        turns += 1u64
+                        if !state.window_opened {
+                            state.window_opened = true
+                            let _ = runner.send(mut state, .Main, .FocusNode { id: player_browser_query_id() }, player_handle_msg)
+                        }
+                        if !sent_enter {
+                            let host: u64 = runner.window_handle(.Main)
+                            if host != 0u64 {
+                                player_transport_test_key(host, ui.engine.HOST_KEY_ENTER, 0u32)
+                                sent_enter = true
+                            }
+                        }
+                        if player_runner_control_turn(mut runner, mut state, probe_slot, probe_req_ch, cfg) {
+                            replaced = true
+                            break
+                        }
+                        player_yield_pool_token()
+                        if turns > 200000u64 { assert false; break }
+                    }
+                    std.sync.Channel.close(probe_req_ch)
+                    player_cancel_task(.Some(probe_task))
+                }
+                assert replaced && !state.probe_active && state.pending_browser_open_path is .None
+                let film_opt = std.mem.replace(mut state.pending_film, Option.None)
+                let .Some(film) = film_opt else { assert false; return }
+                assert film.display_path.contains("reference-h264-aac.mkv")
+                state.has_film = true
+                player_apply_film_metadata(mut state, film)
+                state.timers_armed = false
+                let play_cfg = cfg
+                play_cfg.exit_at_ms = 500u64
+                let _ = player_epoch(
+                    mut runner, mut state, bridge, probe_slot, probe_req_ch,
+                    film, play_cfg, 0i64, false, false,
+                )
+                let report = player_build_report(state)
+                assert report.frames_rendered > 0u64
+                assert report.display_path.contains("reference-h264-aac.mkv")
+                assert state.quitting
+            }
+        }
+    }
+}
+
+test "player empty launch dismiss shows empty canvas without armed timers" {
+    provide {
+        std.sys.HostTelemetry.Live, ui.WindowHost,
+        bobine.browser.DirReader.Memory(player_transport_empty_tree()),
+    } {
+        let cfg = PlayerConfig { open_empty: true, headless: true }
+        let state = player_transport_empty_state(cfg)
+        let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+        defer runner.close()
+        player_transport_test_open_runner(mut runner, mut state)
+        let host: u64 = runner.window_handle(.Main)
+        assert state.file_browser.open && state.overlays.topmost() is .Some(.FileBrowser)
+        assert player_transport_test_speak(mut runner, player_menu_panel_id()) == ""
+        player_transport_test_key(host, ui.engine.HOST_KEY_ESCAPE, 0u32)
+        let _ = player_transport_test_turn(mut runner, mut state)
+        let probe_slot = std.sync.Shared.new_mutex<PlayerProbeSlot>(PlayerProbeSlot {})
+        defer std.sync.Shared.release_mutex<PlayerProbeSlot>(move probe_slot)
+        let probe_req_ch = std.sync.Channel.new<u8>(1u64)
+        defer std.sync.Channel.release<u8>(move probe_req_ch)
+        let _ = player_runner_control_turn(mut runner, mut state, probe_slot, probe_req_ch, cfg)
+        player_transport_test_redraw(mut runner, mut state)
+        assert !state.file_browser.open && !state.overlays.is_open(.FileBrowser)
+        assert state.pending_modal_ops.is_empty() && !state.has_film && !state.probe_active
+        assert state.transport.hide_deadline_ns is .None
+        assert state.next_frame_deadline_ns is .None
+        assert state.exit_at_ns is .None && state.duration_at_ns is .None
+        assert state.transport.live_status == ""
+        let base = ui.Id.root().child("player-root").child("root").child("empty-canvas")
+        assert player_transport_test_speak(mut runner, base.child("empty-title")) == "Bobine, heading"
+        assert player_transport_test_speak(mut runner, base.child("empty-open-file")) == "Open File, button"
+    }
+}

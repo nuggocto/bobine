@@ -1,0 +1,312 @@
+namespace bobine.pipeline
+
+priv fn player_a11y_volume_id() -> ui.Id {
+    player_transport_bar_id().child("transport-controls").child("transport-volume")
+}
+
+priv fn player_a11y_near(a: f32, b: f32) -> bool {
+    let d: f32 = a - b
+    d > -0.001f32 && d < 0.001f32
+}
+
+priv fn player_a11y_slider_range(
+    w: ui.Scene<PlayerMsg>,
+    id: ui.Id,
+) -> Option<(f32, f32, f32)> {
+    let .Some(ix) = w.slab.v.decl.find(id) else { return .None }
+    for mk in w.slab.v.decl.marks {
+        if mk.node == ix && mk.extra == ui.engine.MARK_SLIDER {
+            return .Some((
+                std.f32.from_bits(mk.aux0),
+                std.f32.from_bits(mk.aux1),
+                std.f32.from_bits(mk.aux2),
+            ))
+        }
+    }
+    .None
+}
+
+priv fn player_a11y_step(
+    mut w: ui.Scene<PlayerMsg>,
+    state: PlayerState,
+    mut sh: ui.FakeShell,
+) {
+    w.invalidate()
+    let _ = w.step_with(state, mut sh, ui.OutlineText {}, player_controls_scene_draw)
+}
+
+priv fn player_a11y_handle(mut state: PlayerState, move msg: PlayerMsg) {
+    let cmds = ui.Cmds.new<PlayerMsg>()
+    player_handle_msg(mut state, move msg, mut cmds)
+}
+
+priv fn player_a11y_range(
+    w: ui.Scene<PlayerMsg>,
+    id: ui.Id,
+) -> (f32, f32, f32) {
+    let value = player_a11y_slider_range(w, id) ?? (-1.0f32, -1.0f32, -1.0f32)
+    value
+}
+
+test "player a11y scrubber volume sliders range marks live region and play label update" {
+    let state = player_transport_test_state(false)
+    let w = ui.Scene.open<PlayerMsg>(256u64, state.vp_w, state.vp_h)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(state, mut sh, ui.OutlineText {}, player_controls_scene_draw)
+
+    let scrubber = player_transport_scrubber_id()
+    if w.a11y.node(scrubber) is .Some(node) {
+        assert node.role is .Button
+        assert node.value_len > 0u32
+    } else {
+        assert false
+    }
+    assert w.a11y.speak(scrubber).contains("Seek position, button")
+    assert w.a11y.speak(scrubber).contains("00:02 / 00:10")
+    let (cur, min, max) = player_a11y_range(w, scrubber)
+    assert player_a11y_near(cur, 2.0f32)
+    assert player_a11y_near(min, 0.0f32)
+    assert player_a11y_near(max, 10.0f32)
+
+    state.last_shown_pts_ns = .Some(5_000_000_000i64)
+    player_a11y_step(mut w, state, mut sh)
+    let (cur, _, _) = player_a11y_range(w, scrubber)
+    assert player_a11y_near(cur, 5.0f32)
+    assert w.a11y.speak(scrubber).contains("00:05 / 00:10")
+    if w.a11y.node(scrubber) is .Some(node) {
+        assert node.value_len > 0u32
+    } else {
+        assert false
+    }
+
+    state.transport.scrubbing = true
+    state.transport.scrub_preview_ns = .Some(7_000_000_000i64)
+    player_a11y_step(mut w, state, mut sh)
+    let (cur, _, _) = player_a11y_range(w, scrubber)
+    assert player_a11y_near(cur, 7.0f32)
+    state.transport.scrubbing = false
+    state.transport.scrub_preview_ns = .None
+    player_a11y_step(mut w, state, mut sh)
+    let (cur, _, _) = player_a11y_range(w, scrubber)
+    assert player_a11y_near(cur, 5.0f32)
+
+    let volume = player_a11y_volume_id()
+    if w.a11y.node(volume) is .Some(node) {
+        assert node.role is .Button
+        assert node.value_len > 0u32
+    } else {
+        assert false
+    }
+    assert w.a11y.speak(volume).contains("Volume, button")
+    assert w.a11y.speak(volume).contains("100%")
+    let (cur, min, max) = player_a11y_range(w, volume)
+    assert player_a11y_near(cur, 100.0f32)
+    assert player_a11y_near(min, 0.0f32) && player_a11y_near(max, 100.0f32)
+
+    state.pending_volume_pct = .Some(34u8)
+    player_a11y_step(mut w, state, mut sh)
+    let (cur, _, _) = player_a11y_range(w, volume)
+    assert player_a11y_near(cur, 34.0f32)
+    state.pending_volume_pct = .None
+    state.volume = bobine.audio.VolumeControl.new(60u8, false)
+    state.volume_pct = 60u8
+    player_a11y_step(mut w, state, mut sh)
+    let (cur, _, _) = player_a11y_range(w, volume)
+    assert player_a11y_near(cur, 60.0f32)
+
+    let live = player_transport_live_id()
+    assert w.a11y.speak(live) == "Playing, text"
+    assert w.a11y.speak(player_transport_play_id()) == "Pause, button"
+
+    let before_mute: u64 = sh.a11y_updates
+    player_a11y_handle(mut state, .ToggleMute)
+    player_a11y_step(mut w, state, mut sh)
+    assert w.a11y.speak(live) == "Muted, text"
+    assert sh.a11y_updates > before_mute
+
+    let before_pause: u64 = sh.a11y_updates
+    player_a11y_handle(mut state, .TogglePause)
+    player_a11y_step(mut w, state, mut sh)
+    assert w.a11y.speak(live) == "Paused, text"
+    assert w.a11y.speak(player_transport_play_id()) == "Play, button"
+    assert sh.a11y_updates > before_pause
+
+    let before_resume: u64 = sh.a11y_updates
+    player_a11y_handle(mut state, .TogglePause)
+    player_a11y_step(mut w, state, mut sh)
+    assert w.a11y.speak(live) == "Playing, text"
+    assert w.a11y.speak(player_transport_play_id()) == "Pause, button"
+    assert sh.a11y_updates > before_resume
+
+    let before_theme: u64 = sh.a11y_updates
+    player_a11y_handle(mut state, .TransportSetTheme { theme: .Light })
+    player_a11y_step(mut w, state, mut sh)
+    assert w.a11y.speak(live) == "Theme: Light, text"
+    assert sh.a11y_updates > before_theme
+
+    let before_motion: u64 = sh.a11y_updates
+    player_a11y_handle(mut state, .TransportToggleReducedMotion)
+    player_a11y_step(mut w, state, mut sh)
+    assert w.a11y.speak(live) == "Motion: Reduced, text"
+    assert sh.a11y_updates > before_motion
+
+    let before_speed: u64 = sh.a11y_updates
+    player_a11y_handle(mut state, .TransportSelectSpeed { rate_milli: 2000u32 })
+    player_a11y_step(mut w, state, mut sh)
+    assert w.a11y.speak(live) == "Speed 2.0x, text"
+    assert sh.a11y_updates > before_speed
+
+    state.transport.visible = false
+    player_a11y_step(mut w, state, mut sh)
+    assert w.a11y.speak(live) == "Speed 2.0x, text"
+    if w.a11y.node(live) is .Some(node) {
+        assert node.role is .Label && node.bounds.h <= 2.0f32
+    } else {
+        assert false
+    }
+}
+
+test "player a11y menus expose radio switch heading and empty canvas semantics" {
+    let state = player_transport_test_state(false)
+    player_transport_test_add_tracks(mut state)
+    let w = ui.Scene.open<PlayerMsg>(256u64, state.vp_w, state.vp_h)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(state, mut sh, ui.OutlineText {}, player_controls_scene_draw)
+    let content = player_menu_content_id()
+
+    state.transport.active_menu = .AudioTracks
+    state.overlays.open(.Menu)
+    player_a11y_step(mut w, state, mut sh)
+    assert w.a11y.speak(content.child("menu-heading")) == "Audio Tracks, heading"
+    assert w.a11y.speak(content.child("menu-audio-2")).contains("radio button, checked")
+    assert w.a11y.speak(content.child("menu-audio-3")).contains("radio button")
+    assert !w.a11y.speak(content.child("menu-audio-3")).contains("checked")
+    assert !w.a11y.speak(content.child("menu-audio-off")).contains("checked")
+
+    state.pending_audio_track = .Some(.Track { track_number: 3u64 })
+    player_a11y_step(mut w, state, mut sh)
+    assert !w.a11y.speak(content.child("menu-audio-2")).contains("checked")
+    assert w.a11y.speak(content.child("menu-audio-3")).contains("radio button, checked")
+    state.pending_audio_track = .Some(.Off)
+    player_a11y_step(mut w, state, mut sh)
+    assert w.a11y.speak(content.child("menu-audio-off")).contains("radio button, checked")
+
+    state.transport.active_menu = .Speed
+    state.pending_speed_milli = .Some(2000u32)
+    player_a11y_step(mut w, state, mut sh)
+    assert w.a11y.speak(content.child("menu-heading")) == "Playback Speed, heading"
+    let speed_2000 = player_transport_test_speed_item_id(state, 2000u32)
+    let speed_1000 = player_transport_test_speed_item_id(state, 1000u32)
+    assert w.a11y.speak(speed_2000).contains("2.0x, radio button, checked")
+    assert !w.a11y.speak(speed_1000).contains("checked")
+
+    state.transport.active_menu = .Overflow
+    state.theme = .Dark
+    state.motion = .System
+    player_a11y_step(mut w, state, mut sh)
+    assert w.a11y.speak(content.child("menu-heading")) == "Menu, heading"
+    assert w.a11y.speak(content.child("menu-theme-dark")).contains("radio button, checked")
+    assert !w.a11y.speak(content.child("menu-theme-light")).contains("checked")
+    assert w.a11y.speak(content.child("menu-reduced-motion")) == "Reduced Motion, switch"
+    state.theme = .HighContrast
+    state.motion = .Reduced
+    player_a11y_step(mut w, state, mut sh)
+    assert !w.a11y.speak(content.child("menu-theme-dark")).contains("checked")
+    assert w.a11y.speak(content.child("menu-theme-hc")).contains("radio button, checked")
+    assert w.a11y.speak(content.child("menu-reduced-motion"))
+        == "Reduced Motion, switch, checked"
+
+    let empty_state = player_transport_test_state(false)
+    empty_state.has_film = false
+    empty_state.overlays.clear()
+    empty_state.transport.live_status = ""
+    let ew = ui.Scene.open<PlayerMsg>(256u64, 960.0f32, 540.0f32)
+    ew.prefer(.Instant)
+    let esh = ui.FakeShell {}
+    let _ = ew.step_with(empty_state, mut esh, ui.OutlineText {}, player_controls_scene_draw)
+    let base = ui.Id.root().child("player-root").child("root").child("empty-canvas")
+    assert ew.a11y.speak(base.child("empty-title")) == "Bobine, heading"
+    assert ew.a11y.speak(base.child("empty-open-file")) == "Open File, button"
+}
+
+test "player tape keyboard navigation toggles mute through menu and dismisses cleanly" {
+    let state = player_transport_test_state(true)
+    player_transport_test_add_tracks(mut state)
+    let w = ui.Scene.open<PlayerMsg>(256u64, state.vp_w, state.vp_h)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+
+    let steps: Vec<ui.Input> = []
+    steps.push(.Tick { now_ns: 0u64 })
+    for _ in 0..4 { steps.push(.Key { key: .Tab }) }
+    steps.push(.Key { key: .Tab, mods: ui.Mods { shift: true } })
+    steps.push(.Key { key: .Tab })
+    steps.push(.Key { key: .Space })
+    for _ in 0..3 { steps.push(.Key { key: .Tab }) }
+    steps.push(.Key { key: .Enter })
+    for _ in 0..7 { steps.push(.Key { key: .Tab }) }
+    steps.push(.Key { key: .Space })
+    steps.push(.Key { key: .Escape })
+    let tape = ui.Tape { steps: move steps }
+    let run = tape.run_with(
+        mut w,
+        mut state,
+        mut sh,
+        ui.OutlineText {},
+        player_controls_scene_draw,
+        player_controls_scene_on,
+    )
+
+    assert run.kinds.len() == 21u64
+    let kinds = run.kinds_text()
+    assert kinds.starts_with("rebuild:open")
+    assert !kinds.contains("idle")
+    assert sh.a11y_updates > 0u64
+    assert w.a11y.diffs > 0u64
+    assert run.a11y_text().len() > 0u64
+
+    assert state.pending_mute_toggle
+    assert !state.pending_toggle_pause
+    assert !state.pending_pause && !state.pending_resume
+    assert state.motion is .Reduced
+    assert state.transport.active_menu is .None
+    assert !state.overlays.is_open(.Menu)
+    assert state.transport.live_status == "Motion: Reduced"
+    assert w.a11y.speak(player_transport_live_id()) == "Motion: Reduced, text"
+}
+
+test "player themes and reduced motion render with OutlineText at both sizes" {
+    let themes: [bobine.controls.ThemeKind; 3] = [.Dark, .Light, .HighContrast]
+    let motions: [bobine.controls.MotionSetting; 2] = [.System, .Reduced]
+    let sizes: [(f32, f32); 2] = [(960.0f32, 540.0f32), (320.0f32, 180.0f32)]
+    for theme in themes {
+        for motion in motions {
+            for size in sizes {
+                let compact: bool = size.0 < 540.0f32 || size.1 < 280.0f32
+                let state = player_transport_test_state(compact)
+                state.theme = theme
+                state.motion = motion
+                state.vp_w = size.0
+                state.vp_h = size.1
+                let w = ui.Scene.open<PlayerMsg>(256u64, size.0, size.1)
+                w.prefer(.Instant)
+                let sh = ui.FakeShell {}
+                let kind = w.step_with(
+                    state,
+                    mut sh,
+                    ui.OutlineText {},
+                    player_controls_scene_draw,
+                )
+                assert !(kind is ui.engine.FrameKind.Idle)
+                assert sh.presented == 1u64
+                assert sh.quads > 0u64
+                assert sh.a11y_updates >= 1u64
+                assert w.node_count() > 0u64
+                assert w.a11y_count() > 0u64
+                assert w.a11y.speak(player_transport_play_id()) == "Pause, button"
+            }
+        }
+    }
+}

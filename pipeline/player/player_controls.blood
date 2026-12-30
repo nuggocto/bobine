@@ -24,7 +24,9 @@ priv fn player_queue_speed_step(mut state: PlayerState, up: bool) {
         .Some(value) => value
         .None => state.speed_milli
     }
-    state.pending_speed_milli = .Some(player_speed_preset_step(current, up))
+    let next: u32 = player_speed_preset_step(current, up)
+    state.pending_speed_milli = .Some(next)
+    state.transport.live_status = "Speed ${player_format_speed_milli(next)}"
 }
 
 priv fn player_audio_action_track(action: PlayerAudioTrackAction) -> Option<u64> {
@@ -38,6 +40,7 @@ priv fn player_switch_audio_track(mut state: PlayerState, track_number: Option<u
     match track_number {
         .None => {
             state.pending_audio_track = .Some(.Off)
+            state.pending_next_audio_count = 0u32
             true
         }
         .Some(number) => {
@@ -45,6 +48,7 @@ priv fn player_switch_audio_track(mut state: PlayerState, track_number: Option<u
             while i < state.available_audio_tracks.len() {
                 if state.available_audio_tracks[i].track_number == number {
                     state.pending_audio_track = .Some(.Track { track_number: number })
+                    state.pending_next_audio_count = 0u32
                     return true
                 }
                 i += 1u64
@@ -52,6 +56,19 @@ priv fn player_switch_audio_track(mut state: PlayerState, track_number: Option<u
             state.audio_track_switch_rejected = true
             false
         }
+    }
+}
+
+priv fn player_apply_scripted_audio_track(
+    mut state: PlayerState,
+    track_number: Option<u64>,
+) {
+    let action: PlayerAudioTrackAction = match track_number {
+        .Some(number) => .Track { track_number: number }
+        .None => .Off
+    }
+    if player_switch_audio_track(mut state, track_number) {
+        state.transport.live_status = player_audio_track_status_text(action)
     }
 }
 
@@ -270,28 +287,31 @@ priv fn player_apply_pending_audio_track(
         }
         if !action_valid {
             state.audio_track_switch_rejected = true
-        } else if requested_track != state.active_audio_track {
-            let track_now_ns: u64 = std.perf.now_ns()
-            player_audio_refresh_clock_now(mut state, bridge, track_now_ns)
-            let track_target: i64 = if state.session.position_ns < 0i64 {
-                0i64
-            } else {
-                state.session.position_ns
-            }
-            state.session.position_ns = track_target
-            let switch_gen = bobine.playback.switch_track(mut state.session)
-            match switch_gen {
-                .Some(_gen) => {
-                    state.seek_target_ns = track_target
-                    state.paused_step_realign_ns = .None
-                    state.active_audio_track = requested_track
-                    state.has_audio = requested_track is .Some(_)
-                    state.audio_track_switches += 1u64
-                    state.pending_switch_track = .Some(action)
-                    return .Some(track_target)
+        } else {
+            state.transport.live_status = player_audio_track_status_text(action)
+            if requested_track != state.active_audio_track {
+                let track_now_ns: u64 = std.perf.now_ns()
+                player_audio_refresh_clock_now(mut state, bridge, track_now_ns)
+                let track_target: i64 = if state.session.position_ns < 0i64 {
+                    0i64
+                } else {
+                    state.session.position_ns
                 }
-                .None => {
-                    state.audio_track_switch_rejected = true
+                state.session.position_ns = track_target
+                let switch_gen = bobine.playback.switch_track(mut state.session)
+                match switch_gen {
+                    .Some(_gen) => {
+                        state.seek_target_ns = track_target
+                        state.paused_step_realign_ns = .None
+                        state.active_audio_track = requested_track
+                        state.has_audio = requested_track is .Some(_)
+                        state.audio_track_switches += 1u64
+                        state.pending_switch_track = .Some(action)
+                        return .Some(track_target)
+                    }
+                    .None => {
+                        state.audio_track_switch_rejected = true
+                    }
                 }
             }
         }

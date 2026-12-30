@@ -1,0 +1,634 @@
+namespace bobine.pipeline
+
+priv fn player_v1b_track(number: u64) -> PlayerAudioTrackInfo {
+    PlayerAudioTrackInfo {
+        track_number: number
+        language: "eng"
+        sample_rate: 48_000u32
+        channels: 2u16
+        codec_private: []
+    }
+}
+
+priv fn player_v1b_add_tracks(mut state: PlayerState, count: u64) {
+    for i in 0..count {
+        state.available_audio_tracks.push(player_v1b_track(2u64 + i))
+    }
+    state.active_audio_track = .Some(2u64)
+}
+
+priv fn player_v1b_inside(r: ui.Rect, vp_w: f32, vp_h: f32) -> bool {
+    r.w > 0.0f32 && r.h > 0.0f32 && r.x >= 0.0f32 && r.y >= 0.0f32
+        && r.x + r.w <= vp_w + 0.01f32 && r.y + r.h <= vp_h + 0.01f32
+}
+
+priv fn player_v1b_near(a: f32, b: f32) -> bool {
+    let d: f32 = a - b
+    d > -0.01f32 && d < 0.01f32
+}
+
+priv fn player_v1b_rect_near(a: ui.Rect, b: ui.Rect) -> bool {
+    player_v1b_near(a.x, b.x)
+        && player_v1b_near(a.y, b.y)
+        && player_v1b_near(a.w, b.w)
+        && player_v1b_near(a.h, b.h)
+}
+
+priv fn player_v1b_theme_id(
+    content: ui.Id,
+    state: PlayerState,
+    name: str,
+) -> ui.Id {
+    if player_menu_compact_rows(state) {
+        content.child("menu-theme-row").child(name)
+    } else {
+        content.child(name)
+    }
+}
+
+priv fn player_v1b_page_id(content: ui.Id, name: str) -> ui.Id {
+    content.child("menu-audio-pagination").child(name)
+}
+
+priv fn player_v1b_host_wheel(
+    host: u64,
+    x: f32,
+    y: f32,
+    dy: f32,
+) needs { ui.WindowHost } {
+    player_transport_test_move(host, x, y)
+    let wy: i64 = (0.0f32 - dy * 16.0f32).to_i32().to_i64()
+    assert ui.WindowHost.post_event(
+        host,
+        ui.engine.EV_SCROLL.to_u64(),
+        0u64,
+        0i64,
+        wy,
+    ) == 1u64
+}
+
+priv fn player_v1b_process_pending(
+    runner: ui.app.Runner<PlayerWinId, PlayerMsg>,
+    mut state: PlayerState,
+) -> PlayerStepOutcome needs {
+    bobine.audio.AudioWake,
+    std.sys.HostTelemetry,
+} {
+    let bridge = std.sync.Shared.new_mutex<PlayerShared>(PlayerShared {})
+    defer std.sync.Shared.release_mutex<PlayerShared>(move bridge)
+    let cmd_ch = std.sync.Channel.new<PlayerAudioCmd>(16u64)
+    defer std.sync.Channel.release<PlayerAudioCmd>(move cmd_ch)
+    let audio_pkt_q: Option<BoundedQueue<PlayerPacket>> = .None
+    defer player_release_optional_queue(move audio_pkt_q)
+    player_process_pending_actions(runner, mut state, bridge, cmd_ch, audio_pkt_q)
+}
+
+test "v1b finding 8 speed menu fits 640x360" {
+    provide { ui.WindowHost } {
+        let state = player_transport_test_state(false)
+        state.vp_w = 640.0f32
+        state.vp_h = 360.0f32
+        let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+        defer runner.close()
+        player_transport_test_open_runner(mut runner, mut state)
+        player_transport_test_click_id(mut runner, mut state, player_transport_speed_btn_id())
+        assert state.transport.active_menu is .Speed
+        assert player_menu_speed_grid(state)
+        let panel_r = player_transport_test_rect(
+            mut runner,
+            player_menu_panel_id(),
+        ) ?? ui.Rect.zero()
+        assert player_v1b_inside(panel_r, 640.0f32, 360.0f32)
+        assert player_v1b_rect_near(panel_r, player_transport_menu_rect(state))
+        for i in 0..PLAYER_SPEED_MENU_PRESETS.len() {
+            let id = player_transport_test_speed_item_id(
+                state,
+                PLAYER_SPEED_MENU_PRESETS[i],
+            )
+            let r = player_transport_test_rect(mut runner, id) ?? ui.Rect.zero()
+            assert player_v1b_inside(r, 640.0f32, 360.0f32)
+        }
+        for name in ["menu-speed-reset", "menu-close"] {
+            let r = player_transport_test_rect(
+                mut runner,
+                player_menu_content_id().child(name),
+            ) ?? ui.Rect.zero()
+            assert player_v1b_inside(r, 640.0f32, 360.0f32)
+        }
+    }
+}
+
+priv fn player_v1b_overflow_case(vp_w: f32, vp_h: f32) needs { ui.WindowHost } {
+    let state = player_transport_test_state(false)
+    state.vp_w = vp_w
+    state.vp_h = vp_h
+    let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+    defer runner.close()
+    player_transport_test_open_runner(mut runner, mut state)
+    player_transport_test_click_id(mut runner, mut state, player_transport_overflow_btn_id())
+    assert state.transport.active_menu is .Overflow
+    let content = player_menu_content_id()
+    let panel_r = player_transport_test_rect(
+        mut runner,
+        player_menu_panel_id(),
+    ) ?? ui.Rect.zero()
+    assert player_v1b_inside(panel_r, vp_w, vp_h)
+    assert player_v1b_rect_near(panel_r, player_transport_menu_rect(state))
+    for name in [
+        "menu-open-file",
+        "menu-palette",
+        "menu-shortcuts",
+        "menu-step",
+        "menu-reduced-motion",
+        "menu-close",
+    ] {
+        let r = player_transport_test_rect(
+            mut runner,
+            content.child(name),
+        ) ?? ui.Rect.zero()
+        assert player_v1b_inside(r, vp_w, vp_h)
+    }
+    for name in ["menu-theme-dark", "menu-theme-light", "menu-theme-hc"] {
+        let id = player_v1b_theme_id(content, state, name)
+        let r = player_transport_test_rect(mut runner, id) ?? ui.Rect.zero()
+        assert player_v1b_inside(r, vp_w, vp_h)
+    }
+}
+
+test "v1b finding 8 overflow menu fits 320x180 and 640x360" {
+    provide { ui.WindowHost } {
+        player_v1b_overflow_case(320.0f32, 180.0f32)
+        player_v1b_overflow_case(640.0f32, 360.0f32)
+    }
+}
+
+test "v1b finding 8 audio menu scrolls 13 tracks inside 320x180" {
+    provide { ui.WindowHost } {
+        let state = player_transport_test_state(false)
+        state.vp_w = 320.0f32
+        state.vp_h = 180.0f32
+        player_v1b_add_tracks(mut state, 13u64)
+        assert state.transport.audio_menu_scroll == 0u64
+        let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+        defer runner.close()
+        player_transport_test_open_runner(mut runner, mut state)
+        player_transport_test_click_id(mut runner, mut state, player_transport_audio_btn_id())
+        assert state.transport.active_menu is .AudioTracks
+        let content = player_menu_content_id()
+        let panel_r = player_transport_test_rect(
+            mut runner,
+            player_menu_panel_id(),
+        ) ?? ui.Rect.zero()
+        assert player_v1b_inside(panel_r, 320.0f32, 180.0f32)
+        assert player_v1b_rect_near(panel_r, player_transport_menu_rect(state))
+        let visible: u64 = player_audio_menu_visible_tracks(state)
+        assert visible > 0u64 && visible < 13u64
+        for i in 0..visible {
+            let tn: u64 = 2u64 + i
+            let r = player_transport_test_rect(
+                mut runner,
+                content.child("menu-audio-${tn}"),
+            ) ?? ui.Rect.zero()
+            assert player_v1b_inside(r, 320.0f32, 180.0f32)
+        }
+        let hidden_tn: u64 = 2u64 + visible
+        assert player_transport_test_rect(
+            mut runner,
+            content.child("menu-audio-${hidden_tn}"),
+        ) is .None
+        let prev_id = player_v1b_page_id(content, "menu-audio-prev")
+        let next_id = player_v1b_page_id(content, "menu-audio-next")
+        let page_id = player_v1b_page_id(content, "menu-audio-page")
+        for id in [
+            content.child("menu-audio-off"),
+            content.child("menu-close"),
+            prev_id,
+            next_id,
+        ] {
+            let r = player_transport_test_rect(mut runner, id) ?? ui.Rect.zero()
+            assert player_v1b_inside(r, 320.0f32, 180.0f32)
+        }
+        assert player_transport_test_speak(mut runner, page_id).contains(
+            "1-${visible} / 13",
+        )
+        player_transport_test_click_id(mut runner, mut state, next_id)
+        assert state.transport.audio_menu_scroll == player_audio_menu_scroll_max(state)
+        let last_index: u64 = 12u64
+        let last_tn: u64 = 2u64 + last_index
+        let last_r = player_transport_test_rect(
+            mut runner,
+            content.child("menu-audio-${last_tn}"),
+        ) ?? ui.Rect.zero()
+        assert player_v1b_inside(last_r, 320.0f32, 180.0f32)
+        assert player_transport_test_rect(
+            mut runner,
+            content.child("menu-audio-2"),
+        ) is .None
+        for id in [
+            content.child("menu-audio-off"),
+            content.child("menu-close"),
+            prev_id,
+            next_id,
+        ] {
+            let r = player_transport_test_rect(mut runner, id) ?? ui.Rect.zero()
+            assert player_v1b_inside(r, 320.0f32, 180.0f32)
+        }
+        let max_scroll: u64 = player_audio_menu_scroll_max(state)
+        let host: u64 = runner.window_handle(.Main)
+        player_v1b_host_wheel(
+            host,
+            panel_r.x + panel_r.w * 0.5f32,
+            panel_r.y + panel_r.h * 0.5f32,
+            -96.0f32,
+        )
+        let _ = player_transport_test_turn(mut runner, mut state)
+        player_transport_test_redraw(mut runner, mut state)
+        assert state.transport.audio_menu_scroll < max_scroll
+        assert state.transport.audio_menu_scroll > 0u64
+    }
+}
+
+test "v1b finding 9 unknown and zero duration disable scrubber seeks" {
+    provide { ui.WindowHost } {
+        assert player_has_seekable_duration(.Some(1u64))
+        assert !player_has_seekable_duration(.None)
+        assert !player_has_seekable_duration(.Some(0u64))
+        let durations: [Option<u64>; 2] = [.None, .Some(0u64)]
+        for duration in durations {
+            let state = player_transport_test_state(false)
+            state.duration_ns = duration
+            let cmds = ui.Cmds.new<PlayerMsg>()
+            player_handle_msg(mut state, .TransportScrubStart { ratio: 0.5f32 }, mut cmds)
+            player_handle_msg(mut state, .TransportScrubMove { ratio: 0.6f32, x: 480.0f32, y: 500.0f32 }, mut cmds)
+            player_handle_msg(mut state, .TransportScrubEnd { ratio: 0.7f32, x: 480.0f32, y: 500.0f32 }, mut cmds)
+            player_handle_msg(mut state, .TransportSeekRatio { ratio: 0.5f32 }, mut cmds)
+            assert !state.transport.scrubbing
+            assert state.transport.scrub_preview_ns is .None
+            assert state.pending_seek_abs_ns is .None
+            assert state.pending_seek_delta_ns == 0i64
+        }
+
+        let state = player_transport_test_state(false)
+        state.duration_ns = .None
+        let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+        defer runner.close()
+        player_transport_test_open_runner(mut runner, mut state)
+        let host: u64 = runner.window_handle(.Main)
+        let scr_r = player_transport_test_rect(
+            mut runner,
+            player_transport_scrubber_id(),
+        ) ?? ui.Rect.zero()
+        assert scr_r.w > 0.0f32 && scr_r.h > 0.0f32
+        let y: f32 = scr_r.y + scr_r.h * 0.5f32
+        player_transport_test_move(host, scr_r.x + scr_r.w * 0.5f32, y)
+        player_transport_test_down(host, scr_r.x + scr_r.w * 0.5f32, y)
+        let _ = player_transport_test_turn(mut runner, mut state)
+        player_transport_test_move(host, scr_r.x + scr_r.w * 0.75f32, y)
+        let _ = player_transport_test_turn(mut runner, mut state)
+        player_transport_test_up(host, scr_r.x + scr_r.w * 0.75f32, y)
+        let _ = player_transport_test_turn(mut runner, mut state)
+        assert !state.transport.scrubbing
+        assert state.transport.scrub_preview_ns is .None
+        assert state.pending_seek_abs_ns is .None
+        assert state.pending_seek_delta_ns == 0i64
+
+        assert runner.send(
+            mut state,
+            .Main,
+            .FocusNode { id: player_transport_scrubber_id() },
+            player_handle_msg,
+        )
+        player_transport_test_redraw(mut runner, mut state)
+        player_transport_test_key(host, ui.engine.HOST_KEY_HOME, 0u32)
+        let _ = player_transport_test_turn(mut runner, mut state)
+        player_transport_test_key(host, ui.engine.HOST_KEY_END, 0u32)
+        let _ = player_transport_test_turn(mut runner, mut state)
+        assert state.pending_seek_abs_ns is .None
+        assert state.pending_seek_delta_ns == 0i64
+
+        let a11y_state = player_transport_test_state(false)
+        a11y_state.duration_ns = .None
+        let w = ui.Scene.open<PlayerMsg>(256u64, a11y_state.vp_w, a11y_state.vp_h)
+        w.prefer(.Instant)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(
+            a11y_state,
+            mut sh,
+            ui.OutlineText {},
+            player_controls_scene_draw,
+        )
+        let scrubber = player_transport_scrubber_id()
+        assert player_a11y_slider_range(w, scrubber) is .None
+        let spoken = w.a11y.speak(scrubber)
+        assert spoken.contains("Seek position unavailable")
+        assert spoken.contains("Duration unknown")
+        assert spoken.contains("dimmed")
+        if w.a11y.node(scrubber) is .Some(node) {
+            assert node.role is .Button
+            assert node.value_len > 0u32
+        } else {
+            assert false
+        }
+    }
+}
+
+test "v1b finding 10 seeking pause and ended replay keep live status in sync" {
+    let wake = bobine.audio.FakeWakeState.new()
+    provide {
+        ui.WindowHost,
+        std.sys.HostTelemetry.Live,
+        bobine.audio.AudioWake.Fake(move wake),
+    } {
+        let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+        defer runner.close()
+        let cmds = ui.Cmds.new<PlayerMsg>()
+
+        let state = player_transport_test_state(false)
+        let seek_gen = bobine.playback.begin_seek(mut state.session, 3_000_000_000i64)
+        assert seek_gen is .Some(_)
+        assert state.session.state is .Seeking && state.session.intent is .Play
+        assert player_transport_effective_playing(state)
+        player_handle_msg(mut state, .TogglePause, mut cmds)
+        assert state.pending_toggle_pause
+        assert state.transport.live_status == "Paused"
+        assert !player_transport_effective_playing(state)
+        let outcome = player_v1b_process_pending(runner, mut state)
+        assert outcome is .Ok
+        assert state.session.state is .Seeking
+        assert state.session.intent is .Pause
+        assert !player_transport_effective_playing(state)
+        assert state.transport.live_status == "Paused"
+
+        let ended = player_transport_test_state(false)
+        let gen: u64 = ended.session.generation
+        assert bobine.playback.report_eof_input(mut ended.session, gen)
+        assert bobine.playback.finish_drain(mut ended.session, gen)
+        assert ended.session.state is .Ended
+        ended.reached_ended = true
+        ended.last_shown_pts_ns = .Some(10_000_000_000i64)
+        assert !player_transport_effective_playing(ended)
+        player_handle_msg(mut ended, .TogglePause, mut cmds)
+        assert ended.pending_toggle_pause
+        assert ended.transport.live_status == "Playing"
+        assert player_transport_effective_playing(ended)
+        let replay = player_v1b_process_pending(runner, mut ended)
+        match replay {
+            .Seek { target_ns } => assert target_ns == 0i64,
+            _ => assert false
+        }
+        assert ended.session.state is .Seeking
+        assert ended.session.intent is .Play
+        assert ended.seek_target_ns == 0i64
+        assert ended.paused_step_realign_ns is .None
+        assert !ended.reached_ended
+        assert ended.transport.live_status == "Playing"
+        assert player_transport_effective_playing(ended)
+
+        let resumed = player_transport_test_state(false)
+        let rgen: u64 = resumed.session.generation
+        assert bobine.playback.report_eof_input(mut resumed.session, rgen)
+        assert bobine.playback.finish_drain(mut resumed.session, rgen)
+        resumed.pending_resume = true
+        let resume_out = player_v1b_process_pending(runner, mut resumed)
+        match resume_out {
+            .Seek { target_ns } => assert target_ns == 0i64,
+            _ => assert false
+        }
+        assert resumed.session.state is .Seeking
+        assert resumed.session.intent is .Play
+    }
+}
+
+test "v1b finding 11 video eof audio tail advances timeline while paused stays exact" {
+    let state = player_transport_test_state(false)
+    state.clock_anchored = true
+    state.clock.last_media_ns = 4_500_000_000i64
+    state.video_eof = true
+    state.last_shown_pts_ns = .Some(3_000_000_000i64)
+    assert state.session.state is .Playing
+    let pos: i64 = player_transport_display_position_ns(state)
+    assert pos == 4_500_000_000i64
+    assert player_format_time_ns(pos) == "00:04"
+
+    assert bobine.playback.PlaybackSession.pause(mut state.session)
+    state.phase_paused = true
+    state.last_shown_pts_ns = .Some(3_200_000_000i64)
+    assert player_transport_display_position_ns(state) == 4_500_000_000i64
+
+    let early = player_transport_test_state(false)
+    early.clock_anchored = false
+    early.clock.last_media_ns = 6_000_000_000i64
+    early.last_shown_pts_ns = .Some(1_000_000_000i64)
+    assert player_transport_display_position_ns(early) == 6_000_000_000i64
+}
+
+test "v1b finding 12 slider nodes deliver values and range marks" {
+    let state = player_transport_test_state(false)
+    state.last_shown_pts_ns = .Some(5_000_000_000i64)
+    state.volume = bobine.audio.VolumeControl.new(75u8, false)
+    state.volume_pct = 75u8
+    let w = ui.Scene.open<PlayerMsg>(256u64, state.vp_w, state.vp_h)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(state, mut sh, ui.OutlineText {}, player_controls_scene_draw)
+
+    let scrubber = player_transport_scrubber_id()
+    if w.a11y.node(scrubber) is .Some(node) {
+        assert node.role is .Button
+        assert node.value_len > 0u32
+    } else {
+        assert false
+    }
+    assert w.a11y.speak(scrubber).contains("00:05 / 00:10")
+    let (cur, min, max) = player_a11y_range(w, scrubber)
+    assert player_a11y_near(cur, 5.0f32)
+    assert player_a11y_near(min, 0.0f32)
+    assert player_a11y_near(max, 10.0f32)
+
+    let volume = player_a11y_volume_id()
+    if w.a11y.node(volume) is .Some(node) {
+        assert node.role is .Button
+        assert node.value_len > 0u32
+    } else {
+        assert false
+    }
+    assert w.a11y.speak(volume).contains("75%")
+    let (vc, vmin, vmax) = player_a11y_range(w, volume)
+    assert player_a11y_near(vc, 75.0f32)
+    assert player_a11y_near(vmin, 0.0f32)
+    assert player_a11y_near(vmax, 100.0f32)
+
+    state.volume = bobine.audio.VolumeControl.new(75u8, true)
+    state.volume_pct = 75u8
+    w.invalidate()
+    let _ = w.step_with(state, mut sh, ui.OutlineText {}, player_controls_scene_draw)
+    assert w.a11y.speak(volume).contains("Muted, 75%")
+}
+
+test "v1b finding 13 batched timeline and audio commands stay chronological" {
+    let wake = bobine.audio.FakeWakeState.new()
+    provide {
+        ui.WindowHost,
+        std.sys.HostTelemetry.Live,
+        bobine.audio.AudioWake.Fake(move wake),
+    } {
+        let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+        defer runner.close()
+        let cmds = ui.Cmds.new<PlayerMsg>()
+
+        let home_right = player_transport_test_state(false)
+        player_handle_msg(mut home_right, .TransportSeekRatio { ratio: 0.0f32 }, mut cmds)
+        player_handle_msg(mut home_right, .SeekForward, mut cmds)
+        assert home_right.pending_seek_abs_ns is .Some(abs) && abs == 5_000_000_000i64
+        assert home_right.pending_seek_delta_ns == 0i64
+        let out1 = player_v1b_process_pending(runner, mut home_right)
+        match out1 {
+            .Seek { target_ns } => assert target_ns == 5_000_000_000i64,
+            _ => assert false
+        }
+
+        let right_home = player_transport_test_state(false)
+        player_handle_msg(mut right_home, .SeekForward, mut cmds)
+        player_handle_msg(mut right_home, .TransportSeekRatio { ratio: 0.0f32 }, mut cmds)
+        let out2 = player_v1b_process_pending(runner, mut right_home)
+        match out2 {
+            .Seek { target_ns } => assert target_ns == 0i64,
+            _ => assert false
+        }
+
+        let clamped = player_transport_test_state(false)
+        player_handle_msg(mut clamped, .TransportSeekRatio { ratio: 0.0f32 }, mut cmds)
+        player_handle_msg(mut clamped, .ShortcutCommand { id: .SeekForwardLong }, mut cmds)
+        let out3 = player_v1b_process_pending(runner, mut clamped)
+        match out3 {
+            .Seek { target_ns } => assert target_ns == 10_000_000_000i64,
+            _ => assert false
+        }
+
+        let select_then_next = player_transport_test_state(false)
+        player_transport_test_add_tracks(mut select_then_next)
+        player_handle_msg(
+            mut select_then_next,
+            .TransportSelectAudioTrack { track: .Some(3u64) },
+            mut cmds,
+        )
+        player_handle_msg(mut select_then_next, .NextAudioTrack, mut cmds)
+        let _ = player_v1b_process_pending(runner, mut select_then_next)
+        assert player_transport_effective_audio_track(select_then_next)
+            is .Some(number) && number == 2u64
+        assert select_then_next.active_audio_track is .Some(2u64)
+
+        let next_then_select = player_transport_test_state(false)
+        player_transport_test_add_tracks(mut next_then_select)
+        player_handle_msg(mut next_then_select, .NextAudioTrack, mut cmds)
+        player_handle_msg(
+            mut next_then_select,
+            .TransportSelectAudioTrack { track: .Some(3u64) },
+            mut cmds,
+        )
+        assert next_then_select.pending_next_audio_count == 0u32
+        let _ = player_v1b_process_pending(runner, mut next_then_select)
+        assert player_transport_effective_audio_track(next_then_select)
+            is .Some(number) && number == 3u64
+        assert next_then_select.active_audio_track is .Some(3u64)
+    }
+}
+
+test "v1b finding 14 tab walks skip inert containers and menu clicks use panel rect" {
+    provide { ui.WindowHost } {
+        let root_id = ui.Id.root().child("player-root").child("root")
+        let bar_id = player_transport_bar_id()
+        let overlays_id = ui.Id.root().child("player-root").child("overlays")
+        let scrim_id = overlays_id
+            .child("transport-menu-backdrop")
+            .child("transport-menu-scrim")
+        let panel_bg_id = overlays_id
+            .child("transport-menu-backdrop")
+            .child("transport-menu-panel")
+            .child("transport-menu-panel-bg")
+
+        let state = player_transport_test_state(false)
+        state.vp_w = 320.0f32
+        state.vp_h = 180.0f32
+        let scene = player_controls_scene_open(state)
+        let visited: Vec<ui.Id> = []
+        for _ in 0..24u64 {
+            scene.input_with(
+                mut state,
+                .Key { key: ui.KeyIn.Tab, mods: ui.Mods {} },
+                player_controls_scene_draw,
+                player_controls_scene_on,
+            )
+            let focused: ui.Id = scene.focused()
+            assert focused != root_id
+            assert focused != bar_id
+            assert focused != overlays_id
+            visited.push(focused)
+        }
+        assert visited.contains(player_transport_play_id())
+
+        let menu_state = player_transport_test_state(false)
+        menu_state.vp_w = 320.0f32
+        menu_state.vp_h = 180.0f32
+        menu_state.transport.active_menu = .Speed
+        menu_state.overlays.open(.Menu)
+        let menu_scene = player_controls_scene_open(menu_state)
+        ui.dispatch_with(
+            mut menu_scene,
+            mut menu_state,
+            .FocusNode { id: player_menu_first_item_id(.Speed, menu_state) },
+            player_controls_scene_draw,
+            player_controls_scene_on,
+        )
+        let menu_visited: Vec<ui.Id> = []
+        for _ in 0..16u64 {
+            menu_scene.input_with(
+                mut menu_state,
+                .Key { key: ui.KeyIn.Tab, mods: ui.Mods {} },
+                player_controls_scene_draw,
+                player_controls_scene_on,
+            )
+            let focused: ui.Id = menu_scene.focused()
+            assert focused != scrim_id
+            assert focused != panel_bg_id
+            menu_visited.push(focused)
+        }
+        assert menu_visited.contains(
+            player_transport_test_speed_item_id(menu_state, 250u32),
+        )
+
+        let click_state = player_transport_test_state(false)
+        click_state.vp_w = 320.0f32
+        click_state.vp_h = 180.0f32
+        let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+        defer runner.close()
+        player_transport_test_open_runner(mut runner, mut click_state)
+        player_transport_test_click_id(
+            mut runner,
+            mut click_state,
+            player_transport_speed_btn_id(),
+        )
+        assert click_state.transport.active_menu is .Speed
+        let panel_r = player_transport_test_rect(
+            mut runner,
+            player_menu_panel_id(),
+        ) ?? ui.Rect.zero()
+        assert player_v1b_inside(panel_r, 320.0f32, 180.0f32)
+        player_transport_test_click_at(
+            mut runner,
+            mut click_state,
+            panel_r.x + 2.0f32,
+            panel_r.y + 2.0f32,
+        )
+        assert click_state.transport.active_menu is .Speed
+        assert click_state.overlays.topmost() is .Some(.Menu)
+        player_transport_test_click_at(
+            mut runner,
+            mut click_state,
+            panel_r.x + panel_r.w + 20.0f32,
+            panel_r.y + 20.0f32,
+        )
+        assert click_state.transport.active_menu is .None
+        assert click_state.overlays.topmost() is .None
+    }
+}

@@ -1,0 +1,416 @@
+namespace bobine.pipeline
+
+priv fn player_v10_text(host: u64, text: str) needs { ui.WindowHost } {
+    for i in 0..text.len() {
+        let code: i32 = text.byte(i).to_i32()
+        player_transport_test_post(
+            host,
+            ui.engine.EV_TEXT,
+            0u64,
+            0i64,
+            code.to_i64(),
+        )
+    }
+}
+
+priv fn player_v10_live_text(state: PlayerState) -> str {
+    let w = ui.Scene.open<PlayerMsg>(256u64, state.vp_w, state.vp_h)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(state, mut sh, ui.OutlineText {}, player_controls_scene_draw)
+    w.a11y.speak(player_transport_live_id())
+}
+
+priv fn player_v10_process_pending(
+    runner: ui.app.Runner<PlayerWinId, PlayerMsg>,
+    mut state: PlayerState,
+) -> PlayerStepOutcome needs {
+    bobine.audio.AudioWake,
+    std.sys.HostTelemetry,
+} {
+    let bridge = std.sync.Shared.new_mutex<PlayerShared>(PlayerShared {
+        generation: state.session.generation
+        audio_opened: true
+        audio_paused: true
+        audio_init_done: true
+    })
+    defer std.sync.Shared.release_mutex<PlayerShared>(move bridge)
+    let cmd_ch = std.sync.Channel.new<PlayerAudioCmd>(16u64)
+    defer std.sync.Channel.release<PlayerAudioCmd>(move cmd_ch)
+    let audio_pkt_q: Option<BoundedQueue<PlayerPacket>> = .None
+    defer player_release_optional_queue(move audio_pkt_q)
+    player_process_pending_actions(runner, mut state, bridge, cmd_ch, audio_pkt_q)
+}
+
+priv fn player_v10_settle(
+    mut runner: ui.app.Runner<PlayerWinId, PlayerMsg>,
+    mut state: PlayerState,
+) needs { ui.WindowHost, bobine.browser.DirReader } {
+    let _ = player_transport_test_turn(mut runner, mut state)
+    player_v4_control_turn(mut runner, mut state)
+    player_transport_test_redraw(mut runner, mut state)
+}
+
+priv fn player_v10_focus_node(
+    mut runner: ui.app.Runner<PlayerWinId, PlayerMsg>,
+    mut state: PlayerState,
+    id: ui.Id,
+) needs { ui.WindowHost } {
+    assert runner.send(mut state, .Main, .FocusNode { id: id }, player_handle_msg)
+    let _ = player_transport_test_turn(mut runner, mut state)
+    player_transport_test_redraw(mut runner, mut state)
+    assert player_transport_test_focus(mut runner) == id
+}
+
+priv fn player_v10_open_shortcuts(
+    mut runner: ui.app.Runner<PlayerWinId, PlayerMsg>,
+    mut state: PlayerState,
+    host: u64,
+) needs { ui.WindowHost, bobine.browser.DirReader } {
+    player_transport_test_key(host, 44i32, 1u32)
+    player_v10_settle(mut runner, mut state)
+    assert state.shortcuts_panel_open
+    assert state.overlays.topmost() is .Some(.Menu)
+}
+
+priv fn player_v10_capture_repeat_case(start_key: i32)
+    needs { ui.WindowHost, bobine.browser.DirReader } {
+    let state = player_transport_test_state(false)
+    let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+    defer runner.close()
+    player_transport_test_open_runner(mut runner, mut state)
+    let host: u64 = runner.window_handle(.Main)
+    player_v10_open_shortcuts(mut runner, mut state, host)
+    let rebind0: ui.Id = player_controls_shortcuts_dialog_id()
+        .child("shortcuts-list")
+        .index(state.shortcuts_session_id * 32u64 + 1u64)
+        .child("shortcut-rebind")
+    player_v10_focus_node(mut runner, mut state, rebind0)
+    assert state.shortcuts.primary_label(.SeekBack) == "Left"
+    player_transport_test_key(host, start_key, 0u32)
+    player_v10_settle(mut runner, mut state)
+    assert state.shortcuts.is_capturing()
+    assert state.shortcuts.capture_target is .Some(cmd)
+        && cmd == .SeekBack
+    assert state.overlays.topmost() is .Some(.ShortcutCapture)
+
+    player_transport_test_key(host, start_key, ui.engine.MOD_REPEAT)
+    player_v10_settle(mut runner, mut state)
+    assert state.shortcuts.is_capturing()
+    assert state.overlays.topmost() is .Some(.ShortcutCapture)
+    assert state.shortcuts.primary_label(.SeekBack) == "Left"
+
+    let other_key: i32 = if start_key == ui.engine.HOST_KEY_SPACE {
+        ui.engine.HOST_KEY_ENTER
+    } else {
+        ui.engine.HOST_KEY_SPACE
+    }
+    player_transport_test_key(host, other_key, ui.engine.MOD_REPEAT)
+    player_v10_settle(mut runner, mut state)
+    assert state.shortcuts.is_capturing()
+    assert state.shortcuts.primary_label(.SeekBack) == "Left"
+
+    player_v10_text(host, "z")
+    player_v10_settle(mut runner, mut state)
+    assert !state.shortcuts.is_capturing()
+    let .Some(binding) = state.shortcuts.binding_for(.SeekBack) else {
+        assert false
+        return
+    }
+    assert binding.primary.key_code == 'z'
+}
+
+test "v10 b1 shortcut capture ignores repeated space and enter" {
+    provide { ui.WindowHost } {
+        provide { bobine.browser.DirReader.Memory(player_browser_queue_tree()) } {
+            player_v10_capture_repeat_case(ui.engine.HOST_KEY_SPACE)
+            player_v10_capture_repeat_case(ui.engine.HOST_KEY_ENTER)
+        }
+    }
+}
+
+priv fn player_v10_same_batch_open_shortcuts(
+    host: u64,
+    tail_key: i32,
+    tail_mods: u32,
+) needs { ui.WindowHost } {
+    player_transport_test_key(host, 44i32, 1u32)
+    for _ in 0..3u64 {
+        player_transport_test_key(host, ui.engine.HOST_KEY_TAB, 0u32)
+    }
+    player_transport_test_key(host, tail_key, 0u32)
+    player_transport_test_key(host, tail_key, ui.engine.MOD_REPEAT)
+}
+
+priv fn player_v10_same_batch_close_space_case()
+    needs { ui.WindowHost, bobine.browser.DirReader } {
+    let state = player_transport_test_state(false)
+    let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+    defer runner.close()
+    player_transport_test_open_runner(mut runner, mut state)
+    let host: u64 = runner.window_handle(.Main)
+    player_v10_same_batch_open_shortcuts(
+        host,
+        ui.engine.HOST_KEY_SPACE,
+        0u32,
+    )
+    player_v10_settle(mut runner, mut state)
+    assert !state.shortcuts_panel_open
+    assert !state.overlays.has_any()
+    assert !state.pending_toggle_pause
+    assert !state.pending_pause && !state.pending_resume
+}
+
+priv fn player_v10_same_batch_browser_case()
+    needs { ui.WindowHost, bobine.browser.DirReader } {
+    let state = player_transport_test_state(false)
+    state.film_path = std.path.OsPath.from_str("/dir/film.mkv")
+    let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+    defer runner.close()
+    player_transport_test_open_runner(mut runner, mut state)
+    let host: u64 = runner.window_handle(.Main)
+    player_v4_open_modal_via_overflow(
+        mut runner,
+        mut state,
+        "menu-open-file",
+    )
+    assert state.file_browser.open
+    player_v10_text(host, "a")
+    player_v10_settle(mut runner, mut state)
+    assert state.file_browser.query == "a"
+    player_v10_same_batch_open_shortcuts(
+        host,
+        ui.engine.HOST_KEY_SPACE,
+        0u32,
+    )
+    player_v10_settle(mut runner, mut state)
+    assert !state.shortcuts_panel_open
+    assert state.file_browser.open
+    assert state.overlays.topmost() is .Some(.FileBrowser)
+    assert state.file_browser.query == "a"
+    assert state.browser_query_field.value == "a"
+}
+
+priv fn player_v10_same_batch_palette_enter_case()
+    needs { ui.WindowHost, bobine.browser.DirReader } {
+    let state = player_transport_test_state(false)
+    let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+    defer runner.close()
+    player_transport_test_open_runner(mut runner, mut state)
+    let host: u64 = runner.window_handle(.Main)
+    player_v5_open_palette_ctrl_k(mut runner, mut state, host)
+    player_v10_text(host, "mute")
+    player_v10_settle(mut runner, mut state)
+    assert state.palette.query == "mute"
+    player_v10_same_batch_open_shortcuts(
+        host,
+        ui.engine.HOST_KEY_ENTER,
+        0u32,
+    )
+    player_v10_settle(mut runner, mut state)
+    assert !state.shortcuts_panel_open
+    assert state.palette.open
+    assert state.palette.query == "mute"
+    assert !state.pending_mute_toggle
+    assert !state.pending_toggle_pause
+}
+
+priv fn player_v10_same_batch_rebind_case()
+    needs { ui.WindowHost, bobine.browser.DirReader } {
+    let state = player_transport_test_state(false)
+    let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+    defer runner.close()
+    player_transport_test_open_runner(mut runner, mut state)
+    let host: u64 = runner.window_handle(.Main)
+    player_transport_test_key(host, 44i32, 1u32)
+    for _ in 0..6u64 {
+        player_transport_test_key(host, ui.engine.HOST_KEY_TAB, 0u32)
+    }
+    player_transport_test_key(host, ui.engine.HOST_KEY_SPACE, 0u32)
+    player_transport_test_key(host, ui.engine.HOST_KEY_SPACE, ui.engine.MOD_REPEAT)
+    player_v10_settle(mut runner, mut state)
+    assert state.shortcuts.is_capturing()
+    assert state.shortcuts.capture_target is .Some(cmd)
+        && cmd == .SeekBack
+    assert state.overlays.topmost() is .Some(.ShortcutCapture)
+    assert state.shortcuts.primary_label(.SeekBack) == "Left"
+    assert !state.pending_toggle_pause
+}
+
+test "v10 b2 held space and enter through pending shortcuts replay stay inert" {
+    provide { ui.WindowHost } {
+        provide { bobine.browser.DirReader.Memory(player_browser_queue_tree()) } {
+            player_v10_same_batch_close_space_case()
+            player_v10_same_batch_browser_case()
+            player_v10_same_batch_palette_enter_case()
+            player_v10_same_batch_rebind_case()
+        }
+    }
+}
+
+priv fn player_v10_scripted_seek_fixture_case()
+    needs {
+        std.sys.Env,
+        std.sys.Fs,
+        ui.WindowHost,
+        std.sys.HostTelemetry,
+        bobine.codec.FfmpegRaw,
+        bobine.audio.AudioWake,
+    } fails { bobine.pipeline.PlayerError } {
+    let env_dir: str = player_test_env_lib_dir()
+    if env_dir.len() == 0u64 {
+        assert env_dir.len() == 0u64
+        return
+    }
+    let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+    defer runner.close()
+    let film = player_probe_film(
+        std.path.OsPath.from_str("fixtures/silent-h264.mp4"),
+        env_dir,
+    )?
+    assert film.duration_ns is .Some(duration) && duration == 3_000_000_000u64
+    let state = player_transport_test_state(false)
+    player_apply_film_metadata(mut state, film)
+    assert state.duration_ns is .Some(duration)
+        && duration == 3_000_000_000u64
+    state.scripted_seek_target_ns = .Some(5_000_000_000i64)
+    state.scripted_second_seek_delta_ns = -2_000_000_000i64
+    let cmds = ui.Cmds.new<PlayerMsg>()
+    player_handle_msg(mut state, .SeekAt, mut cmds)
+    assert state.pending_seek_abs_ns is .Some(abs)
+        && abs == 3_000_000_000i64
+    assert state.transport.live_status == "Seek to 00:03"
+    player_handle_msg(mut state, .SecondSeekAt, mut cmds)
+    assert state.pending_seek_abs_ns is .Some(abs)
+        && abs == 1_000_000_000i64
+    assert state.pending_seek_delta_ns == 0i64
+    assert state.pending_seek_deltas.is_empty()
+    assert state.transport.live_status == "Seek to 00:01"
+    let outcome = player_v10_process_pending(runner, mut state)
+    assert outcome is .Seek { target_ns: target }
+        && target == 1_000_000_000i64
+}
+
+priv fn player_v10_scripted_seek_ten_second_case()
+    needs {
+        ui.WindowHost,
+        bobine.audio.AudioWake,
+        std.sys.HostTelemetry,
+    } {
+    let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+    defer runner.close()
+    let state = player_transport_test_state(false)
+    state.duration_ns = .Some(10_000_000_000u64)
+    state.scripted_seek_target_ns = .Some(15_000_000_000i64)
+    let cmds = ui.Cmds.new<PlayerMsg>()
+    player_handle_msg(mut state, .SeekAt, mut cmds)
+    assert state.pending_seek_abs_ns is .Some(abs)
+        && abs == 10_000_000_000i64
+    assert state.transport.live_status == "Seek to 00:10"
+    player_handle_msg(mut state, .SeekBack, mut cmds)
+    assert state.pending_seek_abs_ns is .Some(abs)
+        && abs == 5_000_000_000i64
+    assert state.pending_seek_delta_ns == 0i64
+    assert state.pending_seek_deltas.is_empty()
+    assert state.transport.live_status == "Seek to 00:05"
+    let outcome = player_v10_process_pending(runner, mut state)
+    assert outcome is .Seek { target_ns: target }
+        && target == 5_000_000_000i64
+}
+
+test "v10 a1 a2 scripted seeks clamp and compose chronologically" {
+    let wake = bobine.audio.FakeWakeState.new()
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        ui.WindowHost,
+        std.tasks.PoolTasks,
+        std.sys.HostTelemetry.Live,
+        bobine.codec.FfmpegRaw,
+        bobine.audio.AudioWake.Fake(move wake),
+    } {
+        player_v10_scripted_seek_fixture_case()?
+        player_v10_scripted_seek_ten_second_case()
+    }
+}
+
+test "v10 a2 scripted mute and speed update live a11y status" {
+    let state = player_transport_test_state(false)
+    let cmds = ui.Cmds.new<PlayerMsg>()
+    state.scripted_speed_milli = 3000u32
+    player_handle_msg(mut state, .SpeedAt, mut cmds)
+    assert state.pending_speed_milli is .Some(rate) && rate == 3000u32
+    assert player_v10_live_text(state) == "Speed 3.0x, text"
+    state.scripted_second_speed_milli = 4000u32
+    player_handle_msg(mut state, .SecondSpeedAt, mut cmds)
+    assert state.pending_speed_milli is .Some(rate) && rate == 4000u32
+    assert player_v10_live_text(state) == "Speed 4.0x, text"
+    player_handle_msg(mut state, .MuteAt, mut cmds)
+    assert state.pending_mute_toggle
+    assert player_v10_live_text(state) == "Muted, text"
+    player_handle_msg(mut state, .MuteAt, mut cmds)
+    assert !state.pending_mute_toggle
+    assert player_v10_live_text(state) == "Unmuted, text"
+}
+
+priv fn player_v10_menu_wrap_case(menu: PlayerTransportMenu)
+    needs { ui.WindowHost } {
+    let state = player_transport_test_state(false)
+    let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+    defer runner.close()
+    player_transport_test_open_runner(mut runner, mut state)
+    let host: u64 = runner.window_handle(.Main)
+    assert runner.send(
+        mut state,
+        .Main,
+        .TransportToggleMenu { menu: menu },
+        player_handle_msg,
+    )
+    let _ = player_transport_test_turn(mut runner, mut state)
+    player_transport_test_redraw(mut runner, mut state)
+    assert state.transport.active_menu == menu
+    assert state.overlays.topmost() is .Some(.Menu)
+    let first_id: ui.Id = player_menu_first_item_id(menu, state)
+    let close_id: ui.Id = player_menu_close_id()
+    assert close_id != player_overlays_id()
+    assert player_transport_test_focus(mut runner) == first_id
+    assert player_transport_test_speak(mut runner, close_id)
+        .contains("Close, button")
+
+    let shift_repeat_mods: u32 = 2u32 | ui.engine.MOD_REPEAT
+    player_transport_test_key(host, ui.engine.HOST_KEY_TAB, shift_repeat_mods)
+    let _ = player_transport_test_turn(mut runner, mut state)
+    player_transport_test_redraw(mut runner, mut state)
+    let after_repeat: ui.Id = player_transport_test_focus(mut runner)
+    assert after_repeat != player_overlays_id()
+    assert after_repeat == first_id
+
+    player_transport_test_key(host, ui.engine.HOST_KEY_TAB, 2u32)
+    let _ = player_transport_test_turn(mut runner, mut state)
+    player_transport_test_redraw(mut runner, mut state)
+    let wrapped_close: ui.Id = player_transport_test_focus(mut runner)
+    assert wrapped_close == close_id
+    assert wrapped_close != player_overlays_id()
+
+    player_transport_test_key(host, ui.engine.HOST_KEY_TAB, ui.engine.MOD_REPEAT)
+    let _ = player_transport_test_turn(mut runner, mut state)
+    player_transport_test_redraw(mut runner, mut state)
+    let repeat_on_close: ui.Id = player_transport_test_focus(mut runner)
+    assert repeat_on_close != player_overlays_id()
+    assert repeat_on_close == close_id
+
+    player_transport_test_key(host, ui.engine.HOST_KEY_TAB, 0u32)
+    let _ = player_transport_test_turn(mut runner, mut state)
+    player_transport_test_redraw(mut runner, mut state)
+    let wrapped_first: ui.Id = player_transport_test_focus(mut runner)
+    assert wrapped_first == first_id
+    assert wrapped_first != player_overlays_id()
+}
+
+test "v10 a3 transport menus wrap tab focus between first item and close" {
+    provide { ui.WindowHost } {
+        player_v10_menu_wrap_case(.Speed)
+        player_v10_menu_wrap_case(.AudioTracks)
+        player_v10_menu_wrap_case(.Overflow)
+    }
+}

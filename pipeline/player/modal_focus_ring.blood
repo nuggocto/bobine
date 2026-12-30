@@ -331,9 +331,23 @@ priv fn player_handoff_focus_is_shortcuts_button(focus: PlayerHandoffFocus) -> b
 
 priv fn player_field_op_is_space(op: PlayerFieldOp) -> bool {
     match op {
-        .Type { text, time_ns: _, mods } => {
+        .Type { text, time_ns: _, mods, repeat: _ } => {
             !mods.shift && !mods.cmd && !mods.ctrl && !mods.opt && text == " "
         }
+        _ => false
+    }
+}
+
+priv fn player_field_op_is_repeated_space(op: PlayerFieldOp) -> bool {
+    match op {
+        .Type { text, time_ns: _, mods: _, repeat } => repeat && text == " ",
+        _ => false
+    }
+}
+
+priv fn player_field_op_is_non_repeat_type(op: PlayerFieldOp) -> bool {
+    match op {
+        .Type { text: _, time_ns: _, mods: _, repeat } => !repeat,
         _ => false
     }
 }
@@ -515,5 +529,98 @@ priv fn player_handoff_focus_target_id(
             index,
         )
         .BrowserNone | .PaletteNone | .ShortcutsNone | .Default => ui.Id.none()
+    }
+}
+
+priv fn player_modal_resolve_browser_entry_focus(
+    state: PlayerState,
+    dir: std.path.OsPath,
+    name_bytes: Vec<u8>,
+) -> PlayerHandoffFocus {
+    if !std.bytes.eq(dir.view_of(), state.file_browser.current_dir.view_of()) {
+        return .BrowserNone
+    }
+    let (start, end) = player_handoff_browser_window(state)
+    let pos: u64 = start
+    while pos < end {
+        let entry_index: u64 = state.file_browser.filtered_indices[pos]
+        if entry_index < state.file_browser.entries.len()
+            && std.bytes.eq(
+                state.file_browser.entries[entry_index].name_bytes.view_of(),
+                name_bytes.view_of(),
+            ) {
+            return .BrowserRow { pos: pos }
+        }
+        pos += 1u64
+    }
+    .BrowserNone
+}
+
+priv fn player_modal_resolve_palette_command_focus(
+    state: PlayerState,
+    cmd: bobine.controls.CommandId,
+) -> PlayerHandoffFocus {
+    let (start, end) = player_handoff_palette_window(state)
+    let pos: u64 = start
+    while pos < end {
+        if state.palette.matches[pos].command == cmd {
+            return .PaletteRow { pos: pos }
+        }
+        pos += 1u64
+    }
+    .PaletteNone
+}
+
+priv fn player_modal_apply_button_focus(
+    mut state: PlayerState,
+    mut r: PlayerModalReplayState,
+    focus: PlayerHandoffFocus,
+    session_id: u64,
+    identity: PlayerModalButtonIdentity,
+) {
+    if player_handoff_focus_is_browser_button(focus) {
+        if r.browser_session_open
+            && !r.palette_session_open
+            && !r.shortcuts_session_open
+            && (session_id == 0u64
+                || session_id == r.active_browser_session_id) {
+            let target: PlayerHandoffFocus = match identity.clone() {
+                .BrowserEntry { dir, name_bytes } => {
+                    player_modal_resolve_browser_entry_focus(
+                        state,
+                        dir,
+                        name_bytes,
+                    )
+                }
+                _ => focus,
+            }
+            r.handoff_focus = target
+            r.handoff_focus_explicit = true
+            state.browser_query_focused = false
+        }
+    } else if player_handoff_focus_is_palette_button(focus) {
+        if r.palette_session_open
+            && !r.shortcuts_session_open
+            && (session_id == 0u64
+                || session_id == r.active_palette_session_id) {
+            let target: PlayerHandoffFocus = match identity.clone() {
+                .PaletteCommand { cmd } => {
+                    player_modal_resolve_palette_command_focus(state, cmd)
+                }
+                _ => focus,
+            }
+            r.handoff_focus = target
+            r.handoff_focus_explicit = true
+            state.palette_query_focused = false
+        }
+    } else if player_handoff_focus_is_shortcuts_button(focus) {
+        if r.shortcuts_session_open
+            && !state.shortcuts.is_capturing()
+            && !r.handoff_capture_active
+            && (session_id == 0u64
+                || session_id == r.active_shortcuts_session_id) {
+            r.handoff_focus = focus
+            r.handoff_focus_explicit = true
+        }
     }
 }

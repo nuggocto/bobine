@@ -52,7 +52,9 @@ priv fn player_epoch(
     state.paused_target_deadline_ns = 0u64
     state.paused_target_retry_ns = .None
     state.pending_speed_change = .None
-    state.pending_step_forward_count = 0u64
+    if !start_paused {
+        state.pending_step_forward_count = 0u64
+    }
     state.paused_step_realign_ns = .None
     state.next_frame_deadline_ns = .None
     state.last_shown_end_ns = .None
@@ -302,84 +304,6 @@ priv fn player_epoch(
     outcome
 }
 
-priv fn player_probe_step(
-    mut runner: ui.app.Runner<PlayerWinId, PlayerMsg>,
-    mut state: PlayerState,
-    probe_slot: std.sync.Shared<std.sync.Mutex<PlayerProbeSlot>>,
-) -> bool needs { ui.WindowHost } {
-    if !state.probe_active {
-        return false
-    }
-    let empty_outcome: Option<PlayerProbeOutcome> = .None
-    let probe_outcome_opt: Option<PlayerProbeOutcome> =
-        std.sync.Shared.with_mutex<PlayerProbeSlot, Option<PlayerProbeOutcome>>(
-            probe_slot,
-            |mut slot: PlayerProbeSlot| -> Option<PlayerProbeOutcome> {
-                std.mem.replace(mut slot.result, empty_outcome)
-            },
-        )
-    let keep_polling: bool = true
-    match move probe_outcome_opt {
-        .Some(probe_outcome) => {
-            if player_probe_outcome_matches(state, probe_outcome.open_id) {
-                keep_polling = false
-                let already_open: bool = state.file_browser.open
-                    && state.overlays.is_open(.FileBrowser)
-                let restore_focus: bool = probe_outcome.interactive
-                    && probe_outcome.result.is_err()
-                    && !already_open
-                if player_apply_probe_outcome(mut state, move probe_outcome) {
-                    return true
-                }
-                if restore_focus {
-                    let _ = runner.send(
-                        mut state,
-                        .Main,
-                        .BrowserRestoreFocus,
-                        player_handle_msg,
-                    )
-                }
-                runner.invalidate(.Main)
-            }
-        }
-        .None => ()
-    }
-    if keep_polling {
-        state.probe_poll_at_ns = .Some(std.u64.saturating_add(
-            player_current_runner_ns(runner),
-            PLAYER_PROBE_POLL_NS,
-        ))
-    }
-    false
-}
-
-priv fn player_runner_control_turn(
-    mut runner: ui.app.Runner<PlayerWinId, PlayerMsg>,
-    mut state: PlayerState,
-    probe_slot: std.sync.Shared<std.sync.Mutex<PlayerProbeSlot>>,
-    probe_req_ch: std.sync.Channel<u8>,
-    cfg: PlayerConfig,
-) -> bool needs { bobine.browser.DirReader, ui.WindowHost } {
-    if player_runner_step_modal_ops(
-        mut runner,
-        mut state,
-        probe_slot,
-        probe_req_ch,
-        cfg,
-    ) {
-        runner.invalidate(.Main)
-    }
-    let replacing: bool = player_probe_step(mut runner, mut state, probe_slot)
-    let had_batch_modal: bool = state.palette_opened_in_batch || state.browser_opened_in_batch
-    state.palette_opened_in_batch = false
-    state.browser_opened_in_batch = false
-    if had_batch_modal {
-        runner.invalidate(.Main)
-    }
-    state.query_blurred_in_batch = false
-    replacing
-}
-
 priv fn player_event_loop(
     mut runner: ui.app.Runner<PlayerWinId, PlayerMsg>,
     mut state: PlayerState,
@@ -456,7 +380,9 @@ priv fn player_event_loop(
             cfg,
         )
         match step {
-            .Ok => ()
+            .Ok => {
+                player_sync_transport_after_turn(mut runner, mut state)
+            }
             .Quit => {
                 outcome = .Quit
                 break
@@ -495,7 +421,7 @@ priv fn player_event_loop(
 
 priv fn player_run_ui(
     cfg: PlayerConfig,
-    move initial_film: PlayerFilm,
+    move initial_film: Option<PlayerFilm>,
 ) -> Result<PlayerReport, PlayerError> needs {
     std.sys.Fs,
     ui.WindowHost,
@@ -506,74 +432,104 @@ priv fn player_run_ui(
     bobine.audio.AudioWake,
     bobine.browser.DirReader,
 } {
+    let has_initial_film: bool = initial_film is .Some(_)
     let session = bobine.playback.PlaybackSession.new()
-    let open_id: u64 = bobine.playback.begin_open(mut session)
-    if !bobine.playback.probe_succeeded(mut session, open_id, 0i64) {
-        return .Err(.InvalidConfig)
+    let open_id: u64 = 0u64
+    if has_initial_film {
+        open_id = bobine.playback.begin_open(mut session)
+        if !bobine.playback.probe_succeeded(mut session, open_id, 0i64) {
+            return .Err(.InvalidConfig)
+        }
     }
     let baseline = std.sys.HostTelemetry.sample()
     let baseline_wall: u64 = std.perf.now_ns()
-    let start_rate: u32 = if initial_film.has_audio && initial_film.audio_sample_rate > 0u32 {
-        initial_film.audio_sample_rate
+    let start_rate: u32 = if initial_film is .Some(film)
+        && film.has_audio
+        && film.audio_sample_rate > 0u32 {
+        film.audio_sample_rate
     } else {
         48_000u32
     }
-    let clock = player_make_media_clock(0i64, baseline_wall, start_rate, .AudioMaster)
-    clock.rate_milli = cfg.initial_speed_milli
-    let (initial_display_w, initial_display_h) = bobine.video.rotated_dims(
-        initial_film.width,
-        initial_film.height,
-        initial_film.rotation,
-    )
+    let clock = if has_initial_film {
+        let clk = player_make_media_clock(0i64, baseline_wall, start_rate, .AudioMaster)
+        clk.rate_milli = cfg.initial_speed_milli
+        clk
+    } else {
+        let clk = player_make_media_clock(
+            0i64,
+            baseline_wall,
+            48_000u32,
+            .MonotonicFallback,
+        )
+        clk.rate_milli = cfg.initial_speed_milli
+        clk.paused = true
+        clk
+    }
     let runner: ui.app.Runner<PlayerWinId, PlayerMsg> = if cfg.headless {
         ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
     } else {
         ui.app.Runner.open<PlayerWinId, PlayerMsg>()
     }
     let initial_volume = bobine.audio.VolumeControl.new(cfg.initial_volume, cfg.initial_mute)
-    let browser_dir = player_browser_initial_dir(initial_film.path)
+    let browser_dir: std.path.OsPath = if initial_film is .Some(film) {
+        player_browser_initial_dir(film.path)
+    } else {
+        std.path.OsPath.from_str(".")
+    }
+    let browser = bobine.browser.FileBrowserState.new(browser_dir)
+    if !has_initial_film {
+        browser.open_dir(std.path.OsPath.from_str("."))
+    }
+    let overlays = bobine.controls.OverlayStack.new()
+    if !has_initial_film {
+        overlays.open(.FileBrowser)
+    }
+    let vp_w: f32 = if initial_film is .Some(film) {
+        film.width.to_f32()
+    } else {
+        960.0f32
+    }
+    let vp_h: f32 = if initial_film is .Some(film) {
+        film.height.to_f32()
+    } else {
+        540.0f32
+    }
     let state = PlayerState {
         session: session
         clock: clock
         open_id: open_id
-        film_path: initial_film.path.clone()
+        film_path: std.path.OsPath.from_str("")
         theme: cfg.initial_theme
         motion: if cfg.initial_reduced_motion { .Reduced } else { .System }
         shortcuts: bobine.controls.ShortcutMap.defaults()
         palette: bobine.controls.CommandPaletteState.new(
             bobine.controls.ShortcutMap.defaults(),
         )
-        overlays: bobine.controls.OverlayStack.new()
-        file_browser: bobine.browser.FileBrowserState.new(browser_dir)
-        display_path: initial_film.display_path.clone()
-        img_w: initial_film.width
-        img_h: initial_film.height
-        video_edit_start_ns: initial_film.video_edit_start_ns
-        video_edit_end_ns: initial_film.video_edit_end_ns
-        display_width: initial_display_w
-        display_height: initial_display_h
-        rotation: initial_film.rotation
-        format: initial_film.format
-        sar_num: initial_film.sar_num
-        sar_den: initial_film.sar_den
-        duration_ns: initial_film.duration_ns
-        has_audio: initial_film.has_audio
-        available_audio_tracks: initial_film.audio_tracks.clone()
-        active_audio_track: initial_film.active_audio_track
+        overlays: overlays
+        file_browser: browser
         speed_milli: cfg.initial_speed_milli
-        vp_w: initial_film.width.to_f32()
-        vp_h: initial_film.height.to_f32()
+        vp_w: vp_w
+        vp_h: vp_h
         scale: 1.0f32
         volume: initial_volume
         volume_pct: initial_volume.percent
         last_cpu_ns: baseline.proc_cpu_ns
         last_wall_ns: baseline_wall
+        has_film: has_initial_film
+        browser_committed_open: !has_initial_film
+        browser_session_id: if has_initial_film { 0u64 } else { 1u64 }
+        browser_committed_session_id: if has_initial_film { 0u64 } else { 1u64 }
+        browser_next_session_id: if has_initial_film { 1u64 } else { 2u64 }
+        browser_query_focused: !has_initial_film
+    }
+    if initial_film is .Some(film) {
+        player_apply_film_metadata(mut state, film)
     }
     let bridge = std.sync.Shared.new_mutex<PlayerShared>(PlayerShared {
         volume: initial_volume
         speed_milli: cfg.initial_speed_milli
     })
-    let film: PlayerFilm = initial_film
+    let film: Option<PlayerFilm> = initial_film
     let pending_target: i64 = 0i64
     let pending_start_paused: bool = false
     let pending_silent: bool = false
@@ -589,18 +545,27 @@ priv fn player_run_ui(
         })
 
         while !done && loop_error is .None {
-            loop_outcome = player_epoch(
-                mut runner,
-                mut state,
-                bridge,
-                probe_slot,
-                probe_req_ch,
-                film,
-                cfg,
-                pending_target,
-                pending_start_paused,
-                pending_silent,
-            )
+            loop_outcome = match film {
+                .Some(current_film) => player_epoch(
+                    mut runner,
+                    mut state,
+                    bridge,
+                    probe_slot,
+                    probe_req_ch,
+                    current_film,
+                    cfg,
+                    pending_target,
+                    pending_start_paused,
+                    pending_silent,
+                ),
+                .None => player_idle_epoch(
+                    mut runner,
+                    mut state,
+                    probe_slot,
+                    probe_req_ch,
+                    cfg,
+                ),
+            }
             match loop_outcome {
                 .Quit => {
                     done = true
@@ -616,8 +581,21 @@ priv fn player_run_ui(
                     match state.pending_switch_track {
                         .Some(action) => {
                             state.pending_switch_track = .None
-                            film = player_film_apply_audio_action(film, action)
-                            player_apply_film_metadata(mut state, film)
+                            let empty_film: Option<PlayerFilm> = .None
+                            let old_film: Option<PlayerFilm> =
+                                std.mem.replace(mut film, empty_film)
+                            match old_film {
+                                .Some(current_film) => {
+                                    let updated: PlayerFilm =
+                                        player_film_apply_audio_action(
+                                            current_film,
+                                            action,
+                                        )
+                                    player_apply_film_metadata(mut state, updated)
+                                    film = .Some(updated)
+                                }
+                                .None => ()
+                            }
                         }
                         .None => ()
                     }
@@ -628,15 +606,12 @@ priv fn player_run_ui(
                         std.mem.replace(mut state.pending_film, empty_film)
                     match new_film_opt {
                         .Some(new_film) => {
-                            let next_film: PlayerFilm = new_film
-                            player_apply_film_metadata(mut state, next_film)
-                            film = next_film
+                            let next_film: PlayerFilm =
+                                player_begin_replaced_film(mut state, move new_film)
+                            film = .Some(next_film)
                             pending_target = 0i64
                             pending_start_paused = false
                             pending_silent = false
-                            state.reached_ended = false
-                            state.last_shown_pts_ns = .None
-                            state.last_shown_end_ns = .None
                         }
                         .None => {
                             loop_error = .Some(.Aborted)
@@ -692,6 +667,9 @@ priv fn player_run(cfg: PlayerConfig) -> Result<PlayerReport, PlayerError> needs
         || cfg.initial_speed_milli > bobine.resample.MAX_SPEED_MILLI {
         return .Err(.InvalidConfig)
     }
+    if cfg.open_empty {
+        return player_run_ui(cfg, .None)
+    }
     let probe_result = player_probe_film(cfg.path, cfg.ffmpeg_lib_dir)
     let probed = match probe_result {
         .Ok(value) => value
@@ -703,7 +681,7 @@ priv fn player_run(cfg: PlayerConfig) -> Result<PlayerReport, PlayerError> needs
         .Ok(value) => value
         .Err(err) => return .Err(err)
     }
-    player_run_ui(cfg, move film)
+    player_run_ui(cfg, .Some(move film))
 }
 
 pub fn run_player_alsa(cfg: PlayerConfig) -> Result<PlayerReport, PlayerError> needs {

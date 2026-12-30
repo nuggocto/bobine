@@ -35,6 +35,11 @@ fixed-output derivation with the git mirror stripped after `blood pkg fetch`,
 and compiles the default FFmpeg library directory into the binary while
 keeping every FFmpeg library out of `NEEDED` entries; see decision `0007`.
 
+The `pkg/ui` APIs used by Bobine are the Blood `0.0.26` release
+(`refs/tags/v0.0.26`, commit `5e39bf1df33b6f948a10ad29dc8060682bf0233d`).
+Linux shell limitations that still affect live desktop behavior are listed in
+[docs/linux-host-gaps.md](linux-host-gaps.md).
+
 ## Daily workflow
 
 Run these from the repository root:
@@ -58,16 +63,20 @@ point.
   ALSA C shim).
 - `main.blood` + `cli/{options,parse,decode_check,pattern_check}.blood`:
   `cli/options.blood` defines the parsed `CliOptions` record. `main.blood`
-  owns CLI dispatch and the tone, sync-demo, ffv1-demo, and direct film playback
-  (`bobine [--] <file.mkv|file.mp4>`) entry points with headless, report, seek,
+  owns CLI dispatch and the tone, sync-demo, ffv1-demo, and film playback
+  (`bobine [--] [<file.mkv|file.mp4>]`) entry points with headless, report, seek,
   pause, volume/mute, second-open, playback-speed, audio-track, theme
   (`--theme dark|light|high-contrast`), and reduced-motion
-  (`--reduced-motion`) options. `cli/parse.blood` parses raw-byte arguments,
+  (`--reduced-motion`) options. Bare `bobine` with no film path opens the
+  player window directly into the file browser; `--window-demo` opens the test
+  pattern window. `cli/parse.blood` parses raw-byte arguments,
   positional and `--open-second` paths, `--` leading-dash handling, mode
   selection, option validation, `--ffmpeg-lib-dir`, speed bounds
   (`--speed-milli`, `--speed-at-ms`, `--speed-to-milli`), audio track selection
   (`--audio-track`, `--switch-audio-at-ms`, `--switch-audio-track`), and usage
-  errors. Playback paths use raw `OsPath` bytes from `OsPath.from_owned_bytes`.
+  errors. Film-only scripted flags such as `--seek-at-ms`, `--audio-track`,
+  `--open-second`, `--pause-at-ms`, and `--play-to-end` require a film path.
+  Playback paths use raw `OsPath` bytes from `OsPath.from_owned_bytes`.
   `cli/pattern_check.blood` owns the desktop pattern window event loop,
   window-demo, and headless pattern verification. `cli/decode_check.blood` owns
   the `--probe-mkv` and `--decode-check` diagnostics, with `--decode-check`
@@ -91,8 +100,8 @@ point.
   `OverlayStack` Escape dismissal priority, and `ThemeSpec` for Dark, Light,
   and High Contrast themes plus `MotionSetting` system/full/reduced mapping.
 - `packaging/linux/bobine.desktop`: Linux desktop entry for Bobine with
-  video Matroska and MP4 MIME types and `NoDisplay=true` until bare startup
-  opens the browser directly.
+  video Matroska and MP4 MIME types and `NoDisplay=false`, so the desktop
+  launcher opens the player window (and file browser on bare startup).
 - `main_tests.blood`: runs the `ui.app.Runner` lifecycle headlessly through
   `Runner.open_headless`, including image upload, replacement, pixel readback,
   release, quit teardown, sync-demo, ffv1-demo, and playback CLI parsing,
@@ -329,9 +338,12 @@ point.
     drag selection with surviving direction anchors, field-selection override
     flags, verbatim native `ui.FieldChange` changes, browser/palette field
     focus flags sharing a per-turn query-blur flag, browser, palette, and
-    shortcuts session counters, applied volume percentage, and pending
-    relative speed/volume/audio-track command accumulation. Global playback
-    shortcuts are not registered while any overlay is open.
+    shortcuts session counters, applied volume percentage, pending
+    relative speed/volume/audio-track command accumulation, scripted
+    absolute `SeekAt`/`SecondSeekAt` targets clamped to duration with live
+    status announcements, and scripted mute/speed updates applied through the
+    pending-state helpers so their live announcements stay in sync. Global
+    playback shortcuts are not registered while any overlay is open.
   - `clipboard_io.blood`: request/reply clipboard adapter that uses
     `ui.Window.clipboard_read` and `ui.Window.clipboard_write` for windowed
     runs and a deterministic in-memory clipboard when no native clipboard
@@ -359,7 +371,8 @@ point.
     transitions into newly opened browser, palette, and shortcuts dialogs,
     shortcut capture/reset/close/rebind guarded while capture is active,
     shortcut open/dismiss operations recorded chronologically on the modal
-    queue, shortcuts navigation queued while modal work is pending and applied
+    queue with shortcut opening arming Space-repeat suppression,
+    shortcuts navigation queued while modal work is pending and applied
     in chronological order during replay, escape cancelling stray capture,
     escape deferring fullscreen exit while queued modal commands are pending,
     pointer-drag flags left live across replay and cleared on pointer up or
@@ -458,7 +471,8 @@ point.
     feeding for every queued raw key and raw field chord while capture is
     active, shortcut capture key/text feeding during handoff, refresh and
     overlay close on capture completion, shortcut button activation (capture,
-    reset, close), and quit cleanup.
+    reset, close), Space-repeat suppression when opening shortcuts during
+    replay, and quit cleanup.
   - `modal_focus_ring.blood`: the `PlayerHandoffFocus` state machine and exact
     widget-id mapping for browser, palette, and shortcuts focus rings including
     the focusable `overlays` and list containers in native Blood order, windowed
@@ -473,7 +487,9 @@ point.
     bundle, single `PlayerHandoffTarget` mode shared by every modal stream,
     destination-aware palette and shortcuts close-button ids, modal command
     classification, handoff clearing and close-retarget helpers for
-    browser/palette/shortcuts, and the runner-side modal step that sends
+    browser/palette/shortcuts, pre-replay consumption of held Space/Enter key
+    repeats while the shortcuts panel is active and modal work is pending, and
+    the runner-side modal step that sends
     `FocusNode` for an explicit handoff focus target or falls back to browser
     query restore and top-overlay focus after replay.
   - `overlay_keys.blood`: command, session-keyed palette row, and
@@ -547,7 +563,8 @@ point.
     `overlays_ghost.blood`, and `overlays_layout.blood`: responsive browser,
     command palette, and keyboard-shortcuts dialogs with a persistent
     `"overlays"` modal barrier carrying the root input handler while any
-    overlay is open, modal scrims that stay non-blocking, caller-owned text
+    overlay is open and zero-sized when idle so it stays out of Tab order,
+    modal scrims that stay non-blocking, caller-owned text
     fields, one unconditional `v.on_input` handler per search field that
     routes ordinary edits, caret and selection moves, pointer clicks and
     drags, and clipboard operations through the deferred field-op queue so
@@ -573,20 +590,84 @@ point.
     rows highlight the keyboard-selected binding and keep arrow, page, home,
     end, and wheel scrolling clamped on resize while buttons remain reachable
     with Tab and Enter; during key capture the dialog's reset, close, and
-    rebind controls render inert and pointer presses lock focus back to the
+    rebind controls render inert, repeat key events are taken without
+    dispatching capture input, and pointer presses lock focus back to the
     capture control.
-  - `runner.blood`: the event loop drains the chronological modal queue and
-    then runs probe outcomes in the same turn, restores keyboard focus to the
-    reopened browser search field after a failed interactive probe only when
-    the browser was closed, or after a deferred directory entry, and
-    invalidates the main window whenever modal operations or probe failures
-    change visible state.
+  - `transport_state.blood`: pure deterministic transport bar and menu state,
+    pointer-idle hide deadline sync and timers using keyboard-only focus
+    modality while active scrub and volume drags stay visible,
+    extended-control visibility (`>= 760` pt non-compact), frame-step
+    implicit pause state driven by effective playing intent (including Seeking
+    and Buffering), drag pointer tracking, time/speed/sample-rate/track label
+    formatting and combined position/time labels, scrub ratio/time conversion,
+    seekable-duration checks, deterministic menu metrics/panel and bar rects,
+    bounded Audio Tracks visible-row calculation and scroll clamping, and
+    clamped display position with scrub preview, audio-tail clock advance, and
+    paused tail/silent-EOF clock positions.
+  - `transport_wire.blood`: transport message handling, effective pending
+    play/speed/audio-track/volume helpers with intent-aware Seeking and Ended
+    state, modal guards for menu/scrub/reveal actions, unknown-duration scrub
+    guards, live status updates with post-turn repaint on live text changes,
+    repeat-only suppression of Space/Enter after transport button activation,
+    menu selection, palette/browser run, or overlay dismissal,
+    volume percent rounding, menu open/close on `OverlayStack`,
+    audio menu scroll clamping and wheel routing, chronological relative seek
+    step queues, drag-release pointer tracking that clears hover off the bar,
+    authoritative scene pointer probing that keeps retained pointer position
+    and bar hover synchronized across menu close, pointer dismissal, and
+    pointer leave, root focus restoration and repeat suppression when a
+    transport menu closes without an overlay, leaked pending step cleanup on
+    effective play toggles, focus-visible tracking for auto-hide, and
+    continuous pointer-move hide-deadline refresh.
+  - `transport_input.blood`: shared transport pointer geometry and input gates:
+    pointer-in-rect checks, idle input allowance, idle and overlay pointer
+    movement that updates the retained pointer and bar hover only on boundary
+    crossings or initialization without revealing a hidden bar behind an
+    overlay, overlay leave and menu-dismissal pointer
+    replies, repeat-key suppression gates, and menu outside-click/wheel helpers.
+  - `transport_view.blood`: bottom transport bar with play/pause, fixed-width
+    time box, step, mute and volume slider, speed, audio, overflow, and
+    fullscreen controls; primary controls fit from 540 pt wide while secondary
+    step and volume controls appear from 760 pt wide; compact layout places the
+    9 pt tabular time label in a 98 pt field beside the scrubber in Row 1 and
+    leaves the six compact controls alone in Row 2; scrubber, volume, transport
+    button, and empty-canvas open handlers consume held Escape/Enter/Space
+    repeats; 3-second pointer-idle
+    auto-hide while playing with no periodic timer; a visually transparent
+    `transport-live` polite live region that stays in the accessibility tree
+    while the bar is hidden; `View.on_drag` scrubber with coalesced release seek
+    and keyboard seek controls, disabled when duration is unknown or zero with
+    unavailable/disabled semantics; explicit textual `View.describe` values on
+    the scrubber and volume slider; and compact 320x180 button sizing.
+  - `menus_view.blood`: Audio Tracks, Playback Speed, and overflow menus
+    integrated with `OverlayStack` `.Menu`, sized from deterministic viewport
+    metrics; compact or short-viewport 3x3 speed grids and three-button theme
+    rows; viewport-bounded Audio Tracks rows with Prev/page/Next pagination and
+    wheel scrolling; effective pending radio selection; radio/switch/heading
+    accessibility metadata; and direct Tab/Shift+Tab focus wrapping between
+    each menu's first item and `menu-close`, with held wrap-key repeats taken
+    so traversal never stops on the `"overlays"` container. Pointer dismissal
+    uses the computed panel rect on the root overlay handler rather than
+    scrim/panel input containers.
+  - `idle_loop.blood`: probe stepping, the shared runner control turn, and the
+    media-free idle epoch for empty startup that arms duration/exit timers,
+    focuses the browser query on first open, and yields `.Replace` when a
+    probed film is ready.
+  - `runner.blood`: the playback epoch, event loop, metadata and report
+    building, UI runner with empty-startup browser/session initialization, and
+    `run_player_alsa` / `run_player_fake_headless`.
   - `pending_actions.blood`: pause/resume/seek/speed/audio-track/mute/volume
-    pending-action application inside the player step, advancing the pending
-    volume percentage with saturation at 0% and 100% per step before applying
-    it, and advancing audio tracks by the accumulated next-track count modulo
-    the track list so repeated shortcut/palette commands compose
-    chronologically.
+    pending-action application inside the player step with live pause/resume
+    announcements, pausing a Seeking session into phase-paused with a paused
+    target pending so a frame step lands on the seek target instead of playing
+    on, clearing stale pending frame steps when a new user seek starts unless a
+    paused-step realign is active, Ended replay from 0 ns with intent Play,
+    replaced-film live status reset and repaint, chronological
+    absolute-plus-step seek composition clamped at every step, advancing the
+    pending volume percentage with saturation at 0% and 100% per step before
+    applying it, clearing earlier Next Track steps on explicit track selection,
+    and advancing audio tracks from the effective selection modulo the track
+    list so repeated shortcut/palette commands compose chronologically.
   - `probe_slot.blood`: pending probe request/outcome slot, superseding open-id
     matching, stale-result rejection, interactive probe error surfacing that
     reopens a closed browser with the previous selection visible above the
@@ -608,9 +689,6 @@ point.
   - `paused_step.blood`: paused target completion, including immediate blank
     completion inside a leading video edit, releasing stale displayed frames,
     and resuming a shed-audio paused seek through a clean realign seek.
-  - `runner.blood`: task cancellation, playback epochs, event loop, metadata and
-    report building, the UI runner, and `run_player_alsa` /
-    `run_player_fake_headless`.
   - `audio_wsola.blood`: WSOLA scaler lifecycle, source-rate decoded staging,
     output-capped WSOLA/resampler pumping under the 250 ms device PCM ceiling,
     retained-input draining, bounded incremental WSOLA and resampler flush
@@ -625,6 +703,55 @@ point.
     `MediaClock.rebase_audio` wiring, and frame stepping.
   - `player_report.blood`: film metadata application and `PlayerReport`
     construction and report formatting.
+  - `transport_state_tests.blood`, `player_idle_tests.blood`,
+    `player_transport_tests.blood`, `player_transport_v1b_tests.blood`,
+    `player_transport_v2_tests.blood`, `player_transport_v3_tests.blood`,
+    `player_transport_v4_tests.blood`, `player_transport_v5_tests.blood`,
+    `player_transport_v6_tests.blood`, `player_transport_v7_tests.blood`,
+    `player_transport_v8_tests.blood`, `player_transport_v9_tests.blood`,
+    `player_transport_v10_tests.blood`,
+    `player_transport_v11_tests.blood`,
+    and `player_a11y_tape_tests.blood`:
+    deterministic transport label/visibility tests, empty idle timer tests,
+    headless `ui.app.Runner` host-event tests for auto-hide, hover, focus,
+    pause, scrubber drag coalescing and cancel, keyboard scrubber steps, Audio
+    and Speed menus at multiple viewports, overflow themes/motion/commands,
+    outside-panel dismissal using computed rects, fullscreen Escape ordering,
+    modal guards, effective state labels, volume rounding, compact control fit,
+    live multi-audio fixture menu/playback verification, and empty-launch
+    browser-to-playback flow; regression coverage for short-viewport speed and
+    overflow layout, paginated and wheel-scrolled 13-track audio menus,
+    unknown/zero-duration scrub guards, Seeking/Ended play state, video-EOF
+    timeline advance, batched seek and track chronology, delivered slider values
+    and range marks, inert Tab containers, ended transport repaint and live
+    status, Space/Enter menu activation repeat suppression, empty-canvas modal
+    guards, fixed-width controls during volume drag, hidden-bar and menu-close
+    pointer hover tracking, resize focus/drag cleanup, paused audio-tail clock
+    position, chronological relative seek folding, resolved seek/audio track
+    announcements, empty-session report output, and three-tier menu sizing at
+    threshold viewports, drag-off-bar and modal-close hover cleanup, rendered
+    control width versus measured text width from 540 to 960 pt, replaced-film
+    ended announcement reset, step-frame pause announcements, held activation
+    key suppression after modal close, pointer menu dismissal with held
+    activation keys, repeat suppression on focused transport targets and
+    search-field openers, repeat suppression after resize removes a focused
+    extended control, hidden-bar Tab/Shift+Tab reveal retaining Play focus after
+    menu and modal dismissal, menu focus across resize,
+    audio wheel scroll and panel-padding clicks, held Escape after cancelling
+    shortcut capture (including batched capture cancellation keeping Close
+    focused), scene-pointer hover across menu selection and leave,
+    same-batch pause/step leak cleanup, paused-step realign preservation through
+    pause/resume, held transport activation repeats after video clicks, same-batch
+    palette/browser action repeat suppression, stacked modal close focus retarget
+    repeat suppression, volume drag visibility under auto-hide, hidden-bar overlay
+    pointer gating, padding-inclusive threshold layout, and
+    padding-inclusive extended transport row layout, held-capture and pending
+    shortcuts Space/Enter repeat suppression, scripted absolute seek clamping
+    and composition, scripted mute/speed live announcements, transport-menu
+    Tab/Shift+Tab wrapping between the first item and close, plus `Scene.a11y`
+    range/live/radio/switch/heading audits, `ui.Tape` keyboard navigation, and
+    Dark/Light/High Contrast plus reduced-motion rendering with `OutlineText` at
+    both viewport sizes.
   - `player_unit_tests.blood`, `player_live_tests.blood`,
     `player_audio_tests.blood`, `player_edge_tests.blood`,
     `player_probe_tests.blood`, `player_mp4_tests.blood`,
@@ -742,10 +869,21 @@ Run from the repository root after `blood build`:
   audio frame count, and sample rate. Invalid or rejected libraries (including
   `/usr/lib`), missing paths, demux errors, and decoder errors print a typed
   diagnostic to stderr and exit 1.
-- `./bobine [--] <file.mkv|file.mp4> [--device NAME] [--ffmpeg-lib-dir DIR] [--volume N] [--mute] [--headless] [--play-to-end] [--duration-ms N] [--exit-at-ms N] [--pause-at-ms N] [--pause-ms N] [--seek-at-ms N] [--seek-to-ms N | --seek-delta-ms S] [--open-second PATH] [--open-second-at-ms N] [--speed-milli N] [--speed-at-ms N --speed-to-milli N] [--audio-track ID] [--switch-audio-at-ms N --switch-audio-track ID] [--theme dark|light|high-contrast] [--reduced-motion] [--report]`
+- `./bobine [--] [<file.mkv|file.mp4>] [--device NAME] [--ffmpeg-lib-dir DIR] [--volume N] [--mute] [--headless] [--play-to-end] [--duration-ms N] [--exit-at-ms N] [--pause-at-ms N] [--pause-ms N] [--seek-at-ms N] [--seek-to-ms N | --seek-delta-ms S] [--open-second PATH] [--open-second-at-ms N] [--speed-milli N] [--speed-at-ms N --speed-to-milli N] [--audio-track ID] [--switch-audio-at-ms N --switch-audio-track ID] [--theme dark|light|high-contrast] [--reduced-motion] [--report]`
   opens a single local H.264/AAC Matroska or MP4 film and plays it through the
-  UI event loop with the demux, video, and audio workers. Options map directly
-  onto `PlayerConfig`; the `--` marker lets filenames start with `-`, and
+  UI event loop with the demux, video, and audio workers. Without a film path,
+  bare `bobine` opens the player window directly into the Blood file browser
+  with no media threads. Dismissing that browser reveals the empty-canvas
+  `Open File...` button and leaves no playback or hide timers armed.
+  `--window-demo` remains the test pattern window. While playing, the bottom
+  transport bar auto-hides after 3 seconds of pointer idle; moving the pointer
+  over the video or pressing `Tab` reveals it. The scrubber supports pointer
+  drag preview with one seek on release plus Left/Right/Shift+Left/Shift+Right/Home/End
+  keyboard control. The Audio Tracks, Playback Speed, and overflow menus open
+  above the video, close on outside click or `Esc`, and show radio/switch
+  semantics; `Esc` closes a menu before exiting fullscreen. Options map directly
+  onto `PlayerConfig`; film-only scripted flags require a film path, the `--`
+  marker lets filenames start with `-`, and
   positional and `--open-second` paths keep raw OS bytes so non-UTF-8 names
   work. `--volume` accepts 0 to 100, `--seek-to-ms` and `--seek-delta-ms`
   require a positive `--seek-at-ms` and are mutually exclusive, and
@@ -769,11 +907,13 @@ Run from the repository root after `blood build`:
   `Ctrl+Shift+T` cycles the theme, `Ctrl+Shift+M` toggles reduced motion, and
   `Q` quits. `Esc` dismisses the topmost overlay in priority order
   `ShortcutCapture -> Menu -> Palette -> FileBrowser`, leaves fullscreen next,
-  and never quits playback. Queue, report, and playback details live in
-  `pipeline/player/` and decisions `0007` and `0008`. Invalid options, duplicate
-  paths, and mode conflicts print an actionable diagnostic to stderr and exit 2.
-  Missing files and decode errors print an actionable diagnostic to stderr and
-  exit 1.
+  and never quits playback. Toolbar, scrubber, menus, and accessibility design
+  details are recorded in decision `0024`; deterministic transport state and
+  empty startup are in decision `0023`. Queue, report, and playback details
+  live in `pipeline/player/` and decisions `0007` and `0008`. Invalid options,
+  duplicate paths, and mode conflicts print an actionable diagnostic to stderr
+  and exit 2. Missing files and decode errors print an actionable diagnostic to
+  stderr and exit 1.
 - `./bobine --ffv1-demo [--width W] [--height H] [--duration-ms N] [--pause-at-ms N] [--pause-ms N] [--device NAME] [--headless] [--corrupt-once]`
   plays generated 60 fps frames through FFV1 v3 4:2:0 encode and decode,
   `f32x8` SIMD YUV420p-to-RGBA8 conversion, and `Window.upload_image` /
@@ -815,6 +955,22 @@ Run from the repository root after `blood build`:
   `NEEDED` entries), `nix path-info -r ./result | grep ffmpeg-lgpl` (the
   runtime store closure includes the pinned LGPL FFmpeg), and
   `env -u BOBINE_FFMPEG_LIB_DIR ./result/bin/bobine --decode-check fixtures/reference-h264-aac.mkv`.
+
+## Accessibility and Linux host gaps
+
+The player exposes semantic labels and roles for playback controls, seek and
+volume slider ranges, menu radio and switch states, headings, and a polite
+live region for transport status updates. These nodes are verified without a
+display through `ui.Scene.a11y`, `ui.FakeShell`, `ui.OutlineText`, and `ui.Tape`
+in `pipeline/player/player_a11y_tape_tests.blood`.
+
+Blood `0.0.26` still has four Linux host gaps: its AT-SPI screen-reader bridge
+is disabled, OS file drag-and-drop is not wired, `PointerCursor` has no hidden
+variant, and the shell consumes Ctrl+Q, bare F11, and Ctrl+Super+F before app
+key dispatch. Each gap, its effect in Bobine, Bobine's current workaround, and
+a minimal upstream note are in
+[docs/linux-host-gaps.md](linux-host-gaps.md). See decisions `0023` and `0024`
+for transport state/startup and bar/scrubber/menu/accessibility choices.
 
 ## Core design constraints
 

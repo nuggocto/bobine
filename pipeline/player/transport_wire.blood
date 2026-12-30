@@ -1,0 +1,706 @@
+namespace bobine.pipeline
+
+priv fn player_transport_effective_volume_pct(state: PlayerState) -> u8 {
+    match state.pending_volume_pct {
+        .Some(pct) => pct
+        .None => if state.volume.percent != state.volume_pct {
+            state.volume.percent
+        } else {
+            state.volume_pct
+        }
+    }
+}
+
+priv fn player_transport_effective_muted(state: PlayerState) -> bool {
+    if state.pending_mute_toggle {
+        !state.volume.muted
+    } else {
+        state.volume.muted
+    }
+}
+
+priv fn player_transport_effective_playing(state: PlayerState) -> bool {
+    let base: bool = match state.session.state {
+        .Playing | .Draining => true,
+        .Buffering | .Seeking => state.session.intent is .Play,
+        .Paused | .Ended | .Failed | .Opening | .Closing | .Closed => false
+    }
+    if state.pending_resume {
+        return true
+    }
+    if state.pending_pause {
+        return false
+    }
+    if state.pending_toggle_pause {
+        return !base
+    }
+    base
+}
+
+priv fn player_transport_effective_speed_milli(state: PlayerState) -> u32 {
+    match state.pending_speed_milli {
+        .Some(rate) => rate
+        .None => state.speed_milli
+    }
+}
+
+priv fn player_transport_effective_audio_track(state: PlayerState) -> Option<u64> {
+    match state.pending_audio_track {
+        .Some(.Track { track_number }) => .Some(track_number)
+        .Some(.Off) => .None
+        .None => state.active_audio_track
+    }
+}
+
+priv fn player_transport_blocked_by_modal(state: PlayerState) -> bool {
+    state.overlays.topmost() is .Some(_)
+        || !state.pending_modal_ops.is_empty()
+        || state.palette_opened_in_batch
+        || state.browser_opened_in_batch
+}
+
+priv fn player_transport_menu_open(state: PlayerState) -> bool {
+    state.overlays.topmost() is .Some(.Menu)
+        && !state.shortcuts_panel_open
+        && !(state.transport.active_menu is .None)
+}
+
+priv fn player_transport_menu_only_blocking(state: PlayerState) -> bool {
+    player_transport_menu_open(state)
+        && state.pending_modal_ops.is_empty()
+        && !state.palette_opened_in_batch
+        && !state.browser_opened_in_batch
+}
+
+priv fn player_dismiss_transport_menu_for_underlying(
+    mut state: PlayerState,
+    mut cmds: ui.Cmds<PlayerMsg>,
+) {
+    player_close_transport_menu(mut state)
+    player_focus_top_overlay(mut state, mut cmds)
+}
+
+priv fn player_apply_transport_volume_percent(
+    mut state: PlayerState,
+    percent: f32,
+) {
+    let clamped: f32 = if !(percent > 0.0f32) {
+        0.0f32
+    } else if percent >= 100.0f32 {
+        100.0f32
+    } else {
+        percent
+    }
+    let pct: u8 = (clamped + 0.5f32).to_u8()
+    state.pending_volume_pct = .Some(pct)
+    state.transport.live_status = "Volume ${pct}%"
+}
+
+priv fn player_update_pause_live_status(mut state: PlayerState) {
+    state.transport.live_status = if player_transport_effective_playing(state) {
+        "Playing"
+    } else {
+        "Paused"
+    }
+}
+
+priv fn player_update_volume_live_status(mut state: PlayerState) {
+    let pct: u8 = player_transport_effective_volume_pct(state)
+    state.transport.live_status = "Volume ${pct}%"
+}
+
+priv fn player_toggle_pause_pending(mut state: PlayerState) {
+    if state.pending_pause {
+        state.pending_pause = false
+        state.pending_resume = true
+    } else if state.pending_resume {
+        state.pending_resume = false
+        state.pending_pause = true
+    } else {
+        state.pending_toggle_pause = !state.pending_toggle_pause
+    }
+    if player_transport_effective_playing(state) {
+        state.pending_step_forward_count = 0u64
+    }
+    player_update_pause_live_status(mut state)
+}
+
+priv fn player_toggle_mute_pending(mut state: PlayerState) {
+    state.pending_mute_toggle = !state.pending_mute_toggle
+    let muted: bool = player_transport_effective_muted(state)
+    state.transport.live_status = if muted { "Muted" } else { "Unmuted" }
+}
+
+priv fn player_set_pending_speed(mut state: PlayerState, rate_milli: u32) {
+    state.pending_speed_milli = .Some(rate_milli)
+    state.transport.live_status = "Speed ${player_format_speed_milli(rate_milli)}"
+}
+
+priv fn player_apply_theme_and_status(
+    mut state: PlayerState,
+    theme: bobine.controls.ThemeKind,
+) {
+    state.theme = theme
+    state.transport.live_status = "Theme: ${theme.label()}"
+}
+
+priv fn player_cycle_theme(mut state: PlayerState) {
+    player_apply_theme_and_status(mut state, state.theme.next())
+}
+
+priv fn player_toggle_reduced_motion(mut state: PlayerState) {
+    state.motion = state.motion.toggle_reduced()
+    state.transport.live_status = "Motion: ${state.motion.label()}"
+}
+
+priv fn player_close_transport_menu(mut state: PlayerState) {
+    let had_menu: bool = !(state.transport.active_menu is .None)
+    state.transport.active_menu = .None
+    state.transport.scrubbing = false
+    state.transport.scrub_preview_ns = .None
+    state.transport.volume_dragging = false
+    let pointer_over_bar: bool = state.transport.pointer_inside
+        && state.transport.visible
+        && player_transport_point_in_rect(
+            player_transport_bar_rect(state),
+            state.transport.last_pointer_x,
+            state.transport.last_pointer_y,
+        )
+    state.transport.pointer_hovered = pointer_over_bar
+    if had_menu {
+        state.overlays.close(.Menu)
+    }
+}
+
+priv fn player_queue_relative_seek(mut state: PlayerState, delta_ns: i64) {
+    state.pending_step_forward_count = 0u64
+    if state.pending_seek_abs_ns is .Some(abs_ns) {
+        let next_raw: i64 = std.i64.saturating_add(abs_ns, delta_ns)
+        let next: i64 = player_transport_clamp_position_ns(
+            next_raw,
+            state.duration_ns,
+        )
+        state.pending_seek_abs_ns = .Some(next)
+        state.pending_seek_delta_ns = 0i64
+        state.pending_seek_deltas.clear()
+        state.transport.live_status = "Seek to ${player_format_time_ns(next)}"
+    } else {
+        state.pending_seek_delta_ns = std.i64.saturating_add(
+            state.pending_seek_delta_ns,
+            delta_ns,
+        )
+        state.pending_seek_deltas.push(delta_ns)
+    }
+}
+
+priv fn player_audio_track_status_text(action: PlayerAudioTrackAction) -> str {
+    match action {
+        .Track { track_number } => "Audio: Track ${track_number}"
+        .Off => "Audio: Off"
+    }
+}
+
+priv fn player_transport_clear_key_repeat_for(
+    mut state: PlayerState,
+    key: ui.KeyIn,
+) {
+    if key is ui.KeyIn.Space {
+        state.transport.suppress_space_repeat = false
+    } else if key is ui.KeyIn.Enter {
+        state.transport.suppress_enter_repeat = false
+    } else if key is ui.KeyIn.Escape {
+        state.transport.suppress_escape_repeat = false
+    }
+}
+
+priv fn player_reconcile_transport_on_resize(mut state: PlayerState) -> bool {
+    let cleared: bool = false
+    if !player_transport_shows_extended_controls(state.vp_w, state.vp_h) {
+        state.transport.volume_dragging = false
+        match state.transport.focused_control {
+            .Some(control) => {
+                let removed: bool = control == "transport-step"
+                    || control == "transport-vol-down"
+                    || control == "transport-vol-up"
+                    || control == "transport-volume"
+                if removed {
+                    state.transport.focused_control = .None
+                    cleared = true
+                }
+            }
+            .None => ()
+        }
+    }
+    if state.transport.pointer_hovered && state.transport.pointer_inside {
+        state.transport.pointer_hovered = player_transport_point_in_rect(
+            player_transport_bar_rect(state),
+            state.transport.last_pointer_x,
+            state.transport.last_pointer_y,
+        )
+    }
+    cleared
+}
+
+priv fn player_handle_transport_msg(
+    mut state: PlayerState,
+    move msg: PlayerMsg,
+    mut cmds: ui.Cmds<PlayerMsg>,
+) {
+    match move msg {
+        .TransportReveal => {
+            state.transport.reveal_requested = true
+            state.transport.pointer_hovered = false
+        }
+        .TransportRevealAndFocus => {
+            if player_transport_blocked_by_modal(state) {
+                return
+            }
+            state.transport.visible = true
+            state.transport.reveal_requested = true
+            state.transport.hide_deadline_ns = .None
+            let target: ui.Id = if state.has_film {
+                player_transport_play_id()
+            } else {
+                player_transport_open_id()
+            }
+            if state.has_film {
+                state.transport.focused_control = .Some("transport-play")
+            } else {
+                state.transport.focused_control = .Some("transport-open")
+            }
+            state.transport.reveal_focus_pending = true
+            cmds.focus(target)
+        }
+        .TransportHover { hovered } => {
+            state.transport.pointer_hovered = hovered
+            if hovered {
+                if !state.transport.visible {
+                    state.transport.reveal_requested = true
+                }
+                state.transport.hide_deadline_ns = .None
+            }
+        }
+        .TransportPointer { x, y, hovered, reveal } => {
+            if x >= 0.0f32 && y >= 0.0f32 {
+                state.transport.pointer_inside = true
+                state.transport.last_pointer_x = x
+                state.transport.last_pointer_y = y
+            } else {
+                state.transport.pointer_inside = false
+            }
+            state.transport.pointer_hovered = hovered
+            if reveal {
+                state.transport.reveal_requested = true
+            }
+            if hovered {
+                state.transport.hide_deadline_ns = .None
+            }
+        }
+        .TransportPointerLeave => {
+            state.transport.pointer_inside = false
+            state.transport.pointer_hovered = false
+            state.transport.last_pointer_x = -1.0f32
+            state.transport.last_pointer_y = -1.0f32
+        }
+        .TransportClearKeyRepeat { key } => {
+            player_transport_clear_key_repeat_for(mut state, key)
+        }
+        .TransportMenuActivate { action, key } => {
+            let closes_menu: bool = match action {
+                .Close
+                | .AudioTrack { track: _ }
+                | .Speed { rate_milli: _ }
+                | .Command { id: _ } => true,
+                .Theme { theme: _ }
+                | .ToggleReducedMotion
+                | .AudioScroll { delta: _ } => false,
+            }
+            let opens_modal: bool = match action {
+                .Command { id } => id is .OpenFileBrowser
+                    || id is .OpenCommandPalette
+                    || id is .OpenShortcuts,
+                _ => false,
+            }
+            let via_space: bool = key is .Some(k) && k is ui.KeyIn.Space
+            let via_enter: bool = key is .Some(k) && k is ui.KeyIn.Enter
+            if key is .Some(k) {
+                player_transport_clear_key_repeat_for(mut state, k)
+            }
+            let inner: PlayerMsg = player_menu_action_msg(action)
+            player_handle_transport_msg(mut state, inner, mut cmds)
+            if via_space && (closes_menu || opens_modal) {
+                state.transport.suppress_space_repeat = true
+            }
+            if via_enter && closes_menu && !opens_modal {
+                state.transport.suppress_enter_repeat = true
+            }
+            if closes_menu && !opens_modal && (via_space || via_enter) {
+                cmds.focus(player_root_id())
+            }
+        }
+        .TransportControlFocus { control, focused } => {
+            if focused {
+                state.transport.focused_control = .Some(control)
+                state.transport.reveal_focus_pending = false
+                state.transport.visible = true
+                state.transport.hide_deadline_ns = .None
+            } else {
+                let matches: bool = match state.transport.focused_control {
+                    .Some(current) => current == control
+                    .None => false,
+                }
+                if matches {
+                    state.transport.focused_control = .None
+                }
+            }
+        }
+        .TransportAction { action } => {
+            if player_transport_menu_only_blocking(state) {
+                player_dismiss_transport_menu_for_underlying(mut state, mut cmds)
+                return
+            }
+            if player_transport_blocked_by_modal(state) {
+                return
+            }
+            let inner: PlayerMsg = player_transport_action_msg(action)
+            player_handle_msg(mut state, inner, mut cmds)
+        }
+        .TransportActionKey { action, key } => {
+            if key is ui.KeyIn.Space {
+                state.transport.suppress_space_repeat = true
+            } else if key is ui.KeyIn.Enter {
+                state.transport.suppress_enter_repeat = true
+            } else {
+                player_transport_clear_key_repeat_for(mut state, key)
+            }
+            player_handle_transport_msg(
+                mut state,
+                PlayerMsg.TransportAction { action: action },
+                mut cmds,
+            )
+        }
+        .TransportScrubStart { ratio } => {
+            if !player_has_seekable_duration(state.duration_ns) {
+                state.transport.scrubbing = false
+                state.transport.scrub_preview_ns = .None
+                return
+            }
+            if player_transport_menu_only_blocking(state) {
+                player_dismiss_transport_menu_for_underlying(mut state, mut cmds)
+                return
+            }
+            if player_transport_blocked_by_modal(state) || !state.has_film {
+                return
+            }
+            state.transport.scrubbing = true
+            state.transport.visible = true
+            state.transport.hide_deadline_ns = .None
+            state.transport.scrub_preview_ns = .Some(
+                player_scrub_ratio_to_ns(ratio, state.duration_ns),
+            )
+        }
+        .TransportScrubMove { ratio, x: _, y: _ } => {
+            if !player_has_seekable_duration(state.duration_ns) {
+                state.transport.scrubbing = false
+                state.transport.scrub_preview_ns = .None
+                return
+            }
+            if state.transport.scrubbing
+                && state.has_film
+                && !player_transport_blocked_by_modal(state) {
+                state.transport.visible = true
+                state.transport.hide_deadline_ns = .None
+                state.transport.scrub_preview_ns = .Some(
+                    player_scrub_ratio_to_ns(ratio, state.duration_ns),
+                )
+            } else {
+                state.transport.scrubbing = false
+                state.transport.scrub_preview_ns = .None
+            }
+        }
+        .TransportScrubEnd { ratio, x, y } => {
+            player_transport_track_drag_pointer(mut state, x, y)
+            if !player_has_seekable_duration(state.duration_ns) {
+                state.transport.scrubbing = false
+                state.transport.scrub_preview_ns = .None
+                return
+            }
+            let commit: bool = state.transport.scrubbing
+                && state.has_film
+                && !player_transport_blocked_by_modal(state)
+            let target: i64 = player_scrub_ratio_to_ns(ratio, state.duration_ns)
+            state.transport.scrubbing = false
+            state.transport.scrub_preview_ns = .None
+            if commit {
+                state.pending_step_forward_count = 0u64
+                state.pending_seek_abs_ns = .Some(target)
+                state.pending_seek_delta_ns = 0i64
+                state.pending_seek_deltas.clear()
+                state.transport.live_status = "Seek to ${player_format_time_ns(target)}"
+            }
+        }
+        .TransportScrubCancel => {
+            state.transport.scrubbing = false
+            state.transport.scrub_preview_ns = .None
+            state.transport.pointer_hovered = false
+        }
+        .TransportScrubActivate => ()
+        .TransportSeekRatio { ratio } => {
+            if !player_has_seekable_duration(state.duration_ns) {
+                state.transport.scrubbing = false
+                state.transport.scrub_preview_ns = .None
+                return
+            }
+            if player_transport_blocked_by_modal(state) || !state.has_film {
+                return
+            }
+            let target: i64 = player_scrub_ratio_to_ns(ratio, state.duration_ns)
+            state.transport.scrubbing = false
+            state.transport.scrub_preview_ns = .None
+            state.pending_step_forward_count = 0u64
+            state.pending_seek_abs_ns = .Some(target)
+            state.pending_seek_delta_ns = 0i64
+            state.pending_seek_deltas.clear()
+            state.transport.live_status = "Seek to ${player_format_time_ns(target)}"
+        }
+        .TransportSetVolume { percent } => {
+            if player_transport_blocked_by_modal(state) {
+                return
+            }
+            player_apply_transport_volume_percent(mut state, percent)
+        }
+        .TransportVolumeDragStart { percent } => {
+            if player_transport_menu_only_blocking(state) {
+                player_dismiss_transport_menu_for_underlying(mut state, mut cmds)
+                return
+            }
+            if player_transport_blocked_by_modal(state) {
+                return
+            }
+            state.transport.volume_dragging = true
+            state.transport.visible = true
+            state.transport.hide_deadline_ns = .None
+            player_apply_transport_volume_percent(mut state, percent)
+        }
+        .TransportVolumeDragMove { percent, x: _, y: _ } => {
+            if state.transport.volume_dragging
+                && !player_transport_blocked_by_modal(state) {
+                state.transport.visible = true
+                state.transport.hide_deadline_ns = .None
+                player_apply_transport_volume_percent(mut state, percent)
+            }
+        }
+        .TransportVolumeDragEnd { percent, x, y } => {
+            player_transport_track_drag_pointer(mut state, x, y)
+            let apply: bool = state.transport.volume_dragging
+                && !player_transport_blocked_by_modal(state)
+            state.transport.volume_dragging = false
+            if apply {
+                player_apply_transport_volume_percent(mut state, percent)
+            }
+        }
+        .TransportVolumeDragCancel => {
+            state.transport.volume_dragging = false
+            state.transport.pointer_hovered = false
+        }
+        .TransportToggleMenu { menu } => {
+            let same_open: bool = player_transport_menu_only_blocking(state)
+                && state.transport.active_menu == menu
+            if same_open {
+                player_close_transport_menu(mut state)
+                player_focus_top_overlay(mut state, mut cmds)
+                return
+            }
+            if player_transport_blocked_by_modal(state) {
+                return
+            }
+            if !state.has_film && !(menu is .Overflow) {
+                return
+            }
+            if state.shortcuts_panel_open {
+                state.shortcuts_panel_open = false
+                state.shortcuts.cancel_capture()
+                state.overlays.close(.ShortcutCapture)
+            }
+            state.transport.active_menu = menu
+            if menu is .AudioTracks {
+                state.transport.audio_menu_scroll = 0u64
+            }
+            state.overlays.open(.Menu)
+            state.transport.visible = true
+            state.transport.hide_deadline_ns = .None
+            cmds.focus(player_menu_first_item_id(menu, state))
+        }
+        .TransportCloseMenu => {
+            player_close_transport_menu(mut state)
+            player_focus_top_overlay(mut state, mut cmds)
+        }
+        .TransportCloseMenuAt { x, y } => {
+            if x >= 0.0f32 && y >= 0.0f32 {
+                state.transport.pointer_inside = true
+                state.transport.last_pointer_x = x
+                state.transport.last_pointer_y = y
+            }
+            player_close_transport_menu(mut state)
+            player_focus_top_overlay(mut state, mut cmds)
+        }
+        .TransportAudioMenuScroll { delta } => {
+            if player_transport_menu_only_blocking(state)
+                && state.transport.active_menu is .AudioTracks {
+                let total: u64 = state.available_audio_tracks.len()
+                let visible: u64 = player_audio_menu_visible_tracks(state)
+                let current: u64 = player_audio_menu_scroll(state)
+                let previous: u64 = state.transport.audio_menu_scroll
+                let next: u64 =
+                    player_scroll_by_delta(current, delta, total, visible)
+                state.transport.audio_menu_scroll = next
+                if next != previous {
+                    cmds.focus(player_menu_first_item_id(.AudioTracks, state))
+                }
+            }
+        }
+        .TransportSelectAudioTrack { track } => {
+            if !state.has_film {
+                return
+            }
+            let _ = player_switch_audio_track(mut state, track)
+            player_close_transport_menu(mut state)
+            state.transport.live_status = match track {
+                .Some(number) => "Audio: Track ${number}"
+                .None => "Audio: Off"
+            }
+            player_focus_top_overlay(mut state, mut cmds)
+        }
+        .TransportSelectSpeed { rate_milli } => {
+            if !state.has_film {
+                return
+            }
+            player_set_pending_speed(mut state, rate_milli)
+            player_close_transport_menu(mut state)
+            player_focus_top_overlay(mut state, mut cmds)
+        }
+        .TransportSetTheme { theme } => {
+            player_apply_theme_and_status(mut state, theme)
+        }
+        .TransportToggleReducedMotion => {
+            player_toggle_reduced_motion(mut state)
+        }
+        .TransportOverflowCommand { id } => {
+            player_close_transport_menu(mut state)
+            player_focus_top_overlay(mut state, mut cmds)
+            player_execute_command(mut state, id, mut cmds)
+        }
+        _ => ()
+    }
+}
+
+priv fn player_transport_scene_probe(
+    mut runner: ui.app.Runner<PlayerWinId, PlayerMsg>,
+) -> (bool, bool, ui.Id, f32, f32) {
+    let .Some(slot_index) = runner.find_slot(.Main) else {
+        return (false, false, ui.Id.none(), -1.0f32, -1.0f32)
+    }
+    let .Some(slot) = runner.take_slot(slot_index) else {
+        return (false, false, ui.Id.none(), -1.0f32, -1.0f32)
+    }
+    let visible: bool = slot.session.scene.focus_visible()
+    let focus_id: ui.Id = slot.session.scene.eph.focus
+    let px: f32 = slot.session.scene.eph.pointer_x
+    let py: f32 = slot.session.scene.eph.pointer_y
+    runner.restore_slot(slot_index, move slot)
+    (true, visible, focus_id, px, py)
+}
+
+priv fn player_sync_transport_after_turn(
+    mut runner: ui.app.Runner<PlayerWinId, PlayerMsg>,
+    mut state: PlayerState,
+) needs { ui.WindowHost } {
+    let playing: bool = state.session.state is .Playing
+    let has_overlay: bool = state.overlays.has_any()
+    let (has_window, focus_visible, focus_id, px, py) =
+        player_transport_scene_probe(mut runner)
+    let focus_none: bool = focus_id.is_none()
+    if has_window {
+        if px < 0.0f32 || py < 0.0f32 {
+            state.transport.pointer_inside = false
+            state.transport.pointer_hovered = false
+            state.transport.last_pointer_x = -1.0f32
+            state.transport.last_pointer_y = -1.0f32
+        } else if px != 0.0f32 || py != 0.0f32
+            || state.transport.pointer_inside
+            || state.transport.last_pointer_x >= 0.0f32
+            || state.transport.last_pointer_y >= 0.0f32 {
+            state.transport.last_pointer_x = px
+            state.transport.last_pointer_y = py
+            state.transport.pointer_inside = true
+            if !has_overlay {
+                let showing: bool = state.transport.visible
+                    || state.transport.reveal_requested
+                state.transport.pointer_hovered = showing
+                    && player_transport_point_in_rect(
+                        player_transport_bar_rect(state),
+                        px,
+                        py,
+                    )
+            }
+        }
+    }
+    if state.transport.last_had_overlay && !has_overlay {
+        state.transport.pointer_hovered = state.transport.pointer_inside
+            && state.transport.visible
+            && player_transport_point_in_rect(
+                player_transport_bar_rect(state),
+                state.transport.last_pointer_x,
+                state.transport.last_pointer_y,
+            )
+        state.transport.suppress_space_repeat = true
+        state.transport.suppress_enter_repeat = true
+        state.transport.suppress_escape_repeat = true
+    }
+    state.transport.last_had_overlay = has_overlay
+    let repeat_armed: bool = state.transport.suppress_space_repeat
+        || state.transport.suppress_enter_repeat
+        || state.transport.suppress_escape_repeat
+    if has_window && !has_overlay && focus_none && repeat_armed
+        && !state.transport.reveal_focus_pending
+        && state.transport.focused_control is .None {
+        let _ = runner.send(
+            mut state,
+            .Main,
+            PlayerMsg.FocusNode { id: player_root_id() },
+            player_handle_msg,
+        )
+    }
+    let has_focus: bool = state.transport.focused_control is .Some(_)
+    let reveal_pending: bool = state.transport.reveal_focus_pending
+    state.transport.keyboard_focused = has_focus && (focus_visible || reveal_pending)
+    if has_overlay
+        || !state.transport.visible
+        || !has_focus
+        || (!focus_none && focus_id != player_root_id()) {
+        state.transport.reveal_focus_pending = false
+    }
+    let now_ns: u64 = player_current_runner_ns(runner)
+    let changed: bool = player_transport_sync_visibility(
+        mut state.transport,
+        state.has_film,
+        playing,
+        has_overlay,
+        now_ns,
+    )
+    let live_changed: bool = state.transport.live_status
+        != state.transport.last_synced_live_status
+    if live_changed {
+        state.transport.last_synced_live_status =
+            state.transport.live_status.clone()
+    }
+    let repaint: bool = changed
+        || state.transport.needs_repaint
+        || state.reached_ended != state.transport.last_synced_ended
+        || live_changed
+    if repaint {
+        state.transport.needs_repaint = false
+        state.transport.last_synced_ended = state.reached_ended
+        runner.invalidate(.Main)
+    }
+}

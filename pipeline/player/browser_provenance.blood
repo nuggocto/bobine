@@ -8,6 +8,9 @@ priv fn player_browser_field_focus_changed(mut state: PlayerState, focused: bool
 priv fn player_clear_pointer_drags(mut state: PlayerState) {
     state.browser_pointer_dragging = false
     state.palette_pointer_dragging = false
+    state.transport.scrubbing = false
+    state.transport.scrub_preview_ns = .None
+    state.transport.volume_dragging = false
 }
 
 priv fn player_pointer_up_msg(is_browser: bool) -> PlayerMsg {
@@ -35,6 +38,38 @@ priv fn player_modal_pending_has_deferred_op(state: PlayerState) -> bool {
 
 priv fn player_mods_none(mods: ui.Mods) -> bool {
     !mods.cmd && !mods.ctrl && !mods.opt && !mods.shift
+}
+
+priv fn player_modal_enter_activation(
+    browser: bool,
+    key: ui.KeyIn,
+    mods: ui.Mods,
+    repeat: bool,
+) -> ui.Reply<PlayerMsg> {
+    if key is ui.KeyIn.Enter && !mods.cmd && !mods.ctrl && !mods.opt {
+        if repeat {
+            return .Take
+        }
+        if player_mods_none(mods) {
+            if browser {
+                return .Send(PlayerMsg.BrowserActivate)
+            }
+            return .Send(PlayerMsg.PaletteActivate)
+        }
+    }
+    .Pass
+}
+
+priv fn player_modal_consume_repeat_key(kind: ui.InputKind) -> bool {
+    match kind {
+        ui.InputKind.Key { key, repeat } => {
+            repeat
+                && (key is ui.KeyIn.Space
+                    || key is ui.KeyIn.Enter
+                    || key is ui.KeyIn.Escape)
+        }
+        _ => false
+    }
 }
 
 priv fn player_key_is_plain_field_nav(key: ui.KeyIn) -> bool {
@@ -84,6 +119,7 @@ priv fn player_field_on_input(
     is_focused: bool,
     pending_activate: bool,
     has_pending_modal_ops: bool,
+    suppress_space_repeat: bool,
 ) -> ui.Reply<PlayerMsg> {
     if !is_topmost {
         return .Pass
@@ -151,7 +187,22 @@ priv fn player_field_on_input(
             }
             .Pass
         }
-        ui.InputKind.Key { key, repeat: _ } => {
+        ui.InputKind.Key { key, repeat } => {
+            if key is ui.KeyIn.Escape && repeat {
+                return .Take
+            }
+            if key is ui.KeyIn.Space && repeat && suppress_space_repeat {
+                return .Take
+            }
+            let activation = player_modal_enter_activation(
+                is_browser,
+                key,
+                mods,
+                repeat,
+            )
+            if !(activation is .Pass) {
+                return activation
+            }
             let edit: ui.EditKey = ui.edit_key(key, mods)
             match edit {
                 .Move { unit, right, extend } => {
@@ -224,7 +275,12 @@ priv fn player_field_on_input(
                     if key is ui.KeyIn.Space && !mods.cmd && !mods.ctrl {
                         player_field_op_reply(
                             is_browser,
-                            .Type { text: " ", time_ns: time_ns, mods: mods },
+                            .Type {
+                                text: " "
+                                time_ns: time_ns
+                                mods: mods
+                                repeat: repeat
+                            },
                         )
                     } else if is_browser
                         && has_pending_modal_ops
@@ -470,7 +526,7 @@ priv fn player_apply_field_op_state(
     post_nav_active: bool,
 ) {
     match move op {
-        .Type { text, time_ns, mods: _ } => {
+        .Type { text, time_ns, mods: _, repeat: _ } => {
             player_apply_field_edit(mut f, .Type, text, time_ns)
         }
         .Commit { text, time_ns } => {

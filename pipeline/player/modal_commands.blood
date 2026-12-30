@@ -61,8 +61,17 @@ priv fn player_modal_execute_command_in_loop(
     mut r: PlayerModalReplayState,
     cfg: PlayerConfig,
 ) needs { bobine.browser.DirReader } {
+    if !state.has_film && player_command_requires_film(cmd) {
+        return
+    }
     match cmd {
         .OpenFileBrowser => {
+            let keep_palette_drag: bool = state.palette_pointer_dragging
+            player_clear_pointer_drags(mut state)
+            state.palette_pointer_dragging = keep_palette_drag
+            player_close_transport_menu(mut state)
+            r.suppress_space_repeat = true
+            state.transport.suppress_space_repeat = true
             if r.shortcuts_session_open {
                 r.shortcuts_session_open = false
                 state.shortcuts.cancel_capture()
@@ -97,6 +106,10 @@ priv fn player_modal_execute_command_in_loop(
             r.handoff_capture_active = false
         }
         .OpenCommandPalette => {
+            player_clear_pointer_drags(mut state)
+            player_close_transport_menu(mut state)
+            r.suppress_space_repeat = true
+            state.transport.suppress_space_repeat = true
             if r.shortcuts_session_open {
                 r.shortcuts_session_open = false
                 state.shortcuts.cancel_capture()
@@ -129,6 +142,10 @@ priv fn player_modal_execute_command_in_loop(
             r.handoff_capture_active = false
         }
         .OpenShortcuts => {
+            player_clear_pointer_drags(mut state)
+            player_close_transport_menu(mut state)
+            r.suppress_space_repeat = true
+            state.transport.suppress_space_repeat = true
             player_modal_bump_browser_session(mut r)
             player_modal_bump_palette_session(mut r)
             if target_session_id != 0u64 {
@@ -150,64 +167,24 @@ priv fn player_modal_execute_command_in_loop(
             r.handoff_focus = .ShortcutsNone
             r.handoff_capture_active = false
         }
-        .TogglePause => {
-            if state.pending_pause {
-                state.pending_pause = false
-                state.pending_resume = true
-            } else if state.pending_resume {
-                state.pending_resume = false
-                state.pending_pause = true
-            } else {
-                state.pending_toggle_pause = !state.pending_toggle_pause
-            }
-        }
-        .SeekBack => {
-            state.pending_seek_delta_ns = std.i64.saturating_add(
-                state.pending_seek_delta_ns,
-                -5_000_000_000i64,
-            )
-        }
-        .SeekForward => {
-            state.pending_seek_delta_ns = std.i64.saturating_add(
-                state.pending_seek_delta_ns,
-                5_000_000_000i64,
-            )
-        }
-        .SeekBackLong => {
-            state.pending_seek_delta_ns = std.i64.saturating_add(
-                state.pending_seek_delta_ns,
-                -30_000_000_000i64,
-            )
-        }
-        .SeekForwardLong => {
-            state.pending_seek_delta_ns = std.i64.saturating_add(
-                state.pending_seek_delta_ns,
-                30_000_000_000i64,
-            )
-        }
-        .StepFrame => {
-            if state.session.state is .Playing {
-                state.pending_pause = true
-            }
-            state.pending_step_forward_count += 1u64
-        }
+        .TogglePause => player_toggle_pause_pending(mut state)
+        .SeekBack => player_queue_relative_seek(mut state, -5_000_000_000i64)
+        .SeekForward => player_queue_relative_seek(mut state, 5_000_000_000i64)
+        .SeekBackLong => player_queue_relative_seek(mut state, -30_000_000_000i64)
+        .SeekForwardLong => player_queue_relative_seek(mut state, 30_000_000_000i64)
+        .StepFrame => player_step_frame_pending(mut state)
         .VolumeUp => player_step_pending_volume(mut state, true)
         .VolumeDown => player_step_pending_volume(mut state, false)
-        .ToggleMute => state.pending_mute_toggle = !state.pending_mute_toggle
+        .ToggleMute => player_toggle_mute_pending(mut state)
         .ToggleFullscreen => r.fs_active = !r.fs_active
         .SpeedUp => player_queue_speed_step(mut state, true)
         .SpeedDown => player_queue_speed_step(mut state, false)
-        .SpeedReset => {
-            state.pending_speed_milli = .Some(1000u32)
-        }
+        .SpeedReset => player_set_pending_speed(mut state, 1000u32)
         .NextAudioTrack => player_select_next_audio_track(mut state)
-        .CycleTheme => {
-            state.theme = state.theme.next()
-        }
-        .ToggleReducedMotion => {
-            state.motion = state.motion.toggle_reduced()
-        }
+        .CycleTheme => player_cycle_theme(mut state)
+        .ToggleReducedMotion => player_toggle_reduced_motion(mut state)
         .Quit => {
+            player_close_transport_menu(mut state)
             state.overlays.clear()
             state.palette_opened_in_batch = false
             state.browser_opened_in_batch = false
@@ -248,7 +225,7 @@ priv fn player_modal_activate_command(
     if player_modal_command_changes_modal(cmd) || keep_palette {
         player_modal_after_command(mut r, cmd)
     } else {
-        player_modal_retarget_after_palette_close(mut r)
+        player_modal_retarget_after_palette_close(mut state, mut r)
     }
 }
 
@@ -368,7 +345,7 @@ priv fn player_modal_feed_shortcut_capture(
     match move op {
         .FieldOp { op: field_op } => {
             match move field_op {
-                .Type { text, time_ns: _, mods } => {
+                .Type { text, time_ns: _, mods, repeat: _ } => {
                     if text == " " {
                         player_shortcut_capture_key(
                             mut state,
@@ -538,6 +515,7 @@ priv fn player_modal_apply_shortcuts_nav_op(
     let is_nav: bool = op is .Up || op is .Down
         || op is .PageUp || op is .PageDown
         || op is .Home || op is .End || op is .Scroll { .. }
+    let space_activate: bool = op is .Space
     match move op {
         .Up => player_shortcuts_move_up(mut state),
         .Down => player_shortcuts_move_down(mut state),
@@ -594,6 +572,10 @@ priv fn player_modal_apply_shortcuts_nav_op(
             )
             r.handoff_focus = focus
             if player_handoff_focus_is_shortcuts_button(focus) {
+                if space_activate {
+                    r.suppress_space_repeat = true
+                    state.transport.suppress_space_repeat = true
+                }
                 r.handoff_focus_explicit = true
                 player_modal_activate_shortcuts_button(
                     mut state,
@@ -713,8 +695,8 @@ priv fn player_modal_apply_shortcuts_op(
         end,
     )
     r.handoff_focus = focus
-    let activate_op: bool = player_palette_op_is_activate(op)
-        || player_palette_op_is_space(op)
+    let space_op: bool = player_palette_op_is_space(op)
+    let activate_op: bool = player_palette_op_is_activate(op) || space_op
     let chord_opt: Option<(ui.KeyIn, ui.Mods)> = player_palette_handoff_key(
         op.clone(),
     )
@@ -749,6 +731,10 @@ priv fn player_modal_apply_shortcuts_op(
         }
         _ => {
             if activate_op && player_handoff_focus_is_shortcuts_button(focus) {
+                if space_op {
+                    r.suppress_space_repeat = true
+                    state.transport.suppress_space_repeat = true
+                }
                 r.handoff_focus_explicit = true
                 player_modal_activate_shortcuts_button(
                     mut state,

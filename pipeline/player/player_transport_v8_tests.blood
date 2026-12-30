@@ -1,0 +1,346 @@
+namespace bobine.pipeline
+
+priv fn player_v8_text(host: u64, text: str) needs { ui.WindowHost } {
+    for i in 0..text.len() {
+        let code: i32 = text.byte(i).to_i32()
+        player_transport_test_post(
+            host,
+            ui.engine.EV_TEXT,
+            0u64,
+            0i64,
+            code.to_i64(),
+        )
+    }
+}
+
+priv fn player_v8_process_pending(
+    runner: ui.app.Runner<PlayerWinId, PlayerMsg>,
+    mut state: PlayerState,
+) -> PlayerStepOutcome needs {
+    bobine.audio.AudioWake,
+    std.sys.HostTelemetry,
+} {
+    let bridge = std.sync.Shared.new_mutex<PlayerShared>(PlayerShared {
+        generation: state.session.generation
+        audio_opened: true
+        audio_paused: true
+        audio_init_done: true
+    })
+    defer std.sync.Shared.release_mutex<PlayerShared>(move bridge)
+    let cmd_ch = std.sync.Channel.new<PlayerAudioCmd>(16u64)
+    defer std.sync.Channel.release<PlayerAudioCmd>(move cmd_ch)
+    let audio_pkt_q: Option<BoundedQueue<PlayerPacket>> = .None
+    defer player_release_optional_queue(move audio_pkt_q)
+    player_process_pending_actions(runner, mut state, bridge, cmd_ch, audio_pkt_q)
+}
+
+priv fn player_v8_realign_case(via_resume_at: bool) needs {
+    ui.WindowHost,
+    bobine.audio.AudioWake,
+    std.sys.HostTelemetry,
+} {
+    let state = player_transport_test_state(false)
+    state.has_audio = true
+    assert bobine.playback.PlaybackSession.pause(mut state.session)
+    state.phase_paused = true
+    let stepped_pts: i64 = 3_006_300_000i64
+    state.paused_step_realign_ns = .Some(stepped_pts)
+    let cmds = ui.Cmds.new<PlayerMsg>()
+    if via_resume_at {
+        player_handle_msg(mut state, .ResumeAt, mut cmds)
+        assert state.pending_resume
+    } else {
+        player_handle_msg(mut state, .TogglePause, mut cmds)
+        assert state.pending_toggle_pause
+    }
+    assert state.pending_step_forward_count == 0u64
+    assert state.paused_step_realign_ns is .Some(pending)
+        && pending == stepped_pts
+    let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+    defer runner.close()
+    let outcome = player_v8_process_pending(runner, mut state)
+    assert outcome is .Seek { target_ns: target } && target == stepped_pts
+    assert state.paused_step_realign_ns is .None
+    assert state.pending_step_forward_count == 0u64
+}
+
+test "v8 a1 b1 pause and resume keep paused step realign for pending seek" {
+    let wake = bobine.audio.FakeWakeState.new()
+    provide {
+        ui.WindowHost,
+        std.sys.HostTelemetry.Live,
+        bobine.audio.AudioWake.Fake(move wake),
+    } {
+        player_v8_realign_case(false)
+        player_v8_realign_case(true)
+    }
+}
+
+priv fn player_v8_space_mute_case() needs { ui.WindowHost } {
+    let state = player_transport_test_state(false)
+    let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+    defer runner.close()
+    player_transport_test_open_runner(mut runner, mut state)
+    let host: u64 = runner.window_handle(.Main)
+    let mute_id = player_transport_controls_id().child("transport-mute")
+    player_v4_tab_to_focus(mut runner, mut state, mute_id)
+    player_transport_test_key(host, ui.engine.HOST_KEY_SPACE, 0u32)
+    let _ = player_transport_test_turn(mut runner, mut state)
+    assert state.pending_mute_toggle
+    assert state.transport.suppress_space_repeat
+    player_transport_test_click_at(mut runner, mut state, 480.0f32, 200.0f32)
+    assert state.transport.suppress_space_repeat
+    player_transport_test_key(host, ui.engine.HOST_KEY_SPACE, ui.engine.MOD_REPEAT)
+    let _ = player_transport_test_turn(mut runner, mut state)
+    assert !state.pending_toggle_pause
+}
+
+priv fn player_v8_enter_quit_case() needs { ui.WindowHost } {
+    let state = player_transport_test_state(false)
+    let chord = ui.KeyChord { key_code: 13u32, mods: 0u16 }
+    assert state.shortcuts.rebind(.Quit, chord, .ClearExisting) is .Bound
+    let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+    defer runner.close()
+    player_transport_test_open_runner(mut runner, mut state)
+    let host: u64 = runner.window_handle(.Main)
+    let mute_id = player_transport_controls_id().child("transport-mute")
+    player_v4_tab_to_focus(mut runner, mut state, mute_id)
+    player_transport_test_key(host, ui.engine.HOST_KEY_ENTER, 0u32)
+    let _ = player_transport_test_turn(mut runner, mut state)
+    assert state.pending_mute_toggle
+    assert state.transport.suppress_enter_repeat
+    player_transport_test_click_at(mut runner, mut state, 480.0f32, 200.0f32)
+    assert state.transport.suppress_enter_repeat
+    player_transport_test_key(host, ui.engine.HOST_KEY_ENTER, ui.engine.MOD_REPEAT)
+    let _ = player_transport_test_turn(mut runner, mut state)
+    assert !state.quitting
+    player_transport_test_key(host, ui.engine.HOST_KEY_ENTER, 0u32)
+    let _ = player_transport_test_turn(mut runner, mut state)
+    assert state.quitting
+}
+
+test "v8 a2 held transport activation stays inert after video click" {
+    provide { ui.WindowHost } {
+        player_v8_space_mute_case()
+        player_v8_enter_quit_case()
+    }
+}
+
+priv fn player_v8_open_palette(
+    mut runner: ui.app.Runner<PlayerWinId, PlayerMsg>,
+    mut state: PlayerState,
+    host: u64,
+    query: str,
+) needs { ui.WindowHost, bobine.browser.DirReader } {
+    player_v5_open_palette_ctrl_k(mut runner, mut state, host)
+    player_v8_text(host, query)
+    let _ = player_transport_test_turn(mut runner, mut state)
+    player_v4_control_turn(mut runner, mut state)
+    player_transport_test_redraw(mut runner, mut state)
+    assert state.palette.query == query
+}
+
+priv fn player_v8_palette_file_same_batch_case()
+    needs { ui.WindowHost, bobine.browser.DirReader } {
+    let state = player_transport_test_state(false)
+    let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+    defer runner.close()
+    player_transport_test_open_runner(mut runner, mut state)
+    let host: u64 = runner.window_handle(.Main)
+    player_v8_open_palette(mut runner, mut state, host, "file")
+    let run_id: ui.Id = player_controls_palette_row_id(
+        state,
+        .OpenFileBrowser,
+    ).child("palette-pick")
+    player_v4_tab_to_focus(mut runner, mut state, run_id)
+    player_transport_test_key(host, ui.engine.HOST_KEY_SPACE, 0u32)
+    player_transport_test_key(host, ui.engine.HOST_KEY_SPACE, ui.engine.MOD_REPEAT)
+    let _ = player_transport_test_turn(mut runner, mut state)
+    player_v4_control_turn(mut runner, mut state)
+    player_transport_test_redraw(mut runner, mut state)
+    assert state.file_browser.open
+    assert state.overlays.topmost() is .Some(.FileBrowser)
+    assert state.file_browser.query == ""
+    assert state.browser_query_field.value == ""
+}
+
+priv fn player_v8_palette_mute_same_batch_case()
+    needs { ui.WindowHost, bobine.browser.DirReader } {
+    let state = player_transport_test_state(false)
+    let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+    defer runner.close()
+    player_transport_test_open_runner(mut runner, mut state)
+    let host: u64 = runner.window_handle(.Main)
+    player_v8_open_palette(mut runner, mut state, host, "mute")
+    let run_id: ui.Id = player_controls_palette_row_id(
+        state,
+        .ToggleMute,
+    ).child("palette-pick")
+    player_v4_tab_to_focus(mut runner, mut state, run_id)
+    player_transport_test_key(host, ui.engine.HOST_KEY_SPACE, 0u32)
+    player_transport_test_key(host, ui.engine.HOST_KEY_SPACE, ui.engine.MOD_REPEAT)
+    let _ = player_transport_test_turn(mut runner, mut state)
+    player_v4_control_turn(mut runner, mut state)
+    player_transport_test_redraw(mut runner, mut state)
+    assert state.pending_mute_toggle
+    assert !state.pending_toggle_pause
+    assert !state.palette.open
+}
+
+priv fn player_v8_browser_open_same_batch_case()
+    needs { ui.WindowHost, bobine.browser.DirReader } {
+    let state = player_transport_test_state(false)
+    state.film_path = std.path.OsPath.from_str("/dir/film.mkv")
+    let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+    defer runner.close()
+    player_transport_test_open_runner(mut runner, mut state)
+    let host: u64 = runner.window_handle(.Main)
+    player_v4_open_modal_via_overflow(
+        mut runner,
+        mut state,
+        "menu-open-file",
+    )
+    assert state.file_browser.open
+    assert std.bytes.eq(state.file_browser.current_dir.view_of(), b"/dir")
+    player_v8_text(host, "s")
+    let _ = player_transport_test_turn(mut runner, mut state)
+    player_v4_control_turn(mut runner, mut state)
+    player_transport_test_redraw(mut runner, mut state)
+    assert state.file_browser.query == "s"
+    let open_id: ui.Id =
+        player_controls_browser_row_id(state, 0u64).child("browser-open")
+    player_v4_tab_to_focus(mut runner, mut state, open_id)
+    player_transport_test_key(host, ui.engine.HOST_KEY_SPACE, 0u32)
+    player_transport_test_key(host, ui.engine.HOST_KEY_SPACE, ui.engine.MOD_REPEAT)
+    let _ = player_transport_test_turn(mut runner, mut state)
+    player_v4_control_turn(mut runner, mut state)
+    player_transport_test_redraw(mut runner, mut state)
+    assert state.file_browser.open
+    assert std.bytes.eq(state.file_browser.current_dir.view_of(), b"/dir/sub")
+    assert state.file_browser.query == ""
+    assert state.browser_query_field.value == ""
+}
+
+priv fn player_v8_stacked_modal_case(use_run_mute: bool)
+    needs { ui.WindowHost, bobine.browser.DirReader } {
+    let state = player_transport_test_state(false)
+    state.film_path = std.path.OsPath.from_str("/dir/film.mkv")
+    let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+    defer runner.close()
+    player_transport_test_open_runner(mut runner, mut state)
+    let host: u64 = runner.window_handle(.Main)
+    player_v4_open_modal_via_overflow(
+        mut runner,
+        mut state,
+        "menu-open-file",
+    )
+    assert state.file_browser.open
+    player_v5_open_palette_ctrl_k(mut runner, mut state, host)
+    assert state.palette.open
+    assert state.overlays.topmost() is .Some(.Palette)
+    assert state.file_browser.open
+    player_v8_text(host, "m")
+    let _ = player_transport_test_turn(mut runner, mut state)
+    player_v4_control_turn(mut runner, mut state)
+    player_transport_test_redraw(mut runner, mut state)
+    assert state.palette.query == "m"
+    let target_id: ui.Id = if use_run_mute {
+        player_controls_palette_row_id(state, .ToggleMute).child("palette-pick")
+    } else {
+        player_palette_close_id(state.palette_session_id)
+    }
+    player_v4_tab_to_focus(mut runner, mut state, target_id)
+    player_transport_test_key(host, ui.engine.HOST_KEY_SPACE, 0u32)
+    let _ = player_transport_test_turn(mut runner, mut state)
+    player_v4_control_turn(mut runner, mut state)
+    player_transport_test_redraw(mut runner, mut state)
+    assert !state.palette.open
+    assert state.file_browser.open
+    assert state.overlays.topmost() is .Some(.FileBrowser)
+    assert state.transport.suppress_space_repeat
+    assert player_transport_test_focus(mut runner) == player_browser_query_id()
+    if use_run_mute {
+        assert state.pending_mute_toggle
+    }
+    player_transport_test_key(host, ui.engine.HOST_KEY_SPACE, ui.engine.MOD_REPEAT)
+    let _ = player_transport_test_turn(mut runner, mut state)
+    assert state.file_browser.query == ""
+    assert state.browser_query_field.value == ""
+}
+
+test "v8 b2 held space from palette and browser actions stays inert" {
+    provide { ui.WindowHost } {
+        provide { bobine.browser.DirReader.Memory(player_browser_queue_tree()) } {
+            player_v8_palette_file_same_batch_case()
+            player_v8_palette_mute_same_batch_case()
+            player_v8_browser_open_same_batch_case()
+            player_v8_stacked_modal_case(false)
+            player_v8_stacked_modal_case(true)
+        }
+    }
+}
+
+test "v8 a3 auto-hide preserves active volume drag" {
+    provide { ui.WindowHost } {
+        let state = player_transport_test_state(false)
+        let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+        defer runner.close()
+        player_transport_test_open_runner(mut runner, mut state)
+        let host: u64 = runner.window_handle(.Main)
+        let volume_id = player_transport_controls_id().child("transport-volume")
+        let vol = player_transport_test_rect(mut runner, volume_id)
+            ?? ui.Rect.zero()
+        assert vol.w > 0.0f32 && vol.h > 0.0f32
+        let start_x: f32 = vol.x + vol.w * 0.25f32
+        let mid_y: f32 = vol.y + vol.h * 0.5f32
+        player_transport_test_move(host, start_x, mid_y)
+        player_transport_test_down(host, start_x, mid_y)
+        let _ = player_transport_test_turn(mut runner, mut state)
+        assert state.transport.volume_dragging
+        assert state.pending_volume_pct is .Some(pct) && pct == 25u8
+        player_transport_test_move(
+            host,
+            vol.x + vol.w * 0.5f32,
+            200.0f32,
+        )
+        let _ = player_transport_test_turn(mut runner, mut state)
+        assert state.transport.volume_dragging
+        assert state.transport.visible
+        assert state.transport.hide_deadline_ns is .None
+        assert runner.send(mut state, .Main, .TransportHide, player_handle_msg)
+        assert state.transport.visible
+        assert state.transport.hide_deadline_ns is .None
+        let right_x: f32 = vol.x + vol.w
+        player_transport_test_move(host, right_x, 200.0f32)
+        let _ = player_transport_test_turn(mut runner, mut state)
+        player_transport_test_up(host, right_x, 200.0f32)
+        let _ = player_transport_test_turn(mut runner, mut state)
+        assert !state.transport.volume_dragging
+        assert state.pending_volume_pct is .Some(pct) && pct == 100u8
+    }
+}
+
+test "v8 b3 overlay pointer move ignores hidden transport bar" {
+    provide { ui.WindowHost } {
+        provide { bobine.browser.DirReader.Memory(player_v4_empty_tree()) } {
+            let state = player_transport_test_state(false)
+            let runner =
+                ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+            defer runner.close()
+            player_transport_test_open_runner(mut runner, mut state)
+            let host: u64 = runner.window_handle(.Main)
+            assert runner.send(
+                mut state,
+                .Main,
+                .TransportHide,
+                player_handle_msg,
+            )
+            assert !state.transport.visible
+            player_v5_open_palette_ctrl_k(mut runner, mut state, host)
+            player_transport_test_move(host, 480.0f32, 500.0f32)
+            let _ = player_transport_test_turn(mut runner, mut state)
+            assert !state.transport.visible
+            assert !state.transport.pointer_hovered
+        }
+    }
+}

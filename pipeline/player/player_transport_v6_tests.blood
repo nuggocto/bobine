@@ -1,0 +1,489 @@
+namespace bobine.pipeline
+
+priv fn player_v6_host_text(
+    host: u64,
+    code: i32,
+    mods: u32,
+) needs { ui.WindowHost } {
+    player_transport_test_post(
+        host,
+        ui.engine.EV_TEXT,
+        mods.to_u64(),
+        0i64,
+        code.to_i64(),
+    )
+}
+
+test "v6 a1 held enter after modal close survives clicks on video" {
+    provide { ui.WindowHost } {
+        provide { bobine.browser.DirReader.Memory(player_v4_empty_tree()) } {
+            let state = player_transport_test_state(false)
+            let chord = ui.KeyChord { key_code: 13u32, mods: 0u16 }
+            assert state.shortcuts.rebind(.Quit, chord, .ClearExisting) is .Bound
+            let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+            defer runner.close()
+            player_transport_test_open_runner(mut runner, mut state)
+            player_v4_open_modal_via_overflow(mut runner, mut state, "menu-palette")
+            assert state.palette.open
+            assert state.overlays.topmost() is .Some(.Palette)
+            player_v4_tab_to_focus(
+                mut runner,
+                mut state,
+                player_palette_close_id(state.palette_session_id),
+            )
+            let host: u64 = runner.window_handle(.Main)
+            player_transport_test_key(host, ui.engine.HOST_KEY_ENTER, 0u32)
+            let _ = player_transport_test_turn(mut runner, mut state)
+            assert !state.palette.open && !state.overlays.has_any()
+            assert !state.quitting
+            player_v4_control_turn(mut runner, mut state)
+            player_transport_test_redraw(mut runner, mut state)
+            assert player_transport_test_focus(mut runner) == player_root_id()
+            player_transport_test_click_at(mut runner, mut state, 480.0f32, 200.0f32)
+            assert !state.quitting
+            assert state.transport.suppress_enter_repeat
+            player_transport_test_key(
+                host,
+                ui.engine.HOST_KEY_ENTER,
+                ui.engine.MOD_REPEAT,
+            )
+            let _ = player_transport_test_turn(mut runner, mut state)
+            assert !state.quitting
+        }
+    }
+}
+
+test "v6 a2 cancelled step does not execute on later pause" {
+    let wake = bobine.audio.FakeWakeState.new()
+    provide {
+        ui.WindowHost,
+        std.sys.HostTelemetry.Live,
+        bobine.audio.AudioWake.Fake(move wake),
+    } {
+        let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+        defer runner.close()
+        let state = player_transport_test_state(false)
+        let cmds = ui.Cmds.new<PlayerMsg>()
+        player_handle_msg(mut state, .StepFrame, mut cmds)
+        assert state.pending_pause && state.pending_step_forward_count == 1u64
+        player_handle_msg(mut state, .TogglePause, mut cmds)
+        assert state.pending_resume && !state.pending_pause
+        assert state.pending_step_forward_count == 0u64
+        assert state.paused_step_realign_ns is .None
+        assert player_v1b_process_pending(runner, mut state) is .Ok
+        player_handle_msg(mut state, .PauseAt, mut cmds)
+        assert state.pending_pause && state.pending_step_forward_count == 0u64
+        assert player_v1b_process_pending(runner, mut state) is .Ok
+        assert state.session.state is .Paused
+        assert state.pending_step_forward_count == 0u64
+        assert state.paused_step_pts_ns.is_empty()
+
+        let resumed = player_transport_test_state(false)
+        resumed.pending_step_forward_count = 1u64
+        resumed.paused_step_realign_ns = .Some(1_000_000_000i64)
+        player_handle_msg(mut resumed, .ResumeAt, mut cmds)
+        assert resumed.pending_step_forward_count == 0u64
+        assert resumed.paused_step_realign_ns is .Some(pending)
+            && pending == 1_000_000_000i64
+
+        let actual = player_transport_test_state(false)
+        actual.pending_resume = true
+        actual.pending_step_forward_count = 1u64
+        actual.paused_step_realign_ns = .Some(1_000_000_000i64)
+        assert player_v1b_process_pending(runner, mut actual) is .Ok
+        assert actual.pending_step_forward_count == 0u64
+        assert actual.paused_step_realign_ns is .None
+
+        let toggled = player_transport_test_state(false)
+        assert bobine.playback.PlaybackSession.pause(mut toggled.session)
+        toggled.pending_step_forward_count = 1u64
+        toggled.paused_step_realign_ns = .Some(1_000_000_000i64)
+        player_handle_msg(mut toggled, .TogglePause, mut cmds)
+        assert player_v1b_process_pending(runner, mut toggled) is .Ok
+        assert toggled.pending_step_forward_count == 0u64
+        assert toggled.paused_step_realign_ns is .None
+    }
+}
+
+test "v6 a3 space from overflow does not contaminate browser query" {
+    provide { ui.WindowHost } {
+        let entries: Vec<bobine.browser.MemoryDirEntry> = []
+        entries.push(player_regression_entry(".clip.mkv", .RegularFile, 1u64))
+        let dirs: Vec<bobine.browser.MemoryDir> = []
+        dirs.push(player_browser_queue_dir(b"/dir", move entries))
+        let tree = bobine.browser.MemoryDirTree { dirs: dirs }
+        provide { bobine.browser.DirReader.Memory(tree) } {
+            let state = player_transport_test_state(false)
+            state.film_path = std.path.OsPath.from_str("/dir/film.mkv")
+            let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+            defer runner.close()
+            player_transport_test_open_runner(mut runner, mut state)
+            player_transport_test_click_id(
+                mut runner,
+                mut state,
+                player_transport_overflow_btn_id(),
+            )
+            assert state.transport.active_menu is .Overflow
+            let item_id = player_menu_content_id().child("menu-open-file")
+            assert runner.send(
+                mut state,
+                .Main,
+                .FocusNode { id: item_id },
+                player_handle_msg,
+            )
+            let _ = player_transport_test_turn(mut runner, mut state)
+            player_transport_test_redraw(mut runner, mut state)
+            assert player_transport_test_focus(mut runner) == item_id
+            let host: u64 = runner.window_handle(.Main)
+            player_transport_test_key(host, ui.engine.HOST_KEY_SPACE, 0u32)
+            let _ = player_transport_test_turn(mut runner, mut state)
+            player_v4_control_turn(mut runner, mut state)
+            player_transport_test_redraw(mut runner, mut state)
+            assert state.file_browser.open
+            assert state.overlays.topmost() is .Some(.FileBrowser)
+            assert state.transport.suppress_space_repeat
+            assert player_transport_test_focus(mut runner) == player_browser_query_id()
+            player_transport_test_key(
+                host,
+                ui.engine.HOST_KEY_SPACE,
+                ui.engine.MOD_REPEAT,
+            )
+            let _ = player_transport_test_turn(mut runner, mut state)
+            assert state.browser_query_field.value == ""
+            player_v6_host_text(host, 46i32, 0u32)
+            let _ = player_transport_test_turn(mut runner, mut state)
+            player_v4_control_turn(mut runner, mut state)
+            player_transport_test_redraw(mut runner, mut state)
+            assert state.file_browser.query == "."
+            assert state.browser_query_field.value == "."
+            assert state.file_browser.filtered_indices.len() == 1u64
+            assert !state.transport.suppress_space_repeat
+        }
+    }
+}
+
+priv fn player_v6_escape_fullscreen_case(same_batch: bool) needs { ui.WindowHost } {
+    let state = player_transport_test_state(false)
+    let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+    defer runner.close()
+    player_transport_test_open_runner(mut runner, mut state)
+    let host: u64 = runner.window_handle(.Main)
+    player_transport_test_key(host, 102i32, 0u32)
+    let _ = player_transport_test_turn(mut runner, mut state)
+    assert state.fullscreen
+    player_transport_test_click_id(
+        mut runner,
+        mut state,
+        player_transport_speed_btn_id(),
+    )
+    assert state.transport.active_menu is .Speed
+    if same_batch {
+        player_transport_test_key(host, ui.engine.HOST_KEY_ESCAPE, 0u32)
+        player_transport_test_key(
+            host,
+            ui.engine.HOST_KEY_ESCAPE,
+            ui.engine.MOD_REPEAT,
+        )
+        let _ = player_transport_test_turn(mut runner, mut state)
+    } else {
+        player_transport_test_key(host, ui.engine.HOST_KEY_ESCAPE, 0u32)
+        let _ = player_transport_test_turn(mut runner, mut state)
+        player_transport_test_redraw(mut runner, mut state)
+        player_transport_test_key(
+            host,
+            ui.engine.HOST_KEY_ESCAPE,
+            ui.engine.MOD_REPEAT,
+        )
+        let _ = player_transport_test_turn(mut runner, mut state)
+    }
+    assert state.transport.active_menu is .None
+    assert !state.overlays.has_any()
+    assert state.fullscreen
+    player_transport_test_key(host, ui.engine.HOST_KEY_ESCAPE, 0u32)
+    let _ = player_transport_test_turn(mut runner, mut state)
+    assert !state.fullscreen
+}
+
+test "v6 a4 escape repeat after menu close never exits fullscreen" {
+    provide { ui.WindowHost } {
+        player_v6_escape_fullscreen_case(true)
+        player_v6_escape_fullscreen_case(false)
+    }
+}
+
+test "v6 a5 escape from speed menu preserves genuine hover" {
+    provide { ui.WindowHost } {
+        let state = player_transport_test_state(false)
+        let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+        defer runner.close()
+        player_transport_test_open_runner(mut runner, mut state)
+        let host: u64 = runner.window_handle(.Main)
+        let speed_r = player_transport_test_rect(
+            mut runner,
+            player_transport_speed_btn_id(),
+        ) ?? ui.Rect.zero()
+        let sx: f32 = speed_r.x + speed_r.w * 0.5f32
+        let sy: f32 = speed_r.y + speed_r.h * 0.5f32
+        player_transport_test_move(host, sx, sy)
+        let _ = player_transport_test_turn(mut runner, mut state)
+        assert state.transport.pointer_hovered
+        player_transport_test_click_id(
+            mut runner,
+            mut state,
+            player_transport_speed_btn_id(),
+        )
+        assert state.transport.active_menu is .Speed
+        player_transport_test_key(host, ui.engine.HOST_KEY_ESCAPE, 0u32)
+        let _ = player_transport_test_turn(mut runner, mut state)
+        assert state.transport.active_menu is .None
+        assert state.transport.pointer_hovered
+        assert state.transport.hide_deadline_ns is .None
+    }
+}
+
+priv fn player_v6_seek_step_case(env_dir: str, step_ms: u64) -> Result<(), PlayerError>
+    needs {
+        std.sys.Fs,
+        ui.WindowHost,
+        bobine.codec.FfmpegRaw,
+        std.tasks.Tasks,
+        std.sys.HostTelemetry,
+    } {
+    let report = run_player_fake_headless(PlayerConfig {
+        path: std.path.OsPath.from_str(PLAYER_REFERENCE_FIXTURE)
+        ffmpeg_lib_dir: env_dir.clone()
+        headless: true
+        seek_at_ms: 200u64
+        seek_target_ns: .Some(3_006_300_000i64)
+        script_step_at_ms: .Some(step_ms)
+        script_step_count: 1u64
+        pause_at_ms: 0u64
+        duration_ms: 900u64
+    })?
+    assert report.seeks_completed >= 1u64
+    assert report.paused_step_pts_ns.len() == 1u64
+    assert report.paused_ms >= 400u64
+    assert report.frames_rendered < 20u64
+    match report.last_shown_pts_ns {
+        .Some(pts) => {
+            assert pts >= 3_000_000_000i64
+            assert pts < 3_100_000_000i64
+        }
+        .None => assert false
+    }
+    assert !report.silent_fallback
+    .Ok(())
+}
+
+@timeout(ms: 20000)
+test "v6 b1 step during in-flight and same-batch seek executes alone" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        ui.WindowHost,
+        std.tasks.PoolTasks,
+        std.sys.HostTelemetry.Live,
+        bobine.codec.FfmpegRaw,
+    } {
+        let env_dir: str = player_test_env_lib_dir()
+        if env_dir.len() == 0u64 {
+            assert env_dir.len() == 0u64
+        } else {
+            player_v6_seek_step_case(env_dir, 205u64)?
+            player_v6_seek_step_case(env_dir, 200u64)?
+        }
+    }
+}
+
+test "v6 b2 window leave clears pointer state before modal close" {
+    provide { ui.WindowHost } {
+        provide { bobine.browser.DirReader.Memory(player_v4_empty_tree()) } {
+            let state = player_transport_test_state(false)
+            let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+            defer runner.close()
+            player_transport_test_open_runner(mut runner, mut state)
+            let host: u64 = runner.window_handle(.Main)
+            player_v5_move_to_scrubber_center(mut runner, mut state, host)
+            assert state.transport.pointer_hovered
+            assert state.transport.pointer_inside
+            player_transport_test_move(host, -1.0f32, -1.0f32)
+            let _ = player_transport_test_turn(mut runner, mut state)
+            assert !state.transport.pointer_hovered
+            assert !state.transport.pointer_inside
+            player_v5_open_palette_ctrl_k(mut runner, mut state, host)
+            player_transport_test_key(host, ui.engine.HOST_KEY_ESCAPE, 0u32)
+            let _ = player_transport_test_turn(mut runner, mut state)
+            assert !state.overlays.has_any()
+            assert !state.transport.pointer_hovered
+            assert state.transport.hide_deadline_ns is .Some(_)
+        }
+    }
+}
+
+priv fn player_v6_check_measured(
+    w: ui.Scene<PlayerMsg>,
+    id: ui.Id,
+    label: str,
+    font: ui.Font,
+    vp_w: f32,
+    vp_h: f32,
+    pad_x: f32,
+) {
+    let r = w.rect_of(id) ?? ui.Rect.zero()
+    assert r.w > 0.0f32 && r.h > 0.0f32
+    assert player_transport_test_inside(r, vp_w, vp_h)
+    let measured: f32 = player_v4_measured_width(label, font)
+    assert r.w + 0.01f32 >= measured + pad_x * 2.0f32
+}
+
+priv fn player_v6_layout_case(vp_w: f32, vp_h: f32) {
+    let state = player_transport_test_state(false)
+    state.vp_w = vp_w
+    state.vp_h = vp_h
+    state.duration_ns = .Some(4_200_000_000_000u64)
+    state.last_shown_pts_ns = .Some(3_600_000_000_000i64)
+    state.fullscreen = true
+    state.speed_milli = 250u32
+    state.active_audio_track = .None
+    state.volume = bobine.audio.VolumeControl.new(100u8, false)
+    state.volume_pct = 100u8
+    let w = ui.Scene.open<PlayerMsg>(256u64, vp_w, vp_h)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(state, mut sh, ui.OutlineText {}, player_controls_scene_draw)
+    let compact: bool = player_transport_is_compact(vp_w, vp_h)
+    let font: ui.Font = if compact {
+        ui.Font.sized(9.0, ui.FACE_MEDIUM)
+    } else {
+        ui.Font.body()
+    }
+    let pad_x: f32 = if compact { 3.0f32 } else { 8.0f32 }
+    let controls = player_transport_controls_id()
+    player_v6_check_measured(
+        w,
+        player_transport_play_id(),
+        "Pause",
+        font,
+        vp_w,
+        vp_h,
+        pad_x,
+    )
+    player_v6_check_measured(
+        w,
+        controls.child("transport-mute"),
+        "Vol 100%",
+        font,
+        vp_w,
+        vp_h,
+        pad_x,
+    )
+    player_v6_check_measured(
+        w,
+        player_transport_speed_btn_id(),
+        "0.25x",
+        font,
+        vp_w,
+        vp_h,
+        pad_x,
+    )
+    player_v6_check_measured(
+        w,
+        player_transport_audio_btn_id(),
+        "Audio Off",
+        font,
+        vp_w,
+        vp_h,
+        pad_x,
+    )
+    player_v6_check_measured(
+        w,
+        player_transport_overflow_btn_id(),
+        "...",
+        font,
+        vp_w,
+        vp_h,
+        pad_x,
+    )
+    player_v6_check_measured(
+        w,
+        controls.child("transport-fullscreen"),
+        "Exit Full",
+        font,
+        vp_w,
+        vp_h,
+        pad_x,
+    )
+    let extended: bool = player_transport_shows_extended_controls(vp_w, vp_h)
+    if extended {
+        player_v6_check_measured(
+            w,
+            controls.child("transport-step"),
+            "Step",
+            font,
+            vp_w,
+            vp_h,
+            pad_x,
+        )
+        player_v6_check_measured(
+            w,
+            controls.child("transport-vol-down"),
+            "-",
+            font,
+            vp_w,
+            vp_h,
+            pad_x,
+        )
+        player_v6_check_measured(
+            w,
+            controls.child("transport-vol-up"),
+            "+",
+            font,
+            vp_w,
+            vp_h,
+            pad_x,
+        )
+        let vol_r = w.rect_of(controls.child("transport-volume")) ?? ui.Rect.zero()
+        assert player_transport_test_inside(vol_r, vp_w, vp_h)
+    }
+    let time_label: str = "1:00:00 / 1:10:00"
+    if compact {
+        let time_id = player_transport_scrubber_row_id().child("transport-time")
+        player_v6_check_measured(
+            w,
+            time_id,
+            time_label,
+            ui.Font.sized(9.0, ui.FACE_TABULAR_MONO),
+            vp_w,
+            vp_h,
+            0.0f32,
+        )
+    } else {
+        let time_box = controls.child("transport-time-box")
+        let time_r = w.rect_of(time_box) ?? ui.Rect.zero()
+        assert time_r.w > 0.0f32
+        assert player_transport_test_inside(time_r, vp_w, vp_h)
+        let time_w: f32 = player_v4_measured_width(
+            time_label,
+            ui.Font.sized(12.0, ui.FACE_TABULAR_MONO),
+        )
+        assert time_r.w + 0.01f32 >= time_w
+    }
+}
+
+test "v6 b3 worst case transport labels fit every viewport" {
+    let sizes: [(f32, f32); 9] = [
+        (320.0f32, 180.0f32),
+        (400.0f32, 180.0f32),
+        (540.0f32, 280.0f32),
+        (540.0f32, 360.0f32),
+        (600.0f32, 360.0f32),
+        (740.0f32, 280.0f32),
+        (740.0f32, 420.0f32),
+        (760.0f32, 420.0f32),
+        (960.0f32, 540.0f32),
+    ]
+    for i in 0..sizes.len() {
+        let pair = sizes[i]
+        player_v6_layout_case(pair.0, pair.1)
+    }
+}

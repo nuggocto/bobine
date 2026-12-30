@@ -1,0 +1,695 @@
+namespace bobine.pipeline
+
+@derive(Copy, Eq)
+priv enum PlayerMenuAction {
+    Close
+    AudioTrack { track: Option<u64> }
+    Speed { rate_milli: u32 }
+    Theme { theme: bobine.controls.ThemeKind }
+    ToggleReducedMotion
+    Command { id: bobine.controls.CommandId }
+    AudioScroll { delta: i64 }
+}
+
+priv fn player_menu_action_msg(action: PlayerMenuAction) -> PlayerMsg {
+    match action {
+        .Close => .TransportCloseMenu
+        .AudioTrack { track } => .TransportSelectAudioTrack { track: track }
+        .Speed { rate_milli } => .TransportSelectSpeed { rate_milli: rate_milli }
+        .Theme { theme } => .TransportSetTheme { theme: theme }
+        .ToggleReducedMotion => .TransportToggleReducedMotion
+        .Command { id } => .TransportOverflowCommand { id: id }
+        .AudioScroll { delta } => .TransportAudioMenuScroll { delta: delta }
+    }
+}
+
+priv fn player_menu_panel_id() -> ui.Id {
+    ui.Id.root()
+        .child("player-root")
+        .child("overlays")
+        .child("transport-menu-backdrop")
+        .child("transport-menu-panel")
+}
+
+priv fn player_menu_content_id() -> ui.Id {
+    player_menu_panel_id().child("transport-menu-content")
+}
+
+priv fn player_menu_close_id() -> ui.Id {
+    player_menu_content_id().child("menu-close")
+}
+
+priv fn player_menu_first_item_id(
+    menu: PlayerTransportMenu,
+    state: PlayerState,
+) -> ui.Id {
+    let content = player_menu_content_id()
+    match menu {
+        .AudioTracks => {
+            let total: u64 = state.available_audio_tracks.len()
+            if total > 0u64 {
+                let index: u64 = player_audio_menu_scroll(state)
+                content.child(
+                    "menu-audio-${state.available_audio_tracks[index].track_number}",
+                )
+            } else {
+                content.child("menu-audio-off")
+            }
+        },
+        .Speed => {
+            let rate: u64 = PLAYER_SPEED_MENU_PRESETS[0u64].to_u64()
+            if player_menu_speed_grid(state) {
+                content.child("menu-speed-row-0").child("menu-speed-${rate}")
+            } else {
+                content.child("menu-speed-${rate}")
+            }
+        }
+        .Overflow => content.child("menu-open-file"),
+        .None => ui.Id.none(),
+    }
+}
+
+priv fn player_menu_button(
+    mut v: ui.View<PlayerMsg>,
+    item_key: str,
+    label: str,
+    style: ui.StyleId,
+    row_h: f32,
+    action: PlayerMenuAction,
+) {
+    player_menu_button_nav(
+        mut v,
+        item_key,
+        label,
+        style,
+        row_h,
+        action,
+        .None,
+        .None,
+    )
+}
+
+priv fn player_menu_button_nav(
+    mut v: ui.View<PlayerMsg>,
+    item_key: str,
+    label: str,
+    style: ui.StyleId,
+    row_h: f32,
+    action: PlayerMenuAction,
+    wrap_prev: Option<ui.Id>,
+    wrap_next: Option<ui.Id>,
+) {
+    v.button_box(
+        item_key,
+        label,
+        .Fill,
+        .Fixed { pt: row_h },
+        style,
+        PlayerMsg.TransportMenuActivate { action: action, key: .None },
+    )
+    v.on_input { move ev =>
+        match ev.kind {
+            ui.InputKind.Key { key: key_in, repeat } => {
+                if key_in is ui.KeyIn.Tab
+                    && !ev.mods.cmd
+                    && !ev.mods.ctrl
+                    && !ev.mods.opt {
+                    if ev.mods.shift {
+                        if wrap_prev is .Some(prev_id) {
+                            if repeat {
+                                return .Take
+                            }
+                            return .Send(PlayerMsg.FocusNode { id: prev_id })
+                        }
+                    } else {
+                        if wrap_next is .Some(next_id) {
+                            if repeat {
+                                return .Take
+                            }
+                            return .Send(PlayerMsg.FocusNode { id: next_id })
+                        }
+                    }
+                }
+                if key_in is ui.KeyIn.Escape && repeat {
+                    return .Take
+                }
+                if (key_in is ui.KeyIn.Space || key_in is ui.KeyIn.Enter)
+                    && player_mods_none(ev.mods) {
+                    if repeat {
+                        .Take
+                    } else {
+                        .Send(PlayerMsg.TransportMenuActivate {
+                            action: action
+                            key: .Some(key_in)
+                        })
+                    }
+                } else {
+                    .Pass
+                }
+            }
+            ui.InputKind.Wheel { dx: _, dy, precise: _ } => {
+                let delta: i64 = player_wheel_scroll_delta(dy)
+                if delta == 0i64 {
+                    .Pass
+                } else {
+                    .Send(PlayerMsg.TransportAudioMenuScroll { delta: delta })
+                }
+            }
+            _ => .Pass,
+        }
+    }
+}
+
+priv fn player_draw_audio_menu(
+    state: PlayerState,
+    mut v: ui.View<PlayerMsg>,
+    title_style: ui.StyleId,
+    muted_style: ui.StyleId,
+    button_style: ui.StyleId,
+    selected_style: ui.StyleId,
+    metrics: PlayerMenuMetrics,
+) {
+    v.text_box(
+        "menu-heading",
+        "Audio Tracks",
+        .Fill,
+        .Fixed { pt: metrics.heading_h },
+        title_style,
+    )
+    v.describe_heading()
+
+    let total: u64 = state.available_audio_tracks.len()
+    let visible: u64 = player_audio_menu_visible_tracks(state)
+    let scroll: u64 = player_audio_menu_scroll(state)
+    let close_id: ui.Id = player_menu_close_id()
+
+    if total == 0u64 {
+        v.text_box(
+            "menu-audio-empty",
+            "No audio tracks in this file",
+            .Fill,
+            .Fixed { pt: metrics.row_h },
+            muted_style,
+        )
+    }
+
+    let shown: u64 = if scroll >= total {
+        0u64
+    } else if total - scroll < visible {
+        total - scroll
+    } else {
+        visible
+    }
+    let effective_track = player_transport_effective_audio_track(state)
+    for offset in 0..shown {
+        let track = state.available_audio_tracks[scroll + offset]
+        let track_number: u64 = track.track_number
+        let active: bool = match effective_track {
+            .Some(current) => current == track_number
+            .None => false,
+        }
+        let base_label: str = player_format_audio_track_label(track)
+        let label: str = if active { "* ${base_label}" } else { base_label }
+        let item_style: ui.StyleId = if active {
+            selected_style
+        } else {
+            button_style
+        }
+        let wrap_prev: Option<ui.Id> = if offset == 0u64 {
+            .Some(close_id)
+        } else {
+            .None
+        }
+        player_menu_button_nav(
+            mut v,
+            "menu-audio-${track_number}",
+            label,
+            item_style,
+            metrics.row_h,
+            .AudioTrack { track: .Some(track_number) },
+            wrap_prev,
+            .None,
+        )
+        v.describe_radio(active)
+    }
+
+    let off_active: bool = effective_track is .None
+    let off_style: ui.StyleId = if off_active {
+        selected_style
+    } else {
+        button_style
+    }
+    let off_wrap_prev: Option<ui.Id> = if total == 0u64 {
+        .Some(close_id)
+    } else {
+        .None
+    }
+    player_menu_button_nav(
+        mut v,
+        "menu-audio-off",
+        "Off (Silent)",
+        off_style,
+        metrics.row_h,
+        .AudioTrack { track: .None },
+        off_wrap_prev,
+        .None,
+    )
+    v.describe_radio(off_active)
+
+    if total > visible {
+        let page_delta: i64 = visible.to_i64()
+        let prev_delta: i64 = 0i64 - page_delta
+        v.row("menu-audio-pagination", ui.Box {
+            w: .Fill
+            gap: metrics.gap
+            align: .Center
+        }, |mut v| {
+            player_menu_button(
+                mut v,
+                "menu-audio-prev",
+                "Prev",
+                button_style,
+                metrics.row_h,
+                .AudioScroll { delta: prev_delta },
+            )
+            v.text_box(
+                "menu-audio-page",
+                "${scroll + 1u64}-${scroll + shown} / ${total}",
+                .Fill,
+                .Fixed { pt: metrics.row_h },
+                muted_style,
+            )
+            player_menu_button(
+                mut v,
+                "menu-audio-next",
+                "Next",
+                button_style,
+                metrics.row_h,
+                .AudioScroll { delta: page_delta },
+            )
+        })
+    }
+
+    player_menu_button_nav(
+        mut v,
+        "menu-close",
+        "Close",
+        button_style,
+        metrics.row_h,
+        .Close,
+        .None,
+        .Some(player_menu_first_item_id(.AudioTracks, state)),
+    )
+}
+
+priv fn player_draw_speed_menu_item(
+    state: PlayerState,
+    mut v: ui.View<PlayerMsg>,
+    rate: u32,
+    button_style: ui.StyleId,
+    selected_style: ui.StyleId,
+    row_h: f32,
+    wrap_prev: Option<ui.Id>,
+) {
+    let selected: bool = player_transport_effective_speed_milli(state) == rate
+    let label: str = if rate == 1000u32 {
+        "1.0x (Normal)"
+    } else {
+        player_format_speed_milli(rate)
+    }
+    let item_style: ui.StyleId = if selected {
+        selected_style
+    } else {
+        button_style
+    }
+    player_menu_button_nav(
+        mut v,
+        "menu-speed-${rate}",
+        label,
+        item_style,
+        row_h,
+        .Speed { rate_milli: rate },
+        wrap_prev,
+        .None,
+    )
+    v.describe_radio(selected)
+}
+
+priv fn player_draw_speed_menu(
+    state: PlayerState,
+    mut v: ui.View<PlayerMsg>,
+    title_style: ui.StyleId,
+    button_style: ui.StyleId,
+    selected_style: ui.StyleId,
+    metrics: PlayerMenuMetrics,
+) {
+    v.text_box(
+        "menu-heading",
+        "Playback Speed",
+        .Fill,
+        .Fixed { pt: metrics.heading_h },
+        title_style,
+    )
+    v.describe_heading()
+
+    let close_id: ui.Id = player_menu_close_id()
+    if player_menu_speed_grid(state) {
+        for r in 0..3u64 {
+            v.row("menu-speed-row-${r}", ui.Box {
+                w: .Fill
+                gap: metrics.gap
+                align: .Center
+            }, |mut v| {
+                for c in 0..3u64 {
+                    let rate: u32 = PLAYER_SPEED_MENU_PRESETS[r * 3u64 + c]
+                    let wrap_prev: Option<ui.Id> = if r == 0u64 && c == 0u64 {
+                        .Some(close_id)
+                    } else {
+                        .None
+                    }
+                    player_draw_speed_menu_item(
+                        state,
+                        mut v,
+                        rate,
+                        button_style,
+                        selected_style,
+                        metrics.row_h,
+                        wrap_prev,
+                    )
+                }
+            })
+        }
+    } else {
+        for i in 0..PLAYER_SPEED_MENU_PRESETS.len() {
+            let wrap_prev: Option<ui.Id> = if i == 0u64 {
+                .Some(close_id)
+            } else {
+                .None
+            }
+            player_draw_speed_menu_item(
+                state,
+                mut v,
+                PLAYER_SPEED_MENU_PRESETS[i],
+                button_style,
+                selected_style,
+                metrics.row_h,
+                wrap_prev,
+            )
+        }
+    }
+
+    player_menu_button(
+        mut v,
+        "menu-speed-reset",
+        "Reset to 1.0x",
+        button_style,
+        metrics.row_h,
+        .Speed { rate_milli: 1000u32 },
+    )
+    player_menu_button_nav(
+        mut v,
+        "menu-close",
+        "Close",
+        button_style,
+        metrics.row_h,
+        .Close,
+        .None,
+        .Some(player_menu_first_item_id(.Speed, state)),
+    )
+}
+
+priv fn player_draw_theme_menu_button(
+    state: PlayerState,
+    mut v: ui.View<PlayerMsg>,
+    key: str,
+    label: str,
+    theme: bobine.controls.ThemeKind,
+    button_style: ui.StyleId,
+    selected_style: ui.StyleId,
+    row_h: f32,
+) {
+    let selected: bool = state.theme == theme
+    player_menu_button(
+        mut v,
+        key,
+        label,
+        if selected { selected_style } else { button_style },
+        row_h,
+        .Theme { theme: theme },
+    )
+    v.describe_radio(selected)
+}
+
+priv fn player_draw_overflow_menu(
+    state: PlayerState,
+    mut v: ui.View<PlayerMsg>,
+    title_style: ui.StyleId,
+    button_style: ui.StyleId,
+    selected_style: ui.StyleId,
+    metrics: PlayerMenuMetrics,
+) {
+    v.text_box(
+        "menu-heading",
+        "Menu",
+        .Fill,
+        .Fixed { pt: metrics.heading_h },
+        title_style,
+    )
+    v.describe_heading()
+
+    let close_id: ui.Id = player_menu_close_id()
+    player_menu_button_nav(
+        mut v,
+        "menu-open-file",
+        "Open File...",
+        button_style,
+        metrics.row_h,
+        .Command { id: .OpenFileBrowser },
+        .Some(close_id),
+        .None,
+    )
+    player_menu_button(
+        mut v,
+        "menu-palette",
+        "Command Palette",
+        button_style,
+        metrics.row_h,
+        .Command { id: .OpenCommandPalette },
+    )
+    player_menu_button(
+        mut v,
+        "menu-shortcuts",
+        "Keyboard Shortcuts...",
+        button_style,
+        metrics.row_h,
+        .Command { id: .OpenShortcuts },
+    )
+    if state.has_film {
+        player_menu_button(
+            mut v,
+            "menu-step",
+            "Step Frame",
+            button_style,
+            metrics.row_h,
+            .Command { id: .StepFrame },
+        )
+    }
+
+    if player_menu_compact_rows(state) {
+        v.row("menu-theme-row", ui.Box {
+            w: .Fill
+            gap: metrics.gap
+            align: .Center
+        }, |mut v| {
+            player_draw_theme_menu_button(
+                state,
+                mut v,
+                "menu-theme-dark",
+                "Dark",
+                .Dark,
+                button_style,
+                selected_style,
+                metrics.row_h,
+            )
+            player_draw_theme_menu_button(
+                state,
+                mut v,
+                "menu-theme-light",
+                "Light",
+                .Light,
+                button_style,
+                selected_style,
+                metrics.row_h,
+            )
+            player_draw_theme_menu_button(
+                state,
+                mut v,
+                "menu-theme-hc",
+                "High Contrast",
+                .HighContrast,
+                button_style,
+                selected_style,
+                metrics.row_h,
+            )
+        })
+    } else {
+        player_draw_theme_menu_button(
+            state,
+            mut v,
+            "menu-theme-dark",
+            "Dark",
+            .Dark,
+            button_style,
+            selected_style,
+            metrics.row_h,
+        )
+        player_draw_theme_menu_button(
+            state,
+            mut v,
+            "menu-theme-light",
+            "Light",
+            .Light,
+            button_style,
+            selected_style,
+            metrics.row_h,
+        )
+        player_draw_theme_menu_button(
+            state,
+            mut v,
+            "menu-theme-hc",
+            "High Contrast",
+            .HighContrast,
+            button_style,
+            selected_style,
+            metrics.row_h,
+        )
+    }
+
+    let reduced: bool = state.motion is .Reduced
+    player_menu_button(
+        mut v,
+        "menu-reduced-motion",
+        "Reduced Motion",
+        if reduced { selected_style } else { button_style },
+        metrics.row_h,
+        .ToggleReducedMotion,
+    )
+    v.describe_switch(reduced)
+
+    player_menu_button_nav(
+        mut v,
+        "menu-close",
+        "Close",
+        button_style,
+        metrics.row_h,
+        .Close,
+        .None,
+        .Some(player_menu_first_item_id(.Overflow, state)),
+    )
+}
+
+priv fn player_draw_transport_menu(
+    state: PlayerState,
+    spec: bobine.controls.ThemeSpec,
+    ui_theme: ui.Theme,
+    mut v: ui.View<PlayerMsg>,
+) {
+    if state.transport.active_menu is .None {
+        return
+    }
+    let metrics: PlayerMenuMetrics = player_menu_metrics(state)
+    let compact: bool = metrics.compact
+    let panel_w: f32 = player_menu_panel_w(state)
+    let panel_h: f32 = player_transport_menu_height(state)
+
+    let scrim_style = v.style(ui.Style {
+        overlay: false
+        blocks_input: false
+        opacity: 1.0
+        bg: .Some(ui_theme.bg.with_alpha(0.72))
+    })
+    let panel_style = v.style(spec.panel_style())
+    let title_font: ui.Font = if compact {
+        ui.Font.sized(9.0, ui.FACE_SEMIBOLD)
+    } else {
+        ui.Font.sized(14.0, ui.FACE_SEMIBOLD)
+    }
+    let item_font: ui.Font = if compact {
+        ui.Font.sized(9.0, ui.FACE_REGULAR)
+    } else {
+        ui.Font.sized(12.0, ui.FACE_REGULAR)
+    }
+    let title_style = v.style(spec.text_style(false).with_font(title_font))
+    let muted_style = v.style(spec.text_style(true).with_font(item_font))
+    let button_style = v.style(
+        spec.button_style(.Default)
+            .with_font(item_font)
+            .with_pad_xy(if compact { 4.0 } else { 8.0 }, 1.0),
+    )
+    let selected_style = v.style(
+        spec.button_style(.Accent)
+            .with_font(item_font)
+            .with_pad_xy(if compact { 4.0 } else { 8.0 }, 1.0),
+    )
+
+    v.stack("transport-menu-backdrop", ui.Box {
+        w: .Fill
+        h: .Fill
+    }, |mut v| {
+        v.rect("transport-menu-scrim", ui.Box {
+            w: .Fill
+            h: .Fill
+            style: scrim_style
+        })
+
+        v.stack("transport-menu-panel", ui.Box {
+            style: panel_style
+            w: .Fixed { pt: panel_w }
+            h: .Fixed { pt: panel_h }
+        }, |mut v| {
+            v.rect("transport-menu-panel-bg", ui.Box {
+                w: .Fill
+                h: .Fill
+            })
+
+            v.col("transport-menu-content", ui.Box {
+                w: .Fill
+                h: .Hug
+                gap: metrics.gap
+                pad: ui.Insets.all(metrics.pad)
+            }, |mut v| {
+                v.key(ui.KeyIn.Escape, ui.Mods {}, .Escape)
+                player_register_modal_shortcuts(mut v, state.shortcuts)
+
+                match state.transport.active_menu {
+                    .None => ()
+                    .AudioTracks => player_draw_audio_menu(
+                        state,
+                        mut v,
+                        title_style,
+                        muted_style,
+                        button_style,
+                        selected_style,
+                        metrics,
+                    )
+                    .Speed => player_draw_speed_menu(
+                        state,
+                        mut v,
+                        title_style,
+                        button_style,
+                        selected_style,
+                        metrics,
+                    )
+                    .Overflow => player_draw_overflow_menu(
+                        state,
+                        mut v,
+                        title_style,
+                        button_style,
+                        selected_style,
+                        metrics,
+                    )
+                }
+            })
+        })
+    })
+}

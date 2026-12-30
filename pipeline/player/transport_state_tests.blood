@@ -1,0 +1,181 @@
+namespace bobine.pipeline
+
+test "player transport formats time speed sample rate and track labels" {
+    assert player_format_time_ns(-5i64) == "00:00"
+    assert player_format_time_ns(0i64) == "00:00"
+    assert player_format_time_ns(65_000_000_000i64) == "01:05"
+    assert player_format_time_ns(3_599_000_000_000i64) == "59:59"
+    assert player_format_time_ns(3_723_000_000_000i64) == "1:02:03"
+
+    assert player_format_speed_milli(250u32) == "0.25x"
+    assert player_format_speed_milli(750u32) == "0.75x"
+    assert player_format_speed_milli(1000u32) == "1.0x"
+    assert player_format_speed_milli(1250u32) == "1.25x"
+    assert player_format_speed_milli(1500u32) == "1.5x"
+    assert player_format_speed_milli(2000u32) == "2.0x"
+    assert player_format_speed_milli(3000u32) == "3.0x"
+    assert player_format_speed_milli(4000u32) == "4.0x"
+
+    assert player_format_sample_rate(48_000u32) == "48 kHz"
+    assert player_format_sample_rate(44_100u32) == "44.1 kHz"
+    assert player_format_sample_rate(96_000u32) == "96 kHz"
+    assert player_format_sample_rate(22_050u32) == "22.05 kHz"
+
+    let eng = PlayerAudioTrackInfo {
+        track_number: 2u64
+        language: "eng"
+        sample_rate: 48_000u32
+        channels: 2u16
+        codec_private: []
+    }
+    assert player_format_audio_track_label(eng) == "Track 2 · eng · 48 kHz · 2ch"
+
+    let und = PlayerAudioTrackInfo {
+        track_number: 1u64
+        sample_rate: 44_100u32
+        channels: 1u16
+        codec_private: []
+    }
+    assert player_format_audio_track_label(und) == "Track 1 · und · 44.1 kHz · 1ch"
+
+    let no_lang = PlayerAudioTrackInfo {
+        track_number: 3u64
+        language: ""
+        sample_rate: 96_000u32
+        channels: 6u16
+        codec_private: []
+    }
+    assert player_format_audio_track_label(no_lang) == "Track 3 · 96 kHz · 6ch"
+}
+
+test "player transport scrub conversions clamp and handle missing duration" {
+    assert player_scrub_ratio_to_ns(0.5f32, .Some(10_000_000_000u64)) == 5_000_000_000i64
+    assert player_scrub_ratio_to_ns(-1.0f32, .Some(10_000_000_000u64)) == 0i64
+    assert player_scrub_ratio_to_ns(2.0f32, .Some(10_000_000_000u64)) == 10_000_000_000i64
+    assert player_scrub_ratio_to_ns(0.5f32, .None) == 0i64
+    assert player_scrub_ratio_to_ns(0.5f32, .Some(0u64)) == 0i64
+    assert player_scrub_ratio_to_ns(std.f32.NAN, .Some(10_000_000_000u64)) == 0i64
+    assert player_scrub_ratio_to_ns(std.f32.INFINITY, .Some(10_000_000_000u64))
+        == 10_000_000_000i64
+    assert player_scrub_ratio_to_ns(std.f32.NEG_INFINITY, .Some(10_000_000_000u64)) == 0i64
+
+    assert player_scrub_ns_to_ratio(5_000_000_000i64, .Some(10_000_000_000u64)) == 0.5f32
+    assert player_scrub_ns_to_ratio(-1i64, .Some(10_000_000_000u64)) == 0.0f32
+    assert player_scrub_ns_to_ratio(20_000_000_000i64, .Some(10_000_000_000u64)) == 1.0f32
+    assert player_scrub_ns_to_ratio(5_000_000_000i64, .None) == 0.0f32
+    assert player_scrub_ns_to_ratio(5_000_000_000i64, .Some(0u64)) == 0.0f32
+}
+
+test "player transport visibility keeps hover focus scrub overlay and menu awake" {
+    assert player_transport_keep_visible(false, true, false, false, false, false, false)
+    assert !player_transport_keep_visible(true, true, false, false, false, false, false)
+    assert player_transport_keep_visible(true, false, false, false, false, false, false)
+    assert player_transport_keep_visible(true, true, true, false, false, false, false)
+    assert player_transport_keep_visible(true, true, false, true, false, false, false)
+    assert player_transport_keep_visible(true, true, false, false, true, false, false)
+    assert player_transport_keep_visible(true, true, false, false, false, true, false)
+    assert player_transport_keep_visible(true, true, false, false, false, false, true)
+
+    let transport = PlayerTransportState {}
+    let now: u64 = 1_000u64
+    assert !player_transport_sync_visibility(mut transport, true, true, false, now)
+    assert transport.visible
+    let first_deadline: u64 = match transport.hide_deadline_ns {
+        .Some(value) => value
+        .None => {
+            assert false
+            0u64
+        }
+    }
+    assert first_deadline == now + PLAYER_TRANSPORT_HIDE_DELAY_NS
+    assert !player_transport_sync_visibility(mut transport, true, true, false, now + 50u64)
+    match transport.hide_deadline_ns {
+        .Some(value) => assert value == first_deadline
+        .None => assert false
+    }
+
+    transport.pointer_hovered = true
+    assert !player_transport_sync_visibility(mut transport, true, true, false, now + 100u64)
+    assert transport.hide_deadline_ns is .None
+    assert transport.visible
+    transport.pointer_hovered = false
+
+    transport.keyboard_focused = true
+    assert !player_transport_sync_visibility(mut transport, true, true, false, now + 200u64)
+    assert transport.hide_deadline_ns is .None
+    transport.keyboard_focused = false
+
+    transport.active_menu = .Speed
+    assert !player_transport_sync_visibility(mut transport, true, true, false, now + 300u64)
+    assert transport.hide_deadline_ns is .None
+    transport.active_menu = .None
+
+    assert player_transport_on_hide_timer(mut transport, true, true, false)
+    assert !transport.visible
+    assert transport.hide_deadline_ns is .None
+    assert !player_transport_sync_visibility(mut transport, true, true, false, now + 400u64)
+    assert !transport.visible
+    assert transport.hide_deadline_ns is .None
+
+    let hovered = PlayerTransportState {}
+    hovered.visible = true
+    hovered.pointer_hovered = true
+    assert !player_transport_on_hide_timer(mut hovered, true, true, false)
+    assert hovered.visible
+}
+
+test "player transport reveal arms a deadline only while playing unkept" {
+    let transport = PlayerTransportState {}
+    transport.visible = false
+    transport.reveal_requested = true
+    assert player_transport_sync_visibility(mut transport, true, true, false, 0u64)
+    assert transport.visible
+    assert !transport.reveal_requested
+    assert transport.hide_deadline_ns is .None
+
+    transport.visible = false
+    transport.reveal_requested = true
+    let now: u64 = 5_000u64
+    assert player_transport_sync_visibility(mut transport, true, true, false, now)
+    assert transport.visible
+    match transport.hide_deadline_ns {
+        .Some(value) => assert value == now + PLAYER_TRANSPORT_HIDE_DELAY_NS
+        .None => assert false
+    }
+
+    transport.visible = false
+    transport.reveal_requested = true
+    transport.pointer_hovered = true
+    assert player_transport_sync_visibility(mut transport, true, true, false, now + 10u64)
+    assert transport.visible
+    assert transport.hide_deadline_ns is .None
+}
+
+test "player transport display position prefers scrub preview and clamps" {
+    let state = PlayerState {
+        session: bobine.playback.PlaybackSession.new()
+        clock: player_make_media_clock(
+            2_000_000_000i64,
+            0u64,
+            48_000u32,
+            .MonotonicFallback,
+        )
+        duration_ns: .Some(10_000_000_000u64)
+    }
+    assert player_transport_display_position_ns(state) == 2_000_000_000i64
+
+    state.last_shown_pts_ns = .Some(4_000_000_000i64)
+    assert player_transport_display_position_ns(state) == 4_000_000_000i64
+
+    state.transport.scrub_preview_ns = .Some(7_000_000_000i64)
+    assert player_transport_display_position_ns(state) == 4_000_000_000i64
+
+    state.transport.scrubbing = true
+    assert player_transport_display_position_ns(state) == 7_000_000_000i64
+
+    state.transport.scrub_preview_ns = .Some(12_000_000_000i64)
+    assert player_transport_display_position_ns(state) == 10_000_000_000i64
+
+    state.transport.scrub_preview_ns = .Some(-5i64)
+    assert player_transport_display_position_ns(state) == 0i64
+}

@@ -30,18 +30,26 @@ priv fn player_handle_msg(
             state.pending_toggle_pause = false
             state.pending_pause = false
             state.pending_resume = true
+            state.pending_step_forward_count = 0u64
         }
         .SeekAt => {
             state.seek_at_ns = .None
+            state.pending_step_forward_count = 0u64
             match state.scripted_seek_target_ns {
                 .Some(target) => {
-                    state.pending_seek_abs_ns = .Some(target)
+                    let clamped: i64 = player_transport_clamp_position_ns(
+                        target,
+                        state.duration_ns,
+                    )
+                    state.pending_seek_abs_ns = .Some(clamped)
                     state.pending_seek_delta_ns = 0i64
+                    state.pending_seek_deltas.clear()
+                    state.transport.live_status =
+                        "Seek to ${player_format_time_ns(clamped)}"
                 }
                 .None => {
-                    state.pending_seek_abs_ns = .None
-                    state.pending_seek_delta_ns = std.i64.saturating_add(
-                        state.pending_seek_delta_ns,
+                    player_queue_relative_seek(
+                        mut state,
                         state.scripted_seek_delta_ns,
                     )
                 }
@@ -49,15 +57,22 @@ priv fn player_handle_msg(
         }
         .SecondSeekAt => {
             state.second_seek_at_ns = .None
+            state.pending_step_forward_count = 0u64
             match state.scripted_second_seek_target_ns {
                 .Some(target) => {
-                    state.pending_seek_abs_ns = .Some(target)
+                    let clamped: i64 = player_transport_clamp_position_ns(
+                        target,
+                        state.duration_ns,
+                    )
+                    state.pending_seek_abs_ns = .Some(clamped)
                     state.pending_seek_delta_ns = 0i64
+                    state.pending_seek_deltas.clear()
+                    state.transport.live_status =
+                        "Seek to ${player_format_time_ns(clamped)}"
                 }
                 .None => {
-                    state.pending_seek_abs_ns = .None
-                    state.pending_seek_delta_ns = std.i64.saturating_add(
-                        state.pending_seek_delta_ns,
+                    player_queue_relative_seek(
+                        mut state,
                         state.scripted_second_seek_delta_ns,
                     )
                 }
@@ -69,7 +84,7 @@ priv fn player_handle_msg(
         }
         .MuteAt => {
             state.mute_at_ns = .None
-            state.pending_mute_toggle = true
+            player_toggle_mute_pending(mut state)
         }
         .VolumeStepAt => {
             state.volume_step_at_ns = .None
@@ -77,11 +92,11 @@ priv fn player_handle_msg(
         }
         .SpeedAt => {
             state.speed_at_ns = .None
-            state.pending_speed_milli = .Some(state.scripted_speed_milli)
+            player_set_pending_speed(mut state, state.scripted_speed_milli)
         }
         .SecondSpeedAt => {
             state.second_speed_at_ns = .None
-            state.pending_speed_milli = .Some(state.scripted_second_speed_milli)
+            player_set_pending_speed(mut state, state.scripted_second_speed_milli)
         }
         .StepAt => {
             state.step_at_ns = .None
@@ -89,34 +104,23 @@ priv fn player_handle_msg(
             state.scripted_step_count = 0u64
             let step_i: u64 = 0u64
             while step_i < remaining_steps {
-                if state.session.state is .Playing {
-                    state.pending_pause = true
-                }
-                state.pending_step_forward_count += 1u64
+                player_step_frame_pending(mut state)
                 step_i += 1u64
             }
         }
         .AudioTrackAt => {
             state.audio_track_at_ns = .None
-            match state.scripted_audio_track_number {
-                .Some(number) => {
-                    state.pending_audio_track = .Some(.Track { track_number: number })
-                }
-                .None => {
-                    state.pending_audio_track = .Some(.Off)
-                }
-            }
+            player_apply_scripted_audio_track(
+                mut state,
+                state.scripted_audio_track_number,
+            )
         }
         .SecondAudioTrackAt => {
             state.second_audio_track_at_ns = .None
-            match state.scripted_second_audio_track_number {
-                .Some(number) => {
-                    state.pending_audio_track = .Some(.Track { track_number: number })
-                }
-                .None => {
-                    state.pending_audio_track = .Some(.Off)
-                }
-            }
+            player_apply_scripted_audio_track(
+                mut state,
+                state.scripted_second_audio_track_number,
+            )
         }
         .DurationTimer => {
             state.duration_at_ns = .None
@@ -132,48 +136,62 @@ priv fn player_handle_msg(
             state.quitting = true
             cmds.quit()
         }
+        .TransportHide => {
+            let playing: bool = state.session.state is .Playing
+            let has_overlay: bool = state.overlays.has_any()
+            let _ = player_transport_on_hide_timer(
+                mut state.transport,
+                state.has_film,
+                playing,
+                has_overlay,
+            )
+        }
         .TogglePause => {
-            if state.pending_pause {
-                state.pending_pause = false
-                state.pending_resume = true
-            } else if state.pending_resume {
-                state.pending_resume = false
-                state.pending_pause = true
-            } else {
-                state.pending_toggle_pause = !state.pending_toggle_pause
+            if state.has_film {
+                player_toggle_pause_pending(mut state)
             }
         }
         .SeekBack => {
-            state.pending_seek_delta_ns = std.i64.saturating_add(
-                state.pending_seek_delta_ns,
-                -5_000_000_000i64,
-            )
+            if state.has_film {
+                player_queue_relative_seek(mut state, -5_000_000_000i64)
+            }
         }
         .SeekForward => {
-            state.pending_seek_delta_ns = std.i64.saturating_add(
-                state.pending_seek_delta_ns,
-                5_000_000_000i64,
-            )
+            if state.has_film {
+                player_queue_relative_seek(mut state, 5_000_000_000i64)
+            }
         }
         .VolumeUp => player_step_pending_volume(mut state, true)
         .VolumeDown => player_step_pending_volume(mut state, false)
-        .ToggleMute => {
-            state.pending_mute_toggle = !state.pending_mute_toggle
-        }
-        .SpeedUp => player_queue_speed_step(mut state, true)
-        .SpeedDown => player_queue_speed_step(mut state, false)
-        .NextAudioTrack => player_select_next_audio_track(mut state)
-        .StepFrame => {
-            if state.session.state is .Playing {
-                state.pending_pause = true
+        .ToggleMute => player_toggle_mute_pending(mut state)
+        .SpeedUp => {
+            if state.has_film {
+                player_queue_speed_step(mut state, true)
             }
-            state.pending_step_forward_count += 1u64
+        }
+        .SpeedDown => {
+            if state.has_film {
+                player_queue_speed_step(mut state, false)
+            }
+        }
+        .NextAudioTrack => {
+            if state.has_film {
+                player_select_next_audio_track(mut state)
+            }
+        }
+        .StepFrame => {
+            if state.has_film {
+                player_step_frame_pending(mut state)
+            }
         }
         .ToggleFullscreen => {
             state.fullscreen = !state.fullscreen
             cmds.fullscreen()
         }
-        .Escape => player_handle_escape(mut state, mut cmds)
+        .Escape => {
+            player_transport_clear_key_repeat_for(mut state, ui.KeyIn.Escape)
+            player_handle_escape(mut state, mut cmds)
+        }
         .Quit => {
             player_begin_close(mut state)
             state.quitting = true
@@ -195,8 +213,19 @@ priv fn player_handle_msg(
             state.vp_h = info.h
             state.scale = info.scale
             player_reclamp_overlay_scrolls_on_resize(mut state)
+            let focus_cleared: bool = player_reconcile_transport_on_resize(mut state)
+            if focus_cleared && state.overlays.topmost() is .None {
+                cmds.focus(player_root_id())
+            }
+            if player_transport_menu_open(state) {
+                cmds.focus(player_menu_first_item_id(state.transport.active_menu, state))
+            }
         }
         .ShortcutCommand { id } => player_execute_command(mut state, id, mut cmds)
+        .ShortcutKey { id, key } => {
+            player_transport_clear_key_repeat_for(mut state, key)
+            player_execute_command(mut state, id, mut cmds)
+        }
         .BrowserFieldChanged { change } => player_browser_field_changed(mut state, change)
         .BrowserFieldOp { op } => {
             let topmost_browser: bool =
@@ -204,6 +233,13 @@ priv fn player_handle_msg(
             let pointer_click: bool = match op {
                 .PointerClick { .. } => true
                 _ => false
+            }
+            let typed: bool = match op {
+                .Type { .. } => true
+                _ => false
+            }
+            if typed && !player_field_op_is_repeated_space(op) {
+                state.transport.suppress_space_repeat = false
             }
             player_browser_field_op(mut state, move op)
             if topmost_browser && pointer_click {
@@ -264,7 +300,10 @@ priv fn player_handle_msg(
         .BrowserToggleHidden { session_id } => {
             player_browser_toggle_hidden(mut state, session_id)
         }
-        .BrowserActivate => player_browser_activate(mut state)
+        .BrowserActivate => {
+            player_transport_clear_key_repeat_for(mut state, ui.KeyIn.Enter)
+            player_browser_activate(mut state)
+        }
         .BrowserSelectAndActivate { dir, name_bytes, kind, session_id } => {
             player_browser_select_and_activate(
                 mut state,
@@ -299,7 +338,7 @@ priv fn player_handle_msg(
                 cmds.focus(player_browser_close_id(state.browser_session_id))
             }
         }
-        .FocusTopOverlay => player_focus_top_overlay(state, mut cmds)
+        .FocusTopOverlay => player_focus_top_overlay(mut state, mut cmds)
         .BrowserScroll { delta } => player_browser_scroll(mut state, delta)
         .PaletteFieldChanged { change } => player_palette_field_changed(mut state, change)
         .PaletteFieldOp { op } => {
@@ -307,6 +346,13 @@ priv fn player_handle_msg(
             let pointer_click: bool = match op {
                 .PointerClick { .. } => true
                 _ => false
+            }
+            let typed: bool = match op {
+                .Type { .. } => true
+                _ => false
+            }
+            if typed && !player_field_op_is_repeated_space(op) {
+                state.transport.suppress_space_repeat = false
             }
             player_palette_field_op(mut state, move op)
             if topmost_palette && pointer_click {
@@ -363,7 +409,10 @@ priv fn player_handle_msg(
         .PaletteEnd => player_palette_end(mut state)
         .PalettePageUp => player_palette_page_up(mut state)
         .PalettePageDown => player_palette_page_down(mut state)
-        .PaletteActivate => player_palette_activate(mut state)
+        .PaletteActivate => {
+            player_transport_clear_key_repeat_for(mut state, ui.KeyIn.Enter)
+            player_palette_activate(mut state)
+        }
         .PaletteSelectAndActivate { cmd, session_id } => {
             player_palette_select_and_activate(
                 mut state,
@@ -373,7 +422,7 @@ priv fn player_handle_msg(
             )
         }
         .PaletteRunCommand { cmd } => {
-            player_focus_top_overlay(state, mut cmds)
+            player_focus_top_overlay(mut state, mut cmds)
             player_execute_command(mut state, cmd, mut cmds)
         }
         .PaletteClose { session_id } => {
@@ -426,9 +475,24 @@ priv fn player_handle_msg(
         .ShortcutBeginCapture { cmd, session_id } => {
             player_shortcut_begin_capture(mut state, cmd, session_id, mut cmds)
         }
-        .ShortcutCaptureKey { key, mods } => player_shortcut_capture_key(mut state, key, mods)
+        .ShortcutCaptureKey { key, mods } => {
+            player_shortcut_capture_key(mut state, key, mods)
+            if key is ui.KeyIn.Escape
+                && state.shortcuts_panel_open
+                && !state.shortcuts.is_capturing()
+                && state.overlays.topmost() is .Some(.Menu) {
+                cmds.focus(player_shortcuts_close_id(state.shortcuts_session_id))
+            }
+        }
         .ShortcutCaptureText { text, mods } => player_shortcut_capture_text(mut state, text, mods)
-        .ShortcutCancelCapture => player_shortcut_cancel_capture(mut state)
+        .ShortcutCancelCapture => {
+            player_shortcut_cancel_capture(mut state)
+            if state.shortcuts_panel_open
+                && !state.shortcuts.is_capturing()
+                && state.overlays.topmost() is .Some(.Menu) {
+                cmds.focus(player_shortcuts_close_id(state.shortcuts_session_id))
+            }
+        }
         .ShortcutResetDefaults { session_id } => {
             player_shortcut_reset_defaults(mut state, session_id)
         }
@@ -453,5 +517,156 @@ priv fn player_handle_msg(
         .FocusNode { id } => {
             cmds.focus(id)
         }
+        .TransportReveal => player_handle_transport_msg(mut state, .TransportReveal, mut cmds)
+        .TransportRevealAndFocus => player_handle_transport_msg(
+            mut state,
+            .TransportRevealAndFocus,
+            mut cmds,
+        )
+        .TransportHover { hovered } => player_handle_transport_msg(
+            mut state,
+            .TransportHover { hovered: hovered },
+            mut cmds,
+        )
+        .TransportPointer { x, y, hovered, reveal } => player_handle_transport_msg(
+            mut state,
+            .TransportPointer {
+                x: x
+                y: y
+                hovered: hovered
+                reveal: reveal
+            },
+            mut cmds,
+        )
+        .TransportPointerLeave => player_handle_transport_msg(
+            mut state,
+            .TransportPointerLeave,
+            mut cmds,
+        )
+        .TransportClearKeyRepeat { key } => player_handle_transport_msg(
+            mut state,
+            .TransportClearKeyRepeat { key: key },
+            mut cmds,
+        )
+        .TransportMenuActivate { action, key } => player_handle_transport_msg(
+            mut state,
+            .TransportMenuActivate { action: action, key: key },
+            mut cmds,
+        )
+        .TransportControlFocus { control, focused } => player_handle_transport_msg(
+            mut state,
+            .TransportControlFocus { control: control, focused: focused },
+            mut cmds,
+        )
+        .TransportAction { action } => player_handle_transport_msg(
+            mut state,
+            .TransportAction { action: action },
+            mut cmds,
+        )
+        .TransportActionKey { action, key } => player_handle_transport_msg(
+            mut state,
+            .TransportActionKey { action: action, key: key },
+            mut cmds,
+        )
+        .TransportScrubStart { ratio } => player_handle_transport_msg(
+            mut state,
+            .TransportScrubStart { ratio: ratio },
+            mut cmds,
+        )
+        .TransportScrubMove { ratio, x, y } => player_handle_transport_msg(
+            mut state,
+            .TransportScrubMove { ratio: ratio, x: x, y: y },
+            mut cmds,
+        )
+        .TransportScrubEnd { ratio, x, y } => player_handle_transport_msg(
+            mut state,
+            .TransportScrubEnd { ratio: ratio, x: x, y: y },
+            mut cmds,
+        )
+        .TransportScrubCancel => player_handle_transport_msg(
+            mut state,
+            .TransportScrubCancel,
+            mut cmds,
+        )
+        .TransportScrubActivate => player_handle_transport_msg(
+            mut state,
+            .TransportScrubActivate,
+            mut cmds,
+        )
+        .TransportSeekRatio { ratio } => player_handle_transport_msg(
+            mut state,
+            .TransportSeekRatio { ratio: ratio },
+            mut cmds,
+        )
+        .TransportSetVolume { percent } => player_handle_transport_msg(
+            mut state,
+            .TransportSetVolume { percent: percent },
+            mut cmds,
+        )
+        .TransportVolumeDragStart { percent } => player_handle_transport_msg(
+            mut state,
+            .TransportVolumeDragStart { percent: percent },
+            mut cmds,
+        )
+        .TransportVolumeDragMove { percent, x, y } => player_handle_transport_msg(
+            mut state,
+            .TransportVolumeDragMove { percent: percent, x: x, y: y },
+            mut cmds,
+        )
+        .TransportVolumeDragEnd { percent, x, y } => player_handle_transport_msg(
+            mut state,
+            .TransportVolumeDragEnd { percent: percent, x: x, y: y },
+            mut cmds,
+        )
+        .TransportVolumeDragCancel => player_handle_transport_msg(
+            mut state,
+            .TransportVolumeDragCancel,
+            mut cmds,
+        )
+        .TransportToggleMenu { menu } => player_handle_transport_msg(
+            mut state,
+            .TransportToggleMenu { menu: menu },
+            mut cmds,
+        )
+        .TransportCloseMenu => player_handle_transport_msg(
+            mut state,
+            .TransportCloseMenu,
+            mut cmds,
+        )
+        .TransportCloseMenuAt { x, y } => player_handle_transport_msg(
+            mut state,
+            .TransportCloseMenuAt { x: x, y: y },
+            mut cmds,
+        )
+        .TransportAudioMenuScroll { delta } => player_handle_transport_msg(
+            mut state,
+            .TransportAudioMenuScroll { delta: delta },
+            mut cmds,
+        )
+        .TransportSelectAudioTrack { track } => player_handle_transport_msg(
+            mut state,
+            .TransportSelectAudioTrack { track: track },
+            mut cmds,
+        )
+        .TransportSelectSpeed { rate_milli } => player_handle_transport_msg(
+            mut state,
+            .TransportSelectSpeed { rate_milli: rate_milli },
+            mut cmds,
+        )
+        .TransportSetTheme { theme } => player_handle_transport_msg(
+            mut state,
+            .TransportSetTheme { theme: theme },
+            mut cmds,
+        )
+        .TransportToggleReducedMotion => player_handle_transport_msg(
+            mut state,
+            .TransportToggleReducedMotion,
+            mut cmds,
+        )
+        .TransportOverflowCommand { id } => player_handle_transport_msg(
+            mut state,
+            .TransportOverflowCommand { id: id },
+            mut cmds,
+        )
     }
 }

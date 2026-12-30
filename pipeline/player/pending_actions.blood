@@ -16,6 +16,7 @@ priv fn player_step_pending_volume(mut state: PlayerState, up: bool) {
     }
     let next = if up { current.step_up() } else { current.step_down() }
     state.pending_volume_pct = .Some(next.percent)
+    state.transport.live_status = "Volume ${next.percent}%"
 }
 
 priv fn player_select_next_audio_track(mut state: PlayerState) {
@@ -30,10 +31,19 @@ priv fn player_resolve_pending_next_audio_track(mut state: PlayerState) {
     }
     state.pending_next_audio_count = 0u32
     let count: u64 = state.available_audio_tracks.len()
-    if count <= 1u64 {
+    if count == 0u64 {
         return
     }
-    let current: Option<u64> = state.active_audio_track
+    let current: Option<u64> = player_transport_effective_audio_track(state)
+    if count == 1u64 {
+        if current is .Some(_) {
+            return
+        }
+        let sole: u64 = state.available_audio_tracks[0u64].track_number
+        state.pending_audio_track = .Some(.Track { track_number: sole })
+        state.transport.live_status = "Audio: Track ${sole}"
+        return
+    }
     let current_index: u64 = 0u64
     let found: bool = false
     let i: u64 = 0u64
@@ -52,9 +62,9 @@ priv fn player_resolve_pending_next_audio_track(mut state: PlayerState) {
     }
     let base: u64 = if found { current_index } else { count - 1u64 }
     let next_index: u64 = (base + (steps.to_u64() % count)) % count
-    state.pending_audio_track = .Some(.Track {
-        track_number: state.available_audio_tracks[next_index].track_number
-    })
+    let next_track: u64 = state.available_audio_tracks[next_index].track_number
+    state.pending_audio_track = .Some(.Track { track_number: next_track })
+    state.transport.live_status = "Audio: Track ${next_track}"
 }
 
 priv fn player_apply_pending_volume(
@@ -74,6 +84,75 @@ priv fn player_apply_pending_volume(
     }
 }
 
+priv fn player_command_requires_film(cmd: bobine.controls.CommandId) -> bool {
+    cmd is .TogglePause || cmd is .SeekBack || cmd is .SeekForward
+        || cmd is .SeekBackLong || cmd is .SeekForwardLong || cmd is .StepFrame
+        || cmd is .SpeedUp || cmd is .SpeedDown || cmd is .SpeedReset
+        || cmd is .NextAudioTrack
+}
+
+priv fn player_clear_pending_film_actions(mut state: PlayerState) {
+    state.pending_toggle_pause = false
+    state.pending_pause = false
+    state.pending_resume = false
+    state.pending_seek_abs_ns = .None
+    state.pending_seek_delta_ns = 0i64
+    state.pending_seek_deltas.clear()
+    state.pending_step_forward_count = 0u64
+    state.pending_speed_milli = .None
+    state.pending_audio_track = .None
+    state.pending_next_audio_count = 0u32
+    state.transport.scrubbing = false
+    state.transport.scrub_preview_ns = .None
+    state.transport.volume_dragging = false
+    state.transport.audio_menu_scroll = 0u64
+}
+
+priv fn player_replay_from_ended(mut state: PlayerState) -> PlayerStepOutcome {
+    let gen_opt = bobine.playback.begin_seek(mut state.session, 0i64)
+    match gen_opt {
+        .Some(_gen) => {
+            let _ = bobine.playback.PlaybackSession.resume(mut state.session)
+            state.seek_target_ns = 0i64
+            state.pending_step_forward_count = 0u64
+            state.paused_step_realign_ns = .None
+            state.reached_ended = false
+            .Seek { target_ns: 0i64 }
+        }
+        .None => .Ok
+    }
+}
+
+priv fn player_begin_replaced_film(
+    mut state: PlayerState,
+    move new_film: PlayerFilm,
+) -> PlayerFilm {
+    state.has_film = true
+    player_apply_film_metadata(mut state, new_film)
+    state.reached_ended = false
+    state.last_shown_pts_ns = .None
+    state.last_shown_end_ns = .None
+    state.transport.live_status = "Playing"
+    state.transport.needs_repaint = true
+    player_clear_pending_film_actions(mut state)
+    new_film
+}
+
+priv fn player_arm_paused_seek_target(
+    runner: ui.app.Runner<PlayerWinId, PlayerMsg>,
+    mut state: PlayerState,
+) {
+    state.phase_paused = true
+    if !state.paused_target_pending {
+        state.paused_target_pending = true
+        state.paused_target_deadline_ns = std.u64.saturating_add(
+            std.perf.now_ns(),
+            PLAYER_TARGET_PICTURE_TIMEOUT_NS,
+        )
+        state.paused_target_retry_ns = .Some(player_current_runner_ns(runner))
+    }
+}
+
 priv fn player_process_pending_actions(
     runner: ui.app.Runner<PlayerWinId, PlayerMsg>,
     mut state: PlayerState,
@@ -86,19 +165,39 @@ priv fn player_process_pending_actions(
 } {
     if state.pending_toggle_pause {
         state.pending_toggle_pause = false
+        if state.session.state is .Ended {
+            let outcome = player_replay_from_ended(mut state)
+            if outcome is .Seek {
+                state.transport.live_status = "Playing"
+            }
+            return outcome
+        }
         let will_resume: bool = state.session.state is .Paused
             || ((state.session.state is .Buffering || state.session.state is .Seeking)
                 && state.session.intent is .Pause)
         if will_resume {
+            state.pending_step_forward_count = 0u64
             player_bridge_set_paused_seek_active(bridge, false)
             match player_try_paused_step_realign(mut state, bridge) {
-                .Some(target) => return .Seek { target_ns: target },
+                .Some(target) => {
+                    state.paused_step_realign_ns = .None
+                    state.transport.live_status = "Playing"
+                    return .Seek { target_ns: target }
+                }
                 .None => ()
             }
+            state.paused_step_realign_ns = .None
         }
         let toggled = bobine.playback.toggle_pause(mut state.session)
         if toggled && state.session.state is .Seeking && state.session.intent is .Pause {
             player_bridge_set_paused_seek_active(bridge, true)
+        }
+        if toggled {
+            state.transport.live_status = if player_transport_effective_playing(state) {
+                "Playing"
+            } else {
+                "Paused"
+            }
         }
         if toggled && state.audio_pending is .None {
             let sample_rate: u32 =
@@ -134,10 +233,12 @@ priv fn player_process_pending_actions(
 
     if state.pending_pause {
         state.pending_pause = false
+        state.transport.live_status = "Paused"
         if !(state.audio_pending is .None) {
             let _ = bobine.playback.PlaybackSession.pause(mut state.session)
             if state.session.state is .Seeking {
                 player_bridge_set_paused_seek_active(bridge, true)
+                player_arm_paused_seek_target(runner, mut state)
             }
         } else if state.session.state is .Playing
             || state.session.state is .Draining {
@@ -160,17 +261,32 @@ priv fn player_process_pending_actions(
             let _ = bobine.playback.PlaybackSession.pause(mut state.session)
             if state.session.state is .Seeking {
                 player_bridge_set_paused_seek_active(bridge, true)
+                player_arm_paused_seek_target(runner, mut state)
             }
         }
     }
 
     if state.pending_resume {
         state.pending_resume = false
+        state.pending_step_forward_count = 0u64
+        if state.session.state is .Ended {
+            let outcome = player_replay_from_ended(mut state)
+            if outcome is .Seek {
+                state.transport.live_status = "Playing"
+            }
+            return outcome
+        }
         player_bridge_set_paused_seek_active(bridge, false)
         match player_try_paused_step_realign(mut state, bridge) {
-            .Some(target) => return .Seek { target_ns: target },
+            .Some(target) => {
+                state.paused_step_realign_ns = .None
+                state.transport.live_status = "Playing"
+                return .Seek { target_ns: target }
+            }
             .None => ()
         }
+        state.paused_step_realign_ns = .None
+        state.transport.live_status = "Playing"
         if !(state.audio_pending is .None) {
             let _ = bobine.playback.PlaybackSession.resume(mut state.session)
         } else if state.session.state is .Paused {
@@ -226,28 +342,49 @@ priv fn player_process_pending_actions(
         .None => ()
     }
 
-    if state.pending_seek_abs_ns is .Some(_) || state.pending_seek_delta_ns != 0i64 {
+    if state.pending_seek_abs_ns is .Some(_)
+        || !state.pending_seek_deltas.is_empty()
+        || state.pending_seek_delta_ns != 0i64 {
         let abs_opt = state.pending_seek_abs_ns
-        let delta: i64 = state.pending_seek_delta_ns
+        let legacy_delta: i64 = state.pending_seek_delta_ns
+        let had_steps: bool = !state.pending_seek_deltas.is_empty()
         state.pending_seek_abs_ns = .None
         state.pending_seek_delta_ns = 0i64
         let now_ns: u64 = std.perf.now_ns()
         if abs_opt is .None && !(state.session.state is .Seeking) {
             player_audio_refresh_clock_now(mut state, bridge, now_ns)
         }
-        let target_raw: i64 = match abs_opt {
+        let start_pos: i64 = match abs_opt {
             .Some(value) => value
-            .None => {
-                let base: i64 = state.session.position_ns
-                std.i64.saturating_add(base, delta)
-            }
+            .None => state.session.position_ns
         }
-        let clamped: i64 = if target_raw < 0i64 { 0i64 } else { target_raw }
+        let target: i64 = start_pos
+        if had_steps {
+            for i in 0..state.pending_seek_deltas.len() {
+                let step: i64 = state.pending_seek_deltas[i]
+                target = player_transport_clamp_position_ns(
+                    std.i64.saturating_add(target, step),
+                    state.duration_ns,
+                )
+            }
+            state.pending_seek_deltas.clear()
+        } else if legacy_delta != 0i64 {
+            target = player_transport_clamp_position_ns(
+                std.i64.saturating_add(target, legacy_delta),
+                state.duration_ns,
+            )
+        }
+        let clamped: i64 =
+            player_transport_clamp_position_ns(target, state.duration_ns)
+        state.transport.live_status = "Seek to ${player_format_time_ns(clamped)}"
         let _ = player_observe_audio_health(mut state, bridge, now_ns)
         let gen_opt = bobine.playback.begin_seek(mut state.session, clamped)
         match gen_opt {
             .Some(_gen) => {
                 state.seek_target_ns = clamped
+                if !(state.session.intent is .Pause) {
+                    state.pending_step_forward_count = 0u64
+                }
                 state.paused_step_realign_ns = .None
                 return .Seek { target_ns: clamped }
             }
