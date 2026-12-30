@@ -1,0 +1,537 @@
+namespace bobine.pipeline
+
+priv const PLAYER_TRANSPORT_HIDE_DELAY_NS: u64 = 3_000_000_000u64
+
+priv const PLAYER_SPEED_MENU_PRESETS: [u32; 9] = [
+    250u32,
+    500u32,
+    750u32,
+    1000u32,
+    1250u32,
+    1500u32,
+    2000u32,
+    3000u32,
+    4000u32,
+]
+
+@derive(Copy, Eq, Show)
+priv enum PlayerTransportMenu {
+    None
+    AudioTracks
+    Speed
+    Overflow
+}
+
+priv struct PlayerTransportState {
+    visible: bool = true
+    pointer_hovered: bool = false
+    pointer_inside: bool = false
+    last_pointer_x: f32 = -1.0f32
+    last_pointer_y: f32 = -1.0f32
+    focused_control: Option<str> = .None
+    keyboard_focused: bool = false
+    reveal_focus_pending: bool = false
+    scrubbing: bool = false
+    scrub_preview_ns: Option<i64> = .None
+    volume_dragging: bool = false
+    active_menu: PlayerTransportMenu = .None
+    hide_deadline_ns: Option<u64> = .None
+    reveal_requested: bool = false
+    live_status: str = ""
+    last_synced_live_status: str = ""
+    audio_menu_scroll: u64 = 0u64
+    needs_repaint: bool = false
+    last_synced_ended: bool = false
+    last_had_overlay: bool = false
+    suppress_space_repeat: bool = false
+    suppress_enter_repeat: bool = false
+    suppress_escape_repeat: bool = false
+}
+
+priv fn player_root_id() -> ui.Id {
+    ui.Id.root().child("player-root")
+}
+
+priv fn player_transport_is_compact(vp_w: f32, vp_h: f32) -> bool {
+    vp_w < 600.0f32 || vp_h < 280.0f32
+}
+
+priv fn player_transport_shows_extended_controls(vp_w: f32, vp_h: f32) -> bool {
+    !player_transport_is_compact(vp_w, vp_h) && vp_w >= 760.0f32
+}
+
+priv fn player_compact_viewport(vp_w: f32, vp_h: f32) -> bool {
+    player_transport_is_compact(vp_w, vp_h)
+}
+
+priv fn player_menu_tight(state: PlayerState) -> bool {
+    state.vp_w < 540.0f32 || state.vp_h < 260.0f32
+}
+
+priv fn player_has_seekable_duration(duration_ns: Option<u64>) -> bool {
+    match duration_ns {
+        .Some(duration) => duration > 0u64
+        .None => false
+    }
+}
+
+@derive(Copy)
+priv struct PlayerMenuMetrics {
+    compact: bool
+    margin: f32
+    pad: f32
+    gap: f32
+    row_h: f32
+    heading_h: f32
+    panel_max: f32
+}
+
+priv fn player_menu_metrics(state: PlayerState) -> PlayerMenuMetrics {
+    let tight: bool = player_menu_tight(state)
+    let medium: bool = !tight && state.vp_h < 480.0f32
+    PlayerMenuMetrics {
+        compact: tight
+        margin: if tight { 4.0 } else if medium { 8.0 } else { 16.0 }
+        pad: if tight { 4.0 } else if medium { 6.0 } else { 12.0 }
+        gap: if tight { 1.0 } else if medium { 3.0 } else { 6.0 }
+        row_h: if tight { 13.0 } else if medium { 20.0 } else { 28.0 }
+        heading_h: if tight { 11.0 } else { 18.0 }
+        panel_max: if tight { 280.0 } else { 340.0 }
+    }
+}
+
+priv fn player_menu_panel_w(state: PlayerState) -> f32 {
+    let metrics = player_menu_metrics(state)
+    let avail_w: f32 = state.vp_w - metrics.margin * 2.0
+    if avail_w < metrics.panel_max {
+        if avail_w > 0.0f32 {
+            avail_w
+        } else {
+            0.0f32
+        }
+    } else {
+        metrics.panel_max
+    }
+}
+
+priv fn player_menu_speed_grid(state: PlayerState) -> bool {
+    state.vp_w < 540.0f32 || state.vp_h < 480.0f32
+}
+
+priv fn player_menu_compact_rows(state: PlayerState) -> bool {
+    state.vp_w < 540.0f32 || state.vp_h < 420.0f32
+}
+
+priv fn player_menu_column_height(
+    metrics: PlayerMenuMetrics,
+    item_rows: u64,
+) -> f32 {
+    metrics.pad * 2.0
+        + metrics.heading_h
+        + item_rows.to_f32() * metrics.row_h
+        + item_rows.to_f32() * metrics.gap
+}
+
+priv fn player_audio_menu_panel_height(
+    state: PlayerState,
+    visible_tracks: u64,
+    pagination: bool,
+) -> f32 {
+    let metrics = player_menu_metrics(state)
+    let total: u64 = state.available_audio_tracks.len()
+    let rows: u64 = 2u64
+    if total == 0u64 {
+        rows += 1u64
+    }
+    rows += visible_tracks
+    if pagination {
+        rows += 1u64
+    }
+    player_menu_column_height(metrics, rows)
+}
+
+priv fn player_audio_menu_visible_tracks(state: PlayerState) -> u64 {
+    let metrics = player_menu_metrics(state)
+    let total: u64 = state.available_audio_tracks.len()
+    if total == 0u64 {
+        return 0u64
+    }
+    let available: f32 = state.vp_h - metrics.margin * 2.0
+    if player_audio_menu_panel_height(state, total, false) <= available {
+        return total
+    }
+    let best: u64 = 0u64
+    for candidate in 1u64..=total {
+        if player_audio_menu_panel_height(state, candidate, true) <= available {
+            best = candidate
+        }
+    }
+    if best == 0u64 { 1u64 } else { best }
+}
+
+priv fn player_audio_menu_scroll_max(state: PlayerState) -> u64 {
+    let total: u64 = state.available_audio_tracks.len()
+    let visible: u64 = player_audio_menu_visible_tracks(state)
+    if total <= visible { 0u64 } else { total - visible }
+}
+
+priv fn player_audio_menu_scroll(state: PlayerState) -> u64 {
+    let max_scroll: u64 = player_audio_menu_scroll_max(state)
+    if state.transport.audio_menu_scroll > max_scroll {
+        max_scroll
+    } else {
+        state.transport.audio_menu_scroll
+    }
+}
+
+priv fn player_transport_menu_height(state: PlayerState) -> f32 {
+    let metrics = player_menu_metrics(state)
+    match state.transport.active_menu {
+        .None => 0.0f32
+        .AudioTracks => {
+            let total: u64 = state.available_audio_tracks.len()
+            let visible: u64 = player_audio_menu_visible_tracks(state)
+            player_audio_menu_panel_height(state, visible, total > visible)
+        }
+        .Speed => {
+            let speed_rows: u64 = if player_menu_speed_grid(state) { 3u64 } else { 9u64 }
+            player_menu_column_height(metrics, speed_rows + 2u64)
+        }
+        .Overflow => {
+            let command_rows: u64 = if state.has_film { 4u64 } else { 3u64 }
+            let theme_rows: u64 = if player_menu_compact_rows(state) { 1u64 } else { 3u64 }
+            player_menu_column_height(metrics, command_rows + theme_rows + 2u64)
+        }
+    }
+}
+
+priv fn player_transport_menu_rect(state: PlayerState) -> ui.Rect {
+    ui.Rect.new(
+        0.0f32,
+        0.0f32,
+        player_menu_panel_w(state),
+        player_transport_menu_height(state),
+    )
+}
+
+priv fn player_transport_bar_rect(state: PlayerState) -> ui.Rect {
+    let compact: bool = player_compact_viewport(state.vp_w, state.vp_h)
+    let pad_y: f32 = if compact { 4.0 } else { 8.0 }
+    let gap: f32 = if compact { 3.0 } else { 6.0 }
+    let controls_h: f32 = if compact { 24.0 } else { 30.0 }
+    let scrub_h: f32 = if compact { 18.0 } else { 22.0 }
+    let content_h: f32 = if state.has_film {
+        scrub_h + gap + controls_h
+    } else {
+        controls_h
+    }
+    let bar_h: f32 = pad_y * 2.0 + content_h
+    ui.Rect.new(0.0f32, state.vp_h - bar_h, state.vp_w, bar_h)
+}
+
+priv fn player_push_two_digits(mut out: str, value: u64) {
+    if value < 10u64 {
+        out.push("0")
+    }
+    out.push_u64(value)
+}
+
+priv fn player_format_time_ns(ns: i64) -> str {
+    let clamped: u64 = if ns <= 0i64 { 0u64 } else { ns.to_u64() }
+    let total_sec: u64 = clamped / 1_000_000_000u64
+    let hours: u64 = total_sec / 3600u64
+    let minutes: u64 = (total_sec % 3600u64) / 60u64
+    let seconds: u64 = total_sec % 60u64
+    let out: str = ""
+    if hours > 0u64 {
+        out.push_u64(hours)
+        out.push(":")
+        player_push_two_digits(mut out, minutes)
+        out.push(":")
+        player_push_two_digits(mut out, seconds)
+    } else {
+        player_push_two_digits(mut out, minutes)
+        out.push(":")
+        player_push_two_digits(mut out, seconds)
+    }
+    out
+}
+
+priv fn player_format_speed_milli(rate_milli: u32) -> str {
+    let whole: u32 = rate_milli / 1000u32
+    let frac: u32 = rate_milli % 1000u32
+    let out: str = ""
+    out.push_u64(whole.to_u64())
+    out.push(".")
+    out.push_u64((frac / 100u32).to_u64())
+    if frac % 100u32 != 0u32 {
+        out.push_u64(((frac / 10u32) % 10u32).to_u64())
+        if frac % 10u32 != 0u32 {
+            out.push_u64((frac % 10u32).to_u64())
+        }
+    }
+    out.push("x")
+    out
+}
+
+priv fn player_format_sample_rate(hz: u32) -> str {
+    let out: str = ""
+    out.push_u64((hz / 1000u32).to_u64())
+    let frac: u32 = hz % 1000u32
+    if frac != 0u32 {
+        out.push(".")
+        out.push_u64((frac / 100u32).to_u64())
+        if frac % 100u32 != 0u32 {
+            out.push_u64(((frac / 10u32) % 10u32).to_u64())
+            if frac % 10u32 != 0u32 {
+                out.push_u64((frac % 10u32).to_u64())
+            }
+        }
+    }
+    out.push(" kHz")
+    out
+}
+
+priv fn player_format_audio_track_label(track: PlayerAudioTrackInfo) -> str {
+    let label: str = ""
+    label.push("Track ")
+    label.push_u64(track.track_number)
+    if track.language.len() > 0u64 {
+        label.push(" · ")
+        label.push(track.language)
+    }
+    label.push(" · ")
+    label.push(player_format_sample_rate(track.sample_rate))
+    label.push(" · ")
+    label.push_u64(track.channels.to_u64())
+    label.push("ch")
+    label
+}
+
+priv fn player_scrub_duration_ns(duration_ns: Option<u64>) -> i64 {
+    match duration_ns {
+        .Some(duration) => {
+            if duration > std.i64.MAX.to_u64() {
+                std.i64.MAX
+            } else {
+                duration.to_i64()
+            }
+        }
+        .None => 0i64
+    }
+}
+
+priv fn player_scrub_ratio_to_ns(ratio: f32, duration_ns: Option<u64>) -> i64 {
+    let max_ns: i64 = player_scrub_duration_ns(duration_ns)
+    if max_ns <= 0i64 || !(ratio > 0.0f32) {
+        return 0i64
+    }
+    if ratio >= 1.0f32 {
+        return max_ns
+    }
+    let scaled: f64 = ratio.to_f64() * max_ns.to_f64()
+    if !(scaled > 0.0) {
+        return 0i64
+    }
+    let max_f: f64 = max_ns.to_f64()
+    if scaled >= max_f {
+        return max_ns
+    }
+    scaled.to_i64()
+}
+
+priv fn player_scrub_ns_to_ratio(pos_ns: i64, duration_ns: Option<u64>) -> f32 {
+    let duration: u64 = match duration_ns {
+        .Some(value) => value
+        .None => return 0.0f32,
+    }
+    if duration == 0u64 || pos_ns <= 0i64 {
+        return 0.0f32
+    }
+    let ratio: f64 = pos_ns.to_u64().to_f64() / duration.to_f64()
+    if ratio >= 1.0 {
+        return 1.0f32
+    }
+    if !(ratio > 0.0) {
+        return 0.0f32
+    }
+    ratio.to_f32()
+}
+
+priv fn player_transport_keep_visible(
+    has_film: bool,
+    playing: bool,
+    hovered: bool,
+    focused: bool,
+    scrubbing: bool,
+    has_overlay: bool,
+    menu_open: bool,
+) -> bool {
+    !has_film || !playing || hovered || focused || scrubbing || has_overlay || menu_open
+}
+
+priv fn player_transport_track_drag_pointer(
+    mut state: PlayerState,
+    x: f32,
+    y: f32,
+) {
+    state.transport.last_pointer_x = x
+    state.transport.last_pointer_y = y
+    state.transport.pointer_inside = true
+    state.transport.pointer_hovered = player_transport_point_in_rect(
+        player_transport_bar_rect(state),
+        x,
+        y,
+    )
+}
+
+priv fn player_step_frame_pending(mut state: PlayerState) {
+    if player_transport_effective_playing(state) {
+        state.pending_pause = true
+        state.pending_resume = false
+        state.pending_toggle_pause = false
+        state.transport.live_status = "Paused"
+    }
+    state.pending_step_forward_count += 1u64
+}
+
+priv fn player_transport_sync_visibility(
+    mut transport: PlayerTransportState,
+    has_film: bool,
+    playing: bool,
+    has_overlay: bool,
+    now_runner_ns: u64,
+) -> bool {
+    let old_visible: bool = transport.visible
+    let menu_open: bool = !(transport.active_menu is .None)
+    let focused: bool = transport.keyboard_focused
+    let dragging: bool = transport.scrubbing || transport.volume_dragging
+    let keep: bool = player_transport_keep_visible(
+        has_film,
+        playing,
+        transport.pointer_hovered,
+        focused,
+        dragging,
+        has_overlay,
+        menu_open,
+    )
+    if transport.reveal_requested {
+        transport.reveal_requested = false
+        transport.visible = true
+        if !keep && now_runner_ns != 0u64 {
+            transport.hide_deadline_ns = .Some(std.u64.saturating_add(
+                now_runner_ns,
+                PLAYER_TRANSPORT_HIDE_DELAY_NS,
+            ))
+        } else {
+            transport.hide_deadline_ns = .None
+        }
+    } else if keep {
+        transport.hide_deadline_ns = .None
+        if !has_film || !playing || transport.pointer_hovered || focused
+            || dragging || menu_open {
+            transport.visible = true
+        }
+    } else {
+        if transport.visible {
+            if transport.hide_deadline_ns is .None && now_runner_ns != 0u64 {
+                transport.hide_deadline_ns = .Some(std.u64.saturating_add(
+                    now_runner_ns,
+                    PLAYER_TRANSPORT_HIDE_DELAY_NS,
+                ))
+            }
+        } else {
+            transport.hide_deadline_ns = .None
+        }
+    }
+    transport.visible != old_visible
+}
+
+priv fn player_transport_on_hide_timer(
+    mut transport: PlayerTransportState,
+    has_film: bool,
+    playing: bool,
+    has_overlay: bool,
+) -> bool {
+    let old_visible: bool = transport.visible
+    transport.hide_deadline_ns = .None
+    let menu_open: bool = !(transport.active_menu is .None)
+    let focused: bool = transport.keyboard_focused
+    let dragging: bool = transport.scrubbing || transport.volume_dragging
+    let keep: bool = player_transport_keep_visible(
+        has_film,
+        playing,
+        transport.pointer_hovered,
+        focused,
+        dragging,
+        has_overlay,
+        menu_open,
+    )
+    if !keep {
+        transport.visible = false
+    }
+    transport.visible != old_visible
+}
+
+priv fn player_transport_base_position_ns(state: PlayerState) -> i64 {
+    let clock_media: i64 = state.clock.last_media_ns
+    let clock_driven: bool = state.clock_anchored
+        || state.session.state is .Paused
+        || state.session.state is .Playing
+        || state.session.state is .Draining
+        || state.session.state is .Ended
+    if clock_driven {
+        if state.video_eof {
+            return clock_media
+        }
+        return match state.last_shown_pts_ns {
+            .Some(pts) => if clock_media > pts { clock_media } else { pts },
+            .None => clock_media,
+        }
+    }
+    match state.last_shown_pts_ns {
+        .Some(pts) => pts,
+        .None => clock_media,
+    }
+}
+
+priv fn player_transport_clamp_position_ns(pos_ns: i64, duration_ns: Option<u64>) -> i64 {
+    if pos_ns < 0i64 {
+        return 0i64
+    }
+    match duration_ns {
+        .Some(duration) => {
+            let max_ns: i64 = if duration > std.i64.MAX.to_u64() {
+                std.i64.MAX
+            } else {
+                duration.to_i64()
+            }
+            let clamped: i64 = if pos_ns > max_ns { max_ns } else { pos_ns }
+            clamped
+        }
+        .None => pos_ns
+    }
+}
+
+priv fn player_transport_display_position_ns(state: PlayerState) -> i64 {
+    let raw: i64 = if state.transport.scrubbing {
+        match state.transport.scrub_preview_ns {
+            .Some(preview) => preview
+            .None => player_transport_base_position_ns(state)
+        }
+    } else {
+        player_transport_base_position_ns(state)
+    }
+    player_transport_clamp_position_ns(raw, state.duration_ns)
+}
+
+priv fn player_transport_time_label(state: PlayerState) -> str {
+    let pos_ns: i64 = player_transport_display_position_ns(state)
+    let total_label: str = match state.duration_ns {
+        .Some(_) => player_format_time_ns(
+            player_scrub_duration_ns(state.duration_ns),
+        ),
+        .None => "--:--",
+    }
+    "${player_format_time_ns(pos_ns)} / $total_label"
+}

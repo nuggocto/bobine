@@ -1,0 +1,327 @@
+namespace bobine.pipeline
+
+priv fn player_v9_text(host: u64, text: str) needs { ui.WindowHost } {
+    for i in 0..text.len() {
+        let code: i32 = text.byte(i).to_i32()
+        player_transport_test_post(
+            host,
+            ui.engine.EV_TEXT,
+            0u64,
+            0i64,
+            code.to_i64(),
+        )
+    }
+}
+
+priv fn player_v9_process_pending(
+    runner: ui.app.Runner<PlayerWinId, PlayerMsg>,
+    mut state: PlayerState,
+) -> PlayerStepOutcome needs {
+    bobine.audio.AudioWake,
+    std.sys.HostTelemetry,
+} {
+    let bridge = std.sync.Shared.new_mutex<PlayerShared>(PlayerShared {
+        generation: state.session.generation
+        audio_opened: true
+        audio_paused: true
+        audio_init_done: true
+    })
+    defer std.sync.Shared.release_mutex<PlayerShared>(move bridge)
+    let cmd_ch = std.sync.Channel.new<PlayerAudioCmd>(16u64)
+    defer std.sync.Channel.release<PlayerAudioCmd>(move cmd_ch)
+    let audio_pkt_q: Option<BoundedQueue<PlayerPacket>> = .None
+    defer player_release_optional_queue(move audio_pkt_q)
+    player_process_pending_actions(runner, mut state, bridge, cmd_ch, audio_pkt_q)
+}
+
+priv fn player_v9_live_text(state: PlayerState) -> str {
+    let w = ui.Scene.open<PlayerMsg>(256u64, state.vp_w, state.vp_h)
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(state, mut sh, ui.OutlineText {}, player_controls_scene_draw)
+    w.a11y.speak(player_transport_live_id())
+}
+
+priv fn player_v9_open_palette_query(
+    mut runner: ui.app.Runner<PlayerWinId, PlayerMsg>,
+    mut state: PlayerState,
+    host: u64,
+    query: str,
+) needs { ui.WindowHost, bobine.browser.DirReader } {
+    player_v5_open_palette_ctrl_k(mut runner, mut state, host)
+    player_v8_text(host, query)
+    let _ = player_transport_test_turn(mut runner, mut state)
+    player_v4_control_turn(mut runner, mut state)
+    player_transport_test_redraw(mut runner, mut state)
+    assert state.palette.query == query
+}
+
+priv fn player_v9_palette_mute_case()
+    needs { ui.WindowHost, bobine.browser.DirReader } {
+    let state = player_transport_test_state(false)
+    let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+    defer runner.close()
+    player_transport_test_open_runner(mut runner, mut state)
+    let host: u64 = runner.window_handle(.Main)
+    player_v9_open_palette_query(mut runner, mut state, host, "mut")
+    player_v8_text(host, "e")
+    player_transport_test_key(host, ui.engine.HOST_KEY_TAB, 0u32)
+    player_transport_test_key(host, ui.engine.HOST_KEY_TAB, 0u32)
+    player_transport_test_key(host, ui.engine.HOST_KEY_SPACE, 0u32)
+    player_transport_test_key(
+        host,
+        ui.engine.HOST_KEY_SPACE,
+        ui.engine.MOD_REPEAT,
+    )
+    let _ = player_transport_test_turn(mut runner, mut state)
+    player_v4_control_turn(mut runner, mut state)
+    player_transport_test_redraw(mut runner, mut state)
+    assert state.pending_mute_toggle
+    assert !state.palette.open
+    assert !state.pending_toggle_pause
+}
+
+priv fn player_v9_palette_file_case()
+    needs { ui.WindowHost, bobine.browser.DirReader } {
+    let state = player_transport_test_state(false)
+    let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+    defer runner.close()
+    player_transport_test_open_runner(mut runner, mut state)
+    let host: u64 = runner.window_handle(.Main)
+    player_v9_open_palette_query(mut runner, mut state, host, "fil")
+    player_v8_text(host, "e")
+    player_transport_test_key(host, ui.engine.HOST_KEY_TAB, 0u32)
+    player_transport_test_key(host, ui.engine.HOST_KEY_TAB, 0u32)
+    player_transport_test_key(host, ui.engine.HOST_KEY_SPACE, 0u32)
+    player_transport_test_key(
+        host,
+        ui.engine.HOST_KEY_SPACE,
+        ui.engine.MOD_REPEAT,
+    )
+    let _ = player_transport_test_turn(mut runner, mut state)
+    player_v4_control_turn(mut runner, mut state)
+    player_transport_test_redraw(mut runner, mut state)
+    assert state.file_browser.open
+    assert state.overlays.topmost() is .Some(.FileBrowser)
+    assert state.file_browser.query == ""
+    assert state.browser_query_field.value == ""
+}
+
+priv fn player_v9_browser_close_case()
+    needs { ui.WindowHost, bobine.browser.DirReader } {
+    let state = player_transport_test_state(false)
+    state.film_path = std.path.OsPath.from_str("/dir/film.mkv")
+    let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+    defer runner.close()
+    player_transport_test_open_runner(mut runner, mut state)
+    let host: u64 = runner.window_handle(.Main)
+    player_v4_open_modal_via_overflow(
+        mut runner,
+        mut state,
+        "menu-open-file",
+    )
+    assert state.file_browser.open
+    assert std.bytes.eq(state.file_browser.current_dir.view_of(), b"/dir")
+    player_v8_text(host, "a")
+    player_transport_test_key(host, ui.engine.HOST_KEY_TAB, 2u32)
+    player_transport_test_key(host, ui.engine.HOST_KEY_SPACE, 0u32)
+    player_transport_test_key(
+        host,
+        ui.engine.HOST_KEY_SPACE,
+        ui.engine.MOD_REPEAT,
+    )
+    let _ = player_transport_test_turn(mut runner, mut state)
+    player_v4_control_turn(mut runner, mut state)
+    player_transport_test_redraw(mut runner, mut state)
+    assert !state.file_browser.open
+    assert !state.pending_toggle_pause
+}
+
+priv fn player_v9_browser_directory_case()
+    needs { ui.WindowHost, bobine.browser.DirReader } {
+    let state = player_transport_test_state(false)
+    state.film_path = std.path.OsPath.from_str("/dir/film.mkv")
+    let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+    defer runner.close()
+    player_transport_test_open_runner(mut runner, mut state)
+    let host: u64 = runner.window_handle(.Main)
+    player_v4_open_modal_via_overflow(
+        mut runner,
+        mut state,
+        "menu-open-file",
+    )
+    assert state.file_browser.open
+    player_v8_text(host, "s")
+    player_transport_test_key(host, ui.engine.HOST_KEY_TAB, 0u32)
+    player_transport_test_key(host, ui.engine.HOST_KEY_TAB, 0u32)
+    player_transport_test_key(host, ui.engine.HOST_KEY_SPACE, 0u32)
+    let _ = player_transport_test_turn(mut runner, mut state)
+    player_v4_control_turn(mut runner, mut state)
+    player_transport_test_redraw(mut runner, mut state)
+    assert state.file_browser.open
+    assert std.bytes.eq(state.file_browser.current_dir.view_of(), b"/dir/sub")
+    assert state.file_browser.query == ""
+    assert state.browser_query_field.value == ""
+    assert state.transport.suppress_space_repeat
+    player_transport_test_key(
+        host,
+        ui.engine.HOST_KEY_SPACE,
+        ui.engine.MOD_REPEAT,
+    )
+    let _ = player_transport_test_turn(mut runner, mut state)
+    player_v4_control_turn(mut runner, mut state)
+    player_transport_test_redraw(mut runner, mut state)
+    assert state.file_browser.query == ""
+    assert state.browser_query_field.value == ""
+}
+
+test "v9 b1 b2 held space through palette and browser replay stays inert" {
+    provide { ui.WindowHost } {
+        provide { bobine.browser.DirReader.Memory(player_browser_queue_tree()) } {
+            player_v9_palette_mute_case()
+            player_v9_palette_file_case()
+            player_v9_browser_close_case()
+            player_v9_browser_directory_case()
+        }
+    }
+}
+
+priv fn player_v9_seek_after_scrub_case(second: bool)
+    needs {
+        ui.WindowHost,
+        bobine.audio.AudioWake,
+        std.sys.HostTelemetry,
+    } {
+    let state = player_transport_test_state(false)
+    assert bobine.playback.PlaybackSession.pause(mut state.session)
+    state.phase_paused = true
+    state.session.position_ns = 2_000_000_000i64
+    state.last_shown_pts_ns = .Some(2_000_000_000i64)
+    let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+    defer runner.close()
+    let cmds = ui.Cmds.new<PlayerMsg>()
+    player_handle_msg(mut state, .TransportScrubStart { ratio: 0.25f32 }, mut cmds)
+    assert state.transport.scrubbing
+    player_handle_msg(
+        mut state,
+        .TransportScrubEnd { ratio: 0.5f32, x: 0.0f32, y: 0.0f32 },
+        mut cmds,
+    )
+    assert state.pending_seek_abs_ns is .Some(abs) && abs == 5_000_000_000i64
+    if second {
+        state.scripted_second_seek_delta_ns = 1_000_000_000i64
+        player_handle_msg(mut state, .SecondSeekAt, mut cmds)
+    } else {
+        state.scripted_seek_delta_ns = 1_000_000_000i64
+        player_handle_msg(mut state, .SeekAt, mut cmds)
+    }
+    assert state.pending_seek_abs_ns is .Some(abs)
+        && abs == 6_000_000_000i64
+    assert state.pending_seek_delta_ns == 0i64
+    assert state.pending_seek_deltas.is_empty()
+    assert state.transport.live_status == "Seek to 00:06"
+    let outcome = player_v9_process_pending(runner, mut state)
+    assert outcome is .Seek { target_ns: target }
+        && target == 6_000_000_000i64
+    assert state.transport.live_status == "Seek to 00:06"
+    assert player_v9_live_text(state).contains("Seek to 00:06")
+}
+
+test "v9 a1 scripted relative seek keeps scrubber release" {
+    let wake = bobine.audio.FakeWakeState.new()
+    provide {
+        ui.WindowHost,
+        std.sys.HostTelemetry.Live,
+        bobine.audio.AudioWake.Fake(move wake),
+    } {
+        player_v9_seek_after_scrub_case(false)
+        player_v9_seek_after_scrub_case(true)
+    }
+}
+
+test "v9 a2 a3 live fixture audio selection and single-track restore" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        ui.WindowHost,
+        std.tasks.PoolTasks,
+        std.sys.HostTelemetry.Live,
+        bobine.codec.FfmpegRaw,
+    } {
+        let env_dir: str = player_test_env_lib_dir()
+        if env_dir.len() == 0u64 {
+            assert env_dir.len() == 0u64
+        } else {
+            let wake = bobine.audio.FakeWakeState.new()
+            provide { bobine.audio.AudioWake.Fake(move wake) } {
+                let runner =
+                    ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+                defer runner.close()
+                for off in [false, true] {
+                    let film = player_probe_film(
+                        std.path.OsPath.from_str("fixtures/multi-audio-mixed-sr.mp4"),
+                        env_dir,
+                    )?
+                    assert film.audio_tracks.len() == 2u64
+                    let state = player_transport_test_state(false)
+                    player_apply_film_metadata(mut state, film)
+                    assert state.active_audio_track is .Some(track)
+                        && track == 2u64
+                    let cmds = ui.Cmds.new<PlayerMsg>()
+                    player_handle_msg(mut state, .NextAudioTrack, mut cmds)
+                    state.scripted_audio_track_number = if off {
+                        .None
+                    } else {
+                        .Some(3u64)
+                    }
+                    player_handle_msg(mut state, .AudioTrackAt, mut cmds)
+                    assert state.pending_next_audio_count == 0u32
+                    let _ = player_v9_process_pending(runner, mut state)
+                    if off {
+                        assert state.active_audio_track is .None
+                        assert state.transport.live_status == "Audio: Off"
+                        assert player_v9_live_text(state).contains("Audio: Off")
+                    } else {
+                        assert state.active_audio_track is .Some(track)
+                            && track == 3u64
+                        assert state.transport.live_status == "Audio: Track 3"
+                        assert player_v9_live_text(state)
+                            .contains("Audio: Track 3")
+                    }
+                }
+                for path in [
+                    "fixtures/reference-h264-aac.mp4",
+                    "fixtures/reference-h264-aac.mkv",
+                ] {
+                    let film = player_probe_film(
+                        std.path.OsPath.from_str(path),
+                        env_dir,
+                    )?
+                    assert film.audio_tracks.len() == 1u64
+                    let track_number: u64 = film.audio_tracks[0u64].track_number
+                    assert film.active_audio_track is .Some(track)
+                        && track == track_number
+                    let state = player_transport_test_state(false)
+                    player_apply_film_metadata(mut state, film)
+                    let cmds = ui.Cmds.new<PlayerMsg>()
+                    player_handle_msg(
+                        mut state,
+                        .TransportSelectAudioTrack { track: .None },
+                        mut cmds,
+                    )
+                    let _ = player_v9_process_pending(runner, mut state)
+                    assert state.active_audio_track is .None
+                    assert state.transport.live_status == "Audio: Off"
+                    player_handle_msg(mut state, .NextAudioTrack, mut cmds)
+                    let _ = player_v9_process_pending(runner, mut state)
+                    assert state.active_audio_track is .Some(track)
+                        && track == track_number
+                    assert state.transport.live_status
+                        == "Audio: Track ${track_number}"
+                    assert player_v9_live_text(state)
+                        .contains("Audio: Track ${track_number}")
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,468 @@
+namespace bobine.pipeline
+
+priv fn player_v11_resize(
+    mut runner: ui.app.Runner<PlayerWinId, PlayerMsg>,
+    mut state: PlayerState,
+    w: f32,
+    h: f32,
+) needs { ui.WindowHost } {
+    let host: u64 = runner.window_handle(.Main)
+    player_transport_test_post(
+        host,
+        ui.engine.EV_RESIZE,
+        0u64,
+        (w * 16.0f32).to_i32().to_i64(),
+        (h * 16.0f32).to_i32().to_i64(),
+    )
+    let _ = player_transport_test_turn(mut runner, mut state)
+    let _ = player_transport_test_turn(mut runner, mut state)
+    player_transport_test_redraw(mut runner, mut state)
+}
+
+priv fn player_v11_host_wheel(
+    host: u64,
+    x: f32,
+    y: f32,
+    dy: f32,
+) needs { ui.WindowHost } {
+    player_transport_test_move(host, x, y)
+    let wy: i64 = (0.0f32 - dy * 16.0f32).to_i32().to_i64()
+    assert ui.WindowHost.post_event(
+        host,
+        ui.engine.EV_SCROLL.to_u64(),
+        0u64,
+        0i64,
+        wy,
+    ) == 1u64
+}
+
+priv fn player_v11_space_resize_case() needs { ui.WindowHost } {
+    let state = player_transport_test_state(false)
+    let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+    defer runner.close()
+    player_transport_test_open_runner(mut runner, mut state)
+    let host: u64 = runner.window_handle(.Main)
+    let vol_down_id: ui.Id =
+        player_transport_controls_id().child("transport-vol-down")
+    player_v4_tab_to_focus(mut runner, mut state, vol_down_id)
+    player_transport_test_key(host, ui.engine.HOST_KEY_SPACE, 0u32)
+    let _ = player_transport_test_turn(mut runner, mut state)
+    assert state.pending_volume_pct is .Some(pct) && pct == 95u8
+    assert !state.pending_toggle_pause
+    assert state.transport.suppress_space_repeat
+    player_v11_resize(mut runner, mut state, 640.0f32, 360.0f32)
+    assert state.vp_w == 640.0f32 && state.vp_h == 360.0f32
+    assert state.transport.focused_control is .None
+    assert player_transport_test_focus(mut runner) == player_root_id()
+    player_transport_test_key(host, ui.engine.HOST_KEY_SPACE, ui.engine.MOD_REPEAT)
+    let _ = player_transport_test_turn(mut runner, mut state)
+    assert !state.pending_toggle_pause
+    assert state.pending_volume_pct is .Some(pct) && pct == 95u8
+}
+
+priv fn player_v11_enter_quit_resize_case() needs { ui.WindowHost } {
+    let state = player_transport_test_state(false)
+    let chord = ui.KeyChord { key_code: 13u32, mods: 0u16 }
+    assert state.shortcuts.rebind(.Quit, chord, .ClearExisting) is .Bound
+    let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+    defer runner.close()
+    player_transport_test_open_runner(mut runner, mut state)
+    let host: u64 = runner.window_handle(.Main)
+    let vol_down_id: ui.Id =
+        player_transport_controls_id().child("transport-vol-down")
+    player_v4_tab_to_focus(mut runner, mut state, vol_down_id)
+    player_transport_test_key(host, ui.engine.HOST_KEY_ENTER, 0u32)
+    let _ = player_transport_test_turn(mut runner, mut state)
+    assert state.pending_volume_pct is .Some(pct) && pct == 95u8
+    assert !state.quitting
+    assert state.transport.suppress_enter_repeat
+    player_v11_resize(mut runner, mut state, 640.0f32, 360.0f32)
+    assert state.transport.focused_control is .None
+    assert player_transport_test_focus(mut runner) == player_root_id()
+    player_transport_test_key(host, ui.engine.HOST_KEY_ENTER, ui.engine.MOD_REPEAT)
+    let _ = player_transport_test_turn(mut runner, mut state)
+    assert !state.quitting
+    assert !state.pending_toggle_pause
+}
+
+test "v11 held space and enter after resize stay inert" {
+    provide { ui.WindowHost } {
+        player_v11_space_resize_case()
+        player_v11_enter_quit_resize_case()
+    }
+}
+
+priv fn player_v11_open_speed_menu(
+    mut runner: ui.app.Runner<PlayerWinId, PlayerMsg>,
+    mut state: PlayerState,
+) needs { ui.WindowHost } {
+    assert runner.send(
+        mut state,
+        .Main,
+        .TransportToggleMenu { menu: .Speed },
+        player_handle_msg,
+    )
+    let _ = player_transport_test_turn(mut runner, mut state)
+    player_transport_test_redraw(mut runner, mut state)
+    assert state.transport.active_menu is .Speed
+    assert state.overlays.topmost() is .Some(.Menu)
+}
+
+priv fn player_v11_speed_resize_case() needs { ui.WindowHost } {
+    let state = player_transport_test_state(false)
+    let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+    defer runner.close()
+    player_transport_test_open_runner(mut runner, mut state)
+    player_v11_open_speed_menu(mut runner, mut state)
+    assert player_transport_test_focus(mut runner)
+        == player_menu_first_item_id(.Speed, state)
+    player_v11_resize(mut runner, mut state, 640.0f32, 360.0f32)
+    assert player_menu_speed_grid(state)
+    let first_id: ui.Id = player_menu_first_item_id(.Speed, state)
+    assert first_id
+        == player_transport_test_speed_item_id(state, 250u32)
+    let focused: ui.Id = player_transport_test_focus(mut runner)
+    assert focused == first_id
+    assert focused != player_overlays_id()
+    let host: u64 = runner.window_handle(.Main)
+    player_transport_test_key(host, ui.engine.HOST_KEY_TAB, 0u32)
+    let _ = player_transport_test_turn(mut runner, mut state)
+    player_transport_test_redraw(mut runner, mut state)
+    let next_id: ui.Id =
+        player_transport_test_speed_item_id(state, 500u32)
+    let next_focus: ui.Id = player_transport_test_focus(mut runner)
+    assert next_focus == next_id
+    assert next_focus != player_overlays_id()
+    assert state.transport.active_menu is .Speed
+}
+
+priv fn player_v11_audio_wheel_case() needs { ui.WindowHost } {
+    let state = player_transport_test_state(false)
+    state.vp_w = 320.0f32
+    state.vp_h = 180.0f32
+    player_v1b_add_tracks(mut state, 13u64)
+    let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+    defer runner.close()
+    player_transport_test_open_runner(mut runner, mut state)
+    let host: u64 = runner.window_handle(.Main)
+    assert runner.send(
+        mut state,
+        .Main,
+        .TransportToggleMenu { menu: .AudioTracks },
+        player_handle_msg,
+    )
+    let _ = player_transport_test_turn(mut runner, mut state)
+    player_transport_test_redraw(mut runner, mut state)
+    assert state.transport.active_menu is .AudioTracks
+    assert player_transport_test_focus(mut runner)
+        == player_menu_first_item_id(.AudioTracks, state)
+    player_transport_test_key(host, ui.engine.HOST_KEY_TAB, 2u32)
+    let _ = player_transport_test_turn(mut runner, mut state)
+    assert player_transport_test_focus(mut runner) == player_menu_close_id()
+    player_transport_test_key(host, ui.engine.HOST_KEY_TAB, 0u32)
+    let _ = player_transport_test_turn(mut runner, mut state)
+    assert player_transport_test_focus(mut runner)
+        == player_menu_first_item_id(.AudioTracks, state)
+    player_v11_host_wheel(host, 110.0f32, 50.0f32, 96.0f32)
+    let _ = player_transport_test_turn(mut runner, mut state)
+    player_transport_test_redraw(mut runner, mut state)
+    assert state.transport.audio_menu_scroll > 0u64
+    let after_scroll: ui.Id = player_transport_test_focus(mut runner)
+    assert after_scroll != player_overlays_id()
+    assert after_scroll
+        == player_menu_first_item_id(.AudioTracks, state)
+    player_transport_test_key(host, ui.engine.HOST_KEY_TAB, 0u32)
+    let _ = player_transport_test_turn(mut runner, mut state)
+    player_transport_test_redraw(mut runner, mut state)
+    let after_tab: ui.Id = player_transport_test_focus(mut runner)
+    assert after_tab != player_overlays_id()
+    assert after_tab != ui.Id.none()
+    assert state.transport.active_menu is .AudioTracks
+}
+
+priv fn player_v11_padding_click_case() needs { ui.WindowHost } {
+    let state = player_transport_test_state(false)
+    let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+    defer runner.close()
+    player_transport_test_open_runner(mut runner, mut state)
+    player_v11_open_speed_menu(mut runner, mut state)
+    player_transport_test_click_at(mut runner, mut state, 2.0f32, 2.0f32)
+    assert state.transport.active_menu is .Speed
+    assert state.overlays.topmost() is .Some(.Menu)
+    let focused: ui.Id = player_transport_test_focus(mut runner)
+    assert focused != player_overlays_id()
+    assert focused == player_menu_first_item_id(.Speed, state)
+}
+
+test "v11 menu resize wheel scroll and padding click keep menu focus" {
+    provide { ui.WindowHost } {
+        player_v11_speed_resize_case()
+        player_v11_audio_wheel_case()
+        player_v11_padding_click_case()
+    }
+}
+
+priv fn player_v11_hidden_shift_tab_case() needs { ui.WindowHost } {
+    let state = player_transport_test_state(false)
+    let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+    defer runner.close()
+    player_transport_test_open_runner(mut runner, mut state)
+    state.transport.visible = false
+    state.transport.focused_control = .None
+    state.transport.keyboard_focused = false
+    state.transport.pointer_hovered = false
+    state.transport.hide_deadline_ns = .None
+    player_transport_test_redraw(mut runner, mut state)
+    assert !state.transport.visible
+    let host: u64 = runner.window_handle(.Main)
+    player_transport_test_key(host, ui.engine.HOST_KEY_TAB, 2u32)
+    let _ = player_transport_test_turn(mut runner, mut state)
+    let _ = player_transport_test_turn(mut runner, mut state)
+    assert state.transport.visible
+    assert state.transport.keyboard_focused
+    assert state.transport.focused_control is .Some(control)
+        && control == "transport-play"
+    let focused: ui.Id = player_transport_test_focus(mut runner)
+    assert focused == player_transport_play_id()
+    assert focused != player_overlays_id()
+}
+
+test "v11 hidden transport shift tab reveals controls immediately" {
+    provide { ui.WindowHost } {
+        player_v11_hidden_shift_tab_case()
+    }
+}
+
+priv fn player_v11_shortcuts_settle(
+    mut runner: ui.app.Runner<PlayerWinId, PlayerMsg>,
+    mut state: PlayerState,
+) needs { ui.WindowHost, bobine.browser.DirReader } {
+    let _ = player_transport_test_turn(mut runner, mut state)
+    player_v4_control_turn(mut runner, mut state)
+    player_transport_test_redraw(mut runner, mut state)
+}
+
+priv fn player_v11_shortcuts_escape_repeat_case()
+    needs { ui.WindowHost, bobine.browser.DirReader } {
+    let state = player_transport_test_state(false)
+    let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+    defer runner.close()
+    player_transport_test_open_runner(mut runner, mut state)
+    let host: u64 = runner.window_handle(.Main)
+    player_v10_open_shortcuts(mut runner, mut state, host)
+    assert state.transport.suppress_space_repeat
+    let rebind_id: ui.Id = player_controls_shortcuts_dialog_id()
+        .child("shortcuts-list")
+        .index(state.shortcuts_session_id * 32u64 + 1u64)
+        .child("shortcut-rebind")
+    player_v10_focus_node(mut runner, mut state, rebind_id)
+    player_transport_test_key(host, ui.engine.HOST_KEY_SPACE, 0u32)
+    player_v11_shortcuts_settle(mut runner, mut state)
+    assert state.shortcuts.is_capturing()
+    assert state.overlays.is_open(.ShortcutCapture)
+    player_transport_test_key(host, ui.engine.HOST_KEY_ESCAPE, 0u32)
+    player_v11_shortcuts_settle(mut runner, mut state)
+    assert !state.shortcuts.is_capturing()
+    assert !state.overlays.is_open(.ShortcutCapture)
+    assert state.shortcuts_panel_open
+    assert state.overlays.topmost() is .Some(.Menu)
+    player_transport_test_key(
+        host,
+        ui.engine.HOST_KEY_ESCAPE,
+        ui.engine.MOD_REPEAT,
+    )
+    player_v11_shortcuts_settle(mut runner, mut state)
+    assert state.shortcuts_panel_open
+    assert state.overlays.topmost() is .Some(.Menu)
+    assert !state.quitting
+}
+
+test "v11 shortcuts capture escape repeat keeps panel open" {
+    provide { ui.WindowHost } {
+        provide { bobine.browser.DirReader.Memory(player_v4_empty_tree()) } {
+            player_v11_shortcuts_escape_repeat_case()
+        }
+    }
+}
+
+priv fn player_v12_open_overlay(
+    mut runner: ui.app.Runner<PlayerWinId, PlayerMsg>,
+    mut state: PlayerState,
+    host: u64,
+    kind: u64,
+) needs { ui.WindowHost, bobine.browser.DirReader } {
+    if kind == 0u64 {
+        player_v11_open_speed_menu(mut runner, mut state)
+    } else if kind == 1u64 {
+        player_v5_open_palette_ctrl_k(mut runner, mut state, host)
+    } else if kind == 2u64 {
+        player_v4_open_modal_via_overflow(mut runner, mut state, "menu-open-file")
+    } else {
+        player_v10_open_shortcuts(mut runner, mut state, host)
+    }
+    assert state.overlays.has_any()
+}
+
+priv fn player_v12_hidden_reveal_case(
+    overlay_kind: u64,
+    reveal_mods: u32,
+) needs { ui.WindowHost, bobine.browser.DirReader } {
+    let state = player_transport_test_state(false)
+    let chord = ui.KeyChord { key_code: 13u32, mods: 0u16 }
+    assert state.shortcuts.rebind(.Quit, chord, .ClearExisting) is .Bound
+    let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+    defer runner.close()
+    player_transport_test_open_runner(mut runner, mut state)
+    let host: u64 = runner.window_handle(.Main)
+    player_v12_open_overlay(mut runner, mut state, host, overlay_kind)
+    player_transport_test_key(host, ui.engine.HOST_KEY_ESCAPE, 0u32)
+    player_v10_settle(mut runner, mut state)
+    assert !state.overlays.has_any()
+    assert state.transport.active_menu is .None
+    assert !state.shortcuts_panel_open
+    assert !state.file_browser.open && !state.palette.open
+    player_transport_test_move(
+        host,
+        state.vp_w * 0.5f32,
+        state.vp_h * 0.25f32,
+    )
+    let _ = player_transport_test_turn(mut runner, mut state)
+    player_transport_test_redraw(mut runner, mut state)
+    assert state.transport.focused_control is .None
+    assert !state.transport.pointer_hovered
+    assert runner.send(
+        mut state,
+        .Main,
+        .TransportHide,
+        player_handle_msg,
+    )
+    let _ = player_transport_test_turn(mut runner, mut state)
+    player_transport_test_redraw(mut runner, mut state)
+    assert !state.transport.visible
+    player_transport_test_key(host, ui.engine.HOST_KEY_TAB, reveal_mods)
+    let _ = player_transport_test_turn(mut runner, mut state)
+    player_sync_transport_after_turn(mut runner, mut state)
+    player_sync_transport_after_turn(mut runner, mut state)
+    player_transport_test_redraw(mut runner, mut state)
+    assert state.transport.visible
+    assert state.transport.focused_control is .Some(control)
+        && control == "transport-play"
+    assert player_transport_test_focus(mut runner)
+        == player_transport_play_id()
+    assert player_transport_test_speak(mut runner, player_transport_play_id())
+        == "Pause, button"
+    player_transport_test_key(host, ui.engine.HOST_KEY_ENTER, 0u32)
+    let _ = player_transport_test_turn(mut runner, mut state)
+    assert !state.quitting
+    assert state.pending_toggle_pause
+}
+
+test "hidden transport keyboard reveal keeps play focus after modal dismissal" {
+    provide { ui.WindowHost } {
+        provide { bobine.browser.DirReader.Memory(player_v4_empty_tree()) } {
+            for kind in 0..4u64 {
+                for reveal_index in 0..2u64 {
+                    let mods: u32 = if reveal_index == 0u64 {
+                        0u32
+                    } else {
+                        2u32
+                    }
+                    player_v12_hidden_reveal_case(kind, mods)
+                }
+            }
+        }
+    }
+}
+
+priv fn player_v12_batch_capture_escape_case()
+    needs { ui.WindowHost, bobine.browser.DirReader } {
+    let state = player_transport_test_state(false)
+    let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+    defer runner.close()
+    player_transport_test_open_runner(mut runner, mut state)
+    let host: u64 = runner.window_handle(.Main)
+    player_transport_test_key(host, 44i32, 1u32)
+    player_transport_test_key(host, ui.engine.HOST_KEY_TAB, 2u32)
+    player_transport_test_key(host, ui.engine.HOST_KEY_SPACE, 0u32)
+    player_transport_test_key(host, ui.engine.HOST_KEY_ESCAPE, 0u32)
+    player_v11_shortcuts_settle(mut runner, mut state)
+    assert !state.shortcuts.is_capturing()
+    assert !state.overlays.is_open(.ShortcutCapture)
+    assert state.shortcuts_panel_open
+    assert state.overlays.topmost() is .Some(.Menu)
+    let close_id: ui.Id =
+        player_shortcuts_close_id(state.shortcuts_session_id)
+    assert player_transport_test_focus(mut runner) == close_id
+    player_transport_test_key(
+        host,
+        ui.engine.HOST_KEY_ESCAPE,
+        ui.engine.MOD_REPEAT,
+    )
+    player_v11_shortcuts_settle(mut runner, mut state)
+    assert state.shortcuts_panel_open
+    assert state.overlays.topmost() is .Some(.Menu)
+    assert !state.quitting
+    assert player_transport_test_focus(mut runner) == close_id
+}
+
+test "batched shortcut capture escape cancel keeps panel open on repeat" {
+    provide { ui.WindowHost } {
+        provide { bobine.browser.DirReader.Memory(player_v4_empty_tree()) } {
+            player_v12_batch_capture_escape_case()
+        }
+    }
+}
+
+test "batched tab reveal clears reveal_focus_pending so mouse clicks allow auto-hide" {
+    provide { ui.WindowHost } {
+        provide { bobine.browser.DirReader.Memory(player_v4_empty_tree()) } {
+            let state = player_transport_test_state(false)
+            let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+            defer runner.close()
+            player_transport_test_open_runner(mut runner, mut state)
+            let host: u64 = runner.window_handle(.Main)
+
+            let _ = runner.send(mut state, .Main, .TransportHide, player_handle_msg)
+            let _ = player_transport_test_turn(mut runner, mut state)
+            assert !state.transport.visible
+
+            // Two batched Tab presses reveal the bar and advance focus past Play.
+            player_transport_test_key(host, ui.engine.HOST_KEY_TAB, 0u32)
+            player_transport_test_key(host, ui.engine.HOST_KEY_TAB, 0u32)
+            for _ in 0..4u64 {
+                let _ = player_transport_test_turn(mut runner, mut state)
+            }
+            assert state.transport.visible
+            assert !state.transport.reveal_focus_pending
+
+            let mute_id: ui.Id =
+                player_transport_controls_id().child("transport-mute")
+            let mute_rect: ui.Rect = match player_transport_test_rect(mut runner, mute_id) {
+                .Some(r) => r
+                .None => {
+                    assert false
+                    ui.Rect.zero()
+                }
+            }
+            assert mute_rect.w > 0.0f32 && mute_rect.h > 0.0f32
+            let mx: f32 = mute_rect.x + mute_rect.w * 0.5f32
+            let my: f32 = mute_rect.y + mute_rect.h * 0.5f32
+            player_transport_test_move(host, mx, my)
+            player_transport_test_down(host, mx, my)
+            player_transport_test_up(host, mx, my)
+            let _ = player_transport_test_turn(mut runner, mut state)
+
+            player_transport_test_move(host, 100.0f32, 90.0f32)
+            for _ in 0..3u64 {
+                let _ = player_transport_test_turn(mut runner, mut state)
+            }
+            assert !state.transport.reveal_focus_pending
+            assert !state.transport.keyboard_focused
+            assert state.transport.hide_deadline_ns.is_some()
+
+            let _ = runner.send(mut state, .Main, .TransportHide, player_handle_msg)
+            let _ = player_transport_test_turn(mut runner, mut state)
+            assert !state.transport.visible
+        }
+    }
+}

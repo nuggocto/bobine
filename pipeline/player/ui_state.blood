@@ -21,6 +21,7 @@ priv enum PlayerMsg {
     SecondAudioTrackAt
     DurationTimer
     ExitTimer
+    TransportHide
     ProbePoll
     TogglePause
     SeekBack
@@ -38,6 +39,7 @@ priv enum PlayerMsg {
     HostClose
     Changed { info: ui.WindowInfo }
     ShortcutCommand { id: bobine.controls.CommandId }
+    ShortcutKey { id: bobine.controls.CommandId, key: ui.KeyIn }
     BrowserFieldChanged { change: ui.FieldChange }
     BrowserFieldOp { op: PlayerFieldOp }
     BrowserRawKey { key: ui.KeyIn, mods: ui.Mods }
@@ -111,6 +113,36 @@ priv enum PlayerMsg {
         identity: PlayerModalButtonIdentity = .None
     }
     FocusNode { id: ui.Id }
+    TransportReveal
+    TransportRevealAndFocus
+    TransportHover { hovered: bool }
+    TransportPointer { x: f32, y: f32, hovered: bool, reveal: bool }
+    TransportPointerLeave
+    TransportClearKeyRepeat { key: ui.KeyIn }
+    TransportControlFocus { control: str, focused: bool }
+    TransportActionKey { action: PlayerTransportAction, key: ui.KeyIn }
+    TransportMenuActivate { action: PlayerMenuAction, key: Option<ui.KeyIn> }
+    TransportAction { action: PlayerTransportAction }
+    TransportScrubStart { ratio: f32 }
+    TransportScrubMove { ratio: f32, x: f32, y: f32 }
+    TransportScrubEnd { ratio: f32, x: f32, y: f32 }
+    TransportScrubCancel
+    TransportScrubActivate
+    TransportSeekRatio { ratio: f32 }
+    TransportSetVolume { percent: f32 }
+    TransportVolumeDragStart { percent: f32 }
+    TransportVolumeDragMove { percent: f32, x: f32, y: f32 }
+    TransportVolumeDragEnd { percent: f32, x: f32, y: f32 }
+    TransportVolumeDragCancel
+    TransportToggleMenu { menu: PlayerTransportMenu }
+    TransportCloseMenu
+    TransportCloseMenuAt { x: f32, y: f32 }
+    TransportAudioMenuScroll { delta: i64 }
+    TransportSelectAudioTrack { track: Option<u64> }
+    TransportSelectSpeed { rate_milli: u32 }
+    TransportSetTheme { theme: bobine.controls.ThemeKind }
+    TransportToggleReducedMotion
+    TransportOverflowCommand { id: bobine.controls.CommandId }
 }
 
 @derive(Copy, Eq)
@@ -184,6 +216,8 @@ priv struct PlayerState {
     sar_den: u64 = 1u64
     duration_ns: Option<u64> = .None
     has_audio: bool = false
+    has_film: bool = true
+    transport: PlayerTransportState = PlayerTransportState {}
     frame_id: ui.ImageId = ui.ImageId.none()
     vp_w: f32 = 320.0f32
     vp_h: f32 = 180.0f32
@@ -241,6 +275,7 @@ priv struct PlayerState {
     pending_resume: bool = false
     pending_seek_abs_ns: Option<i64> = .None
     pending_seek_delta_ns: i64 = 0i64
+    pending_seek_deltas: Vec<i64> = []
     pending_open_second: bool = false
     pending_mute_toggle: bool = false
     pending_volume_pct: Option<u8> = .None
@@ -470,12 +505,17 @@ priv fn player_declare_shell(state: PlayerState, mut sh: ui.app.Shell<PlayerWinI
             .Some(deadline) => sh.at("player-probe", deadline, .ProbePoll)
             .None => ()
         }
+        match state.transport.hide_deadline_ns {
+            .Some(deadline) => sh.at("player-transport-hide", deadline, .TransportHide)
+            .None => ()
+        }
     }
 }
 
 priv fn player_draw_window(_id: PlayerWinId, state: PlayerState, mut v: ui.View<PlayerMsg>) {
     v.stack("player-root", ui.Box { w: .Fill, h: .Fill }, |mut v| {
         let root_style = v.style(ui.Style { bg: .Some(ui.Color.srgb(0u8, 0u8, 0u8, 1.0)) })
+        player_draw_overlays(state, mut v)
         v.col("root", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: root_style }) { mut v =>
             if !state.frame_id.is_none() {
                 let rect = bobine.fit_rect(
@@ -491,11 +531,18 @@ priv fn player_draw_window(_id: PlayerWinId, state: PlayerState, mut v: ui.View<
                     v.image("frame", ui.Size { w: rect.w, h: rect.h }, state.frame_id)
                 }
             }
+            if !state.has_film {
+                player_draw_empty_canvas(state, mut v)
+            }
             if !state.shortcuts.is_capturing() && state.overlays.topmost() is .None {
                 player_register_shortcuts(mut v, state.shortcuts)
             }
+            if !state.transport.visible && state.overlays.topmost() is .None {
+                v.key(ui.KeyIn.Tab, ui.Mods {}, .TransportRevealAndFocus)
+                v.key(ui.KeyIn.Tab, ui.Mods { shift: true }, .TransportRevealAndFocus)
+            }
         }
-        player_draw_overlays(state, mut v)
+        player_draw_transport_bar(state, mut v)
     })
     v.on_input { move ev => player_root_on_input(state, move ev) }
 }

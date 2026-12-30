@@ -1,0 +1,158 @@
+namespace bobine.pipeline
+
+priv fn player_probe_step(
+    mut runner: ui.app.Runner<PlayerWinId, PlayerMsg>,
+    mut state: PlayerState,
+    probe_slot: std.sync.Shared<std.sync.Mutex<PlayerProbeSlot>>,
+) -> bool needs { ui.WindowHost } {
+    if !state.probe_active {
+        return false
+    }
+    let empty_outcome: Option<PlayerProbeOutcome> = .None
+    let probe_outcome_opt: Option<PlayerProbeOutcome> =
+        std.sync.Shared.with_mutex<PlayerProbeSlot, Option<PlayerProbeOutcome>>(
+            probe_slot,
+            |mut slot: PlayerProbeSlot| -> Option<PlayerProbeOutcome> {
+                std.mem.replace(mut slot.result, empty_outcome)
+            },
+        )
+    let keep_polling: bool = true
+    match move probe_outcome_opt {
+        .Some(probe_outcome) => {
+            if player_probe_outcome_matches(state, probe_outcome.open_id) {
+                keep_polling = false
+                let already_open: bool = state.file_browser.open
+                    && state.overlays.is_open(.FileBrowser)
+                let restore_focus: bool = probe_outcome.interactive
+                    && probe_outcome.result.is_err()
+                    && !already_open
+                if player_apply_probe_outcome(mut state, move probe_outcome) {
+                    return true
+                }
+                if restore_focus {
+                    let _ = runner.send(
+                        mut state,
+                        .Main,
+                        .BrowserRestoreFocus,
+                        player_handle_msg,
+                    )
+                }
+                runner.invalidate(.Main)
+            }
+        }
+        .None => ()
+    }
+    if keep_polling {
+        state.probe_poll_at_ns = .Some(std.u64.saturating_add(
+            player_current_runner_ns(runner),
+            PLAYER_PROBE_POLL_NS,
+        ))
+    }
+    false
+}
+
+priv fn player_runner_control_turn(
+    mut runner: ui.app.Runner<PlayerWinId, PlayerMsg>,
+    mut state: PlayerState,
+    probe_slot: std.sync.Shared<std.sync.Mutex<PlayerProbeSlot>>,
+    probe_req_ch: std.sync.Channel<u8>,
+    cfg: PlayerConfig,
+) -> bool needs { bobine.browser.DirReader, ui.WindowHost } {
+    if player_runner_step_modal_ops(
+        mut runner,
+        mut state,
+        probe_slot,
+        probe_req_ch,
+        cfg,
+    ) {
+        runner.invalidate(.Main)
+    }
+    let replacing: bool = player_probe_step(mut runner, mut state, probe_slot)
+    let had_batch_modal: bool = state.palette_opened_in_batch || state.browser_opened_in_batch
+    state.palette_opened_in_batch = false
+    state.browser_opened_in_batch = false
+    if had_batch_modal {
+        runner.invalidate(.Main)
+    }
+    state.query_blurred_in_batch = false
+    player_sync_transport_after_turn(mut runner, mut state)
+    replacing
+}
+
+priv fn player_idle_epoch(
+    mut runner: ui.app.Runner<PlayerWinId, PlayerMsg>,
+    mut state: PlayerState,
+    probe_slot: std.sync.Shared<std.sync.Mutex<PlayerProbeSlot>>,
+    probe_req_ch: std.sync.Channel<u8>,
+    cfg: PlayerConfig,
+) -> PlayerLoopOutcome needs {
+    ui.WindowHost,
+    bobine.browser.DirReader,
+    std.sys.HostTelemetry,
+    std.tasks.Tasks,
+} {
+    let failed: Option<PlayerError> = .None
+    let outcome: PlayerLoopOutcome = .Quit
+
+    runner.wake_now()
+    while runner.next(mut state, player_declare_shell, player_draw_window, player_handle_msg) {
+        if state.quitting {
+            outcome = .Quit
+            break
+        }
+        if !runner.is_open(.Main) || runner.has_open_error(.Main) {
+            failed = .Some(.WindowFailed)
+            break
+        }
+        let first_open: bool = !state.window_opened
+        state.window_opened = true
+        if first_open && state.file_browser.open && state.browser_query_focused {
+            let _ = runner.send(
+                mut state,
+                .Main,
+                .FocusNode { id: player_browser_query_id() },
+                player_handle_msg,
+            )
+        }
+        if !state.timers_armed {
+            let rnow: u64 = player_current_runner_ns(runner)
+            if rnow != 0u64 {
+                state.timers_armed = true
+                if cfg.duration_ms > 0u64 {
+                    let ns: u64 = std.u64.saturating_mul(cfg.duration_ms, 1_000_000u64)
+                    state.duration_at_ns = .Some(std.u64.saturating_add(rnow, ns))
+                }
+                if cfg.exit_at_ms > 0u64 {
+                    let ns: u64 = std.u64.saturating_mul(cfg.exit_at_ms, 1_000_000u64)
+                    state.exit_at_ns = .Some(std.u64.saturating_add(rnow, ns))
+                }
+            }
+        }
+        if player_runner_control_turn(
+            mut runner,
+            mut state,
+            probe_slot,
+            probe_req_ch,
+            cfg,
+        ) {
+            outcome = .Replace
+            break
+        }
+        if state.probe_active {
+            player_yield_pool_token()
+        }
+    }
+
+    let end_now: u64 = std.perf.now_ns()
+    player_telemetry_accumulate(mut state, end_now)
+    match failed {
+        .Some(err) => .Failed { err: err }
+        .None => {
+            if !state.window_opened && !state.quitting && outcome is .Quit {
+                .Failed { err: .WindowFailed }
+            } else {
+                outcome
+            }
+        }
+    }
+}

@@ -1,0 +1,217 @@
+namespace bobine.pipeline
+
+priv fn player_transport_point_in_rect(r: ui.Rect, x: f32, y: f32) -> bool {
+    x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h
+}
+
+priv fn player_transport_idle_input_allowed(state: PlayerState) -> bool {
+    state.overlays.topmost() is .None
+        && state.pending_modal_ops.is_empty()
+        && !state.palette_opened_in_batch
+        && !state.browser_opened_in_batch
+}
+
+priv fn player_transport_overlay_move_reply(
+    state: PlayerState,
+    move ev: ui.InputEvent,
+) -> ui.Reply<PlayerMsg> {
+    let wx: f32 = ev.rect.x + ev.x
+    let wy: f32 = ev.rect.y + ev.y
+    let in_bar: bool = state.transport.visible
+        && player_transport_point_in_rect(
+            player_transport_bar_rect(state),
+            wx,
+            wy,
+        )
+    if in_bar != state.transport.pointer_hovered
+        || !state.transport.pointer_inside {
+        return .Send(PlayerMsg.TransportPointer {
+            x: wx
+            y: wy
+            hovered: in_bar
+            reveal: false
+        })
+    }
+    .Pass
+}
+
+priv fn player_transport_overlay_leave_reply(
+    state: PlayerState,
+    move ev: ui.InputEvent,
+) -> ui.Reply<PlayerMsg> {
+    let wx: f32 = ev.rect.x + ev.x
+    let wy: f32 = ev.rect.y + ev.y
+    if player_transport_point_in_rect(
+        player_transport_bar_rect(state),
+        wx,
+        wy,
+    ) {
+        return .Pass
+    }
+    if state.transport.pointer_hovered || state.transport.pointer_inside {
+        return .Send(PlayerMsg.TransportPointerLeave)
+    }
+    .Pass
+}
+
+priv fn player_transport_idle_move(
+    state: PlayerState,
+    move ev: ui.InputEvent,
+) -> ui.Reply<PlayerMsg> {
+    if !player_transport_idle_input_allowed(state) {
+        return .Pass
+    }
+    if state.transport.scrubbing {
+        return .Pass
+    }
+    let wx: f32 = ev.rect.x + ev.x
+    let wy: f32 = ev.rect.y + ev.y
+    let bar: ui.Rect = player_transport_bar_rect(state)
+    let in_bar: bool = player_transport_point_in_rect(bar, wx, wy)
+    if !state.transport.visible {
+        if state.has_film {
+            return .Send(PlayerMsg.TransportPointer {
+                x: wx
+                y: wy
+                hovered: in_bar
+                reveal: true
+            })
+        }
+        return .Pass
+    }
+    if in_bar {
+        if !state.transport.pointer_hovered {
+            return .Send(PlayerMsg.TransportPointer {
+                x: wx
+                y: wy
+                hovered: true
+                reveal: false
+            })
+        }
+        return .Pass
+    }
+    if state.transport.visible && !in_bar
+        && (state.transport.pointer_hovered
+            || (state.has_film && !state.transport.reveal_requested)) {
+        return .Send(PlayerMsg.TransportPointer {
+            x: wx
+            y: wy
+            hovered: false
+            reveal: state.has_film
+        })
+    }
+    .Pass
+}
+
+priv fn player_transport_menu_pointer_move_reply(
+    state: PlayerState,
+    move ev: ui.InputEvent,
+) -> ui.Reply<PlayerMsg> {
+    if !player_transport_menu_open(state) {
+        return .Pass
+    }
+    player_transport_overlay_move_reply(state, move ev)
+}
+
+priv fn player_transport_repeat_key_suppressed(
+    state: PlayerState,
+    key: ui.KeyIn,
+    repeat: bool,
+) -> bool {
+    if !repeat {
+        return false
+    }
+    let space: bool = state.transport.suppress_space_repeat
+        && key is ui.KeyIn.Space
+    let enter: bool = state.transport.suppress_enter_repeat
+        && key is ui.KeyIn.Enter
+    let escape: bool = state.transport.suppress_escape_repeat
+        && key is ui.KeyIn.Escape
+    space || enter || escape
+}
+
+priv fn player_transport_key_gate_reply(
+    state: PlayerState,
+    key: ui.KeyIn,
+    repeat: bool,
+) -> ui.Reply<PlayerMsg> {
+    if player_transport_repeat_key_suppressed(state, key, repeat) {
+        return .Take
+    }
+    .Pass
+}
+
+priv fn player_transport_take_repeat_key(
+    mods: ui.Mods,
+    key: ui.KeyIn,
+    repeat: bool,
+) -> bool {
+    if !repeat {
+        return false
+    }
+    if key is ui.KeyIn.Escape {
+        return true
+    }
+    !mods.cmd && !mods.ctrl && !mods.opt
+        && (key is ui.KeyIn.Space || key is ui.KeyIn.Enter)
+}
+
+priv fn player_transport_keyup_gate_reply(
+    state: PlayerState,
+    key: ui.KeyIn,
+) -> ui.Reply<PlayerMsg> {
+    let clears_space: bool = state.transport.suppress_space_repeat
+        && key is ui.KeyIn.Space
+    let clears_enter: bool = state.transport.suppress_enter_repeat
+        && key is ui.KeyIn.Enter
+    let clears_escape: bool = state.transport.suppress_escape_repeat
+        && key is ui.KeyIn.Escape
+    if clears_space || clears_enter || clears_escape {
+        return .Send(PlayerMsg.TransportClearKeyRepeat { key: key })
+    }
+    .Pass
+}
+
+priv fn player_transport_idle_tab(
+    state: PlayerState,
+    key: ui.KeyIn,
+    repeat: bool,
+    mods: ui.Mods,
+) -> bool {
+    player_transport_idle_input_allowed(state)
+        && key is ui.KeyIn.Tab
+        && !repeat
+        && !mods.cmd
+        && !mods.ctrl
+        && !mods.opt
+        && !state.transport.visible
+}
+
+priv fn player_transport_menu_outside_click(
+    state: PlayerState,
+    button: ui.Button,
+    x: f32,
+    y: f32,
+) -> bool {
+    if !(button is .Left) || !player_transport_menu_open(state) {
+        return false
+    }
+    let panel: ui.Rect = player_transport_menu_rect(state)
+    !player_transport_point_in_rect(panel, x, y)
+}
+
+priv fn player_transport_menu_wheel_reply(
+    state: PlayerState,
+    dy: f32,
+) -> ui.Reply<PlayerMsg> {
+    if !player_transport_menu_open(state)
+        || !(state.transport.active_menu is .AudioTracks) {
+        return .Pass
+    }
+    let delta: i64 = player_wheel_scroll_delta(dy)
+    if delta == 0i64 {
+        .Pass
+    } else {
+        .Send(PlayerMsg.TransportAudioMenuScroll { delta: delta })
+    }
+}
