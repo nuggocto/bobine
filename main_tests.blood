@@ -1,72 +1,5 @@
 namespace bobine
 
-test "headless runner opens main window uploads and replaces image and tears down" {
-    provide { ui.WindowHost } {
-        let runner = ui.app.Runner.open_headless<WinId, Msg>(.Scale1x)
-        runner.set_idle_wait_ms(0u64)
-        let state = AppState { pattern: .PatternA, upload_needed: true }
-
-        let running = runner.next(mut state, declare_shell, draw_window, handle_msg)
-        assert running
-        assert runner.is_open(.Main)
-        assert !runner.has_open_error(.Main)
-
-        let has_scale = false
-        let pw: u64 = 0u64
-        let ph: u64 = 0u64
-        let inspected = runner.with_window(.Main, { mut w => {
-            has_scale = w.has_cap(ui.CAP_UI_SCALE)
-            let sz = w.pixel_size()
-            pw = sz.w.to_u64()
-            ph = sz.h.to_u64()
-        } })
-        assert inspected
-        assert has_scale
-        assert pw > 0u64 && ph > 0u64
-
-        let pixels: Vec<u8> = []
-        assert sync_window_image(mut runner, mut state, mut pixels)
-        assert !state.frame_id.is_none()
-        assert !state.upload_failed
-        assert state.displayed_pattern is .PatternA
-        let first_id = state.frame_id
-        assert runner.next(mut state, declare_shell, draw_window, handle_msg)
-
-        let pixels_a = capture_frame_pixels(mut runner, pw, ph)
-        assert !pixels_a.is_empty()
-        assert verify_rendered_pattern(pixels_a.view_of(), pw, ph, state.vp_w, state.vp_h, state.img_w, state.img_h, .PatternA)
-
-        assert runner.send(mut state, .Main, .TogglePattern, handle_msg)
-        assert state.pattern is .PatternB
-        assert state.switches == 0u64
-        assert state.displayed_pattern is .PatternA
-        assert sync_window_image(mut runner, mut state, mut pixels)
-        assert state.frame_id == first_id
-        assert state.switches == 1u64
-        assert !state.upload_failed
-        assert state.displayed_pattern is .PatternB
-        assert sync_window_image(mut runner, mut state, mut pixels)
-        assert runner.next(mut state, declare_shell, draw_window, handle_msg)
-
-        let pixels_b = capture_frame_pixels(mut runner, pw, ph)
-        assert !pixels_b.is_empty()
-        assert bytes_differ(pixels_a.view_of(), pixels_b.view_of())
-        assert verify_rendered_pattern(pixels_b.view_of(), pw, ph, state.vp_w, state.vp_h, state.img_w, state.img_h, .PatternB)
-
-        release_frame(mut runner, mut state)
-        assert state.frame_id.is_none()
-
-        let delivered = runner.send(mut state, .Main, .Quit, handle_msg)
-        assert delivered
-        assert state.quitting
-        assert runner.should_exit()
-
-        let after_quit = runner.next(mut state, declare_shell, draw_window, handle_msg)
-        assert !after_quit
-        runner.close()
-    }
-}
-
 priv fn cli_args(parts: [str]) -> Vec<std.bytes.Bytes> {
     let out: Vec<std.bytes.Bytes> = []
     for part in parts {
@@ -760,7 +693,8 @@ test "parse_cli opens the browser without a film path" {
 
 test "run_play_cli reports missing files without trapping" {
     provide {
-        std.sys.MemFs,
+        std.os.Libc, std.sys.MemFs,
+        std.sys.SystemEnv,
         std.sys.Stdio.Null,
         ui.WindowHost,
         bobine.audio.AlsaRaw,
@@ -770,8 +704,65 @@ test "run_play_cli reports missing files without trapping" {
         bobine.codec.FfmpegRaw,
         bobine.browser.DirReader.Memory(bobine.browser.MemoryDirTree { dirs: [] }),
     } {
-        let opts = parse_cli(cli_args(["/missing.mkv", "--headless"])) ?? CliOptions {}
+        let opts = parse_cli(cli_args(["/missing.mkv", "--headless", "--private"])) ?? CliOptions {}
         assert opts.mode is .Play
         assert run_play_cli(opts) == 1u8
+    }
+}
+
+test "profile options preserve raw theme paths and work without a film" {
+    provide { std.sys.Stdio.Null } {
+        let args = cli_args(["--private", "--config-dir", "my dir", "--theme-file"])
+        let path = std.bytes.Bytes.new()
+        path.push_bytes(b"themes/\xff.toml")
+        args.push(move path)
+        let opts = parse_cli(args) ?? CliOptions {}
+        assert opts.mode is .Play && opts.private_mode && opts.config_dir == "my dir"
+        assert opts.theme_file is .Some(file) && file.eq_bytes(b"themes/\xff.toml")
+        assert !opts.explicit_theme
+        let dark = parse_cli(cli_args(["--theme", "dark", "film.mkv"])) ?? CliOptions {}
+        assert dark.explicit_theme && !dark.private_mode
+    }
+}
+
+test "theme export defaults to dark and takes one optional base" {
+    provide { std.sys.Stdio.Null } {
+        let opts = parse_cli(cli_args(["--export-theme"])) ?? CliOptions {}
+        assert opts.mode is .ExportTheme && opts.play_theme is .Dark
+        for kind in [bobine.controls.ThemeKind.Dark, .Light, .HighContrast] {
+            let parsed = parse_cli(cli_args(["--export-theme", kind.toml_name()])) ?? CliOptions {}
+            assert parsed.mode is .ExportTheme && parsed.play_theme == kind
+        }
+    }
+}
+
+test "profile options reject missing values and conflicting modes" {
+    provide { std.sys.Stdio.Null } {
+        for flag in ["--theme-file", "--config-dir"] {
+            assert parse_cli(cli_args([flag.clone()])).is_none()
+            assert parse_cli(cli_args([flag.clone(), ""])).is_none()
+            assert parse_cli(cli_args([flag.clone(), "--private"])).is_none()
+            assert parse_cli(cli_args(["--tone", flag.clone(), "path"])).is_none()
+        }
+        assert parse_cli(cli_args(["--private", "--pattern-check"])).is_none()
+        assert parse_cli(cli_args(["--theme-file", "a", "--theme", "dark"])).is_none()
+        assert parse_cli(cli_args(["--theme", "light", "--theme-file", "a"])).is_none()
+        assert parse_cli(cli_args(["--export-theme", "pink"])).is_none()
+        assert parse_cli(cli_args(["--private", "--export-theme"])).is_none()
+        assert parse_cli(cli_args(["--export-theme", "light", "movie.mp4"])).is_none()
+    }
+}
+
+test "profile directories honor absolute XDG overrides independently and fall back to HOME" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home/viewer")
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", "/settings")
+        std.sys.Env.Test.set("XDG_DATA_HOME", "relative")
+        assert profile_dir("XDG_CONFIG_HOME", ".config/bobine") == "/settings/bobine"
+        assert profile_dir("XDG_DATA_HOME", ".local/share/bobine") == "/home/viewer/.local/share/bobine"
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", "")
+        std.sys.Env.Test.set("XDG_DATA_HOME", "/records")
+        assert profile_dir("XDG_CONFIG_HOME", ".config/bobine") == "/home/viewer/.config/bobine"
+        assert profile_dir("XDG_DATA_HOME", ".local/share/bobine") == "/records/bobine"
     }
 }

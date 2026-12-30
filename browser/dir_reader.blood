@@ -320,12 +320,12 @@ priv fn live_resolve_path(dir: std.path.OsPath) -> std.path.OsPath needs { std.o
     os_path_join_bytes(cwd_path, raw)
 }
 
-priv fn live_fd_path(dfd: std.os.DirFd) -> Option<Vec<u8>> needs { std.os.Libc } {
+priv fn live_fd_path(raw_fd: i32) -> Option<Vec<u8>> needs { std.os.Libc } {
     let fd_dir = std.os.DirFd.open_dir("/proc/self/fd") catch {
         std.os.Errno { .. } => return .None,
     }
     defer std.os.DirFd.close_quiet(move fd_dir)
-    let link_name: str = "${dfd.raw_fd()}"
+    let link_name: str = "$raw_fd"
     let cap: u64 = 256u64
     while true {
         let buf: Vec<u8> = Vec.filled(cap, 0u8)
@@ -349,6 +349,26 @@ priv fn live_fd_path(dfd: std.os.DirFd) -> Option<Vec<u8>> needs { std.os.Libc }
     .None
 }
 
+// readlink on the opened descriptor preserves non-UTF-8 cwd bytes and resolves
+// each ".." after the kernel follows the preceding symlink.
+pub fn canonical_directory(dir: std.path.OsPath) -> Option<std.path.OsPath> needs { std.sys.Fs, std.os.Libc } {
+    let fd = std.sys.Fs.open_os(dir, .ReadNonBlock) catch { std.sys.IoError { .. } => return .None }
+    defer std.sys.Fs.close_quiet(move fd)
+    let stat = std.sys.Fs.stat_fd(fd) catch { std.sys.IoError { .. } => return .None }
+    if stat.kind != .Dir || std.sys.Fs.native_fd(fd).is_none() { return .None }
+
+    let .Some(raw) = live_fd_path(fd.borrow().raw_fd()) else { return .None }
+    if raw.is_empty() || raw[0] != '/' { return .None }
+    .Some(std.path.OsPath.from_bytes(raw))
+}
+
+pub fn canonical_file_key(path: std.path.OsPath) -> Option<std.path.OsPath> needs { std.sys.Fs, std.os.Libc } {
+    let (parent, leaf) = path_parent_leaf(path.view_of())
+    if leaf.is_empty() || os_path_has_nul(path.view_of()) { return .None }
+    let .Some(dir) = canonical_directory(std.path.OsPath.from_bytes(parent)) else { return .None }
+    .Some(os_path_join_bytes(dir, leaf))
+}
+
 priv fn live_read_dir(
     dir: std.path.OsPath,
     max_entries: u64,
@@ -361,7 +381,7 @@ priv fn live_read_dir(
         err => fail map_errno(err),
     }
     defer std.os.DirFd.close_quiet(move dfd)
-    let resolved: std.path.OsPath = match live_fd_path(dfd) {
+    let resolved: std.path.OsPath = match live_fd_path(dfd.raw_fd()) {
         .Some(bytes) => std.path.OsPath.from_bytes(bytes.view_of()),
         .None => live_resolve_path(dir)?,
     }

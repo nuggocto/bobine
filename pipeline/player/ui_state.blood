@@ -23,6 +23,7 @@ priv enum PlayerMsg {
     ExitTimer
     TransportHide
     ProbePoll
+    StoragePoll
     TogglePause
     SeekBack
     SeekForward
@@ -333,6 +334,19 @@ priv struct PlayerState {
     pending_film: Option<PlayerFilm> = .None
     film_path: std.path.OsPath = std.path.OsPath.from_str(".")
     theme: bobine.controls.ThemeKind = .Dark
+    custom_theme: Option<bobine.controls.CustomTheme> = .None
+    prefs: bobine.storage.BobinePrefs = bobine.storage.BobinePrefs {}
+    prefs_dirty: bool = false
+    storage_file: std.path.OsPath = std.path.OsPath.from_str("")
+    storage_commands: Vec<PlayerStorageEdit> = []
+    storage_pending: u64 = 0
+    storage_poll_at_ns: Option<u64> = .None
+    storage_notice: Option<str> = .None
+    pending_audio_fallback: bool = false
+    subtitle_lang: str = ""
+    secondary_subtitle_lang: str = ""
+    subtitle_track_key: str = "sub:0"
+    subtitle_delay_ms: i64 = 0
     motion: bobine.controls.MotionSetting = .System
     system_reduced_motion: bool = false
     shortcuts: bobine.controls.ShortcutMap = bobine.controls.ShortcutMap.defaults()
@@ -416,6 +430,11 @@ priv fn player_telemetry_accumulate(mut state: PlayerState, now_wall_ns: u64) ne
     state.last_wall_ns = now_wall_ns
 }
 
+priv fn player_active_theme_spec(state: PlayerState) -> bobine.controls.ThemeSpec {
+    if state.custom_theme is .Some(theme) { return theme.spec.clone() }
+    bobine.controls.ThemeSpec.for_kind(state.theme)
+}
+
 priv fn player_effective_motion(state: PlayerState) -> ui.MotionPref {
     state.motion.to_motion_pref(state.system_reduced_motion)
 }
@@ -426,7 +445,7 @@ priv fn player_declare_shell(state: PlayerState, mut sh: ui.app.Shell<PlayerWinI
         "Bobine",
         ui.app.WindowSpec {
             kind: .Standard { initial_size: ui.Size { w: state.vp_w, h: state.vp_h } }
-            theme: state.theme.tokens_theme()
+            theme: player_active_theme_spec(state).tokens_theme
             motion: player_effective_motion(state)
         },
     )
@@ -505,6 +524,9 @@ priv fn player_declare_shell(state: PlayerState, mut sh: ui.app.Shell<PlayerWinI
             .Some(deadline) => sh.at("player-exit", deadline, .ExitTimer)
             .None => ()
         }
+        if state.storage_poll_at_ns is .Some(deadline) {
+            sh.at("player-storage", deadline, .StoragePoll)
+        }
         match state.probe_poll_at_ns {
             .Some(deadline) => sh.at("player-probe", deadline, .ProbePoll)
             .None => ()
@@ -518,12 +540,15 @@ priv fn player_declare_shell(state: PlayerState, mut sh: ui.app.Shell<PlayerWinI
 
 priv fn player_draw_window(_id: PlayerWinId, state: PlayerState, mut v: ui.View<PlayerMsg>) {
     v.stack("player-root", ui.Box { w: .Fill, h: .Fill }, |mut v| {
-        let spec = bobine.controls.ThemeSpec.for_kind(state.theme)
+        let spec = player_active_theme_spec(state)
         let canvas = if state.has_film { ui.Color.from_rgb(0x000000, 1.0) } else { spec.to_ui_theme().bg }
         let root_style = v.style(ui.Style.plain().with_bg(canvas))
         let pad = ui.Insets.zero()
-        if !state.has_film && state.transport.visible {
-            pad.bottom = player_transport_bar_rect(state).h
+        if !state.has_film {
+            pad.top = player_storage_notice_h(state)
+            if state.transport.visible {
+                pad.bottom = player_transport_bar_rect(state).h
+            }
         }
         player_draw_overlays(state, spec, mut v)
         v.col("root", ui.Box {
@@ -560,6 +585,30 @@ priv fn player_draw_window(_id: PlayerWinId, state: PlayerState, mut v: ui.View<
             }
         }
         player_draw_transport_bar(state, spec, mut v)
+        if state.storage_notice is .Some(message) {
+            let compact: bool = player_compact_viewport(state.vp_w, state.vp_h)
+            let pad_x: f32 = if compact { 6.0 } else { 12.0 }
+            let notice_h: f32 = player_storage_notice_h(state)
+            let inner_w: f32 = ui.nonneg_f32(state.vp_w - pad_x * 2.0)
+            let notice_style = v.style(ui.Style {
+                overlay: true
+                blocks_input: false
+                ..spec.panel_style().with_corners(.Sharp)
+            })
+            let notice_pt: f32 = if compact { 10.0 } else { 12.0 }
+            let text = v.style(spec.text_style(false).with_font(ui.Font.sized(notice_pt, ui.FACE_REGULAR)))
+            let fitted = player_fit_single_line(mut v, message, inner_w)
+            v.col("storage-notice", ui.Box {
+                style: notice_style
+                w: .Fill
+                h: .Fixed { pt: notice_h }
+                justify: .Center
+                pad: ui.Insets.xy(pad_x, 0.0)
+            }) { mut v =>
+                v.text("warning", fitted, text)
+                v.describe_label(message)
+            }
+        }
     })
     v.on_input { move ev => player_root_on_input(state, move ev) }
 }

@@ -1,0 +1,255 @@
+namespace bobine.pipeline
+
+priv struct PlayerProfile {
+    prefs: bobine.storage.BobinePrefs = bobine.storage.BobinePrefs {}
+    custom_theme: Option<bobine.controls.CustomTheme> = .None
+    warning: str = ""
+}
+
+priv fn player_load_theme(path: std.path.OsPath) -> bobine.controls.CustomTheme
+    needs { std.sys.Fs } fails { PlayerError } {
+    let fd = std.sys.Fs.open_os(path, .ReadNonBlock) catch {
+        std.sys.IoError { kind, .. } => fail .ThemeRead { kind },
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let bytes = std.sys.Fs.read_regular_bounded_fd(fd, 65_536) catch {
+        std.sys.IoError { kind, .. } => fail .ThemeRead { kind },
+    }
+    let raw = bytes.to_str() catch { _ => fail .ThemeInvalid }
+    match move bobine.controls.parse_custom_theme_toml(raw, true) {
+        .Ok(theme) => theme.clone(),
+        .Err(.Contrast { .. }) => fail .ThemeContrast,
+        .Err(_) => fail .ThemeInvalid,
+    }
+}
+
+priv fn player_load_profile(cfg: PlayerConfig) -> PlayerProfile needs { std.sys.Fs } fails { PlayerError } {
+    let profile = PlayerProfile {}
+    if cfg.theme_file is .Some(path) {
+        profile.custom_theme = .Some(player_load_theme(path)?)
+    }
+    if cfg.private_mode || cfg.config_dir.is_empty() { return profile }
+
+    if (try player_profile_dir(cfg.config_dir)).is_err() {
+        profile.warning = "Cannot secure profile. Check permissions."
+        return profile
+    }
+    let path = std.path.join(cfg.config_dir, "prefs.toml")
+    let .Ok(saved_prefs) = (try bobine.storage.prefs_load_file(path, .ReadWrite)) else {
+        profile.warning = "Check prefs.toml. Using defaults."
+        return profile
+    }
+    profile.prefs = saved_prefs.clone()
+    if cfg.theme_file.is_none() && cfg.initial_theme.is_none()
+        && profile.prefs.theme_file is .Some(saved) {
+        let file = std.path.OsPath.from_str(cfg.config_dir).join_str(saved)
+        profile.custom_theme = (try player_load_theme(file)).ok()
+        if profile.custom_theme.is_none() {
+            profile.warning = "Check saved theme. Using ${profile.prefs.theme.label()}."
+        }
+    }
+    profile
+}
+
+priv fn player_profile_dir(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if (try std.path.parent(dir)) is .Ok(parent) && !parent.is_empty() {
+        std.sys.Fs.make_dir_all(parent)?
+    }
+    if (try std.sys.Fs.create_dir_mode(dir, 0o700)) is .Err(err) && err.kind != .Exists {
+        fail err
+    }
+    let info = std.sys.Fs.stat(dir)?
+    if info.kind != .Dir { fail std.sys.io(.NotDir, dir) }
+    if info.mode == 0 || (info.mode & 0o7777) == 0o700 { return }
+    let fd = std.sys.Fs.open(dir, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.set_file_mode(fd, 0o700)?
+}
+
+priv fn player_open_store(cfg: PlayerConfig) -> bobine.storage.BobineStore
+    needs { std.sys.Fs } fails { bobine.storage.StoreError } {
+    if cfg.private_mode || cfg.config_dir.is_empty() {
+        return bobine.storage.BobineStore.open(.Private)?
+    }
+    let dir = if cfg.data_dir.is_empty() { cfg.config_dir.clone() } else { cfg.data_dir.clone() }
+    player_profile_dir(dir) catch { _ => fail .InvalidPath }
+    bobine.storage.BobineStore.open(.Persistent(std.path.join(dir, "bobine.sqlite")))?
+}
+
+priv fn player_apply_profile(mut state: PlayerState, cfg: PlayerConfig, profile: PlayerProfile) {
+    state.prefs = profile.prefs.clone()
+    state.custom_theme = profile.custom_theme.clone()
+    state.theme = if profile.custom_theme is .Some(custom) {
+        custom.spec.kind
+    } else {
+        cfg.initial_theme ?? profile.prefs.theme
+    }
+    state.motion = if cfg.initial_reduced_motion { .Reduced } else { profile.prefs.motion }
+    state.shortcuts = profile.prefs.shortcuts.clone()
+    state.palette.refresh_bindings(state.shortcuts)
+    if !profile.warning.is_empty() { player_show_storage_warning(mut state, profile.warning) }
+}
+
+priv fn player_show_storage_warning(mut state: PlayerState, message: str) {
+    state.storage_notice = .Some(message.clone())
+    state.transport.live_status = message.clone()
+}
+
+priv struct PlayerFilmSettings {
+    file: std.path.OsPath
+    delay_ms: i64 = 0
+    languages: Option<bobine.storage.FileLanguageChoice> = .None
+    warning: str = ""
+}
+
+priv fn player_read_film_settings(
+    mut store: bobine.storage.BobineStore,
+    prefs: bobine.storage.BobinePrefs,
+    path: std.path.OsPath,
+) -> PlayerFilmSettings needs { std.os.Libc, std.sys.Fs } {
+    let file = player_storage_key(path, false, store.is_private())
+    let settings = PlayerFilmSettings { file: file.clone() }
+    settings.delay_ms = match try store.get_track_delay(file.view_of(), "sub:0") {
+        .Ok(delay) => delay,
+        .Err(_) => {
+            settings.warning = "Cannot read subtitle delay. Check storage."
+            0
+        },
+    }
+    settings.languages = (try bobine.storage.resolve_effective_languages(mut store, prefs, file.view_of())).ok()
+    if settings.languages.is_none() {
+        settings.warning = "Cannot read languages. Check storage."
+    }
+    settings
+}
+
+priv fn player_storage_key(
+    path: std.path.OsPath,
+    folder: bool,
+    private_mode: bool,
+) -> std.path.OsPath needs { std.os.Libc, std.sys.Fs } {
+    let resolved = if folder {
+        bobine.browser.canonical_directory(path)
+    } else {
+        bobine.browser.canonical_file_key(path)
+    }
+    if resolved is .Some(key) { return key }
+    // Virtual private profiles have no host descriptors. Never persist an unresolved key.
+    if private_mode && path.is_absolute() { return path.clone() }
+    std.path.OsPath.from_str("")
+}
+
+priv fn player_apply_film_settings(
+    mut state: PlayerState,
+    settings: PlayerFilmSettings,
+    move film: PlayerFilm,
+    explicit_track: bool,
+) -> PlayerFilm {
+    state.storage_file = settings.file.clone()
+    state.pending_audio_fallback = false
+    state.subtitle_track_key = "sub:0"
+    state.subtitle_delay_ms = settings.delay_ms
+    state.subtitle_lang = state.prefs.default_subtitle_lang.clone()
+    state.secondary_subtitle_lang = state.prefs.secondary_subtitle_lang.clone()
+    if !settings.warning.is_empty() {
+        state.pending_audio_fallback = true
+        player_show_storage_warning(mut state, settings.warning)
+    }
+    let .Some(langs) = settings.languages else { return film }
+    state.subtitle_lang = langs.subtitle_lang.clone()
+    state.secondary_subtitle_lang = langs.secondary_subtitle_lang.clone()
+    if explicit_track || langs.audio_lang.is_empty() { return film }
+
+    for track in film.audio_tracks {
+        if std.text.eq_ignore_ascii_case(track.language, langs.audio_lang) {
+            return player_film_apply_audio_action(film, .Track { track_number: track.track_number })
+        }
+    }
+    state.pending_audio_fallback = true
+    state.transport.live_status = "Preferred audio unavailable. Using the default track."
+    film
+}
+
+priv fn player_language_choice(state: PlayerState) -> bobine.storage.FileLanguageChoice {
+    let audio = state.prefs.default_audio_lang.clone()
+    if state.has_film {
+        audio = ""
+        for track in state.available_audio_tracks {
+            if state.active_audio_track == .Some(track.track_number) {
+                audio = track.language.clone()
+                break
+            }
+        }
+    }
+    bobine.storage.FileLanguageChoice {
+        file_bytes: state.storage_file.view_of().to_vec()
+        audio_lang: audio
+        subtitle_lang: if state.has_film {
+            state.subtitle_lang.clone()
+        } else {
+            state.prefs.default_subtitle_lang.clone()
+        }
+        secondary_subtitle_lang: if state.has_film {
+            state.secondary_subtitle_lang.clone()
+        } else {
+            state.prefs.secondary_subtitle_lang.clone()
+        }
+    }
+}
+
+priv fn player_mark_series(
+    mut store: bobine.storage.BobineStore,
+    folder: [u8],
+    choice: bobine.storage.FileLanguageChoice,
+) needs { std.sys.Fs } fails { bobine.storage.StoreError } {
+    store.mark_series_folder(bobine.storage.SeriesPrefs {
+        folder_bytes: folder.to_vec()
+        audio_lang: choice.audio_lang.clone()
+        subtitle_lang: choice.subtitle_lang.clone()
+        secondary_subtitle_lang: choice.secondary_subtitle_lang.clone()
+    })?
+}
+
+priv fn player_queue_storage_edit(mut state: PlayerState, cmd: bobine.controls.CommandId) {
+    if cmd is .ToggleSeriesFolder {
+        let folder = if state.has_film && !state.storage_file.view_of().is_empty() {
+            player_browser_initial_dir(state.storage_file)
+        } else if state.has_film {
+            player_browser_initial_dir(state.film_path)
+        } else {
+            state.file_browser.current_dir.clone()
+        }
+        let choice = player_language_choice(state)
+        state.storage_commands.push(.Toggle { folder, choice })
+        return
+    }
+    if cmd is .SaveLanguagePreferences {
+        let choice = player_language_choice(state)
+        state.storage_commands.push(.Languages(choice))
+        return
+    }
+
+    let current = state.subtitle_delay_ms
+    let delay: i64 = match cmd {
+        .SubtitleDelayEarlier => std.num.max(-600_000, current - 100),
+        .SubtitleDelayLater => std.num.min(600_000, current + 100),
+        _ => 0,
+    }
+    state.subtitle_delay_ms = delay
+    let sign = if delay > 0 { "+" } else { "" }
+    state.transport.live_status = "Subtitle delay: $sign$delay ms"
+    state.storage_commands.push(.Delay {
+        file: state.storage_file.clone()
+        key: state.subtitle_track_key.clone()
+        delay_ms: delay
+    })
+}
+
+priv fn player_collect_preferences(mut state: PlayerState, cfg: PlayerConfig) {
+    if !state.prefs_dirty { return }
+    state.prefs_dirty = false
+    state.prefs.shortcuts = state.shortcuts.clone()
+    if !cfg.private_mode && !cfg.config_dir.is_empty() {
+        state.storage_commands.push(.Preferences(state.prefs.clone()))
+    }
+}

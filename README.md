@@ -24,6 +24,44 @@ blood build
 
 Themes are flat `dark` (deep black and Blood red), `light` (white and Blood red), and WCAG-AAA `high-contrast`. `--headless` runs the player loop offscreen for tests and diagnostics.
 
+## Make a theme
+
+```sh
+./bobine --export-theme dark > my-theme.toml
+./bobine --theme-file my-theme.toml fixtures/reference-h264-aac.mkv
+```
+
+Edit the exported colors, or keep just a base and the colors you want to change.
+For example, this theme gives the dark palette a gold accent.
+
+```toml
+name = "Gold"
+base = "dark"
+
+[colors]
+accent = "#FFD666"
+```
+
+Bobine checks contrast and accepts UTF-8 TOML files up to 64 KiB.
+To use the theme on every launch, put `theme_file = "my-theme.toml"` in
+`prefs.toml` and place the theme beside it. Choosing a built-in theme
+clears that setting.
+
+## Preferences and private playback
+
+Bobine saves theme, motion and shortcut edits in
+`$XDG_CONFIG_HOME/bobine/prefs.toml` and series, language and delay choices in
+`$XDG_DATA_HOME/bobine/bobine.sqlite`. The defaults are `~/.config/bobine` and
+`~/.local/share/bobine`. Use `--config-dir DIR` to keep both files together.
+Use `--private` to ignore the saved profile and discard changes on exit.
+
+Press `Ctrl+K` and choose **Toggle Series Folder** to mark or unmark a film's
+folder. **Save Language Preferences** saves the current choices for the film
+and its nearest marked folder. Switching audio tracks also saves the language.
+Search for **Subtitle Delay** to move earlier or later by 100 ms or reset to
+zero. Bobine remembers the offset for each track. Subtitle rendering is still
+pending.
+
 ## Playing a film
 
 The bottom transport bar shows play/pause, time, mute and volume, speed, audio track, overflow menu, and fullscreen. While playing, the bar hides after 3 seconds of pointer idle; move the pointer over the video or press `Tab` to bring it back. Drag the scrubber to preview a position and release to seek.

@@ -1,0 +1,133 @@
+namespace bobine.storage
+
+@derive(Eq, Show)
+pub enum StoreMode {
+    Private
+    Persistent(str)
+}
+
+@derive(Copy, Eq, Show)
+pub enum StoreError {
+    Database(bsqlite.Error)
+    UnsupportedVersion(i64)
+    InvalidPath
+    InvalidTrack
+    InvalidTime
+    Limit
+    InvalidRecord
+}
+
+@derive(Eq, Show)
+pub struct SeriesPrefs {
+    pub folder_bytes: Vec<u8>
+    pub audio_lang: str = ""
+    pub subtitle_lang: str = ""
+    pub secondary_subtitle_lang: str = ""
+}
+
+@derive(Eq, Show)
+pub struct FileLanguageChoice {
+    pub file_bytes: Vec<u8>
+    pub audio_lang: str = ""
+    pub subtitle_lang: str = ""
+    pub secondary_subtitle_lang: str = ""
+}
+
+@derive(Eq, Show)
+priv struct TrackDelayRecord {
+    pub file_bytes: Vec<u8>
+    pub track_key: str
+    pub delay_ms: i64
+}
+
+@derive(Eq, Show)
+priv struct BookmarkRecord {
+    pub id: i64
+    pub file_bytes: Vec<u8>
+    pub time_ns: i64
+    pub label: str
+    pub cue_text: str
+}
+
+// A single linear owner keeps database work at session boundaries and explicit edits.
+pub linear struct BobineStore {
+    priv db: bsqlite.Database
+    priv private_mode: bool
+}
+
+pub fn BobineStore.open(mode: StoreMode) -> BobineStore needs { std.sys.Fs } fails { StoreError } {
+    match mode {
+        .Private => open_memory_store()?,
+        .Persistent(path) => open_sqlite_store(path)?,
+    }
+}
+
+pub fn BobineStore.is_private(store: BobineStore) -> bool {
+    store.private_mode
+}
+
+pub fn BobineStore.close(move store: BobineStore) needs { std.sys.Fs } {
+    let BobineStore { db, .. } = move store
+    bsqlite.Database.close(move db)
+}
+
+priv fn check_path(path: [u8]) fails { StoreError } {
+    if path.len() > 4096 { fail .Limit }
+    if path.len() == 0 || std.bytes.find_byte(path, 0, path.len(), 0) < path.len() {
+        fail .InvalidPath
+    }
+}
+
+priv fn check_languages(audio: str, subtitle: str, secondary: str) fails { StoreError } {
+    if audio.len() > 64 || subtitle.len() > 64 || secondary.len() > 64 { fail .Limit }
+}
+
+priv fn check_track(track_key: str) fails { StoreError } {
+    if track_key.is_empty() { fail .InvalidTrack }
+    if track_key.len() > 512 { fail .Limit }
+}
+
+priv fn is_ancestor(folder: [u8], file: [u8]) -> bool {
+    let n = folder.len()
+    n > 0 && n < file.len() && (folder[n - 1] == '/' || file[n] == '/')
+        && std.bytes.eq(folder, file[0..n])
+}
+
+pub fn BobineStore.resolve_series_for_file(
+    mut store: BobineStore,
+    file_bytes: [u8],
+) -> Option<SeriesPrefs> needs { std.sys.Fs } fails { StoreError } {
+    check_path(file_bytes)?
+    let folders = store.list_series_folders()?
+    let longest: u64 = 0
+    let best: Option<SeriesPrefs> = .None
+    for folder in folders {
+        if folder.folder_bytes.len() > longest && is_ancestor(folder.folder_bytes, file_bytes) {
+            longest = folder.folder_bytes.len()
+            best = .Some(folder.clone())
+        }
+    }
+    best
+}
+
+pub fn resolve_effective_languages(
+    mut store: BobineStore,
+    prefs: BobinePrefs,
+    file_bytes: [u8],
+) -> FileLanguageChoice needs { std.sys.Fs } fails { StoreError } {
+    if store.get_file_languages(file_bytes)? is .Some(choice) { return choice }
+    if store.resolve_series_for_file(file_bytes)? is .Some(series) {
+        return FileLanguageChoice {
+            file_bytes: file_bytes.to_vec()
+            audio_lang: series.audio_lang
+            subtitle_lang: series.subtitle_lang
+            secondary_subtitle_lang: series.secondary_subtitle_lang
+        }
+    }
+    FileLanguageChoice {
+        file_bytes: file_bytes.to_vec()
+        audio_lang: prefs.default_audio_lang.clone()
+        subtitle_lang: prefs.default_subtitle_lang.clone()
+        secondary_subtitle_lang: prefs.secondary_subtitle_lang.clone()
+    }
+}

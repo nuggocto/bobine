@@ -577,11 +577,11 @@ and test results. No public release or website is required for Phase 0.
       initialization or a test image are missing. Blood's upstream
       [Linux tests](https://github.com/anomalyco/blood/blob/v0.0.19/pkg/ui/linux_shell_tests.blood#L203-L240)
       can skip rendering when prerequisites are missing.
-- [ ] Open a visible `ui.app.Runner` window on Hyprland. Upload a known
+- [x] Open a visible `ui.app.Runner` window on Hyprland. Upload a known
       RGBA8 pattern, replace it with a different one, invalidate and
       verify the changed pixels in a capture. Repeat on X11 and identify
       any XWayland fallback.
-- [ ] Build the audio output module inside Bobine. Play a 440 Hz tone
+- [x] Build the audio output module inside Bobine. Play a 440 Hz tone
       as 48 kHz stereo PCM through the default ALSA device. Record the
       negotiated format, queued frames and playback position. Exercise
       interruption, unavailable output and teardown.
@@ -671,9 +671,10 @@ return to fullscreen without reading a guide.
 
 ### Phase 3 · One line again · `0.0.3`
 
-- [ ] Introduce persistent and private in-memory storage providers.
-      Let users mark a series folder, save both language choices and
-      adjust the delay for each subtitle track within a file.
+- [ ] Introduce persistent and private in-memory storage providers (`toml`
+      preferences and custom `.toml` color themes, `bsqlite` state). Let
+      users mark a series folder, save both language choices and adjust
+      the delay for each subtitle track within a file.
 - [ ] Parse external SRT/WebVTT and embedded ASS in Blood. Implement
       basic styling, line breaks, size, placement, contrast and delay.
       Evaluate a shaping fallback only against failing real-world samples.

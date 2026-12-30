@@ -1,0 +1,194 @@
+namespace bobine.controls
+
+pub struct CustomTheme {
+    pub name: str
+    pub spec: ThemeSpec
+}
+
+@derive(Eq, Show)
+pub enum ThemeTomlError {
+    TooLarge
+    Syntax(toml.Error)
+    UnknownKey(str)
+    DuplicateColor(str)
+    InvalidType(str)
+    InvalidBase
+    InvalidColor(str)
+    InvalidMetric(str)
+    Contrast { ink: u32, background: u32 }
+}
+
+pub fn ThemeKind.toml_name(kind: ThemeKind) -> str {
+    match kind {
+        .Dark => "dark",
+        .Light => "light",
+        .HighContrast => "high-contrast",
+    }
+}
+
+priv fn theme_string(entry: toml.Entry) -> str fails { ThemeTomlError } {
+    let .Str(value) = entry.value else { fail .InvalidType(entry.key.clone()) }
+    value.clone()
+}
+
+priv fn apply_color(mut spec: ThemeSpec, entry: toml.Entry) fails { ThemeTomlError } {
+    let value = theme_string(entry)?
+    let start: u64 = if value.starts_with("#") { 1 } else { 0 }
+    if value.len() != start + 6 { fail .InvalidColor(entry.key.clone()) }
+
+    let bytes = std.enc.hex_decode_vec(value[start..value.len()]) catch {
+        _ => fail .InvalidColor(entry.key.clone()),
+    }
+    let rgb = std.bytes.load_u24_be(bytes, 0)
+    match entry.key {
+        "bg" => { spec.bg_rgb = rgb },
+        "surface" => { spec.surface_rgb = rgb },
+        "surface_raised" => { spec.surface_raised_rgb = rgb },
+        "hover" => { spec.hover_rgb = rgb },
+        "active" => { spec.active_rgb = rgb },
+        "border" => { spec.border_rgb = rgb },
+        "text" => { spec.text_rgb = rgb },
+        "muted" => { spec.muted_rgb = rgb },
+        "subtle" => { spec.subtle_rgb = rgb },
+        "accent" => { spec.accent_rgb = rgb },
+        "accent_hover" => { spec.accent_hover_rgb = rgb },
+        "accent_pressed" => { spec.accent_pressed_rgb = rgb },
+        "accent_text" => { spec.accent_text_rgb = rgb },
+        "highlight" => { spec.highlight_rgb = rgb },
+        "star" => { spec.star_rgb = rgb },
+        "focus_ring" => { spec.focus_ring_rgb = rgb },
+        "danger" => { spec.danger_rgb = rgb },
+        _ => fail .UnknownKey(entry.key.clone()),
+    }
+}
+
+priv fn apply_metric(mut spec: ThemeSpec, entry: toml.Entry) fails { ThemeTomlError } {
+    let value: f64 = match entry.value {
+        .Float(v) => v,
+        .Int(v) => v.to_f64(),
+        _ => fail .InvalidType(entry.key.clone()),
+    }
+    if !value.is_finite() { fail .InvalidMetric(entry.key.clone()) }
+
+    match entry.key {
+        "border_w" => { spec.border_w = std.num.clamp(value, 1.0, 4.0).to_f32() },
+        "focus_w" => { spec.focus_w = std.num.clamp(value, 1.0, 4.0).to_f32() },
+        "radius_sm" => { spec.radius_sm = std.num.clamp(value, 0.0, 12.0).to_f32() },
+        "radius_md" => { spec.radius_md = std.num.clamp(value, 0.0, 16.0).to_f32() },
+        _ => fail .UnknownKey(entry.key.clone()),
+    }
+}
+
+pub fn validate_theme_contrast(spec: ThemeSpec) -> Result<(), ThemeTomlError> {
+    let minimum: f32 = if spec.kind is .HighContrast { 7.0 } else { 4.5 }
+    let rail_minimum: f32 = if spec.kind is .HighContrast { 7.0 } else { 3.0 }
+    for background in [spec.bg_rgb, spec.surface_rgb, spec.surface_raised_rgb, spec.hover_rgb, spec.active_rgb] {
+        for ink in [spec.text_rgb, spec.muted_rgb, spec.accent_rgb, spec.highlight_rgb, spec.danger_rgb] {
+            if ui.tokens.contrast_ratio(ink, background) < minimum {
+                return .Err(.Contrast { ink, background })
+            }
+        }
+        for ink in [spec.subtle_rgb, spec.focus_ring_rgb] {
+            if ui.tokens.contrast_ratio(ink, background) < rail_minimum {
+                return .Err(.Contrast { ink, background })
+            }
+        }
+        if spec.kind is .HighContrast && ui.tokens.contrast_ratio(spec.border_rgb, background) < rail_minimum {
+            return .Err(.Contrast { ink: spec.border_rgb, background })
+        }
+    }
+
+    for background in [spec.accent_rgb, spec.accent_hover_rgb, spec.accent_pressed_rgb] {
+        if ui.tokens.contrast_ratio(spec.accent_text_rgb, background) < minimum {
+            return .Err(.Contrast { ink: spec.accent_text_rgb, background })
+        }
+    }
+
+    .Ok(())
+}
+
+priv fn read_custom_theme(raw: str) -> CustomTheme fails { ThemeTomlError } {
+    if raw.len() > 65_536 { fail .TooLarge }
+    let root = toml.parse(raw) catch { e => fail .Syntax(e) }
+    let .Table(entries) = root else { fail .InvalidType("root") }
+
+    let name: str = "Custom"
+    let kind: ThemeKind = .Dark
+    for entry in entries {
+        if entry.key == "name" { name = theme_string(entry)? }
+        if entry.key == "base" {
+            kind = match theme_string(entry)? {
+                "dark" => .Dark,
+                "light" => .Light,
+                "high-contrast" => .HighContrast,
+                _ => fail .InvalidBase,
+            }
+        }
+    }
+
+    let spec = ThemeSpec.for_kind(kind)
+    for entry in entries {
+        match entry.key {
+            "name" | "base" => {},
+            "colors" => {
+                let .Table(colors) = entry.value else { fail .InvalidType("colors") }
+                for color in colors {
+                    if root.get(color.key).is_some() { fail .DuplicateColor(color.key.clone()) }
+                    apply_color(mut spec, color)?
+                }
+            },
+            "metrics" => {
+                let .Table(metrics) = entry.value else { fail .InvalidType("metrics") }
+                for metric in metrics { apply_metric(mut spec, metric)? }
+            },
+            _ => apply_color(mut spec, entry)?,
+        }
+    }
+    CustomTheme { name, spec }
+}
+
+pub fn parse_custom_theme_toml(raw: str, enforce_contrast: bool) -> Result<CustomTheme, ThemeTomlError> {
+    let theme = try read_custom_theme(raw)
+    if enforce_contrast && theme is .Ok(custom) {
+        if validate_theme_contrast(custom.spec) is .Err(err) { return .Err(err) }
+    }
+    theme
+}
+
+priv fn export_color(mut out: str, key: str, rgb: u32) {
+    out.push("$key = \"#${std.text.fmt_hex_u64_upper(rgb.to_u64(), 6)}\"\n")
+}
+
+priv fn export_metric(mut out: str, key: str, value: f32) {
+    out.push("$key = ")
+    out.push_f32_shortest(value)
+    out.push("\n")
+}
+
+pub fn format_theme_toml(name: str, spec: ThemeSpec) -> str {
+    let out = "name = ${toml.format_toml_string(name)}\nbase = \"${spec.kind.toml_name()}\"\n\n[colors]\n"
+    export_color(mut out, "bg", spec.bg_rgb)
+    export_color(mut out, "surface", spec.surface_rgb)
+    export_color(mut out, "surface_raised", spec.surface_raised_rgb)
+    export_color(mut out, "hover", spec.hover_rgb)
+    export_color(mut out, "active", spec.active_rgb)
+    export_color(mut out, "border", spec.border_rgb)
+    export_color(mut out, "text", spec.text_rgb)
+    export_color(mut out, "muted", spec.muted_rgb)
+    export_color(mut out, "subtle", spec.subtle_rgb)
+    export_color(mut out, "accent", spec.accent_rgb)
+    export_color(mut out, "accent_hover", spec.accent_hover_rgb)
+    export_color(mut out, "accent_pressed", spec.accent_pressed_rgb)
+    export_color(mut out, "accent_text", spec.accent_text_rgb)
+    export_color(mut out, "highlight", spec.highlight_rgb)
+    export_color(mut out, "star", spec.star_rgb)
+    export_color(mut out, "focus_ring", spec.focus_ring_rgb)
+    export_color(mut out, "danger", spec.danger_rgb)
+
+    out.push("\n[metrics]\n")
+    export_metric(mut out, "border_w", spec.border_w)
+    export_metric(mut out, "focus_w", spec.focus_w)
+    export_metric(mut out, "radius_sm", spec.radius_sm)
+    export_metric(mut out, "radius_md", spec.radius_md)
+    out
+}
