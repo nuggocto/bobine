@@ -98,6 +98,12 @@ priv fn player_poll_audio_pending(
                                 state.audio_pending = .None
                                 state.audio_pending_retry_ns = .None
                                 let _ = player_queue_cmd(cmd_ch, .Stop);
+                                if !state.has_video {
+                                    state.audio_interrupted = true
+                                    outcome = .Failed { err: .AudioUnavailable }
+                                    draining = false
+                                    break
+                                }
                                 player_enter_silent_fallback(
                                     mut state,
                                     bridge,
@@ -246,6 +252,22 @@ priv fn player_poll_audio_pending(
                                                         state.seeks_completed += 1u64
                                                     }
                                                     state.phase_paused = false
+                                                } else if !state.has_video {
+                                                    let gen: u64 = state.session.generation
+                                                    let target: i64 = state.seek_target_ns
+                                                    if bobine.playback.complete_seek(
+                                                        mut state.session,
+                                                        gen,
+                                                        target,
+                                                    ) {
+                                                        state.seeks_completed += 1u64
+                                                    }
+                                                    let clk = state.clock
+                                                    clk.paused = true
+                                                    state.clock = clk
+                                                    state.phase_paused = true
+                                                    state.paused_target_pending = false
+                                                    state.paused_target_retry_ns = .None
                                                 } else {
                                                     let clk = state.clock
                                                     clk.paused = true
@@ -413,20 +435,37 @@ priv fn player_poll_audio_pending(
                                             state.next_frame_deadline_ns = .None
                                             state.audio_pending = .None
                                             state.audio_pending_retry_ns = .None
-                                            // Keep seek pending until target picture lands, even if intent flipped to Play.
-                                            player_bridge_set_ui_media_ns(bridge, target)
-                                            clk.paused = true
-                                            state.clock = clk
-                                            state.phase_paused = state.session.intent is .Pause
-                                            state.paused_target_pending = true
-                                            state.paused_target_deadline_ns =
-                                                std.u64.saturating_add(
-                                                    now_ns,
-                                                    PLAYER_TARGET_PICTURE_TIMEOUT_NS,
+                                            if !state.has_video {
+                                                let gen: u64 = state.session.generation
+                                                if bobine.playback.complete_seek(
+                                                    mut state.session,
+                                                    gen,
+                                                    target,
+                                                ) {
+                                                    state.seeks_completed += 1u64
+                                                }
+                                                let is_paused: bool = state.session.state is .Paused
+                                                clk.paused = is_paused
+                                                state.clock = clk
+                                                state.phase_paused = is_paused
+                                                state.paused_target_pending = false
+                                                state.paused_target_retry_ns = .None
+                                            } else {
+                                                // Keep seek pending until target picture lands, even if intent flipped to Play.
+                                                player_bridge_set_ui_media_ns(bridge, target)
+                                                clk.paused = true
+                                                state.clock = clk
+                                                state.phase_paused = state.session.intent is .Pause
+                                                state.paused_target_pending = true
+                                                state.paused_target_deadline_ns =
+                                                    std.u64.saturating_add(
+                                                        now_ns,
+                                                        PLAYER_TARGET_PICTURE_TIMEOUT_NS,
+                                                    )
+                                                state.paused_target_retry_ns = .Some(
+                                                    player_current_runner_ns(runner),
                                                 )
-                                            state.paused_target_retry_ns = .Some(
-                                                player_current_runner_ns(runner),
-                                            )
+                                            }
                                         } else {
                                             if clk.source is .AudioMaster
                                                 && !state.session.audio_silent_fallback {

@@ -1,0 +1,433 @@
+namespace bobine.demux
+
+priv fn wav_test_push_chunk(mut b: std.bytes.Bytes, id: str, payload: [u8]) {
+    b.push_str(id)
+    b.push_u32_le(payload.len().to_u32())
+    b.push_bytes(payload)
+    if (payload.len() & 1u64) == 1u64 {
+        b.push_byte(0u8)
+    }
+}
+
+priv fn wav_test_build_pcm16(
+    sample_rate: u32,
+    channels: u16,
+    frames: u64,
+    with_info: bool,
+) -> Vec<u8> {
+    let fmt = std.bytes.Bytes.new()
+    let block_align: u16 = channels * 2u16
+    fmt.push_u16_le(1u16)
+    fmt.push_u16_le(channels)
+    fmt.push_u32_le(sample_rate)
+    fmt.push_u32_le(sample_rate * block_align.to_u32())
+    fmt.push_u16_le(block_align)
+    fmt.push_u16_le(16u16)
+
+    let data = std.bytes.Bytes.new()
+    for i in 0u64..frames {
+        for ch in 0u64..channels.to_u64() {
+            let s: i16 = (((i * 37u64 + ch * 1000u64) % 40_000u64).to_i64() - 20_000i64).to_i16()
+            data.push_u16_le(s.to_u16())
+        }
+    }
+
+    let body = std.bytes.Bytes.new()
+    body.push_str("WAVE")
+    wav_test_push_chunk(mut body, "fmt ", fmt.view_of())
+    wav_test_push_chunk(mut body, "data", data.view_of())
+    if with_info {
+        let info = std.bytes.Bytes.new()
+        info.push_str("INFO")
+        wav_test_push_chunk(mut info, "INAM", std.bytes.of_str("Test Title\0").view_of())
+        wav_test_push_chunk(mut info, "IART", std.bytes.of_str("Test Artist\0").view_of())
+        wav_test_push_chunk(mut info, "IPRD", std.bytes.of_str("Test Album\0").view_of())
+        wav_test_push_chunk(mut body, "LIST", info.view_of())
+    }
+
+    let out = std.bytes.Bytes.new()
+    out.push_str("RIFF")
+    out.push_u32_le(body.len().to_u32())
+    out.push_bytes(body.view_of())
+    out.into_vec()
+}
+
+priv fn wav_test_build_extensible_float(sample_rate: u32, channels: u16, frames: u64) -> Vec<u8> {
+    let fmt = std.bytes.Bytes.new()
+    let block_align: u16 = channels * 4u16
+    fmt.push_u16_le(0xFFFEu16)
+    fmt.push_u16_le(channels)
+    fmt.push_u32_le(sample_rate)
+    fmt.push_u32_le(sample_rate * block_align.to_u32())
+    fmt.push_u16_le(block_align)
+    fmt.push_u16_le(32u16)
+    fmt.push_u16_le(22u16)
+    fmt.push_u16_le(32u16)
+    fmt.push_u32_le(0x03u32)
+    let guid: [u8; 16] = [
+        0x03u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x10u8, 0x00u8,
+        0x80u8, 0x00u8, 0x00u8, 0xAAu8, 0x00u8, 0x38u8, 0x9Bu8, 0x71u8,
+    ]
+    fmt.push_bytes(guid)
+
+    let data = std.bytes.Bytes.new()
+    for i in 0u64..frames {
+        let v: f32 = (i.to_f32() - 4.0f32) * 0.1f32
+        for _ch in 0u64..channels.to_u64() {
+            data.push_u32_le(std.f32.to_bits(v))
+        }
+    }
+
+    let body = std.bytes.Bytes.new()
+    body.push_str("WAVE")
+    wav_test_push_chunk(mut body, "fmt ", fmt.view_of())
+    wav_test_push_chunk(mut body, "data", data.view_of())
+
+    let out = std.bytes.Bytes.new()
+    out.push_str("RIFF")
+    out.push_u32_le(body.len().to_u32())
+    out.push_bytes(body.view_of())
+    out.into_vec()
+}
+
+priv fn wav_test_build_virtual_rf64_header(
+    sample_rate: u32,
+    channels: u16,
+    bits_per_sample: u16,
+    total_samples: u64,
+) -> Vec<u8> {
+    let block_align: u16 = channels * (bits_per_sample / 8u16)
+    let data_bytes: u64 = total_samples * block_align.to_u64()
+    let header_chunks: u64 = 4u64 + 36u64 + 24u64 + 8u64
+    let riff_size: u64 = header_chunks + data_bytes
+
+    let out = std.bytes.Bytes.new()
+    out.push_str("RF64")
+    out.push_u32_le(0xFFFFFFFFu32)
+    out.push_str("WAVE")
+
+    out.push_str("ds64")
+    out.push_u32_le(28u32)
+    out.push_u64_le(riff_size)
+    out.push_u64_le(data_bytes)
+    out.push_u64_le(total_samples)
+    out.push_u32_le(0u32)
+
+    out.push_str("fmt ")
+    out.push_u32_le(16u32)
+    out.push_u16_le(1u16)
+    out.push_u16_le(channels)
+    out.push_u32_le(sample_rate)
+    out.push_u32_le(sample_rate * block_align.to_u32())
+    out.push_u16_le(block_align)
+    out.push_u16_le(bits_per_sample)
+
+    out.push_str("data")
+    out.push_u32_le(0xFFFFFFFFu32)
+    out.into_vec()
+}
+
+priv layer VirtualRf64Reader(
+    header: Vec<u8>,
+    data_offset: u64,
+    total_len: u64,
+): bobine.io.MediaReader {
+    fn file_len() -> u64 {
+        total_len
+    }
+
+    fn read_at(at: u64, want: u64, mut dst: std.bytes.Bytes) -> u64 fails { bobine.io.MediaIoError } {
+        dst.clear()
+        if at > total_len {
+            fail .OutOfBounds
+        }
+        let avail: u64 = total_len - at
+        let n: u64 = if want > avail { avail } else { want }
+        for i in 0u64..n {
+            let pos: u64 = at + i
+            if pos < header.len() {
+                dst.push_byte(header[pos])
+            } else {
+                let rel: u64 = pos - data_offset
+                dst.push_byte(((rel >> 2u64) & 0x7Fu64).to_u8())
+            }
+        }
+        n
+    }
+}
+
+test "detect_container_format identifies WAV, RF64, FLAC, and ID3v2-wrapped FLAC" {
+    let wav = wav_test_build_pcm16(48_000u32, 2u16, 16u64, false)
+    provide { bobine.io.MediaReader.Memory(wav) } {
+        assert detect_container_format()? is .Wav
+    }
+
+    let rf64 = wav_test_build_virtual_rf64_header(48_000u32, 2u16, 16u16, 100u64)
+    provide { bobine.io.MediaReader.Memory(rf64) } {
+        assert detect_container_format()? is .Wav
+    }
+
+    let flac = std.bytes.of_str("fLaC01234567")
+    provide { bobine.io.MediaReader.Memory(flac) } {
+        assert detect_container_format()? is .Flac
+    }
+
+    let id3 = std.bytes.Bytes.new()
+    id3.push_str("ID3")
+    id3.push_byte(3u8)
+    id3.push_byte(0u8)
+    id3.push_byte(0u8)
+    id3.push_byte(0u8)
+    id3.push_byte(0u8)
+    id3.push_byte(0u8)
+    id3.push_byte(12u8)
+    for _i in 0u64..12u64 {
+        id3.push_byte(0u8)
+    }
+    id3.push_str("fLaC0000")
+    provide { bobine.io.MediaReader.Memory(id3.into_vec()) } {
+        assert detect_container_format()? is .Flac
+    }
+
+    let bad_id3 = std.bytes.Bytes.new()
+    bad_id3.push_str("ID3")
+    bad_id3.push_byte(3u8)
+    bad_id3.push_byte(0u8)
+    bad_id3.push_byte(0u8)
+    bad_id3.push_byte(0x80u8)
+    bad_id3.push_byte(0u8)
+    bad_id3.push_byte(0u8)
+    bad_id3.push_byte(0u8)
+    bad_id3.push_str("fLaC")
+    provide { bobine.io.MediaReader.Memory(bad_id3.into_vec()) } {
+        let res: Result<ContainerFormat, DemuxError> = try detect_container_format()
+        assert res.is_err()
+    }
+}
+
+test "WavDemuxer streams PCM16 packets, reads INFO tags, and seeks exactly" {
+    let bytes = wav_test_build_pcm16(48_000u32, 2u16, 10_000u64, true)
+    provide { bobine.io.MediaReader.Memory(bytes) } {
+        let d = MediaDemuxer.open(DemuxLimits {})?
+        assert media_format(d) is .Wav
+        let info = media_info(d)
+        assert info.title == "Test Title"
+        assert info.artist == "Test Artist"
+        assert info.album == "Test Album"
+        assert info.duration_ns == .Some(208_333_333u64)
+
+        let tracks = media_tracks(d)
+        assert tracks.len() == 1u64
+        assert tracks[0u64].codec_id is .Pcm
+        assert tracks[0u64].audio_codec is .Pcm { bits_per_sample: 16u16, is_float: false }
+
+        let total_frames: u64 = 0u64
+        while media_next_packet(mut d)? is .Some(pkt) {
+            assert pkt.keyframe
+            assert pkt.track_number == 1u64
+            total_frames += pkt.data.len() / 4u64
+        }
+        assert total_frames == 10_000u64
+        assert media_audio_eof(d)
+
+        let cue = media_seek_to(mut d, 100_000_000i64)?
+        assert cue.time_ticks == 4_800u64
+        let .Some(after) = media_next_packet(mut d)? else { fail DemuxError.Truncated }
+        assert after.pts_ns == .Some(100_000_000i64)
+    }
+}
+
+test "WavDemuxer supports WAVE_FORMAT_EXTENSIBLE IEEE float" {
+    let bytes = wav_test_build_extensible_float(44_100u32, 1u16, 16u64)
+    provide { bobine.io.MediaReader.Memory(bytes) } {
+        let d = WavDemuxer.open(DemuxLimits {})?
+        assert WavDemuxer.track(d).audio_codec is .Pcm { bits_per_sample: 32u16, is_float: true }
+        let .Some(pkt) = WavDemuxer.next_packet(mut d)? else { fail DemuxError.Truncated }
+        assert pkt.data.len() == 64u64
+        assert WavDemuxer.next_packet(mut d)?.is_none()
+    }
+}
+
+test "WavDemuxer rejects invalid channels, sample rate, alignment, and truncation" {
+    let bad_ch = wav_test_build_pcm16(48_000u32, 3u16, 8u64, false)
+    provide { bobine.io.MediaReader.Memory(bad_ch) } {
+        let res: Result<WavDemuxer, DemuxError> = try WavDemuxer.open(DemuxLimits {})
+        assert res is .Err(.UnsupportedCodec)
+    }
+
+    let bad_sr = wav_test_build_pcm16(4_000u32, 2u16, 8u64, false)
+    provide { bobine.io.MediaReader.Memory(bad_sr) } {
+        let res: Result<WavDemuxer, DemuxError> = try WavDemuxer.open(DemuxLimits {})
+        assert res is .Err(.UnsupportedCodec)
+    }
+
+    let trunc = wav_test_build_pcm16(48_000u32, 2u16, 128u64, false)
+    let short = trunc.slice(0u64, trunc.len() - 10u64)
+    provide { bobine.io.MediaReader.Memory(short) } {
+        let res: Result<WavDemuxer, DemuxError> = try WavDemuxer.open(DemuxLimits {})
+        assert res is .Err(.Truncated)
+    }
+}
+
+test "WavDemuxer streams virtual 2-hour RF64 with flat heap allocations" {
+    let sample_rate: u32 = 48_000u32
+    let total_samples: u64 = 7_200u64 * sample_rate.to_u64()
+    let header = wav_test_build_virtual_rf64_header(sample_rate, 2u16, 16u16, total_samples)
+    let data_offset: u64 = header.len()
+    let total_len: u64 = data_offset + total_samples * 4u64
+
+    provide { VirtualRf64Reader(header, data_offset, total_len) } {
+        let d = WavDemuxer.open(DemuxLimits {})?
+        assert WavDemuxer.info(d).duration_ns == .Some(7_200_000_000_000u64)
+
+        // Warm once before measuring allocations so one-time state doesn't skew counts.
+        let _warm = WavDemuxer.next_packet(mut d)?
+        let before_64: u64 = std.perf.heap_allocs()
+        for _i in 0u64..64u64 {
+            let p = WavDemuxer.next_packet(mut d)?
+            assert p.is_some()
+        }
+        let allocs_64: u64 = std.perf.heap_allocs() - before_64
+        assert allocs_64 <= 128u64
+
+        let mid = WavDemuxer.seek_to(mut d, 3_600_000_000_000i64)?
+        assert mid.time_ticks == 3_600u64 * sample_rate.to_u64()
+        let .Some(mid_pkt) = WavDemuxer.next_packet(mut d)? else { fail DemuxError.Truncated }
+        assert mid_pkt.pts_ns == .Some(3_600_000_000_000i64)
+
+        let tail = WavDemuxer.seek_to(mut d, 7_199_000_000_000i64)?
+        assert tail.time_ticks == 7_199u64 * sample_rate.to_u64()
+        let count: u64 = 0u64
+        while WavDemuxer.next_packet(mut d)? is .Some(_p) {
+            count += 1u64
+        }
+        assert count == 12u64
+        assert WavDemuxer.eof(d)
+    }
+}
+
+test "WavDemuxer rejects malformed RF64 ds64 riff_size below header without trapping" {
+    let out = std.bytes.Bytes.new()
+    out.push_str("RF64")
+    out.push_u32_le(0xFFFFFFFFu32)
+    out.push_str("WAVE")
+    out.push_str("ds64")
+    out.push_u32_le(28u32)
+    out.push_u64_le(0u64)
+    out.push_u64_le(0u64)
+    out.push_u64_le(0u64)
+    out.push_u32_le(0u32)
+    assert out.len() == 48u64
+
+    provide { bobine.io.MediaReader.Memory(out.into_vec()) } {
+        let res: Result<WavDemuxer, DemuxError> = try WavDemuxer.open(DemuxLimits {})
+        assert res is .Err(.InvalidElement)
+    }
+}
+
+test "WavDemuxer rejects truncated data chunk and avoids Matroska error wording" {
+    let wav = wav_test_build_pcm16(48_000u32, 2u16, 128u64, false)
+    let short = wav.slice(0u64, wav.len() - 40u64)
+    provide { bobine.io.MediaReader.Memory(short) } {
+        let res: Result<WavDemuxer, DemuxError> = try WavDemuxer.open(DemuxLimits {})
+        match res {
+            .Err(err) => {
+                assert err is .Truncated
+                let msg: str = demux_error_message(err)
+                assert !msg.contains("Matroska")
+                assert !msg.contains("EBML")
+            }
+            .Ok(_) => fail DemuxError.InvalidElement,
+        }
+    }
+    let bad_elem_msg: str = demux_error_message(.InvalidElement)
+    assert !bad_elem_msg.contains("Matroska")
+    assert !bad_elem_msg.contains("EBML")
+}
+
+test "WavDemuxer rejects incomplete PCM frames in RIFF and RF64" {
+    // Stereo PCM16 has block_align=4, so 6 data bytes leaves a partial trailing frame.
+    let fmt = std.bytes.Bytes.new()
+    fmt.push_u16_le(1u16)
+    fmt.push_u16_le(2u16)
+    fmt.push_u32_le(48_000u32)
+    fmt.push_u32_le(192_000u32)
+    fmt.push_u16_le(4u16)
+    fmt.push_u16_le(16u16)
+    let partial_data: [u8; 6] = [1u8, 0u8, 2u8, 0u8, 3u8, 0u8]
+
+    let body = std.bytes.Bytes.new()
+    body.push_str("WAVE")
+    wav_test_push_chunk(mut body, "fmt ", fmt.view_of())
+    wav_test_push_chunk(mut body, "data", partial_data)
+    let wav = std.bytes.Bytes.new()
+    wav.push_str("RIFF")
+    wav.push_u32_le(body.len().to_u32())
+    wav.push_bytes(body.view_of())
+    provide { bobine.io.MediaReader.Memory(wav.into_vec()) } {
+        let res: Result<WavDemuxer, DemuxError> = try WavDemuxer.open(DemuxLimits {})
+        assert res is .Err(.Truncated)
+    }
+
+    let ds64 = std.bytes.Bytes.new()
+    let data_bytes: u64 = 6u64
+    let riff_size: u64 = 4u64 + 36u64 + 24u64 + 8u64 + data_bytes
+    ds64.push_u64_le(riff_size)
+    ds64.push_u64_le(data_bytes)
+    ds64.push_u64_le(1u64)
+    ds64.push_u32_le(0u32)
+    let rf64 = std.bytes.Bytes.new()
+    rf64.push_str("RF64")
+    rf64.push_u32_le(0xFFFFFFFFu32)
+    rf64.push_str("WAVE")
+    wav_test_push_chunk(mut rf64, "ds64", ds64.view_of())
+    wav_test_push_chunk(mut rf64, "fmt ", fmt.view_of())
+    rf64.push_str("data")
+    rf64.push_u32_le(0xFFFFFFFFu32)
+    rf64.push_bytes(partial_data)
+    provide { bobine.io.MediaReader.Memory(rf64.into_vec()) } {
+        let res: Result<WavDemuxer, DemuxError> = try WavDemuxer.open(DemuxLimits {})
+        assert res is .Err(.Truncated)
+    }
+}
+
+test "shared error messages avoid format-specific wording for WAV and RF64 failures" {
+    let bad_ch = wav_test_build_pcm16(48_000u32, 6u16, 8u64, false)
+    provide { bobine.io.MediaReader.Memory(bad_ch) } {
+        let res: Result<WavDemuxer, DemuxError> = try WavDemuxer.open(DemuxLimits {})
+        match res {
+            .Err(err) => {
+                assert err is .UnsupportedCodec
+                let msg: str = demux_error_message(err)
+                assert !msg.contains("H.264")
+                assert !msg.contains("AAC")
+                assert !msg.contains("Segment")
+            }
+            .Ok(_) => fail DemuxError.InvalidElement,
+        }
+    }
+
+    let overflow = std.bytes.Bytes.new()
+    overflow.push_str("RF64")
+    overflow.push_u32_le(0xFFFFFFFFu32)
+    overflow.push_str("WAVE")
+    let ds64 = std.bytes.Bytes.new()
+    ds64.push_u64_le(std.u64.MAX)
+    ds64.push_u64_le(0u64)
+    ds64.push_u64_le(0u64)
+    ds64.push_u32_le(0u32)
+    wav_test_push_chunk(mut overflow, "ds64", ds64.view_of())
+    provide { bobine.io.MediaReader.Memory(overflow.into_vec()) } {
+        let res: Result<WavDemuxer, DemuxError> = try WavDemuxer.open(DemuxLimits {})
+        match res {
+            .Err(err) => {
+                assert err is .OutOfBounds
+                let msg: str = demux_error_message(err)
+                assert !msg.contains("H.264")
+                assert !msg.contains("AAC")
+                assert !msg.contains("Segment")
+            }
+            .Ok(_) => fail DemuxError.InvalidElement,
+        }
+    }
+}

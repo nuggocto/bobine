@@ -15,11 +15,12 @@ priv enum PlayerDemuxVideoEofOutcome {
 }
 
 priv fn player_demux_try_send_video_eof(
-    video_pkt_q: BoundedQueue<PlayerPacket>,
+    video_pkt_q: Option<BoundedQueue<PlayerPacket>>,
     generation: u64,
 ) -> PlayerDemuxVideoEofOutcome {
+    let .Some(q) = video_pkt_q else { return .Sent }
     let eof_item = PlayerPacket.Eof { generation: generation }
-    match video_pkt_q.try_send(move eof_item, 0u64) {
+    match q.try_send(move eof_item, 0u64) {
         .Ok(_) => .Sent
         .Err(.Full) => .Full
         .Err(.Closed) => .Closed
@@ -51,11 +52,12 @@ priv fn player_demux_try_send_audio_eof(
 }
 
 priv fn player_demux_send_video_eof(
-    video_pkt_q: BoundedQueue<PlayerPacket>,
+    video_pkt_q: Option<BoundedQueue<PlayerPacket>>,
     generation: u64,
 ) -> bool {
+    let .Some(q) = video_pkt_q else { return true }
     let eof_item = PlayerPacket.Eof { generation: generation }
-    match video_pkt_q.send(move eof_item, 0u64) {
+    match q.send(move eof_item, 0u64) {
         .Ok(_) => true
         .Err(.Closed) => false
         .Err(_) => true
@@ -104,7 +106,7 @@ priv fn player_demux_send_audio(
 /// On sequential MKV seeks, offers audio non-blockingly so EOF is discovered first and mid-seek pauses can shed.
 priv fn player_demux_send_audio_mkv_seek(
     audio_pkt_q: Option<BoundedQueue<PlayerPacket>>,
-    video_pkt_q: BoundedQueue<PlayerPacket>,
+    video_pkt_q: Option<BoundedQueue<PlayerPacket>>,
     move item: PlayerPacket,
     data_len: u64,
     shared: std.sync.Shared<std.sync.Mutex<PlayerShared>>,
@@ -128,9 +130,13 @@ priv fn player_demux_send_audio_mkv_seek(
                     return .Sent
                 }
                 pending = .Some(returned)
+                let video_empty: bool = match video_pkt_q {
+                    .Some(q) => player_queue_is_empty(q)
+                    .None => true
+                }
                 if (player_bridge_is_audio_paused(shared)
                     || player_bridge_audio_waiting(shared))
-                    && player_queue_is_empty(video_pkt_q) {
+                    && video_empty {
                     player_bridge_note_seek_audio_unblock(shared)
                 }
                 player_sleep_ns(PLAYER_DEMUX_PAUSED_SLICE_NS)
@@ -147,9 +153,10 @@ priv fn player_demux_worker(
     audio_seek_preroll_ns: u64,
     video_track: u64,
     audio_track: u64,
+    has_video: bool,
     has_audio: bool,
     start_paused: bool,
-    move video_pkt_q: BoundedQueue<PlayerPacket>,
+    move video_pkt_q: Option<BoundedQueue<PlayerPacket>>,
     move audio_pkt_q: Option<BoundedQueue<PlayerPacket>>,
     move shared: std.sync.Shared<std.sync.Mutex<PlayerShared>>,
 ) needs { std.sys.Fs, std.tasks.Tasks } {
@@ -161,8 +168,11 @@ priv fn player_demux_worker(
 
     let running: bool = !player_bridge_want_stop(shared)
     let audio_active: bool = has_audio
+    let silent_audio_only: bool = !has_video && !has_audio
+    let silent_audio_end_ns: i64 = 0i64
+    let saw_silent_audio_pkt: bool = false
     let skip_before_ns: i64 = 0i64
-    let video_eof_sent: bool = false
+    let video_eof_sent: bool = !has_video
     let video_eof_pending: bool = false
     let audio_eof_sent: bool = false
     let audio_eof_pending: bool = false
@@ -223,7 +233,8 @@ priv fn player_demux_worker(
                                         if target_ns > 0i64 {
                                             skip_before_ns = cue.time_ns
                                         }
-                                        if bobine.demux.media_video_eof(demuxer) {
+                                        if has_video && !video_eof_sent
+                                            && bobine.demux.media_video_eof(demuxer) {
                                             if player_demux_send_video_eof(
                                                 video_pkt_q,
                                                 generation,
@@ -240,7 +251,7 @@ priv fn player_demux_worker(
                                             let audio_eof = PlayerPacket.Eof {
                                                 generation: generation
                                             }
-                                            let paused_shed = player_demux_paused_shed(
+                                            let paused_shed = has_video && player_demux_paused_shed(
                                                 shared,
                                                 start_paused,
                                             )
@@ -278,7 +289,7 @@ priv fn player_demux_worker(
                                         }
                                     }
                                     if running && audio_eof_pending {
-                                        let paused_shed = player_demux_paused_shed(
+                                        let paused_shed = has_video && player_demux_paused_shed(
                                             shared,
                                             start_paused,
                                         )
@@ -305,11 +316,14 @@ priv fn player_demux_worker(
                                             bobine.demux.media_next_video_packet_bytes(demuxer) ?? 1u64
                                         let next_audio_bytes: u64 =
                                             bobine.demux.media_next_audio_packet_bytes(demuxer) ?? 1u64
-                                        let video_can_fit: bool =
-                                            player_queue_can_fit(video_pkt_q, next_video_bytes)
+                                        let video_can_fit: bool = if has_video {
+                                            player_optional_queue_can_fit(video_pkt_q, next_video_bytes)
+                                        } else {
+                                            false
+                                        }
                                         let audio_can_fit: bool =
                                             player_optional_queue_can_fit(audio_pkt_q, next_audio_bytes)
-                                        let paused_shed_now: bool = player_demux_paused_shed(
+                                        let paused_shed_now: bool = has_video && player_demux_paused_shed(
                                             shared,
                                             start_paused,
                                         )
@@ -319,7 +333,7 @@ priv fn player_demux_worker(
                                             player_sleep_ns(PLAYER_DEMUX_PAUSED_SLICE_NS)
                                             continue
                                         }
-                                        let prefer_video: bool = has_audio && audio_active
+                                        let prefer_video: bool = has_video && has_audio && audio_active
                                             && !video_eof_sent
                                             && !video_eof_pending
                                             && video_can_fit
@@ -350,6 +364,18 @@ priv fn player_demux_worker(
                                                 running = false
                                             }
                                             .Ok(.None) => {
+                                                if silent_audio_only {
+                                                    let end_ns: i64 = if saw_silent_audio_pkt {
+                                                        silent_audio_end_ns
+                                                    } else {
+                                                        target_ns
+                                                    }
+                                                    player_bridge_set_silent_audio_end_ns(
+                                                        shared,
+                                                        generation,
+                                                        end_ns,
+                                                    )
+                                                }
                                                 let need_audio_eof: bool = has_audio && audio_active
                                                     && !audio_eof_sent
                                                     && !player_bridge_is_paused_stepping(shared)
@@ -373,7 +399,7 @@ priv fn player_demux_worker(
                                                         }
                                                     }
                                                     if running && need_audio_eof {
-                                                        let paused_shed = player_demux_paused_shed(
+                                                        let paused_shed = has_video && player_demux_paused_shed(
                                                             shared,
                                                             start_paused,
                                                         )
@@ -406,6 +432,24 @@ priv fn player_demux_worker(
                                                 running = false
                                             }
                                             .Ok(.Some(packet)) => {
+                                                if silent_audio_only
+                                                    && (audio_track == 0u64 || packet.track_number == audio_track) {
+                                                    if packet.pts_ns is .Some(pts) {
+                                                        let dur_i64: i64 = match packet.duration_ns {
+                                                            .Some(d) => if d > std.i64.MAX.to_u64() {
+                                                                std.i64.MAX
+                                                            } else {
+                                                                d.to_i64()
+                                                            }
+                                                            .None => 0i64
+                                                        }
+                                                        let pkt_end: i64 = std.i64.saturating_add(pts, dur_i64)
+                                                        if !saw_silent_audio_pkt || pkt_end > silent_audio_end_ns {
+                                                            silent_audio_end_ns = pkt_end
+                                                            saw_silent_audio_pkt = true
+                                                        }
+                                                    }
+                                                }
                                                 // Audio keeps preroll packets before the cue; video skips to the cued keyframe.
                                                 let skip_video_packet: bool = if target_ns > 0i64 {
                                                     match packet.pts_ns {
@@ -415,9 +459,14 @@ priv fn player_demux_worker(
                                                 } else {
                                                     false
                                                 }
-                                                if packet.track_number == video_track && skip_video_packet {
+                                                if has_video && packet.track_number == video_track && skip_video_packet {
                                                     skip_yield = true
-                                                } else if packet.track_number == video_track {
+                                                } else if has_video && packet.track_number == video_track {
+                                                    let vq_opt = player_share_optional_queue(video_pkt_q)
+                                                    let .Some(vq) = vq_opt else {
+                                                        running = false
+                                                        continue
+                                                    }
                                                     let data_len: u64 = packet.data.len()
                                                     let data: Vec<u8> =
                                                         player_copy_exact_bytes(packet.data.view_of())
@@ -430,7 +479,9 @@ priv fn player_demux_worker(
                                                         invisible: packet.invisible
                                                         data: data
                                                     }
-                                                    match video_pkt_q.send(move item, data_len) {
+                                                    let send_res = vq.send(move item, data_len)
+                                                    BoundedQueue.release(move vq)
+                                                    match send_res {
                                                         .Ok(_) => {
                                                             video_packets_sent += 1u64
                                                             if target_ns > 0i64 {
@@ -485,7 +536,7 @@ priv fn player_demux_worker(
                                                             start_paused,
                                                         )
                                                     } else {
-                                                        let paused_shed: bool = player_demux_paused_shed(
+                                                        let paused_shed: bool = has_video && player_demux_paused_shed(
                                                             shared,
                                                             start_paused,
                                                         )
@@ -532,7 +583,7 @@ priv fn player_demux_worker(
                                                     && !audio_eof_sent && !audio_eof_pending
                                                     && !player_bridge_is_paused_stepping(shared)
                                                     && bobine.demux.media_audio_eof(demuxer) {
-                                                    let paused_shed = player_demux_paused_shed(
+                                                    let paused_shed = has_video && player_demux_paused_shed(
                                                         shared,
                                                         start_paused,
                                                     )
@@ -571,7 +622,7 @@ priv fn player_demux_worker(
     std.sync.Shared.with_mutex<PlayerShared, ()>(shared, |mut b: PlayerShared| {
         b.demux_done = true
     })
-    BoundedQueue.release(move video_pkt_q)
+    player_release_optional_queue(move video_pkt_q)
     player_release_optional_queue(move audio_pkt_q)
     std.sync.Shared.release_mutex<PlayerShared>(move shared)
 }

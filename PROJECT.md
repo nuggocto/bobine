@@ -694,7 +694,7 @@ loop.
 - [x] Save local queues as versioned Bobine playlists with lossless
       path bytes. Add natural episode ordering, auto-advance,
       chapters, resume prompts, history controls and private playback.
-- [ ] Write streaming WAV and FLAC readers in Blood so 2-hour lossless
+- [x] Write streaming WAV and FLAC readers in Blood so 2-hour lossless
       albums play with flat memory instead of whole-file decoding.
 - [ ] Add MP3 framing and seeking, Ogg Vorbis/Opus including pre-skip,
       WebM VP9/Opus, HEVC Main, AV1, AVI MJPEG/PCM and Matroska FFV1.

@@ -1,6 +1,6 @@
 namespace bobine.pipeline
 
-priv fn player_audio_worker(
+priv fn player_audio_worker_inner(
     move audio_pkt_q: Option<BoundedQueue<PlayerPacket>>,
     device: str,
     generation: u64,
@@ -18,7 +18,7 @@ priv fn player_audio_worker(
     move shared: std.sync.Shared<std.sync.Mutex<PlayerShared>>,
 ) needs {
     bobine.audio.AudioOutput,
-    bobine.codec.FfmpegRaw,
+    bobine.codec.AudioDecoder,
     std.tasks.Tasks,
 } {
     let open_result: Result<bobine.audio.OutputConfig, bobine.audio.AudioError> =
@@ -104,7 +104,7 @@ priv fn player_audio_worker(
         )
     }
     let decoder_open: Result<(), bobine.codec.DecoderError> =
-        player_audio_decoder_open(mut st, 0u32, channels, extradata, lib_dir)
+        player_audio_decoder_open(0u32, channels, extradata, lib_dir)
     match decoder_open {
         .Ok(_) => ()
         .Err(err) => {
@@ -535,29 +535,7 @@ priv fn player_audio_worker(
                                 .Ok(written) => {
                                     st.write_timeout_slices = 0u32
                                     if written > 0u64 {
-                                        let was_gap_release: bool = st.gap_release_mono_ns != 0u64
-                                        if was_gap_release {
-                                            let write_wall: u64 = std.u64.saturating_sub(
-                                                std.perf.now_ns(),
-                                                st.gap_release_mono_ns,
-                                            )
-                                            let write_media_u: u64 = player_scale_u64_div(
-                                                write_wall,
-                                                st.speed_milli.to_u64(),
-                                                1_000u64,
-                                                250_000_000u64,
-                                            )
-                                            let write_media: i64 = if write_media_u > 250_000_000u64 {
-                                                250_000_000i64
-                                            } else {
-                                                write_media_u.to_i64()
-                                            }
-                                            st.gap_debt_ns = std.num.min(
-                                                250_000_000i64,
-                                                std.i64.saturating_add(st.gap_debt_ns, write_media),
-                                            )
-                                            st.gap_release_mono_ns = 0u64
-                                        }
+                                        let was_gap_release = player_audio_note_gap_write(mut st)
                                         if st.gap_hold_active || was_gap_release {
                                             skip_yield = true
                                         }
@@ -598,29 +576,7 @@ priv fn player_audio_worker(
                                 .Ok(written) => {
                                     st.write_timeout_slices = 0u32
                                     if written > 0u64 {
-                                        let was_gap_release: bool = st.gap_release_mono_ns != 0u64
-                                        if was_gap_release {
-                                            let write_wall: u64 = std.u64.saturating_sub(
-                                                std.perf.now_ns(),
-                                                st.gap_release_mono_ns,
-                                            )
-                                            let write_media_u: u64 = player_scale_u64_div(
-                                                write_wall,
-                                                st.speed_milli.to_u64(),
-                                                1_000u64,
-                                                250_000_000u64,
-                                            )
-                                            let write_media: i64 = if write_media_u > 250_000_000u64 {
-                                                250_000_000i64
-                                            } else {
-                                                write_media_u.to_i64()
-                                            }
-                                            st.gap_debt_ns = std.num.min(
-                                                250_000_000i64,
-                                                std.i64.saturating_add(st.gap_debt_ns, write_media),
-                                            )
-                                            st.gap_release_mono_ns = 0u64
-                                        }
+                                        let was_gap_release = player_audio_note_gap_write(mut st)
                                         if st.gap_hold_active || was_gap_release {
                                             skip_yield = true
                                         }
@@ -807,6 +763,6 @@ priv fn player_audio_worker(
     }
 
     let natural: bool = st.natural_end
-    player_audio_decoder_close(mut st)
+    player_audio_decoder_close()
     player_audio_worker_cleanup(move audio_pkt_q, move shared, natural)
 }

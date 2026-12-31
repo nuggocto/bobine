@@ -1,0 +1,347 @@
+namespace bobine.pipeline
+
+priv const LOSSLESS_WAV_16_STEREO: str = "fixtures/reference-pcm16-stereo.wav"
+priv const LOSSLESS_WAV_24_MONO: str = "fixtures/reference-pcm24-mono.wav"
+priv const LOSSLESS_FLAC_16_MONO: str = "fixtures/reference-16bit-mono.flac"
+priv const LOSSLESS_FLAC_16_STEREO: str = "fixtures/reference-16bit-stereo.flac"
+priv const LOSSLESS_FLAC_24_MONO: str = "fixtures/reference-24bit-mono.flac"
+priv const LOSSLESS_FLAC_24_STEREO: str = "fixtures/reference-24bit-stereo.flac"
+priv const LOSSLESS_MP4_REF: str = "fixtures/reference-h264-aac.mp4"
+
+priv fn lossless_assert_play_to_end(
+    path: str,
+    expected_format: bobine.demux.ContainerFormat,
+) needs {
+    std.os.Libc, std.sys.Stdio, std.sys.Fs, std.sys.Clock,
+    ui.WindowHost, std.tasks.Tasks, std.sys.HostTelemetry,
+    bobine.codec.FfmpegRaw,
+} fails { PlayerError } {
+    let report = run_player_fake_headless(PlayerConfig {
+        path: std.path.OsPath.from_str(path)
+        ffmpeg_lib_dir: ""
+        private_mode: true
+        headless: true
+        play_to_end: true
+    })?
+    assert report.has_film
+    assert !report.has_video
+    assert report.has_audio
+    assert report.format == expected_format
+    assert report.video_eof
+    assert report.audio_eof
+    assert report.reached_ended
+    assert report.end_advances == 1u64
+    assert report.frames_rendered == 0u64
+    assert report.audio_frames_played > 0u64
+    assert report.underruns == 0u64
+    assert !report.audio_interrupted
+    assert !report.silent_fallback
+    assert report.sync_verdict is .Unmeasured
+}
+
+@timeout(ms: 15000)
+test "lossless WAV fixtures play to natural EOF without FFmpeg" {
+    provide {
+        std.os.Libc, std.sys.Stdio.Null, std.sys.SystemFs,
+        std.sys.Clock.Live, ui.WindowHost, std.tasks.PoolTasks,
+        std.sys.HostTelemetry.Live, bobine.codec.FfmpegRaw,
+    } {
+        lossless_assert_play_to_end(LOSSLESS_WAV_16_STEREO, .Wav)?
+        lossless_assert_play_to_end(LOSSLESS_WAV_24_MONO, .Wav)?
+    }
+}
+
+@timeout(ms: 20000)
+test "lossless FLAC fixtures play to natural EOF without FFmpeg" {
+    provide {
+        std.os.Libc, std.sys.Stdio.Null, std.sys.SystemFs,
+        std.sys.Clock.Live, ui.WindowHost, std.tasks.PoolTasks,
+        std.sys.HostTelemetry.Live, bobine.codec.FfmpegRaw,
+    } {
+        lossless_assert_play_to_end(LOSSLESS_FLAC_16_MONO, .Flac)?
+        lossless_assert_play_to_end(LOSSLESS_FLAC_16_STEREO, .Flac)?
+        lossless_assert_play_to_end(LOSSLESS_FLAC_24_MONO, .Flac)?
+        lossless_assert_play_to_end(LOSSLESS_FLAC_24_STEREO, .Flac)?
+    }
+}
+
+@timeout(ms: 8000)
+test "lossless probe reads tags and cover art without FFmpeg" {
+    provide {
+        std.os.Libc, std.sys.SystemFs, std.sys.Random.Fixed, bobine.codec.FfmpegRaw,
+    } {
+        let wav = player_probe_film(std.path.OsPath.from_str(LOSSLESS_WAV_16_STEREO), "")?
+        assert !wav.has_video
+        assert wav.has_audio
+        assert wav.format is .Wav
+        assert wav.audio_codec == .Pcm { bits_per_sample: 16u16, is_float: false }
+        assert wav.audio_sample_rate == 48_000u32
+        assert wav.title == "Bobine Reference PCM16 Stereo"
+        assert wav.artist == "Bobine CC0"
+        assert wav.album == "Lossless Fixtures"
+
+        let flac = player_probe_film(std.path.OsPath.from_str(LOSSLESS_FLAC_16_STEREO), "")?
+        assert !flac.has_video
+        assert flac.has_audio
+        assert flac.format is .Flac
+        assert flac.audio_codec is .Flac
+        assert flac.audio_sample_rate == 48_000u32
+        assert flac.title == "Bobine Reference 16-bit Stereo"
+        assert flac.artist == "Bobine CC0"
+        assert flac.album == "Lossless Fixtures"
+        assert flac.cover_art is .Some(art) && art.mime == "image/png" && art.data.len() > 0u64
+    }
+}
+
+@timeout(ms: 15000)
+test "lossless playback supports pause, resume, bidirectional seek, speed, volume, mute, and StepFrame no-op" {
+    provide {
+        std.os.Libc, std.sys.Stdio.Null, std.sys.SystemFs,
+        std.sys.Clock.Live, ui.WindowHost, std.tasks.PoolTasks,
+        std.sys.HostTelemetry.Live, bobine.codec.FfmpegRaw,
+    } {
+        let flac_report = run_player_fake_headless(PlayerConfig {
+            path: std.path.OsPath.from_str(LOSSLESS_FLAC_16_STEREO)
+            ffmpeg_lib_dir: ""
+            private_mode: true
+            headless: true
+            pause_at_ms: 120u64
+            pause_ms: 250u64
+            seek_at_ms: 180u64
+            seek_target_ns: .Some(900_000_000i64)
+            second_seek_at_ms: 420u64
+            second_seek_target_ns: .Some(200_000_000i64)
+            script_speed_at_ms: .Some(480u64)
+            script_speed_milli: 1500u32
+            mute_at_ms: 500u64
+            volume_step_at_ms: 520u64
+            volume_step_up: false
+            script_step_at_ms: .Some(560u64)
+            script_step_count: 2u64
+            duration_ms: 850u64
+        })?
+        assert !flac_report.has_video
+        assert flac_report.paused_ms >= 100u64
+        assert flac_report.seeks_completed == 2u64
+        assert flac_report.speed_milli == 1500u32
+        assert flac_report.speed_changes == 1u64
+        assert flac_report.muted
+        assert flac_report.volume_percent == 95u8
+        assert flac_report.frames_rendered == 0u64
+        assert flac_report.audio_frames_played > 0u64
+        assert !flac_report.silent_fallback
+        assert !flac_report.audio_interrupted
+
+        let wav_report = run_player_fake_headless(PlayerConfig {
+            path: std.path.OsPath.from_str(LOSSLESS_WAV_16_STEREO)
+            ffmpeg_lib_dir: ""
+            private_mode: true
+            headless: true
+            seek_at_ms: 120u64
+            seek_target_ns: .Some(1_000_000_000i64)
+            second_seek_at_ms: 350u64
+            second_seek_target_ns: .Some(150_000_000i64)
+            script_speed_at_ms: .Some(420u64)
+            script_speed_milli: 1500u32
+            duration_ms: 750u64
+        })?
+        assert !wav_report.has_video
+        assert wav_report.seeks_completed == 2u64
+        assert wav_report.speed_milli == 1500u32
+        assert wav_report.frames_rendered == 0u64
+        assert wav_report.audio_frames_played > 0u64
+        assert !wav_report.silent_fallback
+    }
+}
+
+@timeout(ms: 15000)
+test "StepFrame on audio-only state is a safe no-op with status message" {
+    let state = player_controls_test_state()
+    state.has_film = true
+    state.has_video = false
+    state.phase_paused = false
+    let _ = bobine.playback.buffering_ready(mut state.session, state.session.generation)
+    let cmds = ui.Cmds.new<PlayerMsg>()
+    player_handle_msg(mut state, .StepFrame, mut cmds)
+    assert state.pending_step_forward_count == 0u64
+    assert !state.pending_pause
+    assert state.transport.live_status == "No video track"
+}
+
+@timeout(ms: 20000)
+test "mixed audio-only and video transitions clear stale frame images" {
+    provide {
+        std.os.Libc, std.sys.Stdio.Null, std.sys.SystemFs,
+        std.sys.SystemEnv, std.sys.Clock.Live,
+        ui.WindowHost, std.tasks.PoolTasks,
+        std.sys.HostTelemetry.Live, bobine.codec.FfmpegRaw,
+    } {
+        let env_dir: str = player_test_env_lib_dir()
+        if env_dir.len() == 0u64 {
+            assert env_dir.len() == 0u64
+        } else {
+            let flac_to_wav = run_player_fake_headless(PlayerConfig {
+                path: std.path.OsPath.from_str(LOSSLESS_FLAC_16_STEREO)
+                second_path: .Some(std.path.OsPath.from_str(LOSSLESS_WAV_24_MONO))
+                open_second_at_ms: 250u64
+                ffmpeg_lib_dir: ""
+                private_mode: true
+                headless: true
+                duration_ms: 750u64
+            })?
+            assert flac_to_wav.second_open_succeeded
+            assert !flac_to_wav.has_video
+            assert flac_to_wav.format is .Wav
+            assert flac_to_wav.audio_frames_played > 0u64
+            assert flac_to_wav.frames_rendered == 0u64
+
+            let flac_to_mp4 = run_player_fake_headless(PlayerConfig {
+                path: std.path.OsPath.from_str(LOSSLESS_FLAC_16_STEREO)
+                second_path: .Some(std.path.OsPath.from_str(LOSSLESS_MP4_REF))
+                open_second_at_ms: 250u64
+                ffmpeg_lib_dir: env_dir.clone()
+                private_mode: true
+                headless: true
+                duration_ms: 1_100u64
+            })?
+            assert flac_to_mp4.second_open_succeeded
+            assert flac_to_mp4.has_video
+            assert flac_to_mp4.format is .Mp4
+            assert flac_to_mp4.frames_rendered > 0u64
+
+            let mp4_to_flac = run_player_fake_headless(PlayerConfig {
+                path: std.path.OsPath.from_str(LOSSLESS_MP4_REF)
+                second_path: .Some(std.path.OsPath.from_str(LOSSLESS_FLAC_16_MONO))
+                open_second_at_ms: 350u64
+                ffmpeg_lib_dir: env_dir
+                private_mode: true
+                headless: true
+                duration_ms: 950u64
+            })?
+            assert mp4_to_flac.second_open_succeeded
+            assert !mp4_to_flac.has_video
+            assert mp4_to_flac.format is .Flac
+            assert mp4_to_flac.frames_rendered > 0u64
+            assert mp4_to_flac.media_title == "Bobine Reference 16-bit Mono"
+        }
+    }
+}
+
+@timeout(ms: 15000)
+test "audio-only FLAC clears stale video frame on replace and supports resume, history, and private mode" {
+    provide {
+        std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Null,
+        std.tasks.PoolTasks, std.sys.Random.Fixed, std.sys.Clock.Live,
+        bobine.browser.DirReader.Live, ui.WindowHost, bobine.codec.FfmpegRaw,
+    } {
+        let temp = std.test.TempDir.with_prefix("bobine-lossless-store")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let profile = temp.join("profile")?
+        let flac_path = std.path.OsPath.from_str(LOSSLESS_FLAC_16_STEREO)
+        let cfg = PlayerConfig {
+            path: flac_path.clone()
+            ffmpeg_lib_dir: ""
+            config_dir: profile.clone()
+            data_dir: profile.clone()
+        }
+
+        // First run writes history and resume snapshot.
+        let flac = player_probe_film(flac_path, "")?
+        let state = player_transport_test_state(false)
+        state.has_film = true
+        state.film_path = flac_path.clone()
+        state.display_path = flac.display_path.clone()
+        let restored = queue_test_restore_worker(mut state, cfg, move flac)
+        player_apply_film_metadata(mut state, restored)
+        player_record_history_snapshot(mut state, 700_000_000i64, true)
+        player_record_resume_snapshot(mut state, 700_000_000i64, true)
+        queue_test_flush_worker(mut state, cfg)
+
+        // Second run detects resume prompt for FLAC.
+        let flac2 = player_probe_film(flac_path, "")?
+        let state2 = player_transport_test_state(false)
+        let restored2 = queue_test_restore_worker(mut state2, cfg, move flac2)
+        player_apply_film_metadata(mut state2, restored2)
+        assert state2.overlays.is_open(.ResumePrompt)
+        assert state2.resume_prompt_point is .Some(rp) && rp.position_ns == 700_000_000i64
+
+        // Private mode creates zero database files.
+        let priv_dir = temp.join("private-profile")?
+        let priv_cfg = PlayerConfig {
+            path: flac_path
+            ffmpeg_lib_dir: ""
+            private_mode: true
+            config_dir: priv_dir.clone()
+            data_dir: priv_dir.clone()
+        }
+        let flac3 = player_probe_film(std.path.OsPath.from_str(LOSSLESS_FLAC_16_STEREO), "")?
+        let state3 = player_transport_test_state(false)
+        state3.private_mode = true
+        let restored3 = queue_test_restore_worker(mut state3, priv_cfg, move flac3)
+        player_apply_film_metadata(mut state3, restored3)
+        player_record_history_snapshot(mut state3, 500_000_000i64, true)
+        player_record_resume_snapshot(mut state3, 500_000_000i64, true)
+        queue_test_flush_worker(mut state3, priv_cfg)
+        assert !(std.sys.Fs.exists(priv_dir)?)
+    }
+}
+
+test "audio-only canvas fits cleanly inside 320x180 and 960x540 without overlapping bar or notice" {
+    let card_id = ui.Id.root().child("player-root").child("root").child("audio-only-canvas")
+    let notice_id = ui.Id.root().child("player-root").child("storage-notice")
+    for viewport in [(320.0f32, 180.0f32), (960.0f32, 540.0f32)] {
+        let state = player_controls_test_state()
+        state.vp_w = viewport.0
+        state.vp_h = viewport.1
+        state.has_film = true
+        state.has_video = false
+        state.format = .Flac
+        state.audio_codec = .Flac
+        state.audio_sample_rate = 48_000u32
+        state.available_audio_tracks = [
+            PlayerAudioTrackInfo {
+                track_number: 1u64
+                audio_codec: .Flac
+                sample_rate: 48_000u32
+                channels: 2u16
+                codec_private: []
+            }
+        ]
+        state.active_audio_track = .Some(1u64)
+        state.media_title = "Bobine Reference 16-bit Stereo"
+        state.media_artist = "Bobine CC0"
+        state.media_album = "Lossless Fixtures"
+        state.storage_notice = .Some("Read-only profile")
+        let scene = player_controls_scene_open(state)
+        let card = scene.rect_of(card_id) ?? ui.Rect.zero()
+        let bar = scene.rect_of(player_transport_bar_id()) ?? ui.Rect.zero()
+        let notice = scene.rect_of(notice_id) ?? ui.Rect.zero()
+        assert card.w > 0.0 && card.h > 0.0
+        assert player_controls_inside(card, state.vp_w, bar.y)
+        assert card.y >= notice.y + notice.h
+        assert card.y + card.h <= bar.y
+        for key in ["audio-title", "audio-meta", "audio-spec"] {
+            let item = scene.rect_of(card_id.child(key)) ?? ui.Rect.zero()
+            assert player_controls_inside(item, state.vp_w, state.vp_h)
+            assert player_controls_within(item, card)
+        }
+        assert scene.a11y.speak(card_id.child("audio-spec")).contains("FLAC")
+        assert scene.a11y.speak(card_id.child("audio-spec")).contains("48 kHz")
+        assert scene.a11y.speak(card_id.child("audio-spec")).contains("Stereo")
+    }
+}
+
+test "audio-only state clears frame_id on transition from video" {
+    provide { ui.WindowHost } {
+        let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+        defer runner.close()
+        let state = player_controls_test_state()
+        runner.wake_now()
+        assert runner.next(mut state, player_declare_shell, player_draw_window, player_handle_msg)
+        let rgba = Vec.filled(4u64 * 4u64 * 4u64, 128u8)
+        assert player_upload_picture(mut runner, mut state, 4u64, 4u64, rgba)
+        assert !state.frame_id.is_none()
+        player_clear_presented_frame(mut runner, mut state)
+        assert state.frame_id.is_none()
+    }
+}

@@ -1,0 +1,694 @@
+namespace bobine.demux
+
+priv fn flac_test_push_utf8(mut b: std.bytes.Bytes, v: u64) {
+    if v < 0x80u64 {
+        b.push_byte(v.to_u8())
+    } else if v < 0x800u64 {
+        b.push_byte((0xC0u64 | (v >> 6u64)).to_u8())
+        b.push_byte((0x80u64 | (v & 0x3Fu64)).to_u8())
+    } else if v < 0x10_000u64 {
+        b.push_byte((0xE0u64 | (v >> 12u64)).to_u8())
+        b.push_byte((0x80u64 | ((v >> 6u64) & 0x3Fu64)).to_u8())
+        b.push_byte((0x80u64 | (v & 0x3Fu64)).to_u8())
+    } else {
+        b.push_byte((0xF0u64 | (v >> 18u64)).to_u8())
+        b.push_byte((0x80u64 | ((v >> 12u64) & 0x3Fu64)).to_u8())
+        b.push_byte((0x80u64 | ((v >> 6u64) & 0x3Fu64)).to_u8())
+        b.push_byte((0x80u64 | (v & 0x3Fu64)).to_u8())
+    }
+}
+
+priv fn flac_test_make_streaminfo(
+    block_size: u16,
+    sample_rate: u32,
+    channels: u8,
+    bps: u8,
+    total_samples: u64,
+) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(34u64)
+    b.push_u16_be(block_size)
+    b.push_u16_be(block_size)
+    b.push_u24_be(0u32)
+    b.push_u24_be(0u32)
+    let sr: u64 = sample_rate.to_u64()
+    let ch_m1: u64 = (channels - 1u8).to_u64()
+    let bps_m1: u64 = (bps - 1u8).to_u64()
+    b.push_byte(((sr >> 12u64) & 0xFFu64).to_u8())
+    b.push_byte(((sr >> 4u64) & 0xFFu64).to_u8())
+    b.push_byte((((sr & 0x0Fu64) << 4u64) | (ch_m1 << 1u64) | ((bps_m1 >> 4u64) & 1u64)).to_u8())
+    b.push_byte((((bps_m1 & 0x0Fu64) << 4u64) | ((total_samples >> 32u64) & 0x0Fu64)).to_u8())
+    b.push_u32_be((total_samples & 0xFFFFFFFFu64).to_u32())
+    for _i in 0u64..16u64 {
+        b.push_byte(0u8)
+    }
+    b.into_vec()
+}
+
+priv fn flac_test_make_meta_block(mut out: std.bytes.Bytes, is_last: bool, block_type: u8, payload: [u8]) {
+    let first: u8 = if is_last { 0x80u8 | block_type } else { block_type }
+    out.push_byte(first)
+    out.push_u24_be(payload.len().to_u32())
+    out.push_bytes(payload)
+}
+
+priv fn flac_test_make_verbatim_frame_16s_48k(
+    frame_num: u64,
+    block_size: u64,
+    bs_code: u8,
+    embed_false_sync: bool,
+) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(16_400u64)
+    b.push_byte(0xFFu8)
+    b.push_byte(0xF8u8)
+    b.push_byte((bs_code << 4u8) | 0x0Au8)
+    b.push_byte(0x18u8)
+    flac_test_push_utf8(mut b, frame_num)
+    let crc8: u8 = bobine.codec.flac_crc8(b.view_of())
+    b.push_byte(crc8)
+
+    for ch in 0u64..2u64 {
+        b.push_byte(0x02u8)
+        for s in 0u64..block_size {
+            if embed_false_sync && ch == 0u64 && (s == 1u64 || s == 2u64) {
+                b.push_byte(0xFFu8)
+                b.push_byte(0xF8u8)
+            } else {
+                let sample: u16 = ((frame_num * 31u64 + s * 17u64 + ch * 100u64) & 0x7FFFu64).to_u16()
+                b.push_u16_be(sample)
+            }
+        }
+    }
+    let crc16: u16 = bobine.codec.flac_crc16(b.view_of())
+    b.push_u16_be(crc16)
+    b.into_vec()
+}
+
+priv fn flac_test_utf8_len(frame_num: u64) -> u64 {
+    if frame_num < 0x80u64 {
+        1u64
+    } else if frame_num < 0x800u64 {
+        2u64
+    } else if frame_num < 0x10_000u64 {
+        3u64
+    } else {
+        4u64
+    }
+}
+
+priv fn flac_test_virtual_frame_offset(data_off: u64, frame_num: u64) -> u64 {
+    let base: u64 = 16_394u64
+    let extra: u64 = if frame_num <= 128u64 {
+        0u64
+    } else if frame_num <= 2_048u64 {
+        frame_num - 128u64
+    } else if frame_num <= 65_536u64 {
+        (2_048u64 - 128u64) + (frame_num - 2_048u64) * 2u64
+    } else {
+        (2_048u64 - 128u64)
+            + (65_536u64 - 2_048u64) * 2u64
+            + (frame_num - 65_536u64) * 3u64
+    }
+    data_off + frame_num * base + extra
+}
+
+priv fn flac_test_virtual_locate_frame(data_off: u64, pos: u64, total_frames: u64) -> (u64, u64) {
+    let lo: u64 = 0u64
+    let hi: u64 = total_frames
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2u64
+        let start: u64 = flac_test_virtual_frame_offset(data_off, mid)
+        let len: u64 = 16_393u64 + flac_test_utf8_len(mid)
+        if start + len <= pos {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    let off: u64 = flac_test_virtual_frame_offset(data_off, lo)
+    (lo, off)
+}
+
+priv layer VirtualFlacReader(
+    header: Vec<u8>,
+    total_frames: u64,
+    total_len: u64,
+): bobine.io.MediaReader {
+    fn file_len() -> u64 {
+        total_len
+    }
+
+    fn read_at(at: u64, want: u64, mut dst: std.bytes.Bytes) -> u64 fails { bobine.io.MediaIoError } {
+        dst.clear()
+        if at > total_len {
+            fail .OutOfBounds
+        }
+        let avail: u64 = total_len - at
+        let n: u64 = if want > avail { avail } else { want }
+        let pos: u64 = at
+        let remaining: u64 = n
+        let data_off: u64 = header.len()
+
+        if pos < data_off {
+            let take: u64 = if remaining < data_off - pos { remaining } else { data_off - pos }
+            dst.push_bytes(header.view_of()[pos..pos + take])
+            pos += take
+            remaining -= take
+        }
+
+        while remaining > 0u64 {
+            let (fnum, foff) = flac_test_virtual_locate_frame(data_off, pos, total_frames)
+            let frame = flac_test_make_verbatim_frame_16s_48k(fnum, 4_096u64, 12u8, false)
+            let inner_off: u64 = pos - foff
+            let f_avail: u64 = frame.len() - inner_off
+            let take: u64 = if remaining < f_avail { remaining } else { f_avail }
+            dst.push_bytes(frame.view_of()[inner_off..inner_off + take])
+            pos += take
+            remaining -= take
+        }
+        n
+    }
+}
+
+test "FlacDemuxer reads fixture metadata, cover art, seektable, and packets" {
+    provide { std.sys.Host } {
+        let bytes = std.sys.Fs.read("fixtures/reference-16bit-stereo.flac")?
+        provide { bobine.io.MediaReader.Memory(bytes) } {
+            let d = MediaDemuxer.open(DemuxLimits {})?
+            assert media_format(d) is .Flac
+            let info = media_info(d)
+            assert info.title == "Bobine Reference 16-bit Stereo"
+            assert info.artist == "Bobine CC0"
+            assert info.album == "Lossless Fixtures"
+            assert info.duration_ns == .Some(1_500_000_000u64)
+            assert info.cover_art is .Some(_)
+            if info.cover_art is .Some(art) {
+                assert art.mime == "image/png"
+                assert art.data.len() > 20u64
+            }
+
+            let tracks = media_tracks(d)
+            assert tracks.len() == 1u64
+            assert tracks[0u64].codec_id is .Flac
+            assert tracks[0u64].audio_codec is .Flac
+            assert tracks[0u64].codec_private.len() == 34u64
+
+            let packets: u64 = 0u64
+            while media_next_packet(mut d)? is .Some(pkt) {
+                assert pkt.keyframe
+                assert pkt.track_number == 1u64
+                packets += 1u64
+            }
+            assert packets > 0u64
+            assert media_audio_eof(d)
+
+            let cue = media_seek_to(mut d, 750_000_000i64)?
+            assert cue.time_ns <= 750_000_000i64
+            let after = media_next_packet(mut d)?
+            assert after.is_some()
+        }
+    }
+}
+
+test "FlacDemuxer handles false 0xFFF8 sync bytes inside verbatim audio payload" {
+    let f = std.bytes.Bytes.new()
+    f.push_str("fLaC")
+    let si = flac_test_make_streaminfo(16u16, 48_000u32, 2u8, 16u8, 32u64)
+    flac_test_make_meta_block(mut f, true, 0u8, si.view_of())
+
+    // Build verbatim frames with blocksize code 6 (1 byte: block_size - 1 = 15) containing 0xFFF8.
+    let f0 = std.bytes.Bytes.new()
+    f0.push_byte(0xFFu8)
+    f0.push_byte(0xF8u8)
+    f0.push_byte(0x6Au8)
+    f0.push_byte(0x18u8)
+    f0.push_byte(0u8)
+    f0.push_byte(15u8)
+    f0.push_byte(bobine.codec.flac_crc8(f0.view_of()))
+    for ch in 0u64..2u64 {
+        f0.push_byte(0x02u8)
+        for s in 0u64..16u64 {
+            if ch == 0u64 && (s == 1u64 || s == 2u64) {
+                f0.push_byte(0xFFu8)
+                f0.push_byte(0xF8u8)
+            } else {
+                f0.push_u16_be((s * 11u64 + ch).to_u16())
+            }
+        }
+    }
+    f0.push_u16_be(bobine.codec.flac_crc16(f0.view_of()))
+
+    let f1 = std.bytes.Bytes.new()
+    f1.push_byte(0xFFu8)
+    f1.push_byte(0xF8u8)
+    f1.push_byte(0x6Au8)
+    f1.push_byte(0x18u8)
+    f1.push_byte(1u8)
+    f1.push_byte(15u8)
+    f1.push_byte(bobine.codec.flac_crc8(f1.view_of()))
+    for _ch in 0u64..2u64 {
+        f1.push_byte(0x02u8)
+        for _s in 0u64..16u64 {
+            f1.push_u16_be(0x1234u16)
+        }
+    }
+    f1.push_u16_be(bobine.codec.flac_crc16(f1.view_of()))
+
+    f.push_bytes(f0.view_of())
+    f.push_bytes(f1.view_of())
+
+    provide { bobine.io.MediaReader.Memory(f.into_vec()) } {
+        let d = FlacDemuxer.open(DemuxLimits {})?
+        let .Some(p0) = FlacDemuxer.next_packet(mut d)? else { fail DemuxError.Truncated }
+        assert p0.data.len() == f0.len()
+        assert p0.pts_ns == .Some(0i64)
+        let .Some(p1) = FlacDemuxer.next_packet(mut d)? else { fail DemuxError.Truncated }
+        assert p1.data.len() == f1.len()
+        assert p1.pts_ns == .Some(333_333i64)
+        assert FlacDemuxer.next_packet(mut d)?.is_none()
+    }
+}
+
+test "FlacDemuxer skips oversized picture block without failing open" {
+    let f = std.bytes.Bytes.new()
+    f.push_str("fLaC")
+    let si = flac_test_make_streaminfo(16u16, 48_000u32, 2u8, 16u8, 0u64)
+    flac_test_make_meta_block(mut f, false, 0u8, si.view_of())
+
+    let pic_len: u64 = MAX_COVER_ART_BYTES + 8_192u64
+    f.push_byte(0x86u8)
+    f.push_u24_be(pic_len.to_u32())
+    // Picture block bytes do not need to be read into memory; file_len just covers them.
+    let total_meta: u64 = f.len() + pic_len
+    let pad_header = f.into_vec()
+    provide { VirtualFlacReader(pad_header, 0u64, total_meta) } {
+        let d = FlacDemuxer.open(DemuxLimits {})?
+        assert FlacDemuxer.info(d).cover_art.is_none()
+        assert FlacDemuxer.eof(d)
+    }
+}
+
+test "FlacDemuxer rejects corrupt CRC-8 and CRC-16 frames" {
+    let f = std.bytes.Bytes.new()
+    f.push_str("fLaC")
+    let si = flac_test_make_streaminfo(4_096u16, 48_000u32, 2u8, 16u8, 4_096u64)
+    flac_test_make_meta_block(mut f, true, 0u8, si.view_of())
+    let good = flac_test_make_verbatim_frame_16s_48k(0u64, 4_096u64, 12u8, false)
+    let bad_crc16 = good.clone()
+    bad_crc16[bad_crc16.len() - 1u64] = bad_crc16[bad_crc16.len() - 1u64] ^ 0xFFu8
+    let b16 = f.clone()
+    b16.push_bytes(bad_crc16.view_of())
+    provide { bobine.io.MediaReader.Memory(b16.into_vec()) } {
+        let d = FlacDemuxer.open(DemuxLimits {})?
+        let res: Result<Option<DemuxPacket>, DemuxError> = try FlacDemuxer.next_packet(mut d)
+        assert res.is_err()
+    }
+
+    let bad_crc8 = good.clone()
+    bad_crc8[5u64] = bad_crc8[5u64] ^ 0x55u8
+    f.push_bytes(bad_crc8.view_of())
+    provide { bobine.io.MediaReader.Memory(f.into_vec()) } {
+        let d = FlacDemuxer.open(DemuxLimits {})?
+        let res: Result<Option<DemuxPacket>, DemuxError> = try FlacDemuxer.next_packet(mut d)
+        assert res.is_err()
+    }
+}
+
+test "FlacDemuxer streams virtual 2-hour FLAC with bounded heap allocations" {
+    let total_frames: u64 = 84_375u64
+    let total_samples: u64 = total_frames * 4_096u64
+    let hdr = std.bytes.Bytes.new()
+    hdr.push_str("fLaC")
+    let si = flac_test_make_streaminfo(4_096u16, 48_000u32, 2u8, 16u8, total_samples)
+    flac_test_make_meta_block(mut hdr, true, 0u8, si.view_of())
+    let data_off: u64 = hdr.len()
+    let total_len: u64 = flac_test_virtual_frame_offset(data_off, total_frames)
+    assert total_len > 100_000_000u64
+
+    provide { VirtualFlacReader(hdr.into_vec(), total_frames, total_len) } {
+        let d = FlacDemuxer.open(DemuxLimits {})?
+        assert FlacDemuxer.info(d).duration_ns == .Some(7_200_000_000_000u64)
+
+        let _warm = FlacDemuxer.next_packet(mut d)?
+        let before_64: u64 = std.perf.heap_allocs()
+        for _i in 0u64..64u64 {
+            let p = FlacDemuxer.next_packet(mut d)?
+            assert p.is_some()
+        }
+        let allocs_64: u64 = std.perf.heap_allocs() - before_64
+
+        let before_256: u64 = std.perf.heap_allocs()
+        for _i in 0u64..256u64 {
+            let p = FlacDemuxer.next_packet(mut d)?
+            assert p.is_some()
+        }
+        let allocs_256: u64 = std.perf.heap_allocs() - before_256
+
+        let mid = FlacDemuxer.seek_to(mut d, 3_600_000_000_000i64)?
+        assert mid.time_ns <= 3_600_000_000_000i64
+        assert mid.time_ns > 3_599_000_000_000i64
+        let .Some(mid_pkt) = FlacDemuxer.next_packet(mut d)? else { fail DemuxError.Truncated }
+        assert mid_pkt.pts_ns == .Some(mid.time_ns)
+
+        let tail = FlacDemuxer.seek_to(mut d, 7_199_000_000_000i64)?
+        assert tail.time_ns <= 7_199_000_000_000i64
+        let tail_count: u64 = 0u64
+        while FlacDemuxer.next_packet(mut d)? is .Some(_p) {
+            tail_count += 1u64
+        }
+        assert tail_count > 0u64
+        assert FlacDemuxer.eof(d)
+        assert allocs_64 > 0u64
+        assert allocs_256 <= allocs_64 * 4u64 + 16u64
+    }
+}
+
+priv fn flac_test_strip_seektable(src: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(src[0u64..4u64])
+    let pos: u64 = 4u64
+    let kept: Vec<(u8, u64, u64)> = []
+    let done: bool = false
+    while !done && pos + 4u64 <= src.len() {
+        let first: u8 = src[pos]
+        let is_last: bool = (first & 0x80u8) != 0u8
+        let btype: u8 = first & 0x7Fu8
+        let blen: u64 = std.bytes.load_u24_be(src, pos + 1u64).to_u64()
+        let next_pos: u64 = pos + 4u64 + blen
+        if btype != 3u8 {
+            kept.push((btype, pos + 4u64, blen))
+        }
+        pos = next_pos
+        done = is_last
+    }
+    for i in 0u64..kept.len() {
+        let (btype, off, blen) = kept[i]
+        let last: bool = i + 1u64 == kept.len()
+        flac_test_make_meta_block(mut out, last, btype, src[off..off + blen])
+    }
+    out.push_bytes(src[pos..src.len()])
+    out.into_vec()
+}
+
+priv fn flac_test_make_large_24s_frame(frame_num: u64, block_size: u64) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(block_size * 6u64 + 32u64)
+    b.push_byte(0xFFu8)
+    b.push_byte(0xF8u8)
+    // blocksize code 7 (16-bit bs-1), sample rate 48 kHz (code 10).
+    b.push_byte(0x7Au8)
+    // stereo independent (0x1), 24-bit (code 6 => 0x0C): 0x1C.
+    b.push_byte(0x1Cu8)
+    flac_test_push_utf8(mut b, frame_num)
+    b.push_u16_be((block_size - 1u64).to_u16())
+    b.push_byte(bobine.codec.flac_crc8(b.view_of()))
+    for ch in 0u64..2u64 {
+        b.push_byte(0x02u8)
+        for s in 0u64..block_size {
+            let v: u32 = ((frame_num * 1021u64 + s * 13u64 + ch * 7u64) & 0x7FFFFFu64).to_u32()
+            b.push_u24_be(v)
+        }
+    }
+    b.push_u16_be(bobine.codec.flac_crc16(b.view_of()))
+    b.into_vec()
+}
+
+test "FlacDemuxer detects frame-aligned truncation and avoids Matroska wording" {
+    provide { std.sys.Host } {
+        let bytes = std.sys.Fs.read("fixtures/reference-16bit-stereo.flac")?
+        let audio_off: u64 = 0u64
+        let frame0_len: u64 = 0u64
+        provide { bobine.io.MediaReader.Memory(bytes.clone()) } {
+            let d = FlacDemuxer.open(DemuxLimits {})?
+            audio_off = d.audio_data_offset
+            let .Some(p0) = FlacDemuxer.next_packet(mut d)? else { fail DemuxError.InvalidElement }
+            frame0_len = p0.data.len()
+        }
+        let trunc = bytes.slice(0u64, audio_off + frame0_len)
+        provide { bobine.io.MediaReader.Memory(trunc) } {
+            let d = FlacDemuxer.open(DemuxLimits {})?
+            let first = FlacDemuxer.next_packet(mut d)?
+            assert first.is_some()
+            let second: Result<Option<DemuxPacket>, DemuxError> =
+                try FlacDemuxer.next_packet(mut d)
+            match second {
+                .Err(err) => {
+                    assert err is .Truncated
+                    let msg: str = demux_error_message(err)
+                    assert !msg.contains("Matroska")
+                    assert !msg.contains("EBML")
+                }
+                .Ok(_) => fail DemuxError.InvalidElement,
+            }
+        }
+    }
+}
+
+test "FlacDemuxer enforces max_packet_bytes below 64 KiB" {
+    provide { std.sys.Host } {
+        let bytes = std.sys.Fs.read("fixtures/reference-16bit-stereo.flac")?
+        provide { bobine.io.MediaReader.Memory(bytes) } {
+            let d = FlacDemuxer.open(DemuxLimits { max_packet_bytes: 64u64 })?
+            let res: Result<Option<DemuxPacket>, DemuxError> = try FlacDemuxer.next_packet(mut d)
+            assert res is .Err(.PacketLimitExceeded)
+        }
+    }
+}
+
+priv fn flac_test_samples_to_ns_ceil(samples: u64, sample_rate: u32) -> i64 fails { DemuxError } {
+    if sample_rate == 0u32 {
+        fail .TimestampOverflow
+    }
+    let rate: u64 = sample_rate.to_u64()
+    let prod = std.u64.mul_wide(samples, 1_000_000_000u64)
+    if prod.hi >= rate {
+        fail .TimestampOverflow
+    }
+    let (q, r) = std.u64.div_rem_wide(prod, rate) catch {
+        std.DivByZero { .. } | std.Overflow { .. } => fail .TimestampOverflow,
+    }
+    let ns: u64 = if r > 0u64 { q + 1u64 } else { q }
+    ns.to_i64()
+}
+
+test "FlacDemuxer seeks every frame of 24-bit stereo fixture without SEEKTABLE" {
+    provide { std.sys.Host } {
+        let bytes = std.sys.Fs.read("fixtures/reference-24bit-stereo.flac")?
+        let stripped = flac_test_strip_seektable(bytes.view_of())
+        let expected_pts: Vec<i64> = []
+        let expected_seek_ns: Vec<i64> = []
+        let sample_cursor: u64 = 0u64
+        provide { bobine.io.MediaReader.Memory(stripped.clone()) } {
+            let d = FlacDemuxer.open(DemuxLimits {})?
+            let sr: u32 = d.stream_info.sample_rate
+            while FlacDemuxer.next_packet(mut d)? is .Some(pkt) {
+                if pkt.pts_ns is .Some(pts) {
+                    expected_pts.push(pts)
+                    expected_seek_ns.push(flac_test_samples_to_ns_ceil(sample_cursor, sr)?)
+                    sample_cursor = d.emitted_end_sample
+                }
+            }
+        }
+        assert expected_pts.len() >= 3u64
+        provide { bobine.io.MediaReader.Memory(stripped) } {
+            let d = FlacDemuxer.open(DemuxLimits {})?
+            for i in 0u64..expected_pts.len() {
+                let target_pts: i64 = expected_pts[i]
+                let seek_ns: i64 = expected_seek_ns[i]
+                let cue = FlacDemuxer.seek_to(mut d, seek_ns)?
+                assert cue.time_ns == target_pts
+                let .Some(pkt) = FlacDemuxer.next_packet(mut d)? else { fail DemuxError.Truncated }
+                assert pkt.pts_ns == .Some(target_pts)
+            }
+        }
+    }
+}
+
+test "FlacDemuxer seeks valid frames larger than 128 KiB with and without SEEKTABLE" {
+    let block_size: u64 = 32_768u64
+    let f0 = flac_test_make_large_24s_frame(0u64, block_size)
+    let f1 = flac_test_make_large_24s_frame(1u64, block_size)
+    let f2 = flac_test_make_large_24s_frame(2u64, block_size)
+    assert f0.len() > 131_072u64
+
+    let si = flac_test_make_streaminfo(block_size.to_u16(), 48_000u32, 2u8, 24u8, block_size * 3u64)
+
+    // Without SEEKTABLE.
+    let no_st = std.bytes.Bytes.new()
+    no_st.push_str("fLaC")
+    flac_test_make_meta_block(mut no_st, true, 0u8, si.view_of())
+    no_st.push_bytes(f0.view_of())
+    no_st.push_bytes(f1.view_of())
+    no_st.push_bytes(f2.view_of())
+    let no_st_vec = no_st.into_vec()
+
+    provide { bobine.io.MediaReader.Memory(no_st_vec) } {
+        let d = FlacDemuxer.open(DemuxLimits {})?
+        let t1_pts: i64 = samples_to_ns_checked(block_size, 48_000u32)?.to_i64()
+        let t2_pts: i64 = samples_to_ns_checked(block_size * 2u64, 48_000u32)?.to_i64()
+        let t1_seek: i64 = flac_test_samples_to_ns_ceil(block_size, 48_000u32)?
+        let t2_seek: i64 = flac_test_samples_to_ns_ceil(block_size * 2u64, 48_000u32)?
+        let c1 = FlacDemuxer.seek_to(mut d, t1_seek)?
+        assert c1.time_ticks == block_size
+        let .Some(p1) = FlacDemuxer.next_packet(mut d)? else { fail DemuxError.Truncated }
+        assert p1.pts_ns == .Some(t1_pts)
+        let c2 = FlacDemuxer.seek_to(mut d, t2_seek)?
+        assert c2.time_ticks == block_size * 2u64
+        let .Some(p2) = FlacDemuxer.next_packet(mut d)? else { fail DemuxError.Truncated }
+        assert p2.pts_ns == .Some(t2_pts)
+    }
+
+    // With SEEKTABLE.
+    let st_payload = std.bytes.Bytes.new()
+    st_payload.push_u64_be(0u64)
+    st_payload.push_u64_be(0u64)
+    st_payload.push_u16_be(block_size.to_u16())
+    st_payload.push_u64_be(block_size)
+    st_payload.push_u64_be(f0.len())
+    st_payload.push_u16_be(block_size.to_u16())
+    st_payload.push_u64_be(block_size * 2u64)
+    st_payload.push_u64_be(f0.len() + f1.len())
+    st_payload.push_u16_be(block_size.to_u16())
+
+    let with_st = std.bytes.Bytes.new()
+    with_st.push_str("fLaC")
+    flac_test_make_meta_block(mut with_st, false, 0u8, si.view_of())
+    flac_test_make_meta_block(mut with_st, true, 3u8, st_payload.view_of())
+    with_st.push_bytes(f0.view_of())
+    with_st.push_bytes(f1.view_of())
+    with_st.push_bytes(f2.view_of())
+
+    provide { bobine.io.MediaReader.Memory(with_st.into_vec()) } {
+        let d = FlacDemuxer.open(DemuxLimits {})?
+        let t2_pts: i64 = samples_to_ns_checked(block_size * 2u64, 48_000u32)?.to_i64()
+        let t2_seek: i64 = flac_test_samples_to_ns_ceil(block_size * 2u64, 48_000u32)?
+        let c2 = FlacDemuxer.seek_to(mut d, t2_seek)?
+        assert c2.time_ticks == block_size * 2u64
+        let .Some(p2) = FlacDemuxer.next_packet(mut d)? else { fail DemuxError.Truncated }
+        assert p2.pts_ns == .Some(t2_pts)
+    }
+}
+
+test "FlacDemuxer rejects missing interior frame instead of reporting natural EOF" {
+    let f = std.bytes.Bytes.new()
+    f.push_str("fLaC")
+    let si = flac_test_make_streaminfo(4_096u16, 48_000u32, 2u8, 16u8, 12_288u64)
+    flac_test_make_meta_block(mut f, true, 0u8, si.view_of())
+    let f0 = flac_test_make_verbatim_frame_16s_48k(0u64, 4_096u64, 12u8, false)
+    let f2 = flac_test_make_verbatim_frame_16s_48k(2u64, 4_096u64, 12u8, false)
+    f.push_bytes(f0.view_of())
+    f.push_bytes(f2.view_of())
+
+    provide { bobine.io.MediaReader.Memory(f.into_vec()) } {
+        let d = FlacDemuxer.open(DemuxLimits {})?
+        assert FlacDemuxer.next_packet(mut d)?.is_some()
+        let second: Result<Option<DemuxPacket>, DemuxError> =
+            try FlacDemuxer.next_packet(mut d)
+        assert second is .Err(.InvalidElement)
+    }
+}
+
+test "FlacDemuxer reports truncation for metadata-only file with positive total_samples" {
+    let f = std.bytes.Bytes.new()
+    f.push_str("fLaC")
+    let si = flac_test_make_streaminfo(4_096u16, 48_000u32, 2u8, 16u8, 4_096u64)
+    flac_test_make_meta_block(mut f, true, 0u8, si.view_of())
+    let bytes = f.into_vec()
+
+    provide { bobine.io.MediaReader.Memory(bytes) } {
+        let d = FlacDemuxer.open(DemuxLimits {})?
+        assert !FlacDemuxer.eof(d)
+        let before_seek: Result<Option<DemuxPacket>, DemuxError> =
+            try FlacDemuxer.next_packet(mut d)
+        assert before_seek is .Err(.Truncated)
+
+        let _cue = FlacDemuxer.seek_to(mut d, 50_000_000i64)?
+        assert !FlacDemuxer.eof(d)
+        let after_seek: Result<Option<DemuxPacket>, DemuxError> =
+            try FlacDemuxer.next_packet(mut d)
+        assert after_seek is .Err(.Truncated)
+    }
+}
+
+test "FlacDemuxer rejects missing initial frame 0 after seek_to(0)" {
+    let f = std.bytes.Bytes.new()
+    f.push_str("fLaC")
+    let si = flac_test_make_streaminfo(2_400u16, 48_000u32, 2u8, 16u8, 4_800u64)
+    flac_test_make_meta_block(mut f, true, 0u8, si.view_of())
+    // Block size code 7 encodes 16-bit (block_size - 1) for 2,400 samples (50 ms at 48 kHz).
+    let f1 = std.bytes.Bytes.with_capacity(9_632u64)
+    f1.push_byte(0xFFu8)
+    f1.push_byte(0xF8u8)
+    f1.push_byte(0x7Au8)
+    f1.push_byte(0x18u8)
+    flac_test_push_utf8(mut f1, 1u64)
+    f1.push_u16_be(2_399u16)
+    f1.push_byte(bobine.codec.flac_crc8(f1.view_of()))
+    for ch in 0u64..2u64 {
+        f1.push_byte(0x02u8)
+        for s in 0u64..2_400u64 {
+            f1.push_u16_be(((s * 7u64 + ch) & 0x7FFFu64).to_u16())
+        }
+    }
+    f1.push_u16_be(bobine.codec.flac_crc16(f1.view_of()))
+    f.push_bytes(f1.view_of())
+
+    provide { bobine.io.MediaReader.Memory(f.into_vec()) } {
+        let d = FlacDemuxer.open(DemuxLimits {})?
+        let cue = FlacDemuxer.seek_to(mut d, 0i64)?
+        assert cue.time_ticks == 0u64
+        let first: Result<Option<DemuxPacket>, DemuxError> =
+            try FlacDemuxer.next_packet(mut d)
+        assert first is .Err(.InvalidElement)
+    }
+}
+
+test "FlacDemuxer rejects underreported positive STREAMINFO total_samples" {
+    let f = std.bytes.Bytes.new()
+    f.push_str("fLaC")
+    // Declare 200 ms (9,600 samples) while storing 800 ms (38,400 samples) of audio.
+    let si = flac_test_make_streaminfo(4_096u16, 48_000u32, 2u8, 16u8, 9_600u64)
+    flac_test_make_meta_block(mut f, true, 0u8, si.view_of())
+    for i in 0u64..10u64 {
+        let bs: u64 = if i == 9u64 { 1_536u64 } else { 4_096u64 }
+        let bs_code: u8 = if i == 9u64 { 7u8 } else { 12u8 }
+        if bs_code == 12u8 {
+            let fr = flac_test_make_verbatim_frame_16s_48k(i, bs, bs_code, false)
+            f.push_bytes(fr.view_of())
+        } else {
+            let fr = std.bytes.Bytes.with_capacity(bs * 4u64 + 32u64)
+            fr.push_byte(0xFFu8)
+            fr.push_byte(0xF8u8)
+            fr.push_byte(0x7Au8)
+            fr.push_byte(0x18u8)
+            flac_test_push_utf8(mut fr, i)
+            fr.push_u16_be((bs - 1u64).to_u16())
+            fr.push_byte(bobine.codec.flac_crc8(fr.view_of()))
+            for ch in 0u64..2u64 {
+                fr.push_byte(0x02u8)
+                for s in 0u64..bs {
+                    fr.push_u16_be(((s * 5u64 + ch) & 0x7FFFu64).to_u16())
+                }
+            }
+            fr.push_u16_be(bobine.codec.flac_crc16(fr.view_of()))
+            f.push_bytes(fr.view_of())
+        }
+    }
+
+    provide { bobine.io.MediaReader.Memory(f.into_vec()) } {
+        let d = FlacDemuxer.open(DemuxLimits {})?
+        let saw_err: bool = false
+        for _i in 0u64..12u64 {
+            let res: Result<Option<DemuxPacket>, DemuxError> =
+                try FlacDemuxer.next_packet(mut d)
+            match res {
+                .Ok(.Some(_)) => ()
+                .Ok(.None) => break
+                .Err(err) => {
+                    assert err is .InvalidElement
+                    saw_err = true
+                    break
+                }
+            }
+        }
+        assert saw_err
+    }
+}

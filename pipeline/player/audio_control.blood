@@ -49,6 +49,10 @@ priv fn player_fail_audio_startup(
 ) -> PlayerStepOutcome needs { bobine.audio.AudioWake } {
     state.audio_pending = .None
     state.audio_pending_retry_ns = .None
+    if !state.has_video {
+        state.audio_interrupted = true
+        return .Failed { err: err }
+    }
     if state.session.state is .Seeking {
         state.audio_worker_stopped = true
         state.audio_interrupted = true
@@ -60,13 +64,13 @@ priv fn player_fail_audio_startup(
         player_apply_silent_seek(mut state, state.seek_target_ns, now_ns)
         state.audio_started = true
         state.clock_anchored = true
-        if state.session.intent is .Play {
+        if state.session.intent is .Play || !state.has_video {
             let gen: u64 = state.session.generation
             let target: i64 = state.seek_target_ns
             if bobine.playback.complete_seek(mut state.session, gen, target) {
                 state.seeks_completed += 1u64
             }
-            state.phase_paused = false
+            state.phase_paused = state.session.state is .Paused
         } else {
             state.paused_target_pending = true
             state.paused_target_deadline_ns =
@@ -89,6 +93,7 @@ priv fn player_fail_audio_startup(
             bobine.playback.switch_to_monotonic_fallback(mut clk, now_ns)
             clk.paused = false
             state.clock = clk
+            state.clock_anchored = true
             state.audio_started = true
             state.next_frame_deadline_ns = .None
             let gen: u64 = state.session.generation
@@ -157,6 +162,10 @@ priv fn player_begin_pause_cmd(
     let natural_audio_end: bool = snap.audio_eof || snap.audio_waiting_for_packets || state.audio_eof
     if state.has_audio && !state.audio_worker_stopped && !state.session.audio_silent_fallback
         && !natural_audio_end {
+        if !state.has_video {
+            state.audio_interrupted = true
+            return .Failed { err: .AudioUnavailable }
+        }
         player_enter_silent_fallback(mut state, bridge, audio_pkt_q, now_ns)
     }
     let clk = state.clock
@@ -192,6 +201,10 @@ priv fn player_begin_resume_cmd(
         let natural_audio_end: bool = snap.audio_eof || snap.audio_waiting_for_packets || state.audio_eof
         if state.has_audio && !state.audio_worker_stopped && !state.session.audio_silent_fallback
             && !natural_audio_end {
+            if !state.has_video {
+                state.audio_interrupted = true
+                return .Failed { err: .AudioUnavailable }
+            }
             player_enter_silent_fallback(mut state, bridge, audio_pkt_q, now_ns)
         }
         let clk = state.clock
@@ -225,6 +238,10 @@ priv fn player_begin_resume_cmd(
     }
     let natural_audio_end: bool = snap.audio_eof || snap.audio_waiting_for_packets || state.audio_eof
     if !natural_audio_end {
+        if !state.has_video {
+            state.audio_interrupted = true
+            return .Failed { err: .AudioUnavailable }
+        }
         player_enter_silent_fallback(mut state, bridge, audio_pkt_q, now_ns)
     }
     let clk = state.clock
@@ -246,7 +263,7 @@ priv fn player_arm_paused_target_if_needed(
     mut state: PlayerState,
     now_ns: u64,
 ) {
-    if state.overlays.is_open(.ResumePrompt) { return }
+    if !state.has_video || state.overlays.is_open(.ResumePrompt) { return }
     if state.last_shown_pts_ns is .None && !state.paused_target_pending {
         state.paused_target_pending = true
         state.paused_target_deadline_ns =
@@ -275,14 +292,27 @@ priv fn player_start_audio_gap_mode(
     }
     if state.session.state is .Seeking {
         player_apply_silent_seek(mut state, target, now_ns)
-        // Wait for the target picture before unfreezing the gap clock so audio cannot race video preroll.
-        let clk = state.clock
-        clk.paused = true
-        state.clock = clk
-        state.paused_target_pending = true
-        state.paused_target_deadline_ns =
-            std.u64.saturating_add(now_ns, PLAYER_TARGET_PICTURE_TIMEOUT_NS)
-        state.paused_target_retry_ns = .Some(player_current_runner_ns(runner))
+        if !state.has_video {
+            let gen: u64 = state.session.generation
+            if bobine.playback.complete_seek(mut state.session, gen, target) {
+                state.seeks_completed += 1u64
+            }
+            let clk = state.clock
+            clk.paused = state.session.state is .Paused
+            state.clock = clk
+            state.phase_paused = clk.paused
+            state.paused_target_pending = false
+            state.paused_target_retry_ns = .None
+        } else {
+            // Wait for the target picture before unfreezing the gap clock so audio cannot race video preroll.
+            let clk = state.clock
+            clk.paused = true
+            state.clock = clk
+            state.paused_target_pending = true
+            state.paused_target_deadline_ns =
+                std.u64.saturating_add(now_ns, PLAYER_TARGET_PICTURE_TIMEOUT_NS)
+            state.paused_target_retry_ns = .Some(player_current_runner_ns(runner))
+        }
     } else {
         let clk = state.clock
         bobine.playback.switch_to_monotonic_fallback(mut clk, now_ns)
@@ -412,6 +442,10 @@ priv fn player_handle_pause_failure(
     state.audio_pending = .None
     state.audio_pending_retry_ns = .None
     player_telemetry_accumulate(mut state, now_ns)
+    if !state.has_video {
+        state.audio_interrupted = true
+        return .Failed { err: .AudioUnavailable }
+    }
     player_enter_silent_fallback(mut state, bridge, audio_pkt_q, now_ns)
     if state.session.state is .Paused {
         let clk = state.clock
@@ -440,6 +474,10 @@ priv fn player_handle_resume_failure(
     state.audio_pending = .None
     state.audio_pending_retry_ns = .None
     player_telemetry_accumulate(mut state, now_ns)
+    if !state.has_video {
+        state.audio_interrupted = true
+        return .Failed { err: .AudioUnavailable }
+    }
     player_enter_silent_fallback(mut state, bridge, audio_pkt_q, now_ns)
     let clk = state.clock
     if state.session.state is .Paused {

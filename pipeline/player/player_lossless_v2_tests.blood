@@ -1,0 +1,209 @@
+namespace bobine.pipeline
+
+priv const LOSSLESS_V2_WAV_16_STEREO: str = "fixtures/reference-pcm16-stereo.wav"
+priv const LOSSLESS_V2_FLAC_16_STEREO: str = "fixtures/reference-16bit-stereo.flac"
+priv const LOSSLESS_V2_FLAC_16_MONO: str = "fixtures/reference-16bit-mono.flac"
+
+@timeout(ms: 15000)
+test "audio-only device loss fails cleanly without completing or advancing queue" {
+    provide {
+        std.os.Libc, std.sys.Stdio.Null, std.sys.SystemFs, std.sys.Random.Fixed,
+        std.sys.SystemEnv, std.sys.Clock.Live, ui.WindowHost, std.tasks.PoolTasks,
+        std.sys.HostTelemetry.Live, bobine.codec.FfmpegRaw,
+        bobine.browser.DirReader.Memory(bobine.browser.MemoryDirTree { dirs: [] }),
+    } {
+        let temp = std.test.TempDir.with_prefix("bobine-lossless-devloss")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let profile = temp.join("profile")?
+        let flac_path = std.path.OsPath.from_str(LOSSLESS_V2_FLAC_16_STEREO)
+        let second_path = std.path.OsPath.from_str(LOSSLESS_V2_FLAC_16_MONO)
+
+        let wake = bobine.audio.FakeWakeState.new()
+        let wake_output = wake.share()
+        let res: Result<PlayerReport, PlayerError> = provide {
+            bobine.audio.AudioOutput.Fake(move wake_output),
+            bobine.audio.AudioWake.Fake(move wake),
+        } {
+            bobine.audio.FakeAudio.set_realtime_pacing(true)
+            bobine.audio.FakeAudio.inject_device_lost()
+            player_run(PlayerConfig {
+                path: flac_path.clone()
+                queue_paths: [flac_path.clone(), second_path]
+                auto_advance: true
+                ffmpeg_lib_dir: ""
+                config_dir: profile.clone()
+                data_dir: profile.clone()
+                headless: true
+                play_to_end: true
+            })
+        }
+        assert res is .Err(.AudioUnavailable)
+        let state = player_transport_test_state(false)
+        let flac = player_probe_film(flac_path, "")?
+        let cfg = PlayerConfig {
+            path: std.path.OsPath.from_str(LOSSLESS_V2_FLAC_16_STEREO)
+            ffmpeg_lib_dir: ""
+            config_dir: profile.clone()
+            data_dir: profile
+        }
+        let restored = queue_test_restore_worker(mut state, cfg, move flac)
+        player_apply_film_metadata(mut state, restored)
+        assert state.display_path.len() > 0u64
+        assert state.session.end_advances == 0u64
+    }
+}
+
+@timeout(ms: 15000)
+test "audio-only FLAC switched to Off (Silent) does not prematurely reach EOF" {
+    provide {
+        std.os.Libc, std.sys.Stdio.Null, std.sys.SystemFs,
+        std.sys.Clock.Live, ui.WindowHost, std.tasks.PoolTasks,
+        std.sys.HostTelemetry.Live, bobine.codec.FfmpegRaw,
+    } {
+        let report = run_player_fake_headless(PlayerConfig {
+            path: std.path.OsPath.from_str(LOSSLESS_V2_FLAC_16_STEREO)
+            ffmpeg_lib_dir: ""
+            private_mode: true
+            headless: true
+            script_audio_track_at_ms: .Some(60u64)
+            script_audio_track_number: .None
+            duration_ms: 400u64
+        })?
+        assert !report.has_video
+        assert report.active_audio_track is .None
+        assert report.audio_track_switches == 1u64
+        assert report.reached_ended == false
+        assert report.audio_eof == false
+        assert report.end_advances == 0u64
+    }
+}
+
+@timeout(ms: 15000)
+test "frame-aligned truncated FLAC fails player cleanly without queue advance" {
+    provide {
+        std.os.Libc, std.sys.Stdio.Null, std.sys.SystemFs, std.sys.Random.Fixed,
+        std.sys.SystemEnv, std.sys.Clock.Live, ui.WindowHost, std.tasks.PoolTasks,
+        std.sys.HostTelemetry.Live, bobine.codec.FfmpegRaw,
+        bobine.browser.DirReader.Memory(bobine.browser.MemoryDirTree { dirs: [] }),
+    } {
+        let temp = std.test.TempDir.with_prefix("bobine-lossless-trunc")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let bytes = std.sys.Fs.read(LOSSLESS_V2_FLAC_16_STEREO)?
+        let trunc_len: u64 = 0u64
+        provide { bobine.io.MediaReader.Memory(bytes.clone()) } {
+            let d = bobine.demux.FlacDemuxer.open(bobine.demux.DemuxLimits {})?
+            let first = bobine.demux.FlacDemuxer.next_packet(mut d)?
+            let .Some(pkt) = first else { fail PlayerError.InvalidConfig }
+            let info = bobine.demux.FlacDemuxer.info(d)
+            let _ = info
+            let off: u64 = 0u64
+            let pos: u64 = 4u64
+            let done: bool = false
+            while !done && pos + 4u64 <= bytes.len() {
+                let first_b: u8 = bytes[pos]
+                let blen: u64 = std.bytes.load_u24_be(bytes.view_of(), pos + 1u64).to_u64()
+                pos += 4u64 + blen
+                done = (first_b & 0x80u8) != 0u8
+            }
+            off = pos
+            trunc_len = off + pkt.data.len()
+        }
+        let trunc_path: str = temp.join("trunc.flac")?
+        std.sys.Fs.write(trunc_path, bytes.slice(0u64, trunc_len))?
+        let os_trunc = std.path.OsPath.from_str(trunc_path)
+        let os_next = std.path.OsPath.from_str(LOSSLESS_V2_FLAC_16_MONO)
+        let res: Result<PlayerReport, PlayerError> = run_player_fake_headless(PlayerConfig {
+            path: os_trunc.clone()
+            queue_paths: [os_trunc, os_next]
+            auto_advance: true
+            ffmpeg_lib_dir: ""
+            private_mode: true
+            headless: true
+            play_to_end: true
+        })
+        assert res is .Err(.Demux { err: .Truncated })
+    }
+}
+
+@timeout(ms: 10000)
+test "WAV seek to sample 4097 disables packet-grid snapping and keeps all 67903 frames" {
+    provide {
+        std.os.Libc, std.sys.SystemFs, std.sys.Random.Fixed, bobine.codec.FfmpegRaw,
+    } {
+        let wav = player_probe_film(std.path.OsPath.from_str(LOSSLESS_V2_WAV_16_STEREO), "")?
+        assert wav.audio_codec is .Pcm { bits_per_sample: 16u16, is_float: false }
+        assert wav.audio_frame_samples == 0u64
+
+        let target_ns: i64 = 85_354_167i64
+        let bytes = std.sys.Fs.read(LOSSLESS_V2_WAV_16_STEREO)?
+        let expected_first_l: f32 = 0.0f32
+        let kept_total: u64 = 0u64
+        let first_seen: bool = false
+        let actual_first_l: f32 = 0.0f32
+
+        provide { bobine.io.MediaReader.Memory(bytes) } {
+            let d = bobine.demux.WavDemuxer.open(bobine.demux.DemuxLimits {})?
+            let extradata = bobine.demux.WavDemuxer.track(d).codec_private.clone()
+            let pcm_buf: Vec<f32> = []
+            provide { bobine.codec.AudioDecoder.Pcm } {
+                bobine.codec.AudioDecoder.open(bobine.codec.AudioDecoderConfig {
+                    sample_rate: 48_000u32
+                    channels: 2u32
+                    extradata: extradata
+                })?
+                // Capture reference sample 4097 from sequential decode starting at 0.
+                let .Some(p0) = bobine.demux.WavDemuxer.next_packet(mut d)? else { fail PlayerError.InvalidConfig }
+                assert bobine.codec.AudioDecoder.send(p0.data.view_of(), bobine.codec.PacketMeta { pts_ns: p0.pts_ns })? is .Accepted
+                assert bobine.codec.AudioDecoder.receive(mut pcm_buf)? is .Frame { .. }
+                let .Some(p1) = bobine.demux.WavDemuxer.next_packet(mut d)? else { fail PlayerError.InvalidConfig }
+                assert bobine.codec.AudioDecoder.send(p1.data.view_of(), bobine.codec.PacketMeta { pts_ns: p1.pts_ns })? is .Accepted
+                assert bobine.codec.AudioDecoder.receive(mut pcm_buf)? is .Frame { .. }
+                expected_first_l = pcm_buf[2u64]
+                bobine.codec.AudioDecoder.discard()?
+
+                let cue = bobine.demux.WavDemuxer.seek_to(mut d, target_ns)?
+                assert cue.time_ticks == 4_097u64
+                let st = PlayerAudioState {
+                    generation: 1u64
+                    out_rate: 48_000u32
+                    period_frames: 960u64
+                    device_buffer_frames: 4_800u64
+                    can_pause: true
+                    max_queued_frames: 48_000u64
+                    target_ns: target_ns
+                    audio_origin_sample: wav.audio_origin_sample
+                    audio_frame_samples: wav.audio_frame_samples
+                    timestamp_scale_ns: wav.timestamp_scale_ns
+                    ring: player_replay_ring_new(16u64)
+                }
+                while bobine.demux.WavDemuxer.next_packet(mut d)? is .Some(pkt) {
+                    assert bobine.codec.AudioDecoder.send(pkt.data.view_of(), bobine.codec.PacketMeta { pts_ns: pkt.pts_ns })? is .Accepted
+                    let r = bobine.codec.AudioDecoder.receive(mut pcm_buf)?
+                    match r {
+                        .Frame { value: info } => {
+                            let raw_sample: i64 = player_signed_ns_to_samples_round(info.pts_ns ?? 0i64, info.sample_rate)
+                            let start_sample: i64 = player_audio_snap_pts_sample(st, raw_sample, info.frames.to_u64(), info.sample_rate)
+                            let tgt_sample: i64 = player_signed_ns_to_samples_round(target_ns, info.sample_rate)
+                            let drop: u64 = if tgt_sample > start_sample {
+                                (tgt_sample - start_sample).to_u64()
+                            } else {
+                                0u64
+                            }
+                            let kept: u64 = info.frames.to_u64() - drop
+                            if !first_seen && kept > 0u64 {
+                                actual_first_l = pcm_buf[drop * 2u64]
+                                first_seen = true
+                            }
+                            kept_total += kept
+                        }
+                        _ => fail PlayerError.InvalidConfig,
+                    }
+                }
+                bobine.codec.AudioDecoder.close()
+            }
+        }
+        assert first_seen
+        assert std.f32.to_bits(actual_first_l) == std.f32.to_bits(expected_first_l)
+        assert kept_total == 67_903u64
+    }
+}

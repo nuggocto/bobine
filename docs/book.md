@@ -69,8 +69,8 @@ point.
   paths), CLI option validation, mode dispatch (tone, sync-demo, ffv1-demo,
   window-demo, pattern-check, probe-mkv, decode-check, and film playback),
   and bare startup directly into the file browser.
-- `packaging/linux/bobine.desktop`: Linux desktop entry with Matroska and MP4
-  MIME types and `NoDisplay=false`.
+- `packaging/linux/bobine.desktop`: Linux desktop entry with Matroska, MP4, WAV,
+  and FLAC MIME types and `NoDisplay=false`.
 - `packaging/nix/package.nix`, `flake.nix`, and `flake.lock`: offline Nix
   sandbox build.
 
@@ -89,11 +89,16 @@ point.
   presentation-order durations, edit lists (`elst`), multi-audio track
   selection, Nero `chpl` chapters, and direct `mdat` offset reads while
   rejecting encrypted or fragmented streams; see decisions `0008`, `0009`, and `0017`.
-- `codec/{decoder,audio_trim,h264_chroma,fake_decoders,ffmpeg}.blood` and
+- `demux/wav/reader.blood` and `demux/flac/{metadata,reader}.blood`:
+  bounded streaming WAV/RF64 and FLAC demuxers with RIFF `LIST/INFO`, Vorbis
+  comment, and `PICTURE` cover-art parsing, `SEEKTABLE` or binary-search FLAC
+  seeking, and sample-accurate WAV seeking; see decision `0018`.
+- `codec/{decoder,audio_trim,h264_chroma,fake_decoders,pcm,flac,flac_lpc,ffmpeg}.blood` and
   `codec/ffmpeg/codec_ffmpeg.{c,h}`: decoder error/outcome types, H.264
   AVCC chroma tracking, zero-allocation stereo audio trimming, deterministic
-  fake decoders for tests, and the explicit-path LGPL FFmpeg `dlopen` adapter;
-  see decision `0006`.
+  fake decoders for tests, pure-Blood PCM and FLAC `AudioDecoder` layers (with
+  CRC-8/CRC-16 checks and fixed/LPC/stereo decorrelation), and the
+  explicit-path LGPL FFmpeg `dlopen` adapter; see decisions `0006` and `0018`.
 
 ### Video, audio, resampling, and synchronization
 
@@ -419,9 +424,12 @@ never runs a storage query during playback. See
 
 ### Tests, fixtures, and CI
 
-- `fixtures/reference-h264-aac.mkv` (`scripts/gen-reference-mkv.sh`) and
+- `fixtures/reference-h264-aac.mkv` (`scripts/gen-reference-mkv.sh`),
   `fixtures/{reference-h264-aac,multi-audio-mixed-sr,silent-h264,rotated-90-vfr,tail15dual}.mp4`
-  (`scripts/gen-media-fixtures.sh`): deterministic CC0 test media.
+  (`scripts/gen-media-fixtures.sh`), and
+  `fixtures/{reference-pcm16-stereo,reference-pcm24-mono}.wav` plus
+  `fixtures/{reference-16bit-mono,reference-16bit-stereo,reference-24bit-mono,reference-24bit-stereo}.flac`
+  (`scripts/gen-lossless-fixtures.sh`): deterministic CC0 test media.
 - `COMPATIBILITY.md`: compatibility ladder, fixture matrix, and measured
   verification records.
 - `*_tests.blood` across all modules: deterministic unit, demux, codec, WSOLA,
@@ -429,7 +437,7 @@ never runs a storage query during playback. See
 - `.github/workflows/ci.yml`: Linux x86_64 check, lint, build, pattern check,
   headless tests and playback checks, shellcheck, desktop entry validation, and
   offline `nix build` audit.
-- `docs/decisions/`: accepted architecture decision records (`0001`–`0017`).
+- `docs/decisions/`: accepted architecture decision records (`0001`–`0018`).
 
 ## Diagnostic commands
 
@@ -454,8 +462,10 @@ Run from the repository root after `blood build`:
 - `./bobine --decode-check <file.mkv|file.mp4> [--ffmpeg-lib-dir DIR]`: audits
   the pinned LGPL FFmpeg libraries and decodes all video and audio frames to
   EOF.
-- `./bobine [options] [--] [<file.mkv|file.mp4> ...]`: opens one or more local
-  films into the play queue, or launches bare into the file browser. Supports
+- `./bobine [options] [--] [<file.mkv|file.mp4|file.wav|file.flac> ...]`: opens
+  one or more local media files into the play queue, or launches bare into the
+  file browser. WAV and FLAC files decode through pure-Blood `AudioDecoder.Pcm`
+  and `AudioDecoder.Flac` layers and do not require `BOBINE_FFMPEG_LIB_DIR`. Supports
   `--playlist PATH` (versioned `.bobine-playlist`), `--no-resume`,
   `--auto-advance`, `--device`, `--ffmpeg-lib-dir`, `--volume`, `--mute`,
   `--theme dark|light|high-contrast`, `--theme-file PATH`, `--config-dir DIR`,

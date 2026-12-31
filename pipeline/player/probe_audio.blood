@@ -1,5 +1,149 @@
 namespace bobine.pipeline
 
+priv fn player_audio_track_clone(track: PlayerAudioTrackInfo) -> PlayerAudioTrackInfo {
+    PlayerAudioTrackInfo {
+        track_number: track.track_number
+        audio_codec: track.audio_codec
+        language: track.language.clone()
+        sample_rate: track.sample_rate
+        channels: track.channels
+        codec_private: track.codec_private.clone()
+        codec_delay_ns: track.codec_delay_ns
+        seek_preroll_ns: track.seek_preroll_ns
+        origin_sample: track.origin_sample
+        frame_samples: track.frame_samples
+        edit_start_ns: track.edit_start_ns
+        edit_end_ns: track.edit_end_ns
+        timestamp_scale_ns: track.timestamp_scale_ns
+    }
+}
+
+priv fn player_probe_check_receive_audio(
+    mut pcm: Vec<f32>,
+    mut check: PlayerProbeCheck,
+) needs { bobine.codec.AudioDecoder } {
+    let running: bool = true
+    while running && check.failure is .None && !check.audio_ok {
+        let outcome: Result<bobine.codec.ReceiveOutcome<bobine.codec.AudioFrameInfo>, bobine.codec.DecoderError> =
+            try bobine.codec.AudioDecoder.receive(mut pcm)
+        match outcome {
+            .Ok(.Frame { value: info }) => {
+                if info.sample_rate < PLAYER_MIN_DECODED_AUDIO_RATE
+                    || info.sample_rate > PLAYER_MAX_DECODED_AUDIO_RATE {
+                    check.failure = .Some(.Decoder { err: .UnsupportedFormat })
+                } else {
+                    check.audio_first_pts_ns = info.pts_ns
+                    check.audio_first_frames = info.frames
+                    check.audio_decoded_rate = info.sample_rate
+                    check.audio_ok = true
+                }
+                running = false
+            }
+            .Ok(.NeedInput) => {
+                running = false
+            }
+            .Ok(.Eof) => {
+                running = false
+            }
+            .Err(err) => {
+                check.failure = .Some(.Decoder { err: err })
+                running = false
+            }
+        }
+    }
+}
+
+priv fn player_probe_check_send_audio(
+    data: [u8],
+    meta: bobine.codec.PacketMeta,
+    mut pcm: Vec<f32>,
+    mut check: PlayerProbeCheck,
+) needs { bobine.codec.AudioDecoder } {
+    let accepted: bool = false
+    let attempts: u32 = 0u32
+    let sending: bool = true
+    while sending && check.failure is .None && !check.audio_ok && attempts < 64u32 {
+        attempts += 1u32
+        let sent: Result<bobine.codec.SendOutcome, bobine.codec.DecoderError> =
+            try bobine.codec.AudioDecoder.send(data, meta)
+        match sent {
+            .Ok(.Accepted) => {
+                accepted = true
+                sending = false
+            }
+            .Ok(.NeedOutput) => {
+                player_probe_check_receive_audio(mut pcm, mut check)
+            }
+            .Ok(.Eof) => {
+                sending = false
+            }
+            .Err(err) => {
+                check.failure = .Some(.Decoder { err: err })
+                sending = false
+            }
+        }
+    }
+    if accepted && check.failure is .None && !check.audio_ok {
+        player_probe_check_receive_audio(mut pcm, mut check)
+    }
+}
+
+priv fn player_probe_validate_audio_with_codec(
+    mut demuxer: bobine.demux.MediaDemuxer,
+    track_number: u64,
+    audio_codec: bobine.demux.AudioCodec,
+    sample_rate: u32,
+    channels: u32,
+    extradata: Vec<u8>,
+    ffmpeg_lib_dir: str,
+) -> Result<PlayerProbeDecoded, PlayerError> needs {
+    bobine.codec.FfmpegRaw,
+    bobine.io.MediaReader,
+} {
+    match audio_codec {
+        .Pcm { .. } => provide { bobine.codec.AudioDecoder.Pcm } {
+            player_probe_validate_audio_track(
+                mut demuxer,
+                track_number,
+                sample_rate,
+                channels,
+                extradata,
+                ffmpeg_lib_dir,
+            )
+        }
+        .Flac => provide { bobine.codec.AudioDecoder.Flac } {
+            player_probe_validate_audio_track(
+                mut demuxer,
+                track_number,
+                sample_rate,
+                channels,
+                extradata,
+                ffmpeg_lib_dir,
+            )
+        }
+        _ => provide { bobine.codec.AudioDecoder.Ffmpeg } {
+            player_probe_validate_audio_track(
+                mut demuxer,
+                track_number,
+                sample_rate,
+                channels,
+                extradata,
+                ffmpeg_lib_dir,
+            )
+        }
+    }
+}
+
+priv fn player_probe_audio_origin(decoded: PlayerProbeDecoded) -> Option<i64> {
+    if decoded.audio_decoded_rate == 0u32 {
+        return .None
+    }
+    match decoded.audio_first_pts_ns {
+        .Some(pts) => .Some(player_signed_ns_to_samples_round(pts, decoded.audio_decoded_rate))
+        .None => .None
+    }
+}
+
 priv fn player_probe_validate_audio_track(
     mut demuxer: bobine.demux.MediaDemuxer,
     track_number: u64,

@@ -7,23 +7,6 @@ priv struct PlayerProbeDecoded {
     audio_decoded_rate: u32 = 0u32
 }
 
-priv fn player_audio_track_clone(track: PlayerAudioTrackInfo) -> PlayerAudioTrackInfo {
-    PlayerAudioTrackInfo {
-        track_number: track.track_number
-        language: track.language.clone()
-        sample_rate: track.sample_rate
-        channels: track.channels
-        codec_private: track.codec_private.clone()
-        codec_delay_ns: track.codec_delay_ns
-        seek_preroll_ns: track.seek_preroll_ns
-        origin_sample: track.origin_sample
-        frame_samples: track.frame_samples
-        edit_start_ns: track.edit_start_ns
-        edit_end_ns: track.edit_end_ns
-        timestamp_scale_ns: track.timestamp_scale_ns
-    }
-}
-
 priv struct PlayerProbeCheck {
     video_ok: bool = false
     audio_ok: bool = false
@@ -128,76 +111,6 @@ priv fn player_probe_check_send_video(
             mut check,
             rotated,
         )
-    }
-}
-
-priv fn player_probe_check_receive_audio(
-    mut pcm: Vec<f32>,
-    mut check: PlayerProbeCheck,
-) needs { bobine.codec.AudioDecoder } {
-    let running: bool = true
-    while running && check.failure is .None && !check.audio_ok {
-        let outcome: Result<bobine.codec.ReceiveOutcome<bobine.codec.AudioFrameInfo>, bobine.codec.DecoderError> =
-            try bobine.codec.AudioDecoder.receive(mut pcm)
-        match outcome {
-            .Ok(.Frame { value: info }) => {
-                if info.sample_rate < PLAYER_MIN_DECODED_AUDIO_RATE
-                    || info.sample_rate > PLAYER_MAX_DECODED_AUDIO_RATE {
-                    check.failure = .Some(.Decoder { err: .UnsupportedFormat })
-                } else {
-                    check.audio_first_pts_ns = info.pts_ns
-                    check.audio_first_frames = info.frames
-                    check.audio_decoded_rate = info.sample_rate
-                    check.audio_ok = true
-                }
-                running = false
-            }
-            .Ok(.NeedInput) => {
-                running = false
-            }
-            .Ok(.Eof) => {
-                running = false
-            }
-            .Err(err) => {
-                check.failure = .Some(.Decoder { err: err })
-                running = false
-            }
-        }
-    }
-}
-
-priv fn player_probe_check_send_audio(
-    data: [u8],
-    meta: bobine.codec.PacketMeta,
-    mut pcm: Vec<f32>,
-    mut check: PlayerProbeCheck,
-) needs { bobine.codec.AudioDecoder } {
-    let accepted: bool = false
-    let attempts: u32 = 0u32
-    let sending: bool = true
-    while sending && check.failure is .None && !check.audio_ok && attempts < 64u32 {
-        attempts += 1u32
-        let sent: Result<bobine.codec.SendOutcome, bobine.codec.DecoderError> =
-            try bobine.codec.AudioDecoder.send(data, meta)
-        match sent {
-            .Ok(.Accepted) => {
-                accepted = true
-                sending = false
-            }
-            .Ok(.NeedOutput) => {
-                player_probe_check_receive_audio(mut pcm, mut check)
-            }
-            .Ok(.Eof) => {
-                sending = false
-            }
-            .Err(err) => {
-                check.failure = .Some(.Decoder { err: err })
-                sending = false
-            }
-        }
-    }
-    if accepted && check.failure is .None && !check.audio_ok {
-        player_probe_check_receive_audio(mut pcm, mut check)
     }
 }
 
@@ -432,15 +345,13 @@ priv fn player_probe_film(
             let audio_edit_end_ns: Option<i64> = .None
             let audio_timestamp_scale_ns: Option<u64> = .None
 
-            let primary_video_number: u64 = match primary_video {
-                .Some(value) => value
-                .None => fail PlayerError.Decoder { err: .UnsupportedFormat }
-            }
             let video_found: bool = false
             let audio_tracks: Vec<PlayerAudioTrackInfo> = []
+            let needs_ffmpeg_audio: bool = false
 
             for track in tracks {
-                if track.track_number == primary_video_number
+                if primary_video is .Some(primary_video_number)
+                    && track.track_number == primary_video_number
                     && track.kind is .Video
                     && track.codec_id is .H264 {
                     match track.video {
@@ -467,7 +378,19 @@ priv fn player_probe_film(
                         .None => ()
                     }
                 }
-                if track.kind is .Audio && track.codec_id is .Aac {
+                let effective_codec: bobine.demux.AudioCodec = match track.audio_codec {
+                    .Unknown => match track.codec_id {
+                        .Aac => .Aac
+                        .Flac => .Flac
+                        _ => .Unknown
+                    }
+                    other => other
+                }
+                let supported_audio: bool = track.kind is .Audio && match effective_codec {
+                    .Aac | .Pcm { .. } | .Flac => true
+                    .Unknown => false
+                }
+                if supported_audio {
                     match track.audio {
                         .Some(info) => {
                             if primary_audio is .Some(pa) && pa == track.track_number {
@@ -479,8 +402,12 @@ priv fn player_probe_film(
                                 && info.sample_rate <= bobine.resample.MAX_RESAMPLE_RATE.to_f64()
                                 && info.channels > 0u32
                                 && info.channels <= 65_535u32 {
+                                if effective_codec is .Aac {
+                                    needs_ffmpeg_audio = true
+                                }
                                 audio_tracks.push(PlayerAudioTrackInfo {
                                     track_number: track.track_number
+                                    audio_codec: effective_codec
                                     language: track.language.clone()
                                     sample_rate: info.sample_rate.to_u32()
                                     channels: info.channels.to_u16()
@@ -498,18 +425,22 @@ priv fn player_probe_film(
                 }
             }
 
-            if !video_found || pixel_width == 0u32 || pixel_height == 0u32 {
-                fail PlayerError.Decoder { err: .UnsupportedFormat }
-            }
-            let width: u64 = pixel_width.to_u64()
-            let height: u64 = pixel_height.to_u64()
-            let capacity = player_picture_queue_capacity(
-                width,
-                height,
-                !(rotation is .Deg0),
-            )
-            if capacity is .None {
-                fail PlayerError.InvalidConfig
+            let width: u64 = 0u64
+            let height: u64 = 0u64
+            if video_found {
+                if pixel_width == 0u32 || pixel_height == 0u32 {
+                    fail PlayerError.Decoder { err: .UnsupportedFormat }
+                }
+                width = pixel_width.to_u64()
+                height = pixel_height.to_u64()
+                let capacity = player_picture_queue_capacity(
+                    width,
+                    height,
+                    !(rotation is .Deg0),
+                )
+                if capacity is .None {
+                    fail PlayerError.InvalidConfig
+                }
             }
 
             let primary_audio_number: u64 = primary_audio ?? 0u64
@@ -523,10 +454,18 @@ priv fn player_probe_film(
                 i += 1u64
             }
             let audio_found: bool = primary_audio_index is .Some(_)
+            if !video_found && !audio_found {
+                fail PlayerError.Decoder { err: .UnsupportedFormat }
+            }
             let audio_track_number: u64 = if audio_found {
                 primary_audio_number
             } else {
                 0u64
+            }
+            let audio_codec: bobine.demux.AudioCodec = if audio_found {
+                audio_tracks[primary_audio_index ?? 0u64].audio_codec
+            } else {
+                .Unknown
             }
             let audio_sample_rate: u32 = if audio_found {
                 audio_tracks[primary_audio_index ?? 0u64].sample_rate
@@ -557,14 +496,16 @@ priv fn player_probe_film(
                 fail PlayerError.InvalidConfig
             }
 
-            let runtime_result: Result<(), bobine.codec.DecoderError> =
-                player_probe_ffmpeg_runtime(ffmpeg_lib_dir)
-            match runtime_result {
-                .Ok(_) => ()
-                .Err(err) => fail PlayerError.Decoder { err: err }
+            if video_found || needs_ffmpeg_audio {
+                let runtime_result: Result<(), bobine.codec.DecoderError> =
+                    player_probe_ffmpeg_runtime(ffmpeg_lib_dir)
+                match runtime_result {
+                    .Ok(_) => ()
+                    .Err(err) => fail PlayerError.Decoder { err: err }
+                }
             }
 
-            let validate_result: Result<PlayerProbeDecoded, PlayerError> =
+            let validate_result: Result<PlayerProbeDecoded, PlayerError> = if video_found {
                 provide {
                     bobine.codec.VideoDecoder.Ffmpeg,
                     bobine.codec.AudioDecoder.Ffmpeg,
@@ -585,6 +526,17 @@ priv fn player_probe_film(
                         !(rotation is .Deg0),
                     )
                 }
+            } else {
+                player_probe_validate_audio_with_codec(
+                    mut demuxer,
+                    audio_track_number,
+                    audio_codec,
+                    audio_sample_rate,
+                    audio_channels,
+                    audio_extradata,
+                    ffmpeg_lib_dir,
+                )
+            }
             let decoded = match validate_result {
                 .Ok(value) => value
                 .Err(err) => fail err
@@ -593,93 +545,56 @@ priv fn player_probe_film(
             let primary_frame_samples: u64 = 0u64
             if audio_found {
                 let idx: u64 = primary_audio_index ?? 0u64
-                let decoded_rate: u32 = decoded.audio_decoded_rate
-                let origin: Option<i64> = if decoded_rate > 0u32 {
-                    match decoded.audio_first_pts_ns {
-                        .Some(pts) => .Some(player_signed_ns_to_samples_round(
-                            pts,
-                            decoded_rate,
-                        ))
-                        .None => .None
-                    }
-                } else {
-                    .None
+                let origin = player_probe_audio_origin(decoded)
+                // PCM and FLAC packets carry exact sample timestamps rather than a fixed codec grid.
+                let grid_samples: u64 = match audio_codec {
+                    .Pcm { .. } | .Flac => 0u64
+                    _ => decoded.audio_first_frames.to_u64()
                 }
                 audio_tracks[idx].origin_sample = origin
-                audio_tracks[idx].frame_samples = decoded.audio_first_frames.to_u64()
+                audio_tracks[idx].frame_samples = grid_samples
                 primary_origin_sample = origin
-                primary_frame_samples = decoded.audio_first_frames.to_u64()
+                primary_frame_samples = grid_samples
             }
 
-            let extra_result: Result<Vec<PlayerAudioTrackInfo>, PlayerError> = provide {
-                bobine.codec.VideoDecoder.Ffmpeg,
-                bobine.codec.AudioDecoder.Ffmpeg,
-            } {
-                let kept_tracks: Vec<PlayerAudioTrackInfo> = []
-                let track_index: u64 = 0u64
-                while track_index < audio_tracks.len() {
-                    let is_primary: bool = audio_found
-                        && primary_audio_index is .Some(primary_idx)
-                        && track_index == primary_idx
-                    if is_primary {
-                        kept_tracks.push(player_audio_track_clone(audio_tracks[track_index]))
-                    } else {
-                        let extra_number: u64 = audio_tracks[track_index].track_number
-                        let extra_rate: u32 = audio_tracks[track_index].sample_rate
-                        let extra_channels: u32 =
-                            audio_tracks[track_index].channels.to_u32()
-                        let extra_private: Vec<u8> =
-                            audio_tracks[track_index].codec_private.clone()
-                        let extra_validated: Result<PlayerProbeDecoded, PlayerError> =
-                            player_probe_validate_audio_track(
-                                mut demuxer,
-                                extra_number,
-                                extra_rate,
-                                extra_channels,
-                                extra_private,
-                                ffmpeg_lib_dir,
-                            )
-                        match extra_validated {
-                            .Ok(extra_decoded) => {
-                                let track = player_audio_track_clone(
-                                    audio_tracks[track_index],
-                                )
-                                let extra_decoded_rate: u32 =
-                                    extra_decoded.audio_decoded_rate
-                                let extra_origin: Option<i64> = if extra_decoded_rate > 0u32 {
-                                    match extra_decoded.audio_first_pts_ns {
-                                        .Some(pts) => .Some(
-                                            player_signed_ns_to_samples_round(
-                                                pts,
-                                                extra_decoded_rate,
-                                            ),
-                                        )
-                                        .None => .None
-                                    }
-                                } else {
-                                    .None
-                                }
-                                track.origin_sample = extra_origin
-                                track.frame_samples =
-                                    extra_decoded.audio_first_frames.to_u64()
-                                kept_tracks.push(track)
+            let kept_tracks: Vec<PlayerAudioTrackInfo> = []
+            let track_index: u64 = 0u64
+            while track_index < audio_tracks.len() {
+                let is_primary: bool = audio_found
+                    && primary_audio_index is .Some(primary_idx)
+                    && track_index == primary_idx
+                if is_primary {
+                    kept_tracks.push(player_audio_track_clone(audio_tracks[track_index]))
+                } else {
+                    let extra_validated: Result<PlayerProbeDecoded, PlayerError> =
+                        player_probe_validate_audio_with_codec(
+                            mut demuxer,
+                            audio_tracks[track_index].track_number,
+                            audio_tracks[track_index].audio_codec,
+                            audio_tracks[track_index].sample_rate,
+                            audio_tracks[track_index].channels.to_u32(),
+                            audio_tracks[track_index].codec_private.clone(),
+                            ffmpeg_lib_dir,
+                        )
+                    match extra_validated {
+                        .Ok(extra_decoded) => {
+                            let track = player_audio_track_clone(audio_tracks[track_index])
+                            track.origin_sample = player_probe_audio_origin(extra_decoded)
+                            track.frame_samples = match track.audio_codec {
+                                .Pcm { .. } | .Flac => 0u64
+                                _ => extra_decoded.audio_first_frames.to_u64()
                             }
-                            .Err(err) => match err {
-                                .Io { err: io_err } => fail PlayerError.Io { err: io_err },
-                                _ => ()
-                            }
+                            kept_tracks.push(track)
+                        }
+                        .Err(err) => match err {
+                            .Io { err: io_err } => fail PlayerError.Io { err: io_err },
+                            _ => ()
                         }
                     }
-                    track_index += 1u64
                 }
-                .Ok(kept_tracks)
+                track_index += 1u64
             }
-            match extra_result {
-                .Ok(kept) => {
-                    audio_tracks = kept
-                }
-                .Err(err) => fail err
-            }
+            audio_tracks = kept_tracks
 
             let audio_origin_sample: Option<i64> = if audio_found {
                 primary_origin_sample
@@ -692,18 +607,29 @@ priv fn player_probe_film(
                 0u64
             }
 
-            let (sar_num, sar_den) = bobine.sar_from_display_dims(
-                width,
-                height,
-                display_width,
-                display_height,
-            )
+            let (sar_num, sar_den) = if video_found {
+                bobine.sar_from_display_dims(
+                    width,
+                    height,
+                    display_width,
+                    display_height,
+                )
+            } else {
+                (1u64, 1u64)
+            }
             let active_audio_track: Option<u64> = if audio_found {
                 .Some(audio_track_number)
             } else {
                 .None
             }
             let subtitles = player_load_subtitles(mut demuxer, path, sub_file, sub_track)?
+            let cover_art_copy: Option<bobine.demux.CoverArt> = match meta.cover_art {
+                .Some(art) => .Some(bobine.demux.CoverArt {
+                    mime: art.mime.clone()
+                    data: art.data.clone()
+                })
+                .None => .None
+            }
             PlayerFilm {
                 subtitles
                 chapters: meta.chapters.clone()
@@ -715,15 +641,21 @@ priv fn player_probe_film(
                 sar_num: sar_num
                 sar_den: sar_den
                 duration_ns: meta.duration_ns
+                has_video: video_found
                 video_track: video_track_number
                 video_extradata: video_extradata
                 video_colour: video_colour
                 rotation: rotation
                 format: format
+                title: meta.title.clone()
+                artist: meta.artist.clone()
+                album: meta.album.clone()
+                cover_art: cover_art_copy
                 video_edit_start_ns: video_edit_start_ns
                 video_edit_end_ns: video_edit_end_ns
                 has_audio: audio_found
                 audio_track: audio_track_number
+                audio_codec: audio_codec
                 audio_sample_rate: audio_sample_rate
                 audio_channels: audio_channels
                 audio_extradata: audio_extradata

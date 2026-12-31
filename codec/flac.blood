@@ -1,0 +1,673 @@
+namespace bobine.codec
+
+pub const FLAC_STREAMINFO_LEN: u64 = 34u64
+pub const FLAC_MAX_BLOCK_SIZE: u64 = 65_535u64
+priv const FLAC_MIN_SAMPLE_RATE: u32 = 8_000u32
+priv const FLAC_MAX_SAMPLE_RATE: u32 = 384_000u32
+
+@derive(Copy, Eq, Show)
+pub struct FlacStreamInfo {
+    pub min_block_size: u16 = 0u16
+    pub max_block_size: u16 = 0u16
+    pub min_frame_size: u32 = 0u32
+    pub max_frame_size: u32 = 0u32
+    pub sample_rate: u32 = 0u32
+    pub channels: u8 = 0u8
+    pub bits_per_sample: u8 = 0u8
+    pub total_samples: u64 = 0u64
+    pub md5: [u8; 16] = [0u8; 16]
+}
+
+pub fn flac_parse_streaminfo(raw: [u8]) -> FlacStreamInfo fails { DecoderError } {
+    if raw.len() != FLAC_STREAMINFO_LEN {
+        fail .InvalidConfig
+    }
+    let min_bs: u16 = std.bytes.load_u16_be(raw, 0u64)
+    let max_bs: u16 = std.bytes.load_u16_be(raw, 2u64)
+    let min_fs: u32 = std.bytes.load_u24_be(raw, 4u64)
+    let max_fs: u32 = std.bytes.load_u24_be(raw, 7u64)
+
+    let b10: u64 = raw[10u64].to_u64()
+    let b11: u64 = raw[11u64].to_u64()
+    let b12: u64 = raw[12u64].to_u64()
+    let b13: u64 = raw[13u64].to_u64()
+    let b14: u64 = raw[14u64].to_u64()
+    let b15: u64 = raw[15u64].to_u64()
+    let b16: u64 = raw[16u64].to_u64()
+    let b17: u64 = raw[17u64].to_u64()
+
+    let sample_rate: u32 = ((b10 << 12u64) | (b11 << 4u64) | (b12 >> 4u64)).to_u32()
+    let channels: u8 = (((b12 >> 1u64) & 0x07u64) + 1u64).to_u8()
+    let bps: u8 = ((((b12 & 0x01u64) << 4u64) | (b13 >> 4u64)) + 1u64).to_u8()
+    let total_samples: u64 = ((b13 & 0x0Fu64) << 32u64)
+        | (b14 << 24u64)
+        | (b15 << 16u64)
+        | (b16 << 8u64)
+        | b17
+
+    if min_bs < 16u16 || max_bs < min_bs {
+        fail .InvalidConfig
+    }
+    if sample_rate < FLAC_MIN_SAMPLE_RATE || sample_rate > FLAC_MAX_SAMPLE_RATE {
+        fail .UnsupportedFormat
+    }
+    if channels == 0u8 || channels > 2u8 {
+        fail .UnsupportedFormat
+    }
+    if bps != 8u8 && bps != 12u8 && bps != 16u8 && bps != 20u8 && bps != 24u8 {
+        fail .UnsupportedFormat
+    }
+
+    let md5: [u8; 16] = [0u8; 16]
+    for i in 0u64..16u64 {
+        md5[i] = raw[18u64 + i]
+    }
+    FlacStreamInfo {
+        min_block_size: min_bs
+        max_block_size: max_bs
+        min_frame_size: min_fs
+        max_frame_size: max_fs
+        sample_rate: sample_rate
+        channels: channels
+        bits_per_sample: bps
+        total_samples: total_samples
+        md5: md5
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct FlacFrameHeader {
+    pub variable_block_size: bool
+    pub block_size: u32
+    pub sample_rate: u32
+    pub ch_assign: u8
+    pub channels: u8
+    pub bits_per_sample: u8
+    pub sample_number: u64
+    pub header_len: u64
+}
+
+priv fn flac_decode_block_size(code: u8, data: [u8], mut cursor: u64) -> u32 fails { DecoderError } {
+    if code == 1u8 {
+        192u32
+    } else if code >= 2u8 && code <= 5u8 {
+        576u32 << (code - 2u8).to_u32()
+    } else if code == 6u8 {
+        if cursor >= data.len() {
+            fail .CorruptPacket
+        }
+        let v: u32 = data[cursor].to_u32() + 1u32
+        cursor += 1u64
+        v
+    } else if code == 7u8 {
+        if cursor + 2u64 > data.len() {
+            fail .CorruptPacket
+        }
+        let v: u32 = std.bytes.load_u16_be(data, cursor).to_u32() + 1u32
+        cursor += 2u64
+        v
+    } else if code >= 8u8 && code <= 15u8 {
+        256u32 << (code - 8u8).to_u32()
+    } else {
+        fail .CorruptPacket
+    }
+}
+
+priv fn flac_decode_sample_rate(
+    code: u8,
+    info_sr: u32,
+    data: [u8],
+    mut cursor: u64,
+) -> u32 fails { DecoderError } {
+    if code == 0u8 {
+        info_sr
+    } else if code == 1u8 {
+        88_200u32
+    } else if code == 2u8 {
+        176_400u32
+    } else if code == 3u8 {
+        192_000u32
+    } else if code == 4u8 {
+        8_000u32
+    } else if code == 5u8 {
+        16_000u32
+    } else if code == 6u8 {
+        22_050u32
+    } else if code == 7u8 {
+        24_000u32
+    } else if code == 8u8 {
+        32_000u32
+    } else if code == 9u8 {
+        44_100u32
+    } else if code == 10u8 {
+        48_000u32
+    } else if code == 11u8 {
+        96_000u32
+    } else if code == 12u8 {
+        if cursor >= data.len() {
+            fail .CorruptPacket
+        }
+        let v: u32 = data[cursor].to_u32() * 1_000u32
+        cursor += 1u64
+        v
+    } else if code == 13u8 {
+        if cursor + 2u64 > data.len() {
+            fail .CorruptPacket
+        }
+        let v: u32 = std.bytes.load_u16_be(data, cursor).to_u32()
+        cursor += 2u64
+        v
+    } else if code == 14u8 {
+        if cursor + 2u64 > data.len() {
+            fail .CorruptPacket
+        }
+        let v: u32 = std.bytes.load_u16_be(data, cursor).to_u32() * 10u32
+        cursor += 2u64
+        v
+    } else {
+        fail .CorruptPacket
+    }
+}
+
+priv fn flac_decode_bps(code: u8, info_bps: u8) -> u8 fails { DecoderError } {
+    if code == 0u8 {
+        info_bps
+    } else if code == 1u8 {
+        8u8
+    } else if code == 2u8 {
+        12u8
+    } else if code == 4u8 {
+        16u8
+    } else if code == 5u8 {
+        20u8
+    } else if code == 6u8 {
+        24u8
+    } else {
+        fail .CorruptPacket
+    }
+}
+
+pub fn flac_parse_frame_header(
+    data: [u8],
+    info: FlacStreamInfo,
+) -> FlacFrameHeader fails { DecoderError } {
+    if data.len() < 6u64 {
+        fail .CorruptPacket
+    }
+    let sync: u16 = std.bytes.load_u16_be(data, 0u64)
+    if (sync & 0xFFFEu16) != 0xFFF8u16 {
+        fail .CorruptPacket
+    }
+    let variable_bs: bool = (sync & 1u16) != 0u16
+    let bs_code: u8 = (data[2u64] >> 4u8) & 0x0Fu8
+    let sr_code: u8 = data[2u64] & 0x0Fu8
+    let ch_assign: u8 = (data[3u64] >> 4u8) & 0x0Fu8
+    let bps_code: u8 = (data[3u64] >> 1u8) & 0x07u8
+    if (data[3u64] & 1u8) != 0u8 {
+        fail .CorruptPacket
+    }
+
+    let channels: u8 = if ch_assign <= 7u8 {
+        ch_assign + 1u8
+    } else if ch_assign <= 10u8 {
+        2u8
+    } else {
+        fail .CorruptPacket
+    }
+    if channels == 0u8 || channels > 2u8 {
+        fail .UnsupportedFormat
+    }
+
+    let bps: u8 = flac_decode_bps(bps_code, info.bits_per_sample)?
+    if bps != 8u8 && bps != 12u8 && bps != 16u8 && bps != 20u8 && bps != 24u8 {
+        fail .UnsupportedFormat
+    }
+
+    let (coded_num, num_len) = flac_read_utf8_number(data, 4u64)?
+    if !variable_bs && num_len > 6u64 {
+        fail .CorruptPacket
+    }
+    let cursor: u64 = 4u64 + num_len
+    let block_size: u32 = flac_decode_block_size(bs_code, data, mut cursor)?
+    if block_size == 0u32 || block_size.to_u64() > FLAC_MAX_BLOCK_SIZE {
+        fail .CorruptPacket
+    }
+    let sample_rate: u32 = flac_decode_sample_rate(sr_code, info.sample_rate, data, mut cursor)?
+    if sample_rate == 0u32 || (info.sample_rate > 0u32 && sample_rate != info.sample_rate) {
+        fail .CorruptPacket
+    }
+    if cursor >= data.len() {
+        fail .CorruptPacket
+    }
+    let expected_crc8: u8 = flac_crc8(data[0u64..cursor])
+    if expected_crc8 != data[cursor] {
+        fail .CorruptPacket
+    }
+    cursor += 1u64
+
+    // RFC 9639: fixed-blocksize headers encode frame index; STREAMINFO min_block_size gives stride.
+    let sample_number: u64 = if variable_bs {
+        coded_num
+    } else {
+        std.u64.checked_mul(coded_num, info.min_block_size.to_u64()) catch {
+            std.Overflow { .. } => fail .CorruptPacket,
+        }
+    }
+
+    FlacFrameHeader {
+        variable_block_size: variable_bs
+        block_size: block_size
+        sample_rate: sample_rate
+        ch_assign: ch_assign
+        channels: channels
+        bits_per_sample: bps
+        sample_number: sample_number
+        header_len: cursor
+    }
+}
+
+priv fn flac_signed_range(bits: u32) -> (i64, i64) {
+    let half: i64 = 1i64 << (bits - 1u32).to_i64()
+    (-half, half - 1i64)
+}
+
+priv fn flac_check_samples_in_range(samples: [i64], bits: u32) fails { DecoderError } {
+    let (min_val, max_val) = flac_signed_range(bits)
+    for i in 0u64..samples.len() {
+        let s: i64 = samples[i]
+        if s < min_val || s > max_val {
+            fail .CorruptPacket
+        }
+    }
+}
+
+priv fn flac_decode_subframe(
+    mut br: FlacBits,
+    data: [u8],
+    block_size: u64,
+    subframe_bps: u32,
+    mut out: Vec<i64>,
+) fails { DecoderError } {
+    let zero_pad: u8 = flac_bits_read_bit(mut br, data)?
+    if zero_pad != 0u8 {
+        fail .CorruptPacket
+    }
+    let kind: u32 = flac_bits_read_u32(mut br, data, 6u32)?
+    let has_wasted: u8 = flac_bits_read_bit(mut br, data)?
+    let wasted: u32 = if has_wasted != 0u8 {
+        flac_bits_read_unary(mut br, data)?.to_u32() + 1u32
+    } else {
+        0u32
+    }
+    if wasted >= subframe_bps {
+        fail .CorruptPacket
+    }
+    let eff_bps: u32 = subframe_bps - wasted
+
+    if kind == 0u32 {
+        let sample: i64 = flac_bits_read_i64(mut br, data, eff_bps)?
+        for i in 0u64..block_size {
+            out[i] = sample
+        }
+    } else if kind == 1u32 {
+        for i in 0u64..block_size {
+            out[i] = flac_bits_read_i64(mut br, data, eff_bps)?
+        }
+    } else if kind >= 8u32 && kind <= 12u32 {
+        let order: u64 = (kind - 8u32).to_u64()
+        if order > block_size {
+            fail .CorruptPacket
+        }
+        for i in 0u64..order {
+            out[i] = flac_bits_read_i64(mut br, data, eff_bps)?
+        }
+        flac_decode_residual(mut br, data, block_size, order, mut out)?
+        flac_restore_fixed(order, block_size, mut out)
+    } else if kind >= 32u32 {
+        let order: u64 = (kind - 31u32).to_u64()
+        if order == 0u64 || order > 32u64 || order > block_size {
+            fail .CorruptPacket
+        }
+        for i in 0u64..order {
+            out[i] = flac_bits_read_i64(mut br, data, eff_bps)?
+        }
+        let prec_raw: u32 = flac_bits_read_u32(mut br, data, 4u32)?
+        if prec_raw == 15u32 {
+            fail .CorruptPacket
+        }
+        let qlp_prec: u32 = prec_raw + 1u32
+        let qlp_shift: i64 = flac_bits_read_i64(mut br, data, 5u32)?
+        if qlp_shift < 0i64 {
+            fail .CorruptPacket
+        }
+        let coeffs: [i64; 32] = [0i64; 32]
+        for j in 0u64..order {
+            coeffs[j] = flac_bits_read_i64(mut br, data, qlp_prec)?
+        }
+        flac_decode_residual(mut br, data, block_size, order, mut out)?
+        flac_restore_lpc(order, qlp_shift, coeffs, block_size, mut out)
+    } else {
+        fail .CorruptPacket
+    }
+
+    // Wrapped LPC or fixed prediction can produce out-of-range values on crafted valid-CRC input.
+    flac_check_samples_in_range(out.view_of()[0u64..block_size], eff_bps)?
+
+    if wasted > 0u32 {
+        let w: i64 = wasted.to_i64()
+        for i in 0u64..block_size {
+            out[i] = out[i] << w
+        }
+    }
+}
+
+priv fn flac_decorrelate_stereo(
+    ch_assign: u8,
+    block_size: u64,
+    base_bps: u32,
+    mut left: Vec<i64>,
+    mut right: Vec<i64>,
+) fails { DecoderError } {
+    let (min_val, max_val) = flac_signed_range(base_bps)
+    if ch_assign == 8u8 {
+        for i in 0u64..block_size {
+            let r: i64 = left[i] - right[i]
+            if r < min_val || r > max_val {
+                fail .CorruptPacket
+            }
+            right[i] = r
+        }
+    } else if ch_assign == 9u8 {
+        for i in 0u64..block_size {
+            let l: i64 = right[i] + left[i]
+            if l < min_val || l > max_val {
+                fail .CorruptPacket
+            }
+            left[i] = l
+        }
+    } else if ch_assign == 10u8 {
+        for i in 0u64..block_size {
+            let mid: i64 = (left[i] << 1i64) | (right[i] & 1i64)
+            let side: i64 = right[i]
+            let l: i64 = (mid + side) >> 1i64
+            let r: i64 = (mid - side) >> 1i64
+            if l < min_val || l > max_val || r < min_val || r > max_val {
+                fail .CorruptPacket
+            }
+            left[i] = l
+            right[i] = r
+        }
+    }
+}
+
+pub struct FlacScratch {
+    pub ch0: Vec<i64> = []
+    pub ch1: Vec<i64> = []
+}
+
+pub fn FlacScratch.new() -> FlacScratch {
+    FlacScratch {
+        ch0: Vec.with_capacity(4_096u64)
+        ch1: Vec.with_capacity(4_096u64)
+    }
+}
+
+priv fn flac_ensure_scratch(mut scratch: FlacScratch, block_size: u64, channels: u8) {
+    if scratch.ch0.len() < block_size {
+        scratch.ch0.reserve(block_size - scratch.ch0.len())
+        while scratch.ch0.len() < block_size {
+            scratch.ch0.push(0i64)
+        }
+    }
+    if channels == 2u8 && scratch.ch1.len() < block_size {
+        scratch.ch1.reserve(block_size - scratch.ch1.len())
+        while scratch.ch1.len() < block_size {
+            scratch.ch1.push(0i64)
+        }
+    }
+}
+
+/// Parses, decodes, and CRC-16-verifies one FLAC frame starting at `data[0]`.
+/// Returns `(header, frame_byte_len)`.
+pub fn flac_decode_frame(
+    data: [u8],
+    info: FlacStreamInfo,
+    mut scratch: FlacScratch,
+) -> (FlacFrameHeader, u64) fails { DecoderError } {
+    let hdr = flac_parse_frame_header(data, info)?
+    let block_size: u64 = hdr.block_size.to_u64()
+    flac_ensure_scratch(mut scratch, block_size, hdr.channels)
+
+    let br = FlacBits.new(hdr.header_len, data.len())
+    let base_bps: u32 = hdr.bits_per_sample.to_u32()
+
+    if hdr.channels == 1u8 {
+        flac_decode_subframe(mut br, data, block_size, base_bps, mut scratch.ch0)?
+    } else {
+        let bps0: u32 = if hdr.ch_assign == 9u8 { base_bps + 1u32 } else { base_bps }
+        let bps1: u32 = if hdr.ch_assign == 8u8 || hdr.ch_assign == 10u8 {
+            base_bps + 1u32
+        } else {
+            base_bps
+        }
+        flac_decode_subframe(mut br, data, block_size, bps0, mut scratch.ch0)?
+        flac_decode_subframe(mut br, data, block_size, bps1, mut scratch.ch1)?
+    }
+
+    flac_bits_align_zero(mut br, data)?
+    let frame_body_end: u64 = br.pos
+    if frame_body_end + 2u64 > data.len() {
+        fail .CorruptPacket
+    }
+    let expected_crc16: u16 = flac_crc16(data[0u64..frame_body_end])
+    let actual_crc16: u16 = std.bytes.load_u16_be(data, frame_body_end)
+    if expected_crc16 != actual_crc16 {
+        fail .CorruptPacket
+    }
+
+    if hdr.channels == 2u8 {
+        flac_decorrelate_stereo(
+            hdr.ch_assign,
+            block_size,
+            base_bps,
+            mut scratch.ch0,
+            mut scratch.ch1,
+        )?
+    }
+    (hdr, frame_body_end + 2u64)
+}
+
+priv fn flac_pcm_scale(bps: u8) -> f32 fails { DecoderError } {
+    if bps == 8u8 {
+        1.0f32 / 128.0f32
+    } else if bps == 12u8 {
+        1.0f32 / 2_048.0f32
+    } else if bps == 16u8 {
+        1.0f32 / 32_768.0f32
+    } else if bps == 20u8 {
+        1.0f32 / 524_288.0f32
+    } else if bps == 24u8 {
+        1.0f32 / 8_388_608.0f32
+    } else {
+        fail .UnsupportedFormat
+    }
+}
+
+priv struct FlacDecoderState {
+    opened: bool = false
+    closed: bool = false
+    draining: bool = false
+    stream_info: FlacStreamInfo = FlacStreamInfo {}
+    scratch: FlacScratch = FlacScratch {}
+    pending_frames: u32 = 0u32
+    pending_pts_ns: Option<i64> = .None
+    pending_sr: u32 = 0u32
+    pending_ch: u16 = 0u16
+    pending_bps: u8 = 0u8
+}
+
+priv fn flac_state_new() -> std.sync.Shared<std.sync.Mutex<FlacDecoderState>> {
+    std.sync.Shared.new_mutex<FlacDecoderState>(FlacDecoderState {})
+}
+
+priv fn release_flac_state(move state: std.sync.Shared<std.sync.Mutex<FlacDecoderState>>) {
+    std.sync.Shared.release_mutex<FlacDecoderState>(move state)
+}
+
+pub layer AudioDecoder.Flac: AudioDecoder {
+    let state: std.sync.Shared<std.sync.Mutex<FlacDecoderState>> = flac_state_new()
+    defer release_flac_state(move state)
+
+    fn open(cfg: AudioDecoderConfig) fails { DecoderError } {
+        let info = flac_parse_streaminfo(cfg.extradata.view_of())?
+        std.sync.Shared.with_mutex<FlacDecoderState, ()>(state, |mut st: FlacDecoderState| {
+            st.stream_info = info
+            st.scratch = FlacScratch.new()
+            let max_bs: u64 = info.max_block_size.to_u64()
+            flac_ensure_scratch(mut st.scratch, max_bs, info.channels)
+            st.pending_frames = 0u32
+            st.pending_pts_ns = .None
+            st.draining = false
+            st.closed = false
+            st.opened = true
+        })
+    }
+
+    fn send(data: [u8], meta: PacketMeta) -> SendOutcome fails { DecoderError } {
+        let err_out: Option<DecoderError> = .None
+        let outcome: SendOutcome = .Accepted
+        std.sync.Shared.with_mutex<FlacDecoderState, ()>(state, |mut st: FlacDecoderState| {
+            if st.closed {
+                err_out = .Some(.Closed)
+                return
+            }
+            if !st.opened {
+                err_out = .Some(.InvalidConfig)
+                return
+            }
+            if st.pending_frames > 0u32 {
+                outcome = .NeedOutput
+                return
+            }
+            if st.draining {
+                outcome = .Eof
+                return
+            }
+            let dec_res: Result<(FlacFrameHeader, u64), DecoderError> =
+                try flac_decode_frame(data, st.stream_info, mut st.scratch)
+            match dec_res {
+                .Ok((hdr, consumed)) => {
+                    if consumed != data.len() {
+                        err_out = .Some(.CorruptPacket)
+                        return
+                    }
+                    st.pending_frames = hdr.block_size
+                    st.pending_pts_ns = meta.pts_ns
+                    st.pending_sr = hdr.sample_rate
+                    st.pending_ch = hdr.channels.to_u16()
+                    st.pending_bps = hdr.bits_per_sample
+                    outcome = .Accepted
+                }
+                .Err(err) => err_out = .Some(err),
+            }
+        })
+        if err_out is .Some(err) {
+            fail err
+        }
+        outcome
+    }
+
+    fn receive(mut pcm: Vec<f32>) -> ReceiveOutcome<AudioFrameInfo> fails { DecoderError } {
+        let err_out: Option<DecoderError> = .None
+        let outcome: ReceiveOutcome<AudioFrameInfo> = .NeedInput
+        std.sync.Shared.with_mutex<FlacDecoderState, ()>(state, |mut st: FlacDecoderState| {
+            if st.closed {
+                err_out = .Some(.Closed)
+                return
+            }
+            if !st.opened {
+                err_out = .Some(.InvalidConfig)
+                return
+            }
+            if st.pending_frames == 0u32 {
+                outcome = if st.draining { .Eof } else { .NeedInput }
+                return
+            }
+            let scale_res: Result<f32, DecoderError> = try flac_pcm_scale(st.pending_bps)
+            let scale: f32 = match scale_res {
+                .Ok(v) => v
+                .Err(err) => {
+                    err_out = .Some(err)
+                    return
+                }
+            }
+            let frames: u64 = st.pending_frames.to_u64()
+            let need: u64 = frames * 2u64
+            pcm.clear()
+            pcm.reserve(need)
+            if st.pending_ch == 1u16 {
+                for i in 0u64..frames {
+                    let s: f32 = st.scratch.ch0[i].to_f32() * scale
+                    pcm.push(s)
+                    pcm.push(s)
+                }
+            } else {
+                for i in 0u64..frames {
+                    pcm.push(st.scratch.ch0[i].to_f32() * scale)
+                    pcm.push(st.scratch.ch1[i].to_f32() * scale)
+                }
+            }
+            let info = AudioFrameInfo {
+                pts_ns: st.pending_pts_ns
+                sample_rate: st.pending_sr
+                frames: st.pending_frames
+                src_channels: st.pending_ch
+            }
+            st.pending_frames = 0u32
+            st.pending_pts_ns = .None
+            outcome = .Frame { value: info }
+        })
+        if err_out is .Some(err) {
+            fail err
+        }
+        outcome
+    }
+
+    fn drain() fails { DecoderError } {
+        let err_out: Option<DecoderError> = .None
+        std.sync.Shared.with_mutex<FlacDecoderState, ()>(state, |mut st: FlacDecoderState| {
+            if st.closed {
+                err_out = .Some(.Closed)
+                return
+            }
+            st.draining = true
+        })
+        if err_out is .Some(err) {
+            fail err
+        }
+    }
+
+    fn discard() fails { DecoderError } {
+        let err_out: Option<DecoderError> = .None
+        std.sync.Shared.with_mutex<FlacDecoderState, ()>(state, |mut st: FlacDecoderState| {
+            if st.closed {
+                err_out = .Some(.Closed)
+                return
+            }
+            st.pending_frames = 0u32
+            st.pending_pts_ns = .None
+            st.draining = false
+        })
+        if err_out is .Some(err) {
+            fail err
+        }
+    }
+
+    fn close() {
+        std.sync.Shared.with_mutex<FlacDecoderState, ()>(state, |mut st: FlacDecoderState| {
+            st.closed = true
+            st.opened = false
+            st.pending_frames = 0u32
+        })
+    }
+}

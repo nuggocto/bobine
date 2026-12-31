@@ -132,11 +132,18 @@ priv fn player_paused_target_tick(
     mut runner: ui.app.Runner<PlayerWinId, PlayerMsg>,
     mut state: PlayerState,
     bridge: std.sync.Shared<std.sync.Mutex<PlayerShared>>,
-    pic_q: BoundedQueue<PlayerPictureItem>,
+    pic_q: Option<BoundedQueue<PlayerPictureItem>>,
 ) -> PlayerStepOutcome needs { ui.WindowHost } {
     state.next_frame_deadline_ns = .None
     if state.session.state is .Seeking {
         player_bridge_set_ui_media_ns(bridge, state.seek_target_ns)
+    }
+    if !state.has_video || pic_q is .None {
+        player_finish_paused_target(mut state, bridge)
+        if state.session.state is .Playing {
+            state.next_frame_deadline_ns = .Some(player_current_runner_ns(runner))
+        }
+        return .Ok
     }
     if player_paused_before_video_edit(state) {
         player_complete_paused_blank_seek(mut runner, mut state, bridge)
@@ -148,7 +155,8 @@ priv fn player_paused_target_tick(
         }
         return .Ok
     }
-    let front = peek_player_picture_front(pic_q)
+    let .Some(pq) = pic_q else { return .Ok }
+    let front = peek_player_picture_front(pq)
     match front {
         .Ok(.Picture { generation: generation, pts_ns: pts_ns }) => {
             if generation == state.session.generation {
@@ -163,7 +171,7 @@ priv fn player_paused_target_tick(
                     }
                 } else {
                     let media_pop: i64 = std.num.max(state.seek_target_ns, pts_ns)
-                    let pop_result = try_recv_due_player_picture(pic_q, media_pop)
+                    let pop_result = try_recv_due_player_picture(pq, media_pop)
                     match pop_result {
                         .Ok(entry) => {
                             let (item, dropped) = entry
@@ -239,10 +247,20 @@ priv fn player_paused_step_tick(
     mut runner: ui.app.Runner<PlayerWinId, PlayerMsg>,
     mut state: PlayerState,
     bridge: std.sync.Shared<std.sync.Mutex<PlayerShared>>,
-    pic_q: BoundedQueue<PlayerPictureItem>,
+    pic_q: Option<BoundedQueue<PlayerPictureItem>>,
 ) -> PlayerStepOutcome needs { ui.WindowHost } {
     state.next_frame_deadline_ns = .None
-    let front = peek_player_picture_front(pic_q)
+    if !state.has_video {
+        state.pending_step_forward_count = 0u64
+        player_bridge_set_demux_paused(bridge, true)
+        return .Ok
+    }
+    let .Some(pq) = pic_q else {
+        state.pending_step_forward_count = 0u64
+        player_bridge_set_demux_paused(bridge, true)
+        return .Ok
+    }
+    let front = peek_player_picture_front(pq)
     let has_picture: bool = match front {
         .Ok(.Picture { generation: step_gen, .. }) => {
             step_gen == state.session.generation
@@ -275,7 +293,7 @@ priv fn player_paused_step_tick(
         return .Ok
     }
     player_bridge_set_demux_paused(bridge, false)
-    let step_outcome = player_step_paused_frame(mut runner, mut state, pic_q)
+    let step_outcome = player_step_paused_frame(mut runner, mut state, pq)
     match step_outcome {
         .ImageFailed => return .ImageFailed,
         .Stepped => {

@@ -1,0 +1,622 @@
+namespace bobine.pipeline
+
+priv fn v6_assert_resume_in_range(
+    profile: str,
+    file_key: std.bytes.Bytes,
+    id: bobine.storage.FileIdentity,
+    lo_ns: i64,
+    hi_ns: i64,
+) needs { std.os.Libc, std.sys.Fs, std.sys.Random } fails { PlayerError } {
+    let store = bobine.storage.BobineStore.open(
+        .Persistent(std.path.join(profile, "bobine.sqlite")),
+    ) catch { _ => fail PlayerError.InvalidConfig }
+    defer bobine.storage.BobineStore.close(move store)
+    let rp = store.load_resume_point(file_key.view_of(), id) catch {
+        _ => fail PlayerError.InvalidConfig
+    }
+    assert rp is .Some(point) && point.position_ns >= lo_ns && point.position_ns < hi_ns
+}
+
+priv fn v6_make_storage_state(
+    has_video: bool,
+    has_audio: bool,
+    duration_ns: Option<u64>,
+    storage_file: str,
+) -> PlayerState {
+    let state = v5_prepare_playing_state(has_video, has_audio, duration_ns)
+    state.storage_file = std.path.OsPath.from_str(storage_file)
+    state.display_path = storage_file.clone()
+    state.current_file_identity = .Some(bobine.storage.FileIdentity {
+        dev: 1u64
+        ino: 1u64
+        size: 1024u64
+        mtime_ns: 1i64
+    })
+    state.last_saved_resume_ns = 0i64
+    state
+}
+
+priv fn v6_has_resume_edit(edits: [PlayerStorageEdit], min_ns: i64) -> bool {
+    for edit in edits {
+        if edit is .Resume { position_ns, .. } && position_ns >= min_ns {
+            return true
+        }
+    }
+    false
+}
+
+@timeout(ms: 15000)
+test "TogglePause before consumed frames preserves seeded resume and avoids double play count" {
+    provide {
+        std.os.Libc, std.sys.Stdio.Null, std.sys.SystemFs, std.sys.Random.Fixed,
+        std.sys.SystemEnv, std.sys.Clock.Live, ui.WindowHost, std.tasks.PoolTasks,
+        std.sys.HostTelemetry.Live, bobine.codec.FfmpegRaw,
+        bobine.browser.DirReader.Memory(bobine.browser.MemoryDirTree { dirs: [] }),
+    } {
+        let temp = std.test.TempDir.with_prefix("bobine-v6-toggle-pause")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let flac_path = std.path.OsPath.from_str(LOSSLESS_V3_FLAC_16_STEREO)
+        let saved_ns: i64 = 945_000_000i64
+
+        // Seeded profile: TogglePause with no consumed frames must emit no edits.
+        let seeded_profile: str = temp.join("seeded")?
+        let (file_key, id) = v4_seed_resume(seeded_profile, flac_path, saved_ns)?
+        let rig = v4_rig_new(V4AudioState { hold_zero_played_open0: true })
+        let _ = v4_run_player(move rig, PlayerConfig {
+            path: flac_path.clone()
+            ffmpeg_lib_dir: ""
+            config_dir: seeded_profile.clone()
+            data_dir: seeded_profile.clone()
+            no_resume: true
+            headless: true
+            pause_at_ms: 20u64
+            pause_ms: 200u64
+            duration_ms: 100u64
+        })?
+        {
+            let seeded_store = bobine.storage.BobineStore.open(
+                .Persistent(std.path.join(seeded_profile, "bobine.sqlite")),
+            )?
+            defer bobine.storage.BobineStore.close(move seeded_store)
+            let seeded_rp = seeded_store.load_resume_point(file_key.view_of(), id)?
+            assert seeded_rp is .Some(point) && point.position_ns == saved_ns
+            let seeded_hist = seeded_store.list_history(10)?
+            assert seeded_hist.len() == 1u64
+            assert seeded_hist[0u64].play_count == 1
+        }
+
+        // Fresh profile: pausing before consumption then playing records play_count == 1.
+        let fresh_profile: str = temp.join("fresh")?
+        let fresh_cfg = PlayerConfig {
+            path: flac_path.clone()
+            ffmpeg_lib_dir: ""
+            config_dir: fresh_profile.clone()
+            data_dir: fresh_profile.clone()
+        }
+        let state = v5_prepare_playing_state(false, true, .Some(1_500_000_000u64))
+        let film = player_probe_film(flac_path, "")?
+        let restored = queue_test_restore_worker(mut state, fresh_cfg, move film)
+        player_apply_film_metadata(mut state, restored)
+        let now_ns: u64 = std.perf.now_ns()
+        let clk = player_make_media_clock(120_000_000i64, now_ns, 48_000u32, .AudioMaster)
+        clk.paused = false
+        state.clock = clk
+        state.last_played_resume_ns = .None
+        state.pending_toggle_pause = true
+
+        let bridge = std.sync.Shared.new_mutex<PlayerShared>(PlayerShared {
+            generation: state.session.generation
+            audio_opened: true
+        })
+        let cmd_ch = std.sync.Channel.new<PlayerAudioCmd>(4u64)
+        let empty_q: Option<BoundedQueue<PlayerPacket>> = .None
+        let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+        let wake = bobine.audio.FakeWakeState.new()
+        provide { bobine.audio.AudioWake.Fake(move wake) } {
+            let outcome = player_process_pending_actions(runner, mut state, bridge, cmd_ch, empty_q)
+            assert outcome is .Ok
+        }
+        assert state.session.state is .Paused
+        assert state.storage_commands.is_empty()
+
+        // Resume and consume frames once.
+        let _ = bobine.playback.PlaybackSession.resume(mut state.session)
+        state.phase_paused = false
+        state.audio_pending = .None
+        let gen: u64 = state.session.generation
+        let snap = PlayerShared {
+            generation: gen
+            audio_opened: true
+            start_anchor_known: true
+            device_frames_consumed: 1_024u64
+            frames_played: 1_024u64
+            sample_rate: 48_000u32
+            last_update_mono_ns: now_ns
+        }
+        let empty_pic: Option<BoundedQueue<PlayerPictureItem>> = .None
+        let _ = player_playback_step(mut runner, mut state, bridge, empty_pic, snap)
+        player_release_optional_pic_queue(move empty_pic)
+        player_release_optional_queue(move empty_q)
+        std.sync.Channel.release(move cmd_ch)
+        std.sync.Shared.release_mutex<PlayerShared>(move bridge)
+        runner.close()
+
+        queue_test_flush_worker(mut state, fresh_cfg)
+        let fresh_store = bobine.storage.BobineStore.open(
+            .Persistent(std.path.join(fresh_profile, "bobine.sqlite")),
+        )?
+        defer bobine.storage.BobineStore.close(move fresh_store)
+        let fresh_hist = fresh_store.list_history(10)?
+        assert fresh_hist.len() == 1u64
+        assert fresh_hist[0u64].play_count == 1
+    }
+}
+
+@timeout(ms: 15000)
+test "TogglePause after unconfirmed seek persists last played position instead of clock" {
+    provide { ui.WindowHost, std.sys.HostTelemetry.Live } {
+        let state = v6_make_storage_state(false, true, .Some(12_000_000_000u64), "test.flac")
+        let played_ns: i64 = 115_000_000i64
+        state.last_played_resume_ns = .Some(played_ns)
+        let now_ns: u64 = std.perf.now_ns()
+        let clk = player_make_media_clock(10_000_000_000i64, now_ns, 48_000u32, .MonotonicFallback)
+        clk.paused = false
+        state.clock = clk
+        state.pending_toggle_pause = true
+
+        let bridge = std.sync.Shared.new_mutex<PlayerShared>(PlayerShared {
+            generation: state.session.generation
+            audio_opened: true
+        })
+        let cmd_ch = std.sync.Channel.new<PlayerAudioCmd>(4u64)
+        let empty_q: Option<BoundedQueue<PlayerPacket>> = .None
+        let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+        let wake = bobine.audio.FakeWakeState.new()
+        provide { bobine.audio.AudioWake.Fake(move wake) } {
+            let outcome = player_process_pending_actions(runner, mut state, bridge, cmd_ch, empty_q)
+            assert outcome is .Ok
+        }
+        player_release_optional_queue(move empty_q)
+        std.sync.Channel.release(move cmd_ch)
+        std.sync.Shared.release_mutex<PlayerShared>(move bridge)
+        runner.close()
+
+        assert state.storage_commands.len() == 2u64
+        assert state.storage_commands[0u64] is .Resume { position_ns, .. } && position_ns == played_ns
+        assert state.storage_commands[1u64] is .History { position_ns, count_play, .. }
+            && position_ns == played_ns && !count_play
+    }
+}
+
+@timeout(ms: 15000)
+test "paused seek past EOF on close and replace persists played position instead of target" {
+    provide {
+        std.os.Libc, std.sys.Stdio.Null, std.sys.SystemFs, std.sys.Random.Fixed,
+        std.sys.SystemEnv, std.sys.Clock.Live, ui.WindowHost, std.tasks.PoolTasks,
+        std.sys.HostTelemetry.Live, bobine.codec.FfmpegRaw,
+        bobine.browser.DirReader.Memory(bobine.browser.MemoryDirTree { dirs: [] }),
+    } {
+        // Direct exit-flush check: normal exit and failure both keep last_played_resume_ns.
+        let unit = v6_make_storage_state(false, true, .Some(1_500_000_000u64), "unit.flac")
+        unit.last_played_resume_ns = .Some(115_000_000i64)
+        unit.clock.last_media_ns = 10_000_000_000i64
+        player_flush_resume_on_exit(mut unit, false)
+        assert unit.storage_commands.len() == 2u64
+        assert unit.storage_commands[0u64] is .Resume { position_ns, .. }
+            && position_ns == 115_000_000i64
+        assert unit.storage_commands[1u64] is .History { position_ns, .. }
+            && position_ns == 115_000_000i64
+
+        let temp = std.test.TempDir.with_prefix("bobine-v6-flush-seek")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let flac_file: str = temp.join("unknown1500.flac")?
+        std.sys.Fs.write(flac_file, v5_make_1500ms_flac(0u64))?
+        let os_unknown = std.path.OsPath.from_str(flac_file)
+        let os_known = std.path.OsPath.from_str(LOSSLESS_V3_FLAC_16_STEREO)
+        let os_wav = std.path.OsPath.from_str("fixtures/reference-pcm16-stereo.wav")
+
+        // Unknown-duration 1.5 s FLAC: play ~115 ms -> pause -> seek to 10 s -> close / replace.
+        let p_unk_close: str = temp.join("unk-close")?
+        let unk_probe = player_probe_film(os_unknown, "")?
+        let .Some(unk_id) = unk_probe.file_identity else { fail PlayerError.InvalidConfig }
+        let unk_key = std.bytes.Bytes.new()
+        unk_key.push_bytes(os_unknown.view_of())
+        let _ = run_player_fake_headless(PlayerConfig {
+            path: os_unknown.clone()
+            ffmpeg_lib_dir: ""
+            config_dir: p_unk_close.clone()
+            data_dir: p_unk_close.clone()
+            no_resume: true
+            headless: true
+            pause_at_ms: 115u64
+            pause_ms: 800u64
+            seek_at_ms: 200u64
+            seek_target_ns: .Some(10_000_000_000i64)
+            duration_ms: 400u64
+        })?
+        v6_assert_resume_in_range(p_unk_close, unk_key, unk_id, 1i64, 1_400_000_000i64)?
+
+        let p_unk_rep: str = temp.join("unk-rep")?
+        let rep_unk = run_player_fake_headless(PlayerConfig {
+            path: os_unknown
+            second_path: .Some(os_wav.clone())
+            open_second_at_ms: 280u64
+            ffmpeg_lib_dir: ""
+            config_dir: p_unk_rep.clone()
+            data_dir: p_unk_rep.clone()
+            no_resume: true
+            headless: true
+            pause_at_ms: 115u64
+            pause_ms: 800u64
+            seek_at_ms: 200u64
+            seek_target_ns: .Some(10_000_000_000i64)
+            duration_ms: 500u64
+        })?
+        assert rep_unk.second_open_succeeded
+        v6_assert_resume_in_range(p_unk_rep, unk_key, unk_id, 1i64, 1_400_000_000i64)?
+
+        // Known-duration 1.5 s FLAC: play ~115 ms -> pause -> seek to EOF -> close / replace.
+        let p_kn_close: str = temp.join("kn-close")?
+        let kn_probe = player_probe_film(os_known, "")?
+        let .Some(kn_id) = kn_probe.file_identity else { fail PlayerError.InvalidConfig }
+        let kn_key_state = player_transport_test_state(false)
+        let kn_cfg = PlayerConfig {
+            path: os_known.clone()
+            ffmpeg_lib_dir: ""
+            config_dir: p_kn_close.clone()
+            data_dir: p_kn_close.clone()
+        }
+        let _ = queue_test_restore_worker(mut kn_key_state, kn_cfg, move kn_probe)
+        let kn_key = std.bytes.Bytes.new()
+        kn_key.push_bytes(kn_key_state.storage_file.view_of())
+
+        let _ = run_player_fake_headless(PlayerConfig {
+            path: os_known.clone()
+            ffmpeg_lib_dir: ""
+            config_dir: p_kn_close.clone()
+            data_dir: p_kn_close.clone()
+            no_resume: true
+            headless: true
+            pause_at_ms: 115u64
+            pause_ms: 800u64
+            seek_at_ms: 200u64
+            seek_target_ns: .Some(1_500_000_000i64)
+            duration_ms: 400u64
+        })?
+        v6_assert_resume_in_range(p_kn_close, kn_key, kn_id, 1i64, 1_400_000_000i64)?
+
+        let p_kn_rep: str = temp.join("kn-rep")?
+        let rep_kn = run_player_fake_headless(PlayerConfig {
+            path: os_known
+            second_path: .Some(os_wav)
+            open_second_at_ms: 280u64
+            ffmpeg_lib_dir: ""
+            config_dir: p_kn_rep.clone()
+            data_dir: p_kn_rep.clone()
+            no_resume: true
+            headless: true
+            pause_at_ms: 115u64
+            pause_ms: 800u64
+            seek_at_ms: 200u64
+            seek_target_ns: .Some(1_500_000_000i64)
+            duration_ms: 500u64
+        })?
+        assert rep_kn.second_open_succeeded
+        v6_assert_resume_in_range(p_kn_rep, kn_key, kn_id, 1i64, 1_400_000_000i64)?
+    }
+}
+
+@timeout(ms: 15000)
+test "unknown-duration silent FLAC seek past end does not persist seek target as resume" {
+    provide { ui.WindowHost } {
+        let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+        defer runner.close()
+
+        // While silent_audio_end_ns is unknown, progress is deferred.
+        let state = v6_make_storage_state(false, true, .None, "unknown.flac")
+        state.active_audio_track = .None
+        state.audio_worker_stopped = true
+        state.seek_target_this_epoch_ns = .Some(360_000_000_000i64)
+        let now_ns: u64 = std.perf.now_ns()
+        let clk = player_make_media_clock(360_001_000_000i64, now_ns, 48_000u32, .MonotonicFallback)
+        clk.paused = false
+        state.clock = clk
+        let gen: u64 = state.session.generation
+        let snap_wait = PlayerShared { generation: gen, silent_audio_end_ns: .None }
+        let bridge = std.sync.Shared.new_mutex<PlayerShared>(snap_wait.clone())
+        defer std.sync.Shared.release_mutex<PlayerShared>(move bridge)
+        let empty_pic: Option<BoundedQueue<PlayerPictureItem>> = .None
+        let _ = player_playback_step(mut runner, mut state, bridge, empty_pic, snap_wait)
+        assert state.last_played_resume_ns.is_none()
+        assert state.storage_commands.is_empty()
+
+        // Once end_ns <= target arrives, eof_from_seek latches without saving 360 s.
+        let snap_past = PlayerShared { generation: gen, silent_audio_end_ns: .Some(240_000_000_000i64) }
+        let _ = player_playback_step(mut runner, mut state, bridge, empty_pic, snap_past)
+        assert state.eof_from_seek
+        assert state.last_played_resume_ns.is_none()
+        assert state.storage_commands.is_empty()
+
+        // A valid seek (end_ns > target) clears the pending target and records progress.
+        let valid = v6_make_storage_state(false, true, .None, "unknown.flac")
+        valid.active_audio_track = .None
+        valid.audio_worker_stopped = true
+        valid.seek_target_this_epoch_ns = .Some(100_000_000_000i64)
+        let vclk = player_make_media_clock(100_001_000_000i64, now_ns, 48_000u32, .MonotonicFallback)
+        vclk.paused = false
+        valid.clock = vclk
+        let vgen: u64 = valid.session.generation
+        let snap_ok = PlayerShared { generation: vgen, silent_audio_end_ns: .Some(240_000_000_000i64) }
+        let _ = player_playback_step(mut runner, mut valid, bridge, empty_pic, snap_ok)
+        player_release_optional_pic_queue(move empty_pic)
+        assert valid.seek_target_this_epoch_ns.is_none()
+        assert valid.last_played_resume_ns is .Some(p)
+            && p >= 100_000_000_000i64 && p < 240_000_000_000i64
+    }
+}
+
+@timeout(ms: 15000)
+test "video-only tail past shorter audio records resume and increments play count" {
+    provide {
+        std.os.Libc, std.sys.Stdio.Null, std.sys.SystemFs, std.sys.Random.Fixed,
+        std.sys.SystemEnv, std.sys.Clock.Live, ui.WindowHost, std.tasks.PoolTasks,
+        std.sys.HostTelemetry.Live, bobine.codec.FfmpegRaw,
+        bobine.browser.DirReader.Memory(bobine.browser.MemoryDirTree { dirs: [] }),
+    } {
+        let temp = std.test.TempDir.with_prefix("bobine-v6-video-tail")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let profile: str = temp.join("profile")?
+        let cfg = PlayerConfig {
+            path: std.path.OsPath.from_str("fixtures/reference-h264-aac.mkv")
+            ffmpeg_lib_dir: ""
+            config_dir: profile.clone()
+            data_dir: profile.clone()
+        }
+        let state = v6_make_storage_state(true, true, .Some(12_000_000_000u64), "tail.mkv")
+        state.audio_worker_stopped = false
+        state.session.audio_silent_fallback = false
+        state.audio_eof = true
+        state.video_eof = false
+        state.gen_frames_rendered = 0u64
+        let now_ns: u64 = std.perf.now_ns()
+        let clk = player_make_media_clock(6_000_000_000i64, now_ns, 48_000u32, .MonotonicFallback)
+        clk.paused = false
+        state.clock = clk
+
+        let gen: u64 = state.session.generation
+        let snap = PlayerShared {
+            generation: gen
+            audio_opened: true
+            audio_eof: true
+            device_frames_consumed: 0u64
+        }
+        let bridge = std.sync.Shared.new_mutex<PlayerShared>(snap.clone())
+        defer std.sync.Shared.release_mutex<PlayerShared>(move bridge)
+        let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+        defer runner.close()
+        let empty_pic: Option<BoundedQueue<PlayerPictureItem>> = .None
+
+        // No rendered video frame and no consumed audio frames -> no progress yet.
+        let _ = player_playback_step(mut runner, mut state, bridge, empty_pic, snap)
+        assert state.last_played_resume_ns.is_none()
+        assert !state.history_play_counted
+
+        // Once video renders a frame in the audio-free tail, progress and play count record.
+        state.gen_frames_rendered = 1u64
+        let _ = player_playback_step(mut runner, mut state, bridge, empty_pic, snap)
+        player_release_optional_pic_queue(move empty_pic)
+        assert state.last_played_resume_ns is .Some(p) && p >= 6_000_000_000i64
+        assert state.history_play_counted
+        assert v6_has_resume_edit(state.storage_commands.view_of(), 6_000_000_000i64)
+
+        queue_test_flush_worker(mut state, cfg)
+        let store = bobine.storage.BobineStore.open(
+            .Persistent(std.path.join(profile, "bobine.sqlite")),
+        )?
+        defer bobine.storage.BobineStore.close(move store)
+        let hist = store.list_history(10)?
+        assert hist.len() == 1u64
+        assert hist[0u64].play_count == 1
+    }
+}
+
+test "startup silent fallback anchors clock so history and periodic resume run" {
+    provide { ui.WindowHost } {
+        let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+        defer runner.close()
+        let now_ns: u64 = std.perf.now_ns()
+
+        // Buffering branch of player_fail_audio_startup.
+        let buf_state = player_transport_test_state(false)
+        buf_state.has_film = true
+        buf_state.has_video = true
+        buf_state.has_audio = true
+        buf_state.duration_ns = .Some(12_000_000_000u64)
+        buf_state.storage_file = std.path.OsPath.from_str("buf.mkv")
+        buf_state.display_path = "buf.mkv"
+        buf_state.current_file_identity = .Some(bobine.storage.FileIdentity {
+            dev: 1u64
+            ino: 2u64
+            size: 1024u64
+            mtime_ns: 1i64
+        })
+        buf_state.clock_anchored = false
+        let open_id: u64 = bobine.playback.begin_open(mut buf_state.session)
+        let _ = bobine.playback.probe_succeeded(mut buf_state.session, open_id, 0i64)
+        assert buf_state.session.state is .Buffering
+        let buf_bridge = std.sync.Shared.new_mutex<PlayerShared>(PlayerShared {
+            generation: buf_state.session.generation
+            audio_opened: true
+        })
+        defer std.sync.Shared.release_mutex<PlayerShared>(move buf_bridge)
+        let empty_q1: Option<BoundedQueue<PlayerPacket>> = .None
+        let wake1 = bobine.audio.FakeWakeState.new()
+        provide { bobine.audio.AudioWake.Fake(move wake1) } {
+            let res = player_fail_audio_startup(
+                mut buf_state, buf_bridge, empty_q1, .AudioUnavailable, now_ns,
+            )
+            assert res is .Ok
+        }
+        player_release_optional_queue(move empty_q1)
+        assert buf_state.clock_anchored
+        assert buf_state.session.audio_silent_fallback
+        let bclk = player_make_media_clock(6_000_000_000i64, now_ns, 48_000u32, .MonotonicFallback)
+        bclk.paused = false
+        buf_state.clock = bclk
+        buf_state.gen_frames_rendered = 1u64
+        let empty_pic1: Option<BoundedQueue<PlayerPictureItem>> = .None
+        let _ = player_playback_step(mut runner, mut buf_state, buf_bridge, empty_pic1, PlayerShared {})
+        player_release_optional_pic_queue(move empty_pic1)
+        assert buf_state.history_play_counted
+        assert v6_has_resume_edit(buf_state.storage_commands.view_of(), 6_000_000_000i64)
+
+        // Direct player_enter_silent_fallback.
+        let fb_state = v6_make_storage_state(true, true, .Some(12_000_000_000u64), "fb.mkv")
+        fb_state.clock_anchored = false
+        let fb_bridge = std.sync.Shared.new_mutex<PlayerShared>(PlayerShared {
+            generation: fb_state.session.generation
+        })
+        defer std.sync.Shared.release_mutex<PlayerShared>(move fb_bridge)
+        let empty_q2: Option<BoundedQueue<PlayerPacket>> = .None
+        let wake2 = bobine.audio.FakeWakeState.new()
+        provide { bobine.audio.AudioWake.Fake(move wake2) } {
+            player_enter_silent_fallback(mut fb_state, fb_bridge, empty_q2, now_ns)
+        }
+        player_release_optional_queue(move empty_q2)
+        assert fb_state.clock_anchored
+        assert fb_state.session.audio_silent_fallback
+        let fclk = player_make_media_clock(6_000_000_000i64, now_ns, 48_000u32, .MonotonicFallback)
+        fclk.paused = false
+        fb_state.clock = fclk
+        fb_state.gen_frames_rendered = 1u64
+        let empty_pic2: Option<BoundedQueue<PlayerPictureItem>> = .None
+        let _ = player_playback_step(mut runner, mut fb_state, fb_bridge, empty_pic2, PlayerShared {})
+        player_release_optional_pic_queue(move empty_pic2)
+        assert fb_state.history_play_counted
+        assert v6_has_resume_edit(fb_state.storage_commands.view_of(), 6_000_000_000i64)
+    }
+}
+
+test "track switch after seek-to-EOF preserves eof_from_seek without queue advance" {
+    provide { ui.WindowHost } {
+        let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+        defer runner.close()
+        let now_ns = std.perf.now_ns()
+
+        let durs: [Option<u64>] = [.Some(1_500_000_000u64), .None]
+        for dur in durs {
+            let state = v6_make_storage_state(false, true, dur, "track1.flac")
+            let next_path = std.path.OsPath.from_str("/tmp/bobine-next.wav")
+            assert state.queue.set_items([
+                bobine.queue.QueueItem.from_path(state.storage_file),
+                bobine.queue.QueueItem.from_path(next_path),
+            ])
+            state.queue.auto_advance = true
+            state.eof_from_seek = true
+            state.seek_target_this_epoch_ns = .Some(3_000_000_000i64)
+            let gen = state.session.generation
+            assert bobine.playback.report_eof_input(mut state.session, gen)
+            let clk = player_make_media_clock(1_500_000_000i64, now_ns, 48_000u32, .AudioMaster)
+            clk.paused = false
+            state.clock = clk
+            state.video_eof = true
+            state.audio_eof = true
+
+            // First drain completion at seek-to-EOF must keep eof_from_seek set and not advance.
+            let _ = player_check_drain_end(runner, mut state, false)
+            assert state.reached_ended
+            assert state.eof_from_seek
+            assert state.queue_pending_open.is_none()
+
+            // Switching to Off (Silent) at terminal position keeps eof_from_seek and still does not advance.
+            let bridge = std.sync.Shared.new_mutex<PlayerShared>(PlayerShared {
+                generation: state.session.generation
+            })
+            defer std.sync.Shared.release_mutex<PlayerShared>(move bridge)
+            state.pending_audio_track = .Some(.Off)
+            let switched = player_apply_pending_audio_track(mut state, bridge)
+            assert switched.is_some()
+            assert state.eof_from_seek
+            let gen2 = state.session.generation
+            assert bobine.playback.complete_seek(mut state.session, gen2, 1_500_000_000i64)
+            assert bobine.playback.report_eof_input(mut state.session, gen2)
+            let _ = player_check_drain_end(runner, mut state, false)
+            assert state.queue_pending_open.is_none()
+        }
+    }
+}
+
+test "seek to known EOF excludes progress recording on silent FLAC, WAV, and video" {
+    provide { ui.WindowHost } {
+        let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+        defer runner.close()
+        let now_ns = std.perf.now_ns()
+
+        // Silent FLAC sought to known EOF must not record history or overwrite resume.
+        let sflac = v6_make_storage_state(false, false, .Some(1_500_000_000u64), "silent.flac")
+        sflac.eof_from_seek = true
+        sflac.last_played_resume_ns = .Some(810_000_000i64)
+        let sclk = player_make_media_clock(1_500_000_000i64, now_ns, 48_000u32, .MonotonicFallback)
+        sclk.paused = false
+        sflac.clock = sclk
+        let sbridge = std.sync.Shared.new_mutex<PlayerShared>(PlayerShared {
+            generation: sflac.session.generation
+        })
+        defer std.sync.Shared.release_mutex<PlayerShared>(move sbridge)
+        let empty_pic1: Option<BoundedQueue<PlayerPictureItem>> = .None
+        let _ = player_playback_step(mut runner, mut sflac, sbridge, empty_pic1, PlayerShared {})
+        player_release_optional_pic_queue(move empty_pic1)
+        assert !sflac.history_play_counted
+        assert sflac.last_played_resume_ns == .Some(810_000_000i64)
+        assert sflac.storage_commands.is_empty()
+
+        // Video sought to known EOF with rendered tail frame and zero audio must not record 6000 ms.
+        let vid = v6_make_storage_state(true, true, .Some(6_000_000_000u64), "tail.mkv")
+        vid.eof_from_seek = true
+        vid.audio_eof = true
+        vid.gen_frames_rendered = 1u64
+        let vclk = player_make_media_clock(6_000_000_000i64, now_ns, 48_000u32, .AudioMaster)
+        vclk.paused = false
+        vid.clock = vclk
+        let vbridge = std.sync.Shared.new_mutex<PlayerShared>(PlayerShared {
+            generation: vid.session.generation
+        })
+        defer std.sync.Shared.release_mutex<PlayerShared>(move vbridge)
+        let empty_pic2: Option<BoundedQueue<PlayerPictureItem>> = .None
+        let _ = player_playback_step(mut runner, mut vid, vbridge, empty_pic2, PlayerShared {})
+        player_release_optional_pic_queue(move empty_pic2)
+        assert !vid.history_play_counted
+        assert vid.last_played_resume_ns.is_none()
+        assert vid.storage_commands.is_empty()
+    }
+}
+
+test "natural EOF clears last_played_resume_ns so failed replay does not resurrect resume" {
+    provide { ui.WindowHost } {
+        let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+        defer runner.close()
+        let now_ns = std.perf.now_ns()
+
+        let state = v6_make_storage_state(false, true, .None, "short800.flac")
+        state.last_played_resume_ns = .Some(801_000_000i64)
+        state.last_saved_resume_ns = 801_000_000i64
+        let gen = state.session.generation
+        assert bobine.playback.report_eof_input(mut state.session, gen)
+        let clk = player_make_media_clock(801_000_000i64, now_ns, 48_000u32, .AudioMaster)
+        clk.paused = false
+        state.clock = clk
+        state.video_eof = true
+        state.audio_eof = true
+
+        let _ = player_check_drain_end(runner, mut state, false)
+        assert state.reached_ended
+        assert state.last_played_resume_ns.is_none()
+        assert v6_has_resume_edit(state.storage_commands.view_of(), 0i64)
+
+        // Simulate a replay that fails before any frame plays: flush must not restore 801 ms.
+        state.storage_commands.clear()
+        state.reached_ended = false
+        player_flush_resume_on_exit(mut state, true)
+        assert state.storage_commands.is_empty()
+    }
+}
