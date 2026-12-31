@@ -117,3 +117,37 @@ ffmpeg -hide_banner -loglevel error -y \
 	-metadata "ARTIST=Bobine CC0" \
 	-metadata "ALBUM=Format Fixtures" \
 	"$out_dir/reference-stereo.opus"
+
+# 9. MP3 48 kHz stereo 32 kbps CBR with 64 kbps LAME Info frame (bit-reservoir & fallback tests).
+ffmpeg -hide_banner -loglevel error -y \
+	-i "$work/src.wav" \
+	-threads 1 \
+	-fflags +bitexact -flags:a +bitexact \
+	-c:a libmp3lame -b:a 32k -ar 48000 -ac 2 \
+	"$out_dir/reference-cbr32.mp3"
+
+# 10. MP3 48 kHz stereo 32 kbps CBR untagged (no ID3v2, no Xing/Info header).
+ffmpeg -hide_banner -loglevel error -y \
+	-i "$work/src.wav" \
+	-threads 1 \
+	-fflags +bitexact -flags:a +bitexact \
+	-write_xing 0 -id3v2_version 0 \
+	-c:a libmp3lame -b:a 32k -ar 48000 -ac 2 \
+	"$out_dir/reference-cbr32-untagged.mp3"
+
+# 11. Ogg Vorbis 48 kHz stereo high-quality (-q:a 9) for >255-byte multi-page packet tests.
+ffmpeg -hide_banner -loglevel error -y \
+	-i "$work/src.wav" \
+	-threads 1 \
+	-fflags +bitexact -flags:a +bitexact \
+	-c:a libvorbis -q:a 9 -ar 48000 -ac 2 \
+	-serial_offset 1 \
+	"$out_dir/reference-vorbis-q9.ogg"
+
+# 12. VP9 + 2.5 ms Opus stereo in WebM (120-sample Opus frame grid tests).
+ffmpeg -hide_banner -loglevel error -y \
+	-i "$out_dir/reference-vp9-opus.webm" \
+	-threads 1 \
+	-fflags +bitexact -flags:a +bitexact \
+	-c:v copy -c:a libopus -frame_duration 2.5 \
+	"$out_dir/reference-vp9-opus25.webm"
