@@ -2,12 +2,13 @@ namespace bobine.subtitles
 
 pub struct SubtitleIndex {
     priv cues: Vec<SubtitleCue>
+    priv lower_texts: Vec<str>
     priv max_end_ns: Vec<i64>
     priv end_times: Vec<i64>
     priv positions: Vec<u64>
 }
 
-pub fn SubtitleIndex.new(move cues: Vec<SubtitleCue>) -> SubtitleIndex {
+pub fn SubtitleIndex.new(move cues: Vec<SubtitleCue>, cache_lowercase: bool = true) -> SubtitleIndex {
     cues.sort_by { a, b => {
         if a.start_ns != b.start_ns {
             a.start_ns.cmp(b.start_ns)
@@ -18,11 +19,15 @@ pub fn SubtitleIndex.new(move cues: Vec<SubtitleCue>) -> SubtitleIndex {
         }
     } }
 
+    let lower_texts: Vec<str> = if cache_lowercase { Vec.with_capacity(cues.len()) } else { [] }
     let ends: Vec<i64> = []
     let end_times: Vec<i64> = []
     let positions = Vec.filled<u64>(cues.len(), cues.len())
     let latest = std.i64.MIN
     for i in 0..cues.len() {
+        if cache_lowercase {
+            lower_texts.push(std.text.lower(cues[i].plain_text))
+        }
         latest = std.num.max(latest, cues[i].end_ns)
         ends.push(latest)
         end_times.push(cues[i].end_ns)
@@ -30,7 +35,25 @@ pub fn SubtitleIndex.new(move cues: Vec<SubtitleCue>) -> SubtitleIndex {
         if id > 0 && id <= cues.len() { positions[id - 1] = i }
     }
     end_times.sort()
-    SubtitleIndex { cues, max_end_ns: ends, end_times, positions }
+    SubtitleIndex { cues, lower_texts, max_end_ns: ends, end_times, positions }
+}
+
+pub fn SubtitleIndex.drop_lower_cache(mut index: SubtitleIndex) {
+    index.lower_texts = []
+}
+
+pub fn SubtitleIndex.retained_text_bytes(index: SubtitleIndex) -> u64 {
+    let total: u64 = 0u64
+    for cue in index.cues {
+        total = std.u64.saturating_add(total, cue.plain_text.len())
+        for span in cue.spans {
+            total = std.u64.saturating_add(total, span.text.len())
+        }
+    }
+    for lower in index.lower_texts {
+        total = std.u64.saturating_add(total, lower.len())
+    }
+    total
 }
 
 priv fn source_time(media_time_ns: i64, delay_ms: i64) -> i64 {
@@ -56,6 +79,10 @@ pub fn SubtitleIndex.next_change_ns(index: SubtitleIndex, now: i64, delay_ms: i6
 
 pub fn SubtitleIndex.cue_view(index: SubtitleIndex) -> [SubtitleCue] {
     index.cues.view_of()
+}
+
+pub fn SubtitleIndex.lower_view(index: SubtitleIndex) -> [str] {
+    index.lower_texts.view_of()
 }
 
 pub fn SubtitleIndex.active_cue_indices_into(
@@ -110,11 +137,15 @@ priv fn next_cue_at(index: SubtitleIndex, media_time_ns: i64, delay_ms: i64) -> 
 
 priv fn search_cues(index: SubtitleIndex, query: str) -> Vec<u64> {
     let needle = std.text.lower(query)
+    let has_prelowered = index.lower_texts.len() == index.cues.len()
     let ids: Vec<u64> = []
-    for cue in index.cues {
-        if needle.is_empty() || std.text.lower(cue.plain_text).contains(needle) {
-            ids.push(cue.id)
+    for i in 0..index.cues.len() {
+        let hit = needle.is_empty() || if has_prelowered {
+            index.lower_texts[i].contains(needle)
+        } else {
+            std.text.lower(index.cues[i].plain_text).contains(needle)
         }
+        if hit { ids.push(index.cues[i].id) }
     }
     ids
 }

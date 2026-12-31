@@ -1,0 +1,174 @@
+namespace bobine.playback
+
+priv fn perf_cues_10k() -> Vec<bobine.subtitles.SubtitleCue> {
+    let cues: Vec<bobine.subtitles.SubtitleCue> = Vec.with_capacity(10_000)
+    for i in 0..10_000u64 {
+        let text = match i % 5u64 {
+            0u64 => "On se retrouve sur le quai du café demain matin ?"
+            1u64 => "Où est passé le dernier train pour Lyon ?"
+            2u64 => "次の駅で待ってください、遅れます。"
+            3u64 => "The morning train arrives at platform nine."
+            _ => "Dialogue line without matching keywords here."
+        }
+        let start = i.to_i64() * 1_000_000_000i64
+        cues.push(bobine.subtitles.SubtitleCue {
+            id: i + 1u64
+            start_ns: start
+            end_ns: start + 800_000_000i64
+            plain_text: text.clone()
+        })
+    }
+    cues
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn filter_cues_warmed(
+    mut state: StudyState,
+    track_key: str,
+    cues: [bobine.subtitles.SubtitleCue],
+    lower_texts: [str],
+    needle: str,
+    bookmarks: Set<u64>,
+    mut matches: Vec<u64>,
+) {
+    study_filter_cues_needle_into(mut state, track_key, cues, lower_texts, needle, bookmarks, mut matches)
+}
+
+test "warmed dialogue search over precomputed lowercase index allocates zero bytes" {
+    let index = bobine.subtitles.SubtitleIndex.new(perf_cues_10k())
+    let cues = index.cue_view()
+    let lowers = index.lower_view()
+    let bookmarks: Set<u64> = Set.new()
+    let matches: Vec<u64> = Vec.with_capacity(2_000)
+    let state = StudyState {
+        selected_track_key: "fr"
+        selected_cue_id: .Some(1u64)
+        query: "QUAI"
+    }
+
+    // Warm the query once so match retention and buffer capacity are steady.
+    study_filter_cues_into(mut state, "fr", cues, lowers, bookmarks, mut matches)
+    assert matches.len() == 2_000u64
+
+    for q in ["quai", "OÙ", "café", "駅", "待って", "platform", "zzzzmissing"] {
+        let needle = std.text.lower(q)
+        filter_cues_warmed(mut state, "fr", cues, lowers, needle, bookmarks, mut matches)
+        let expected: u64 = if q == "zzzzmissing" { 0u64 } else { 2_000u64 }
+        assert matches.len() == expected
+
+        state.query = q.clone()
+        let a0 = std.perf.heap_allocs()
+        let c0 = std.perf.buffer_copies()
+        study_filter_cues_into(mut state, "fr", cues, lowers, bookmarks, mut matches)
+        let allocs = std.perf.heap_allocs() - a0
+        let copies = std.perf.buffer_copies() - c0
+        assert allocs <= 2u64
+        assert copies == 0u64
+        assert matches.len() == expected
+    }
+}
+
+test "warmed dialogue search with 68-byte external key retains loses and regains selection at zero allocs" {
+    let ext_key = "ext:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    assert ext_key.len() == 68u64
+    let index = bobine.subtitles.SubtitleIndex.new(perf_cues_10k())
+    let cues = index.cue_view()
+    let lowers = index.lower_view()
+    let bookmarks: Set<u64> = Set.new()
+    let matches: Vec<u64> = Vec.with_capacity(2_000)
+    let state = StudyState {
+        selected_track_key: ext_key.clone()
+        selected_cue_id: .Some(1u64)
+    }
+
+    // Exercise retaining, losing (no match), and regaining selection with a heap-backed key.
+    let needle_hit = std.text.lower("quai")
+    let needle_miss = std.text.lower("zzzzmissing")
+    let needle_other = std.text.lower("platform")
+    filter_cues_warmed(mut state, ext_key, cues, lowers, needle_hit, bookmarks, mut matches)
+    assert matches.len() == 2_000u64 && state.selected_cue_id == .Some(1u64)
+    filter_cues_warmed(mut state, ext_key, cues, lowers, needle_miss, bookmarks, mut matches)
+    assert matches.is_empty() && state.selected_cue_id.is_none()
+    filter_cues_warmed(mut state, ext_key, cues, lowers, needle_other, bookmarks, mut matches)
+    assert matches.len() == 2_000u64 && state.selected_cue_id == .Some(4u64)
+    filter_cues_warmed(mut state, ext_key, cues, lowers, needle_hit, bookmarks, mut matches)
+    assert matches.len() == 2_000u64 && state.selected_cue_id == .Some(1u64)
+    assert state.selected_track_key == ext_key
+}
+
+test "10k-cue dialogue search matches French Japanese and English queries within latency budget" {
+    provide { std.sys.SystemStdio } {
+        let index = bobine.subtitles.SubtitleIndex.new(perf_cues_10k())
+        let cues = index.cue_view()
+        let lowers = index.lower_view()
+        let bookmarks: Set<u64> = Set.new()
+        let matches: Vec<u64> = Vec.with_capacity(2_000)
+        let state = StudyState { selected_track_key: "mix", selected_cue_id: .Some(1u64) }
+        let queries = ["quai", "OÙ", "café", "駅", "待って", "platform", "zzzzmissing"]
+        let into_runs: Vec<u64> = []
+        let into_allocs: u64 = 0u64
+        let into_bytes: u64 = 0u64
+        let into_copies: u64 = 0u64
+
+        // Warm up caches before timing.
+        state.query = "quai"
+        study_filter_cues_into(mut state, "mix", cues, lowers, bookmarks, mut matches)
+        assert matches.len() == 2_000u64
+
+        for r in 0..21u64 {
+            let q = queries[r % queries.len()]
+            state.query = q.clone()
+            let a0 = std.perf.heap_allocs()
+            let b0 = std.perf.heap_bytes()
+            let c0 = std.perf.buffer_copies()
+            let t0 = std.perf.now_ns()
+            study_filter_cues_into(mut state, "mix", cues, lowers, bookmarks, mut matches)
+            let t1 = std.perf.now_ns()
+            into_allocs += std.perf.heap_allocs() - a0
+            into_bytes += std.perf.heap_bytes() - b0
+            into_copies += std.perf.buffer_copies() - c0
+            let expected: u64 = if q == "zzzzmissing" { 0u64 } else { 2_000u64 }
+            assert matches.len() == expected
+            if expected > 0u64 {
+                let expected_mod: u64 = match q {
+                    "quai" | "café" => 0u64
+                    "OÙ" => 1u64
+                    "駅" | "待って" => 2u64
+                    _ => 3u64
+                }
+                assert (cues[matches[0]].id - 1u64) % 5u64 == expected_mod
+                assert (cues[matches[1_999]].id - 1u64) % 5u64 == expected_mod
+            }
+            into_runs.push(t1 - t0)
+        }
+        into_runs.sort()
+        let n = into_runs.len()
+        std.sys.Stdio.eprintln("dialogue_search_10k: path=study_filter_cues_into n=${n} min_us=${into_runs[0] / 1000u64} med_us=${into_runs[n / 2u64] / 1000u64} worst_us=${into_runs[n - 1u64] / 1000u64} total_allocs=${into_allocs} total_bytes=${into_bytes} total_copies=${into_copies}")
+
+        let needle_runs: Vec<u64> = []
+        let needle_allocs: u64 = 0u64
+        let needle_bytes: u64 = 0u64
+        let needle_copies: u64 = 0u64
+        for r in 0..21u64 {
+            let needle = std.text.lower(queries[r % queries.len()])
+            let a0 = std.perf.heap_allocs()
+            let b0 = std.perf.heap_bytes()
+            let c0 = std.perf.buffer_copies()
+            let t0 = std.perf.now_ns()
+            study_filter_cues_needle_into(mut state, "mix", cues, lowers, needle, bookmarks, mut matches)
+            let t1 = std.perf.now_ns()
+            let _ = matches.len().black_box()
+            needle_allocs += std.perf.heap_allocs() - a0
+            needle_bytes += std.perf.heap_bytes() - b0
+            needle_copies += std.perf.buffer_copies() - c0
+            needle_runs.push(t1 - t0)
+        }
+        needle_runs.sort()
+        let m = needle_runs.len()
+        std.sys.Stdio.eprintln("dialogue_search_10k: path=study_filter_cues_needle_into n=${m} min_us=${needle_runs[0] / 1000u64} med_us=${needle_runs[m / 2u64] / 1000u64} worst_us=${needle_runs[m - 1u64] / 1000u64} total_allocs=${needle_allocs} total_bytes=${needle_bytes} total_copies=${needle_copies}")
+
+        // Keep debug-mode CI generous; scripts/bench-bobine.sh enforces < 20 ms under --release.
+        assert into_runs[n / 2u64] < 200_000_000u64
+        assert into_runs[n - 1u64] < 500_000_000u64
+    }
+}

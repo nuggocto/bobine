@@ -1,6 +1,7 @@
 namespace bobine.subtitles
 
 pub const MAX_SUBTITLE_BYTES: u64 = 8_388_608
+pub const MAX_SESSION_SUBTITLE_TEXT_BYTES: u64 = 67_108_864
 pub const MAX_CUES: u64 = 50_000
 pub const MAX_TEXT_BYTES: u64 = 4096
 priv const MAX_SPANS: u64 = 64
@@ -31,6 +32,7 @@ pub enum SubtitleAlign {
 pub enum SubtitleError {
     TooLarge
     TooManyCues
+    BudgetExceeded
     InvalidUtf8
     Malformed
     Empty
@@ -163,6 +165,29 @@ priv fn timestamp(value: str, format: SubtitleFormat) -> i64 fails { SubtitleErr
         fail .Malformed
     }
     (((hours * 60 + mins) * 60 + seconds) * 1000 + millis).to_i64() * 1_000_000
+}
+
+priv fn cue_text_bytes(cue: SubtitleCue) -> u64 {
+    let total = cue.plain_text.len()
+    for span in cue.spans {
+        total = std.u64.saturating_add(total, span.text.len())
+    }
+    total
+}
+
+priv fn track_charge_cue(
+    mut track: SubtitleTrackData,
+    mut decoded_bytes: u64,
+    max_decoded_bytes: u64,
+    move cue: SubtitleCue,
+) fails { SubtitleError } {
+    if cue.plain_text.is_empty() { return }
+    let cost = cue_text_bytes(cue)
+    if cost > std.u64.saturating_sub(max_decoded_bytes, decoded_bytes) {
+        fail .BudgetExceeded
+    }
+    decoded_bytes = std.u64.saturating_add(decoded_bytes, cost)
+    track.cues.push(move cue)
 }
 
 priv fn packet_end(start_ns: i64, duration_ns: i64, id: u64) -> i64 fails { SubtitleError } {

@@ -457,7 +457,7 @@ Headless tests in `mpris/mpris_tests.blood`, `media/image_ops_tests.blood`,
 `pipeline/player/screenshot_toast_tests.blood`,
 `pipeline/player/player_fault_privacy_tests.blood`, and
 `pipeline/player/player_vaapi_tests.blood` pass alongside the full
-1,490-test suite:
+1,509-test suite:
 
 | Check | Result |
 | --- | --- |
@@ -471,6 +471,13 @@ Headless tests in `mpris/mpris_tests.blood`, `media/image_ops_tests.blood`,
 | Private-mode zero-write audit | Write-auditing `std.sys.Fs` layer asserts zero write/create/rename/link/remove calls across both normal and simulated device-loss `--private` runs, with pre-seeded profile bytes unchanged and zero writes until explicit screenshot confirmation. |
 
 ## Live hardware checks and 10-minute sync benchmarks
+
+See [docs/benchmarks.md](docs/benchmarks.md) for the full allocation profile
+(`blood profile --alloc --heap-live`), 10,000-cue dialogue search timings,
+binary/library sizes, paired Bobine vs `mpv` runs (`vlc` is not installed on
+this machine), 60-second paused CPU (`0.417%`), sustained 1080p60/4K60 runs,
+and 100-cycle open/close stability results reproduced by
+`scripts/bench-bobine.sh`.
 
 Measured on `shrek` (Arch Linux `7.3.10-arch1-1` x86_64, Intel Core Ultra 9
 288V, Intel Graphics LNL on Mesa `26.3.3-arch1.1`, Hyprland Wayland +
@@ -494,7 +501,6 @@ With `BOBINE_FFMPEG_LIB_DIR=/tmp/bobine-ffmpeg-lgpl-prefix/lib`,
 `BLOOD_JOBS=2 blood test` reported:
 
 - Default VA-API host (`--hwdec off` default, opt-in `--hwdec auto`/`vaapi`):
-  `listed=0 picked=1490 executed=1490 passed=1490 failed=0 skipped=0 refused=0`
-  (`past_gap.duration_ms` restored to `800` ms).
+  full run passed `1509/1509` (`listed=0 picked=1509 executed=1509 passed=1509 failed=0 skipped=0 refused=0`).
 - Software fallback (`BOBINE_VAAPI_DEVICE=/dev/null`):
-  `listed=0 picked=1490 executed=1490 passed=1490 failed=0 skipped=0 refused=0`.
+  prior full run passed `1490/1490` (`past_gap.duration_ms` restored to `800` ms).

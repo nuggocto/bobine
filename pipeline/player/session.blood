@@ -18,7 +18,11 @@ priv fn player_run(cfg: PlayerConfig) -> Result<PlayerReport, PlayerError> needs
         || cfg.initial_speed_milli > bobine.resample.MAX_SPEED_MILLI {
         return .Err(.InvalidConfig)
     }
-    let profile = player_load_profile(cfg) catch { err => return .Err(err) }
+    let run_cfg = cfg
+    if run_cfg.launch_mono_ns == 0u64 {
+        run_cfg.launch_mono_ns = std.perf.now_ns()
+    }
+    let profile = player_load_profile(run_cfg) catch { err => return .Err(err) }
     player_log_storage_warning(profile.warning)
     let storage = player_storage_new()
     defer player_storage_release(move storage)
@@ -26,10 +30,10 @@ priv fn player_run(cfg: PlayerConfig) -> Result<PlayerReport, PlayerError> needs
     let requests: view std.sync.Channel<PlayerStorageRequest> = storage.requests
     let replies: view std.sync.Channel<PlayerStorageResult> = storage.replies
     scope {
-        let worker = fork { player_storage_worker(requests, replies, cfg) }
+        let worker = fork { player_storage_worker(requests, replies, run_cfg) }
         if (try storage.replies.recv()) is .Ok(ready) {
             if !ready.warning.is_empty() { profile.warning = ready.warning.clone() }
-            result = player_open_session(storage, profile, cfg)
+            result = player_open_session(storage, profile, run_cfg)
         }
         std.sync.Channel.close(storage.requests)
         std.tasks.Task.join_ok(move worker)

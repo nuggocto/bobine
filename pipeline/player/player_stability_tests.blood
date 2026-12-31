@@ -1,0 +1,82 @@
+namespace bobine.pipeline
+
+priv fn stability_fd_count() -> Option<u64> needs { std.sys.Fs } {
+    let entries = try std.sys.Fs.list("/proc/self/fd")
+    match entries {
+        .Ok(list) => .Some(list.len())
+        .Err(_) => .None
+    }
+}
+
+priv fn stability_rss_kib() -> Option<u64> needs { std.sys.Fs } {
+    let text: Option<str> = try std.sys.Fs.read_text("/proc/self/statm")
+    let .Some(line) = text else { return .None }
+    let parts = line.trim().split(" ")
+    if parts.len() < 2u64 { return .None }
+    let pages: Option<u64> = try std.num.parse_u64(parts[1u64])
+    match pages {
+        .Some(value) => .Some(value * 4u64)
+        .None => .None
+    }
+}
+
+test "100 open close demux decode release cycles after warmup leak no descriptors or heap" {
+    let wake = bobine.audio.FakeWakeState.new()
+    provide {
+        std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Fixed, bobine.codec.FfmpegRaw,
+        ui.WindowHost, std.sys.HostTelemetry.Live, bobine.audio.AudioWake.Fake(move wake),
+        std.sys.SystemStdio,
+    } {
+        let lib_dir = player_test_env_lib_dir()
+        let ffv1_path = std.path.OsPath.from_str("fixtures/reference-ffv1-pcm.mkv")
+        let h264_path = std.path.OsPath.from_str("fixtures/reference-h264-aac.mkv")
+
+        // 10 warm-up cycles plus 100 full measured cycles (110 total).
+        for i in 0..10u64 {
+            let path: std.path.OsPath = if !lib_dir.is_empty() && i % 2u64 == 0u64 {
+                h264_path
+            } else {
+                ffv1_path
+            }
+            let film = player_probe_film(path, lib_dir)?
+            assert film.has_video
+        }
+
+        let .Some(warmup_fd) = stability_fd_count() else {
+            assert false
+            return
+        }
+        let .Some(warmup_rss_kib) = stability_rss_kib() else {
+            assert false
+            return
+        }
+
+        for i in 10..110u64 {
+            let path: std.path.OsPath = if !lib_dir.is_empty() && i % 2u64 == 0u64 {
+                h264_path
+            } else {
+                ffv1_path
+            }
+            let film = player_probe_film(path, lib_dir)?
+            assert film.has_video
+        }
+
+        let .Some(end_fd) = stability_fd_count() else {
+            assert false
+            return
+        }
+        let .Some(end_rss_kib) = stability_rss_kib() else {
+            assert false
+            return
+        }
+        let delta_fd = end_fd.to_i64() - warmup_fd.to_i64()
+        let delta_rss = end_rss_kib.to_i64() - warmup_rss_kib.to_i64()
+        std.sys.Stdio.eprintln("stability_100_cycles: warmup_rss_kib=${warmup_rss_kib} end_rss_kib=${end_rss_kib} delta_rss_kib=${delta_rss} warmup_fd=${warmup_fd} end_fd=${end_fd} delta_fd=${delta_fd}")
+
+        assert warmup_fd > 0u64
+        assert warmup_rss_kib > 0u64
+        assert end_fd <= warmup_fd + 2u64
+        // Allow modest allocator slab rounding, reject sustained per-cycle growth.
+        assert end_rss_kib <= warmup_rss_kib + 16_384u64
+    }
+}

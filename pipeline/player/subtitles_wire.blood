@@ -1,5 +1,7 @@
 namespace bobine.pipeline
 
+priv const MAX_SESSION_SUBTITLE_TEXT_BYTES: u64 = 67_108_864u64
+
 priv struct PlayerSubtitleTrack {
     data: bobine.subtitles.SubtitleTrackData
     index: bobine.subtitles.SubtitleIndex
@@ -10,6 +12,7 @@ priv struct PlayerSubtitleTrack {
 
 priv struct PlayerSubtitles {
     tracks: Vec<PlayerSubtitleTrack> = []
+    retained_text_bytes: u64 = 0u64
     requested: Option<str> = .None
     external: str = ""
     next_change_ns: Option<i64> = .None
@@ -28,14 +31,90 @@ priv fn subtitle_note(data: bobine.subtitles.SubtitleTrackData) -> str {
     "ASS effects skipped: $effects"
 }
 
-priv fn subtitle_add(mut subs: PlayerSubtitles, move data: bobine.subtitles.SubtitleTrackData) {
-    let note = subtitle_note(data)
-    if !note.is_empty() { subtitle_warning(mut subs, "${data.key} $note") }
-    let index = bobine.subtitles.SubtitleIndex.new(std.mem.take(mut data.cues))
-    subs.tracks.push(PlayerSubtitleTrack { data, index })
+priv fn subtitle_evict_lower_caches(
+    mut subs: PlayerSubtitles,
+    incoming_bytes: u64 = std.u64.MAX,
+    budget_bytes: u64 = 0u64,
+) {
+    for track in mut subs.tracks {
+        if std.u64.saturating_add(subs.retained_text_bytes, incoming_bytes) <= budget_bytes {
+            break
+        }
+        if track.index.lower_view().is_empty() { continue }
+        let before = track.index.retained_text_bytes()
+        track.index.drop_lower_cache()
+        let after = track.index.retained_text_bytes()
+        subs.retained_text_bytes = std.u64.saturating_sub(subs.retained_text_bytes, std.u64.saturating_sub(before, after))
+    }
 }
 
-priv fn subtitle_file(path: std.path.OsPath) -> bobine.subtitles.SubtitleTrackData
+priv fn subtitle_prepare_budget(
+    mut subs: PlayerSubtitles,
+    candidate_size: u64,
+    budget_bytes: u64,
+) -> u64 {
+    let spike = std.u64.saturating_mul(candidate_size, 2u64)
+    if std.u64.saturating_add(subs.retained_text_bytes, spike) > budget_bytes {
+        subtitle_evict_lower_caches(mut subs, spike, budget_bytes)
+    }
+    std.u64.saturating_sub(budget_bytes, subs.retained_text_bytes)
+}
+
+priv fn subtitle_track_text_bytes(data: bobine.subtitles.SubtitleTrackData) -> (u64, u64) {
+    let plain_bytes: u64 = 0u64
+    let span_bytes: u64 = 0u64
+    for cue in data.cues {
+        plain_bytes = std.u64.saturating_add(plain_bytes, cue.plain_text.len())
+        for span in cue.spans {
+            span_bytes = std.u64.saturating_add(span_bytes, span.text.len())
+        }
+    }
+    (plain_bytes, std.u64.saturating_add(plain_bytes, span_bytes))
+}
+
+priv fn subtitle_add(
+    mut subs: PlayerSubtitles,
+    move data: bobine.subtitles.SubtitleTrackData,
+    budget_bytes: u64 = MAX_SESSION_SUBTITLE_TEXT_BYTES,
+) -> bool {
+    let (plain_bytes, cue_text_bytes) = subtitle_track_text_bytes(data)
+
+    // Reserve a conservative 1.5x lowercase expansion plus per-entry string header overhead.
+    let lower_est = std.u64.saturating_add(
+        std.u64.saturating_add(plain_bytes, std.u64.saturating_add(plain_bytes, 1u64) / 2u64),
+        std.u64.saturating_mul(data.cues.len(), 24u64),
+    )
+    let projected = std.u64.saturating_add(subs.retained_text_bytes, std.u64.saturating_add(cue_text_bytes, lower_est))
+    let cache_lowercase = projected <= budget_bytes
+
+    // Drop optional lowercase caches from already-loaded tracks before rejecting a valid track.
+    if std.u64.saturating_add(subs.retained_text_bytes, cue_text_bytes) > budget_bytes {
+        subtitle_evict_lower_caches(mut subs, cue_text_bytes, budget_bytes)
+    }
+    if std.u64.saturating_add(subs.retained_text_bytes, cue_text_bytes) > budget_bytes {
+        subtitle_warning(mut subs, "Skipped ${data.key}: exceeds 64 MiB session subtitle text limit")
+        return false
+    }
+
+    let note = subtitle_note(data)
+    if !note.is_empty() { subtitle_warning(mut subs, "${data.key} $note") }
+
+    let index = bobine.subtitles.SubtitleIndex.new(std.mem.take(mut data.cues), cache_lowercase)
+    let retained = index.retained_text_bytes()
+    if cache_lowercase && std.u64.saturating_add(subs.retained_text_bytes, retained) > budget_bytes {
+        index.drop_lower_cache()
+        retained = index.retained_text_bytes()
+    }
+    subs.retained_text_bytes = std.u64.saturating_add(subs.retained_text_bytes, retained)
+    subs.tracks.push(PlayerSubtitleTrack { data, index })
+    true
+}
+
+priv fn subtitle_file(
+    path: std.path.OsPath,
+    mut subs: PlayerSubtitles,
+    budget_bytes: u64 = MAX_SESSION_SUBTITLE_TEXT_BYTES,
+) -> bobine.subtitles.SubtitleTrackData
     needs { std.sys.Fs, std.sys.Random } fails { PlayerError } {
     let fd = std.sys.Fs.open_os(path, .ReadNonBlock) catch {
         std.sys.IoError { kind, .. } => fail .SubtitleRead { kind }
@@ -45,12 +124,16 @@ priv fn subtitle_file(path: std.path.OsPath) -> bobine.subtitles.SubtitleTrackDa
         std.sys.IoError { kind, .. } => fail .SubtitleRead { kind }
     }
 
+    let remaining = subtitle_prepare_budget(mut subs, bytes.len(), budget_bytes)
+    if !bytes.is_empty() && remaining == 0u64 {
+        fail .SubtitleInvalid { err: .BudgetExceeded }
+    }
     let ext = path.extension() ?? b""
     let suffix = std.text.from_utf8_slice(ext) catch { _ => fail .SubtitleInvalid { err: .Malformed } }
     let parsed = match std.text.ascii_lower_str(suffix) {
-        "srt" => bobine.subtitles.parse_srt(bytes.view_of())
-        "vtt" => bobine.subtitles.parse_vtt(bytes.view_of())
-        "ass" => bobine.subtitles.parse_ass_document(bytes.view_of())
+        "srt" => bobine.subtitles.parse_srt(bytes.view_of(), remaining)
+        "vtt" => bobine.subtitles.parse_vtt(bytes.view_of(), remaining)
+        "ass" => bobine.subtitles.parse_ass_document(bytes.view_of(), remaining)
         _ => fail .SubtitleInvalid { err: .Malformed }
     }
     let data = match move parsed {
@@ -63,38 +146,75 @@ priv fn subtitle_file(path: std.path.OsPath) -> bobine.subtitles.SubtitleTrackDa
     data
 }
 
+priv fn subtitle_add_extracted_tracks(
+    mut subs: PlayerSubtitles,
+    move tracks: Vec<bobine.subtitles.SubtitleTrackData>,
+    budget_bytes: u64,
+) {
+    // Reserve already-parsed sibling tracks so caching an earlier track stays under budget.
+    let unindexed_raw: u64 = 0u64
+    for track in tracks {
+        let (_, raw_bytes) = subtitle_track_text_bytes(track)
+        unindexed_raw = std.u64.saturating_add(unindexed_raw, raw_bytes)
+    }
+    for track in move tracks {
+        let (_, raw_bytes) = subtitle_track_text_bytes(track)
+        unindexed_raw = std.u64.saturating_sub(unindexed_raw, raw_bytes)
+        let track_budget = std.u64.saturating_sub(budget_bytes, unindexed_raw)
+        let _ = subtitle_add(mut subs, move track, track_budget)
+    }
+}
+
 priv fn player_load_subtitles(
     mut demuxer: bobine.demux.MediaDemuxer,
     path: std.path.OsPath,
     explicit: Option<std.path.OsPath>,
     requested: Option<str>,
+    budget_bytes: u64 = MAX_SESSION_SUBTITLE_TEXT_BYTES,
 ) -> PlayerSubtitles needs { std.sys.Fs, std.sys.Random, bobine.io.MediaReader } fails { PlayerError } {
     let subs = PlayerSubtitles {}
-    match move bobine.demux.media_extract_subtitle_tracks(mut demuxer) {
-        .Ok(tracks) => {
-            for track in move tracks { subtitle_add(mut subs, move track) }
-        }
+    match move bobine.demux.media_extract_subtitle_tracks(mut demuxer, budget_bytes) {
+        .Ok(tracks) => subtitle_add_extracted_tracks(mut subs, move tracks, budget_bytes)
         .Err(err) => subtitle_warning(mut subs, "Embedded subtitles unavailable: $err")
     }
 
     if explicit is .Some(file) {
-        let data = subtitle_file(file)?
-        subs.external = data.key.clone()
-        subtitle_add(mut subs, move data)
+        let failed_budget = false
+        let data = subtitle_file(file, mut subs, budget_bytes) catch {
+            PlayerError.SubtitleInvalid { err: .BudgetExceeded } => {
+                failed_budget = true
+                bobine.subtitles.SubtitleTrackData { format: .Srt }
+            }
+            err => fail err
+        }
+        if failed_budget {
+            subtitle_warning(mut subs, "Skipped external subtitle: exceeds 64 MiB session subtitle text limit")
+        } else {
+            let key = data.key.clone()
+            if subtitle_add(mut subs, move data, budget_bytes) {
+                subs.external = key
+            }
+        }
     }
     for ext in ["srt", "vtt", "ass"] {
         let .Some(file) = path.with_extension(ext) else { continue }
         if file == path || (explicit is .Some(other) && other == file) { continue }
-        let data = subtitle_file(file) catch {
+        let data = subtitle_file(file, mut subs, budget_bytes) catch {
             PlayerError.SubtitleRead { kind: .NotFound } => continue
+            PlayerError.SubtitleInvalid { err: .BudgetExceeded } => {
+                subtitle_warning(mut subs, "Skipped .$ext sidecar: exceeds 64 MiB session subtitle text limit")
+                continue
+            }
             PlayerError.SubtitleRead { .. } | PlayerError.SubtitleInvalid { .. } => {
                 subtitle_warning(mut subs, "Skipped unreadable or invalid .$ext sidecar")
                 continue
             }
             err => fail err
         }
-        if subs.external.is_empty() { subs.external = data.key.clone() }
-        subtitle_add(mut subs, move data)
+        let key = data.key.clone()
+        if subtitle_add(mut subs, move data, budget_bytes) && subs.external.is_empty() {
+            subs.external = key
+        }
     }
 
     if requested is .Some(key) {

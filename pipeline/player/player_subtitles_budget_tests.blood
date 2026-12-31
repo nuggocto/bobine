@@ -1,0 +1,315 @@
+namespace bobine.pipeline
+
+priv fn make_large_subtitle_track(key: str, cue_count: u64, marker: str) -> bobine.subtitles.SubtitleTrackData {
+    let cues: Vec<bobine.subtitles.SubtitleCue> = Vec.with_capacity(cue_count)
+    let pad = "a".repeat(4_096u64 - marker.len())
+    for i in 0..cue_count {
+        let text = if i == 0u64 {
+            let s = marker.clone()
+            s.push(pad)
+            s
+        } else {
+            "x".repeat(4_096u64)
+        }
+        let start = i.to_i64() * 1_000_000_000i64
+        cues.push(bobine.subtitles.SubtitleCue {
+            id: i + 1u64
+            start_ns: start
+            end_ns: start + 500_000_000i64
+            plain_text: text
+        })
+    }
+    bobine.subtitles.SubtitleTrackData {
+        key: key.clone()
+        title: key.clone()
+        language: "eng"
+        format: .Srt
+        cues
+    }
+}
+
+test "session decoded subtitle text stays within 64 MiB and falls back to uncached search" {
+    let subs = PlayerSubtitles {}
+    // Three tracks of 2,000 x 4,096-byte cues must stay under 64 MiB total.
+    subtitle_add(mut subs, make_large_subtitle_track("sub:1", 2_000u64, "CAFÉ"))
+    subtitle_add(mut subs, make_large_subtitle_track("sub:2", 2_000u64, "QUAI"))
+    subtitle_add(mut subs, make_large_subtitle_track("sub:3", 2_000u64, "LYON"))
+    assert subs.tracks.len() == 3u64
+    assert subs.retained_text_bytes <= MAX_SESSION_SUBTITLE_TEXT_BYTES
+
+    // Adding a 4th track pushes cached lowercase over 64 MiB, so it drops its lowercase cache
+    // while remaining loaded and searchable via the uncached fallback.
+    subtitle_add(mut subs, make_large_subtitle_track("sub:4", 2_000u64, "OÙEST"))
+    assert subs.tracks.len() == 4u64
+    assert subs.tracks[3].index.lower_view().is_empty()
+    assert subs.retained_text_bytes <= MAX_SESSION_SUBTITLE_TEXT_BYTES
+
+    let matches: Vec<u64> = []
+    let bookmarks: Set<u64> = Set.new()
+    let state = bobine.playback.StudyState {}
+    bobine.playback.study_filter_cues_needle_into(
+        mut state,
+        "sub:4",
+        subs.tracks[3].index.cue_view(),
+        subs.tracks[3].index.lower_view(),
+        std.text.lower("oùest"),
+        bookmarks,
+        mut matches,
+    )
+    assert matches == [0u64]
+
+    // Keep filling until raw cue text itself would exceed 64 MiB; the overflowing track is skipped.
+    for t in 5..12u64 {
+        subtitle_add(mut subs, make_large_subtitle_track("sub:$t", 2_000u64, "END$t"))
+    }
+    assert subs.retained_text_bytes <= MAX_SESSION_SUBTITLE_TEXT_BYTES
+    assert subs.tracks.len() < 11u64
+    assert subs.warning.contains("64 MiB")
+}
+
+test "step frame back from active playback credits prior active time to active_wall_ns" {
+    let wake = bobine.audio.FakeWakeState.new()
+    provide {
+        ui.WindowHost, std.sys.HostTelemetry.Live, bobine.audio.AudioWake.Fake(move wake),
+    } {
+        let state = player_transport_test_state(false)
+        state.has_film = true
+        state.has_video = true
+        state.session.state = .Playing
+        state.session.intent = .Play
+        state.phase_paused = false
+        state.last_shown_pts_ns = .Some(500_000_000i64)
+        state.recent_video_pts_ns = [400_000_000i64, 500_000_000i64]
+        let now_ns = std.perf.now_ns()
+        state.last_wall_ns = std.u64.saturating_sub(now_ns, 250_000_000u64)
+        state.active_wall_ns = 0u64
+        state.paused_wall_ns = 0u64
+
+        player_step_frame_back(mut state)
+        assert !state.phase_paused
+
+        let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+        defer runner.close()
+        let bridge = std.sync.Shared.new_mutex<PlayerShared>(PlayerShared {})
+        defer std.sync.Shared.release_mutex<PlayerShared>(move bridge)
+        let cmd_ch = std.sync.Channel.new<PlayerAudioCmd>(4u64)
+        defer std.sync.Channel.release<PlayerAudioCmd>(move cmd_ch)
+        let audio_q_none: Option<BoundedQueue<PlayerPacket>> = .None
+        defer player_release_optional_queue(move audio_q_none)
+
+        let outcome = player_process_pending_actions(runner, mut state, bridge, cmd_ch, audio_q_none)
+        assert outcome is .Seek { target_ns: 400_000_000i64 }
+        assert state.phase_paused
+        assert state.active_wall_ns >= 250_000_000u64
+        assert state.paused_wall_ns == 0u64
+    }
+}
+
+priv fn make_span_subtitle_track(key: str, cue_count: u64, plain_len: u64, span_len: u64) -> bobine.subtitles.SubtitleTrackData {
+    let cues: Vec<bobine.subtitles.SubtitleCue> = Vec.with_capacity(cue_count)
+    let plain = "A".repeat(plain_len)
+    let span_text = "b".repeat(span_len)
+    for i in 0..cue_count {
+        let start = i.to_i64() * 1_000_000_000i64
+        cues.push(bobine.subtitles.SubtitleCue {
+            id: i + 1u64
+            start_ns: start
+            end_ns: start + 500_000_000i64
+            plain_text: plain.clone()
+            spans: [bobine.subtitles.SubtitleSpan { text: span_text.clone() }]
+        })
+    }
+    bobine.subtitles.SubtitleTrackData {
+        key: key.clone()
+        title: key.clone()
+        language: "eng"
+        format: .Ass
+        cues
+    }
+}
+
+test "four tracks with spans totaling 65536000 raw bytes load by evicting lower caches" {
+    let subs = PlayerSubtitles {}
+    for t in 1..=4u64 {
+        assert subtitle_add(mut subs, make_span_subtitle_track("sub:$t", 2_000u64, 4_096u64, 4_096u64))
+    }
+    assert subs.tracks.len() == 4u64
+    assert subs.warning.is_empty()
+    assert subs.retained_text_bytes == 65_536_000u64
+    assert subs.retained_text_bytes <= MAX_SESSION_SUBTITLE_TEXT_BYTES
+    assert subs.tracks[0].index.lower_view().is_empty()
+    assert subs.tracks[1].index.lower_view().is_empty()
+
+    // Selecting track 4 (1-based --sub-track 4) succeeds with all 4 tracks loaded.
+    let state = player_transport_test_state(false)
+    state.subtitles = move subs
+    player_select_subtitle(mut state, .Some(3u64), false)
+    assert state.subtitle_track_key == "sub:4"
+}
+
+test "replacement probe caps subtitle budget to remaining 64 MiB session headroom" {
+    let state = player_transport_test_state(false)
+    assert subtitle_add(mut state.subtitles, make_large_subtitle_track("sub:live", 4_000u64, "LIVE"))
+    let live_bytes = state.subtitles.retained_text_bytes
+    assert live_bytes > 0u64
+
+    let probe_slot = std.sync.Shared.new_mutex<PlayerProbeSlot>(PlayerProbeSlot {})
+    defer std.sync.Shared.release_mutex<PlayerProbeSlot>(move probe_slot)
+    let probe_req_ch = std.sync.Channel.new<u8>(1u64)
+    defer std.sync.Channel.release<u8>(move probe_req_ch)
+
+    assert player_launch_probe_request(
+        mut state,
+        probe_slot,
+        probe_req_ch,
+        std.path.OsPath.from_str("fixtures/reference-h264-aac.mkv"),
+        false,
+        1_000u64,
+    )
+    let captured_budget: u64 = std.sync.Shared.with_mutex<PlayerProbeSlot, u64>(
+        probe_slot,
+        |mut slot: PlayerProbeSlot| -> u64 {
+            match slot.pending_request {
+                .Some(req) => req.subtitle_budget_bytes
+                .None => 0u64
+            }
+        },
+    )
+    let reclaimed_live_bytes = state.subtitles.retained_text_bytes
+    assert reclaimed_live_bytes < live_bytes
+    assert state.subtitles.tracks[0].index.lower_view().is_empty()
+    let expected_budget = std.u64.saturating_sub(MAX_SESSION_SUBTITLE_TEXT_BYTES, reclaimed_live_bytes)
+    assert captured_budget == expected_budget
+
+    // A replacement film's tracks loaded against that remaining budget never push the session over 64 MiB.
+    let replacement = PlayerSubtitles {}
+    let added = subtitle_add(mut replacement, make_large_subtitle_track("sub:next1", 4_000u64, "NEXT"), captured_budget)
+    if added {
+        assert std.u64.saturating_add(reclaimed_live_bytes, replacement.retained_text_bytes) <= MAX_SESSION_SUBTITLE_TEXT_BYTES
+    } else {
+        assert replacement.retained_text_bytes == 0u64
+    }
+}
+
+test "rejected external subtitle track does not set subs.external" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Fixed } {
+        let dir = std.r#test.TempDir.with_prefix("bobine-sub-ext-reject")?
+        defer { let _ = try dir.close() }
+        let srt = std.path.OsPath.from_str(dir.path()).join_str("reject.srt")
+        std.sys.Fs.write_os(srt, b"1\n00:00:00,000 --> 00:00:01,000\nHello world\n")?
+        let file = bobine.io.MediaFile.open(std.path.OsPath.from_str("fixtures/reference-h264-aac.mkv"))?
+        provide { bobine.io.MediaReader.File(move file) } {
+            let demuxer = bobine.demux.MediaDemuxer.open(bobine.demux.DemuxLimits {})?
+            let subs = player_load_subtitles(
+                mut demuxer,
+                std.path.OsPath.from_str("fixtures/reference-h264-aac.mkv"),
+                .Some(srt),
+                .None,
+                1u64,
+            )?
+            assert subs.tracks.is_empty()
+            assert subs.external.is_empty()
+            assert subs.warning.contains("64 MiB")
+        }
+    }
+}
+
+test "replacement probe reclaims optional caches so a 2048000 byte sidecar loads" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Fixed } {
+        let state = player_transport_test_state(false)
+        for t in 1..=3u64 {
+            assert subtitle_add(mut state.subtitles, make_span_subtitle_track("sub:$t", 2_000u64, 4_096u64, 4_096u64))
+        }
+        // Two cached tracks (24,576,000 B each) plus one uncached track (16,384,000 B).
+        assert state.subtitles.retained_text_bytes == 65_536_000u64
+        assert !state.subtitles.tracks[0].index.lower_view().is_empty()
+        assert !state.subtitles.tracks[1].index.lower_view().is_empty()
+        assert state.subtitles.tracks[2].index.lower_view().is_empty()
+
+        let probe_slot = std.sync.Shared.new_mutex<PlayerProbeSlot>(PlayerProbeSlot {})
+        defer std.sync.Shared.release_mutex<PlayerProbeSlot>(move probe_slot)
+        let probe_req_ch = std.sync.Channel.new<u8>(1u64)
+        defer std.sync.Channel.release<u8>(move probe_req_ch)
+
+        assert player_launch_probe_request(
+            mut state,
+            probe_slot,
+            probe_req_ch,
+            std.path.OsPath.from_str("fixtures/reference-h264-aac.mkv"),
+            false,
+            1_000u64,
+        )
+        let captured_budget: u64 = std.sync.Shared.with_mutex<PlayerProbeSlot, u64>(
+            probe_slot,
+            |mut slot: PlayerProbeSlot| -> u64 {
+                match slot.pending_request {
+                    .Some(req) => req.subtitle_budget_bytes
+                    .None => 0u64
+                }
+            },
+        )
+        assert state.subtitles.retained_text_bytes == 49_152_000u64
+        assert captured_budget == MAX_SESSION_SUBTITLE_TEXT_BYTES - 49_152_000u64
+
+        let dir = std.r#test.TempDir.with_prefix("bobine-sub-reclaim")?
+        defer { let _ = try dir.close() }
+        let srt = std.path.OsPath.from_str(dir.path()).join_str("next.srt")
+        let body = ""
+        let line = "x".repeat(512u64)
+        for i in 0..2_000u64 {
+            body.push("${i + 1}\n00:00:00,000 --> 00:00:01,000\n$line\n\n")
+        }
+        std.sys.Fs.write_os(srt, std.bytes.of_str(body))?
+
+        let file = bobine.io.MediaFile.open(std.path.OsPath.from_str("fixtures/reference-h264-aac.mkv"))?
+        provide { bobine.io.MediaReader.File(move file) } {
+            let demuxer = bobine.demux.MediaDemuxer.open(bobine.demux.DemuxLimits {})?
+            let replacement = player_load_subtitles(
+                mut demuxer,
+                std.path.OsPath.from_str("fixtures/reference-h264-aac.mkv"),
+                .Some(srt),
+                .None,
+                captured_budget,
+            )?
+            assert replacement.tracks.len() == 1u64
+            assert replacement.warning.is_empty()
+            assert std.u64.saturating_add(state.subtitles.retained_text_bytes, replacement.retained_text_bytes)
+                <= MAX_SESSION_SUBTITLE_TEXT_BYTES
+        }
+    }
+}
+
+test "subtitle parsers fail fast against remaining decoded byte budget" {
+    provide { std.sys.Random.Fixed } {
+        let srt = "1\n00:00:00,000 --> 00:00:01,000\nHello world\n\n2\n00:00:01,000 --> 00:00:02,000\nSecond line\n"
+        assert bobine.subtitles.parse_srt(std.bytes.of_str(srt).view_of(), 22u64) is .Err(.BudgetExceeded)
+        assert bobine.subtitles.parse_srt(std.bytes.of_str(srt).view_of(), 44u64) is .Ok(_)
+
+        let vtt = "WEBVTT\n\n00:00.000 --> 00:01.000\nHello world\n\n00:01.000 --> 00:02.000\nSecond line\n"
+        assert bobine.subtitles.parse_vtt(std.bytes.of_str(vtt).view_of(), 22u64) is .Err(.BudgetExceeded)
+        assert bobine.subtitles.parse_vtt(std.bytes.of_str(vtt).view_of(), 44u64) is .Ok(_)
+
+        let ass = "[Events]\nFormat: Start,End,Text\nDialogue: 0:00:00.00,0:00:01.00,Hello world\nDialogue: 0:00:01.00,0:00:02.00,Second line\n"
+        assert bobine.subtitles.parse_ass_document(std.bytes.of_str(ass).view_of(), 22u64) is .Err(.BudgetExceeded)
+        assert bobine.subtitles.parse_ass_document(std.bytes.of_str(ass).view_of(), 44u64) is .Ok(_)
+    }
+}
+
+test "extracted sibling tracks reserve raw bytes before allocating lowercase caches" {
+    let outgoing_bytes: u64 = 49_152_000u64
+    let headroom = std.u64.saturating_sub(MAX_SESSION_SUBTITLE_TEXT_BYTES, outgoing_bytes)
+    let tracks: Vec<bobine.subtitles.SubtitleTrackData> = [
+        make_span_subtitle_track("mkv:1", 1_000u64, 4_096u64, 4_096u64),
+        make_span_subtitle_track("mkv:2", 1_000u64, 4_096u64, 4_096u64),
+    ]
+    let subs = PlayerSubtitles {}
+    let before_bytes: u64 = std.perf.heap_bytes()
+    subtitle_add_extracted_tracks(mut subs, move tracks, headroom)
+    let alloc_bytes: u64 = std.u64.saturating_sub(std.perf.heap_bytes(), before_bytes)
+    // Skipping the 4 MiB lowercase cache keeps indexing overhead well under 1 MiB.
+    assert alloc_bytes < 1_000_000u64
+    assert subs.tracks.len() == 2u64
+    assert subs.tracks[0].index.lower_view().is_empty()
+    assert subs.tracks[1].index.lower_view().is_empty()
+    assert std.u64.saturating_add(outgoing_bytes, subs.retained_text_bytes) <= MAX_SESSION_SUBTITLE_TEXT_BYTES
+}

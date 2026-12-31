@@ -7,6 +7,7 @@ priv struct PlayerProbeRequest {
     from_auto_advance: bool = false
     pending_queue_index: Option<u64> = .None
     pending_playlist_items: Option<Vec<bobine.queue.QueueItem>> = .None
+    subtitle_budget_bytes: u64 = MAX_SESSION_SUBTITLE_TEXT_BYTES
 }
 
 priv struct PlayerProbeOutcome {
@@ -132,6 +133,51 @@ priv fn player_apply_probe_outcome(
     }
 }
 
+priv fn player_launch_probe_request(
+    mut state: PlayerState,
+    probe_slot: std.sync.Shared<std.sync.Mutex<PlayerProbeSlot>>,
+    probe_req_ch: std.sync.Channel<u8>,
+    path: std.path.OsPath,
+    interactive: bool,
+    runner_now_ns: u64,
+    from_auto_advance: bool = false,
+    pending_queue_index: Option<u64> = .None,
+    move pending_playlist_items: Option<Vec<bobine.queue.QueueItem>> = .None,
+) -> bool {
+    let open_id: u64 = bobine.playback.begin_open(mut state.session)
+    if open_id == 0u64 {
+        return false
+    }
+    state.queue_pending_open_auto = false
+    // Reclaim optional lowercase caches on the outgoing film before sizing replacement headroom.
+    subtitle_evict_lower_caches(mut state.subtitles)
+    let subtitle_budget_bytes: u64 = std.u64.saturating_sub(
+        MAX_SESSION_SUBTITLE_TEXT_BYTES,
+        state.subtitles.retained_text_bytes,
+    )
+    let request = PlayerProbeRequest {
+        open_id: open_id
+        path: path.clone()
+        interactive: interactive
+        from_auto_advance: from_auto_advance
+        pending_queue_index: pending_queue_index
+        pending_playlist_items: move pending_playlist_items
+        subtitle_budget_bytes: subtitle_budget_bytes
+    }
+    std.sync.Shared.with_mutex<PlayerProbeSlot, ()>(
+        probe_slot,
+        |mut slot: PlayerProbeSlot| {
+            slot.pending_request = .Some(request)
+        },
+    )
+    state.probe_launched = true
+    state.probe_active = true
+    state.probe_open_id = open_id
+    state.probe_poll_at_ns = .Some(std.u64.saturating_add(runner_now_ns, PLAYER_PROBE_POLL_NS))
+    let _ = probe_req_ch.try_send(1u8)
+    true
+}
+
 priv fn player_probe_worker(
     probe_slot: std.sync.Shared<std.sync.Mutex<PlayerProbeSlot>>,
     probe_req_ch: std.sync.Channel<u8>,
@@ -157,7 +203,14 @@ priv fn player_probe_worker(
                         .None => break,
                     }
                     let probe_result: Result<PlayerFilm, PlayerError> =
-                        player_probe_film(req.path, ffmpeg_lib_dir, .None, .None, hwdec)
+                        player_probe_film(
+                            req.path,
+                            ffmpeg_lib_dir,
+                            .None,
+                            .None,
+                            hwdec,
+                            req.subtitle_budget_bytes,
+                        )
                     let probe_outcome = PlayerProbeOutcome {
                         open_id: req.open_id
                         path: req.path

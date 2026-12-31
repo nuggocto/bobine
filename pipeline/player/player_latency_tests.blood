@@ -1,0 +1,265 @@
+namespace bobine.pipeline
+
+test "first_frame_us stays none until a step draw completes and records post-draw latency" {
+    let wake = bobine.audio.FakeWakeState.new()
+    provide {
+        ui.WindowHost, std.sys.HostTelemetry.Live, bobine.audio.AudioWake.Fake(move wake),
+    } {
+        let state = player_transport_test_state(false)
+        state.frame_id = ui.ImageId { raw: 1 }
+        state.launch_mono_ns = std.u64.saturating_sub(std.perf.now_ns(), 5_000_000u64)
+        let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+        defer runner.close()
+
+        let draws: u64 = 0u64
+        // Prime window creation first so the next invalidate triggers a clean step draw.
+        assert player_runner_next(mut runner, mut state, |id, s, mut v| {
+            player_draw_window(id, s, mut v)
+        })
+        player_note_frame_rendered(mut state, .Some(100_000_000i64))
+        assert state.first_frame_us.is_none()
+        assert state.pending_first_frame_draw
+        assert draws == 0u64
+
+        runner.invalidate(.Main)
+        assert player_runner_next(mut runner, mut state, |id, s, mut v| {
+            draws += 1u64
+            player_draw_window(id, s, mut v)
+        })
+        assert draws >= 1u64
+        assert state.first_frame_us is .Some(ff_us) && ff_us >= 5_000u64
+        assert !state.pending_first_frame_draw
+    }
+}
+
+test "seek_frame_pts_ns retains the first post-seek frame across continued playback" {
+    let wake = bobine.audio.FakeWakeState.new()
+    provide {
+        ui.WindowHost, std.sys.HostTelemetry.Live, bobine.audio.AudioWake.Fake(move wake),
+    } {
+        let state = player_transport_test_state(false)
+        state.frame_id = ui.ImageId { raw: 1 }
+        let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+        defer runner.close()
+        assert player_runner_next(mut runner, mut state, player_draw_window)
+
+        state.seek_dispatch_mono_ns = .Some(std.u64.saturating_sub(std.perf.now_ns(), 3_000_000u64))
+        player_note_frame_rendered(mut state, .Some(5_450_000_000i64))
+        player_note_shown_picture(mut state, 5_450_000_000i64, .Some(16_666_667u64))
+        assert state.last_seek_us.is_none()
+
+        runner.invalidate(.Main)
+        assert player_runner_next(mut runner, mut state, player_draw_window)
+        let .Some(sk_us) = state.last_seek_us else {
+            assert false
+            return
+        }
+        assert sk_us >= 3_000u64
+        assert state.last_seek_pts_ns == .Some(5_450_000_000i64)
+        assert state.seek_dispatch_mono_ns.is_none()
+
+        // Subsequent playback advances last_shown_pts_ns without overwriting seek_frame_pts_ns.
+        player_note_frame_rendered(mut state, .Some(6_000_000_000i64))
+        player_note_shown_picture(mut state, 6_000_000_000i64, .Some(16_666_667u64))
+        runner.invalidate(.Main)
+        assert player_runner_next(mut runner, mut state, player_draw_window)
+        assert state.last_shown_pts_ns == .Some(6_000_000_000i64)
+        assert state.last_seek_pts_ns == .Some(5_450_000_000i64)
+        assert state.last_seek_us == .Some(sk_us)
+    }
+}
+
+test "audio track switch and multi-tick step back record seek telemetry and clear dispatch" {
+    let wake = bobine.audio.FakeWakeState.new()
+    provide {
+        ui.WindowHost, std.sys.HostTelemetry.Live, bobine.audio.AudioWake.Fake(move wake),
+    } {
+        let state = player_transport_test_state(false)
+        state.session.state = .Playing
+        state.session.intent = .Play
+        state.available_audio_tracks = [
+            PlayerAudioTrackInfo { track_number: 2u64, sample_rate: 48_000u32, channels: 2u16, codec_private: [] },
+            PlayerAudioTrackInfo { track_number: 3u64, sample_rate: 48_000u32, channels: 2u16, codec_private: [] },
+        ]
+        state.active_audio_track = .Some(2u64)
+        state.pending_audio_track = .Some(.Track { track_number: 3u64 })
+
+        let bridge = std.sync.Shared.new_mutex<PlayerShared>(PlayerShared {})
+        defer std.sync.Shared.release_mutex<PlayerShared>(move bridge)
+        let target = player_apply_pending_audio_track(mut state, bridge)
+        assert target is .Some(_)
+        assert state.seek_dispatch_mono_ns.is_some()
+
+        // Multi-tick StepFrameBack finishing on a subsequent tick with gen_frames_rendered > 0.
+        let step_state = player_transport_test_state(false)
+        step_state.session.state = .Seeking
+        step_state.session.intent = .Pause
+        step_state.session.generation = 2u64
+        step_state.has_video = true
+        step_state.frame_id = ui.ImageId { raw: 1 }
+        step_state.gen_frames_rendered = 1u64
+        step_state.last_shown_pts_ns = .Some(400_000_000i64)
+        step_state.seek_target_ns = 400_000_000i64
+        step_state.paused_step_back_before_ns = .Some(500_000_000i64)
+        step_state.seek_dispatch_mono_ns = .Some(std.u64.saturating_sub(std.perf.now_ns(), 2_000_000u64))
+
+        let pic_q = player_picture_queue(4u64, 1_024u64, 16u64) catch { _ => { assert false; return } }
+        let _ = pic_q.send(.Picture {
+            generation: 2u64
+            frame_index: 10u64
+            pts_ns: 500_000_000i64
+            duration_ns: .Some(16_666_667u64)
+            width: 2u64
+            height: 2u64
+            rgba: Vec.filled(16u64, 0u8)
+        }, 16u64)
+
+        let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+        defer runner.close()
+        let pic_opt: Option<BoundedQueue<PlayerPictureItem>> = .Some(pic_q)
+        defer player_release_optional_pic_queue(move pic_opt)
+        let out = player_paused_step_back_tick(mut runner, mut step_state, bridge, pic_opt, 500_000_000i64)
+        assert out is .Ok
+        assert step_state.paused_step_back_before_ns.is_none()
+        let .Some(back_us) = step_state.last_seek_us else {
+            assert false
+            return
+        }
+        assert back_us >= 2_000u64
+        assert step_state.last_seek_pts_ns == .Some(400_000_000i64)
+        assert step_state.seek_dispatch_mono_ns.is_none()
+
+        // A later non-seek StepFrameForward must not overwrite seek_complete_us or seek_frame_pts_ns.
+        player_note_frame_rendered(mut step_state, .Some(416_666_667i64))
+        player_note_shown_picture(mut step_state, 416_666_667i64, .Some(16_666_667u64))
+        assert !step_state.pending_seek_draw
+        assert step_state.last_seek_us == .Some(back_us)
+        assert step_state.last_seek_pts_ns == .Some(400_000_000i64)
+    }
+}
+
+test "second seek dispatch clears stale pending seek draw state from first seek" {
+    let wake = bobine.audio.FakeWakeState.new()
+    provide {
+        ui.WindowHost, std.sys.HostTelemetry.Live, bobine.audio.AudioWake.Fake(move wake),
+    } {
+        let state = player_transport_test_state(false)
+        state.frame_id = ui.ImageId { raw: 1 }
+        let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+        defer runner.close()
+        assert player_runner_next(mut runner, mut state, player_draw_window)
+
+        let first_dispatch = std.u64.saturating_sub(std.perf.now_ns(), 5_000_000u64)
+        player_note_seek_dispatched(mut state, first_dispatch)
+        player_note_frame_rendered(mut state, .Some(1_000_000_000i64))
+        assert state.pending_seek_draw
+        assert state.pending_seek_draw_pts_ns == .Some(1_000_000_000i64)
+
+        // Dispatch a second seek before the first seek's rendered frame draws.
+        let second_dispatch = std.perf.now_ns()
+        player_note_seek_dispatched(mut state, second_dispatch)
+        assert !state.pending_seek_draw
+        assert state.pending_seek_draw_pts_ns.is_none()
+        assert state.seek_dispatch_mono_ns == .Some(second_dispatch)
+
+        runner.invalidate(.Main)
+        assert player_runner_next(mut runner, mut state, player_draw_window)
+        assert state.last_seek_us.is_none()
+        assert state.last_seek_pts_ns.is_none()
+        assert state.seek_dispatch_mono_ns == .Some(second_dispatch)
+
+        player_note_frame_rendered(mut state, .Some(2_000_000_000i64))
+        runner.invalidate(.Main)
+        assert player_runner_next(mut runner, mut state, player_draw_window)
+        assert state.last_seek_us.is_some()
+        assert state.last_seek_pts_ns == .Some(2_000_000_000i64)
+        assert state.seek_dispatch_mono_ns.is_none()
+    }
+}
+
+test "compact music mode defers first frame and seek telemetry until video is drawn" {
+    let wake = bobine.audio.FakeWakeState.new()
+    provide {
+        ui.WindowHost, std.sys.HostTelemetry.Live, bobine.audio.AudioWake.Fake(move wake),
+    } {
+        let state = player_transport_test_state(false)
+        state.frame_id = ui.ImageId { raw: 1 }
+        state.compact_music_mode = true
+        state.launch_mono_ns = std.u64.saturating_sub(std.perf.now_ns(), 4_000_000u64)
+        let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+        defer runner.close()
+        assert player_runner_next(mut runner, mut state, player_draw_window)
+
+        let bridge = std.sync.Shared.new_mutex<PlayerShared>(PlayerShared {})
+        defer std.sync.Shared.release_mutex<PlayerShared>(move bridge)
+        state.session.state = .Seeking
+        state.session.intent = .Pause
+        state.seek_target_ns = 3_000_000_000i64
+        player_note_seek_dispatched(mut state, std.u64.saturating_sub(std.perf.now_ns(), 3_000_000u64))
+        player_note_frame_rendered(mut state, .Some(3_000_000_000i64))
+        player_note_shown_picture(mut state, 3_000_000_000i64, .Some(16_666_667u64))
+        player_finish_paused_target(mut state, bridge)
+
+        // Draws in compact music mode never emit the video image, so telemetry stays unset.
+        runner.invalidate(.Main)
+        assert player_runner_next(mut runner, mut state, player_draw_window)
+        assert state.first_frame_us.is_none()
+        assert state.last_seek_us.is_none()
+        assert state.last_seek_pts_ns.is_none()
+        assert state.pending_first_frame_draw
+        assert state.pending_seek_draw
+
+        // Leaving compact music mode draws the video frame and records both timestamps.
+        state.compact_music_mode = false
+        runner.invalidate(.Main)
+        assert player_runner_next(mut runner, mut state, player_draw_window)
+        assert state.first_frame_us is .Some(ff_us) && ff_us >= 4_000u64
+        assert state.last_seek_us is .Some(sk_us) && sk_us >= 3_000u64
+        assert state.last_seek_pts_ns == .Some(3_000_000_000i64)
+        assert !state.pending_first_frame_draw
+        assert !state.pending_seek_draw
+    }
+}
+
+test "multi-tick backward step in compact music mode queues seek telemetry for next visible draw" {
+    let wake = bobine.audio.FakeWakeState.new()
+    provide {
+        ui.WindowHost, std.sys.HostTelemetry.Live, bobine.audio.AudioWake.Fake(move wake),
+    } {
+        let state = player_transport_test_state(false)
+        state.frame_id = ui.ImageId { raw: 1 }
+        state.compact_music_mode = true
+        let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+        defer runner.close()
+        assert player_runner_next(mut runner, mut state, player_draw_window)
+
+        let bridge = std.sync.Shared.new_mutex<PlayerShared>(PlayerShared {})
+        defer std.sync.Shared.release_mutex<PlayerShared>(move bridge)
+        state.session.state = .Seeking
+        state.session.intent = .Pause
+        state.seek_target_ns = 400_000_000i64
+        state.paused_step_back_before_ns = .Some(450_000_000i64)
+        player_note_seek_dispatched(mut state, std.u64.saturating_sub(std.perf.now_ns(), 3_000_000u64))
+
+        // Candidate frame renders while backward scan is still open, so pending_seek_draw stays false.
+        player_note_frame_rendered(mut state, .Some(400_000_000i64))
+        player_note_shown_picture(mut state, 400_000_000i64, .Some(16_666_667u64))
+        assert !state.pending_seek_draw
+
+        // Boundary arrives on a later tick while compact music mode still hides video.
+        state.paused_step_back_before_ns = .None
+        player_finish_paused_target(mut state, bridge)
+        assert state.pending_seek_draw
+        assert state.pending_seek_draw_pts_ns == .Some(400_000_000i64)
+        assert state.last_seek_us.is_none()
+
+        // Returning to video view draws the frame and records the deferred seek telemetry.
+        state.compact_music_mode = false
+        runner.invalidate(.Main)
+        assert player_runner_next(mut runner, mut state, player_draw_window)
+        assert state.last_seek_us is .Some(sk_us) && sk_us >= 3_000u64
+        assert state.last_seek_pts_ns == .Some(400_000_000i64)
+        assert state.seek_dispatch_mono_ns.is_none()
+        assert !state.pending_seek_draw
+    }
+}

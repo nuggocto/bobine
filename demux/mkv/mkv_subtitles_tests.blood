@@ -204,3 +204,24 @@ test "disabling a malformed subtitle track refunds its metadata budget to siblin
         assert tracks[0].cues.len() == 1 && tracks[0].cues[0].plain_text == "OK"
     }
 }
+
+test "UTF-8 lowercase expansion charges 1.5x against the MKV metadata budget" {
+    let cue_text = "Ⱥ".repeat(2_048u64)
+    assert cue_text.len() == 4_096u64
+    assert std.text.lower(cue_text).len() == 6_144u64
+    let blocks = std.bytes.Bytes.new()
+    append_simple_block(mut blocks, 3, 100, 0, cue_text)
+    let data = fixture_from_block(subtitle_fixture_tracks("Unicode"), blocks)
+    provide { bobine.io.MediaReader.Memory(data), std.sys.Random.Fixed } {
+        let probe = MkvDemuxer.open(DemuxLimits {})?
+        let base_overhead = std.mem.size_of<bobine.subtitles.SubtitleCue>()
+            + std.mem.size_of<str>()
+        // Between old 1x cost (4096) and new 1.5x cost (6144).
+        let tight_limit = probe.metadata_charged + base_overhead + 4_096u64 + 4_096u64 + 512u64
+        let d = MkvDemuxer.open(DemuxLimits { max_metadata_bytes: tight_limit })?
+        let tracks = d.extract_subtitle_tracks()?
+        assert !tracks[0].searchable
+        assert tracks[0].warning is .Some(message) && message.contains("metadata")
+        assert tracks[0].cues.is_empty()
+    }
+}

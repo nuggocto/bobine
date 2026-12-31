@@ -1,5 +1,198 @@
 namespace bobine.pipeline
 
+@derive(Copy, Eq)
+priv struct PlayerMprisPublished {
+    valid: bool = false
+    status_code: u8 = 255u8
+    active_open_id: u64 = 0u64
+    volume_pct: u8 = 255u8
+    muted: bool = false
+    speed_milli: u32 = 0u32
+    can_go_next: bool = false
+    can_go_previous: bool = false
+    can_play: bool = false
+    can_pause: bool = false
+    can_seek: bool = false
+}
+
+priv fn player_clear_screenshot_toast(mut state: PlayerState) {
+    state.screenshot_toast_path = ""
+    state.screenshot_toast_until_ns = 0u64
+}
+
+priv fn player_set_phase_paused(
+    mut state: PlayerState,
+    paused: bool,
+    now_wall_ns: u64,
+) needs { std.sys.HostTelemetry } {
+    // Accumulate under the outgoing phase so prior active time is not miscredited.
+    if state.phase_paused != paused {
+        player_telemetry_accumulate(mut state, now_wall_ns)
+        state.phase_paused = paused
+    }
+}
+
+priv fn player_note_seek_dispatched(mut state: PlayerState, now_ns: u64) {
+    state.seek_dispatch_mono_ns = .Some(now_ns)
+    state.pending_seek_draw = false
+    state.pending_seek_draw_pts_ns = .None
+}
+
+priv fn player_shows_video_frame(state: PlayerState) -> bool {
+    if !state.has_film || !state.has_video || state.compact_music_mode || state.frame_id.is_none() {
+        return false
+    }
+    let rect = bobine.fit_rect(
+        state.vp_w,
+        state.vp_h,
+        state.img_w,
+        state.img_h,
+        state.sar_num,
+        state.sar_den,
+        state.rotation,
+    )
+    rect.w > 0.0 && rect.h > 0.0
+}
+
+priv fn player_note_frame_rendered(mut state: PlayerState, pts_ns: Option<i64> = .None) {
+    state.frames_rendered += 1u64
+    state.gen_frames_rendered += 1u64
+    if state.first_frame_us is .None {
+        state.pending_first_frame_draw = true
+    }
+    if state.seek_dispatch_mono_ns is .Some(_)
+        && state.paused_step_back_before_ns is .None {
+        state.pending_seek_draw = true
+        state.pending_seek_draw_pts_ns = pts_ns
+    }
+}
+
+priv fn player_note_frame_drawn(mut state: PlayerState, now_ns: u64) {
+    if !player_shows_video_frame(state) {
+        return
+    }
+    if state.pending_first_frame_draw {
+        state.pending_first_frame_draw = false
+        if state.first_frame_us is .None {
+            let base: u64 = if state.launch_mono_ns != 0u64 { state.launch_mono_ns } else { now_ns }
+            state.first_frame_us = .Some(std.u64.saturating_sub(now_ns, base) / 1_000u64)
+        }
+    }
+    if state.pending_seek_draw {
+        state.pending_seek_draw = false
+        let pts = state.pending_seek_draw_pts_ns
+        state.pending_seek_draw_pts_ns = .None
+        if state.seek_dispatch_mono_ns is .Some(dispatch_ns) {
+            state.last_seek_us = .Some(std.u64.saturating_sub(now_ns, dispatch_ns) / 1_000u64)
+            state.last_seek_pts_ns = pts
+            state.seek_dispatch_mono_ns = .None
+        }
+    }
+}
+
+// Drives Runner's turn pump so latency stamps happen strictly after step-draw presentation.
+@inline
+priv fn player_runner_next(
+    mut runner: ui.app.Runner<PlayerWinId, PlayerMsg>,
+    mut state: PlayerState,
+    draw: |PlayerWinId, PlayerState, mut ui.View<PlayerMsg>| -> (),
+) -> bool from {} needs { ui.WindowHost } {
+    if runner.should_exit() { return false }
+    let clean = false
+    defer { if !clean { runner.abort_turn() } }
+
+    let shell_retries: u8 = 0u8
+    let shell_mode: u8 = 1u8
+    let probe_slot: u64 = 0u64
+    let probe_info = ui.WindowInfo {}
+    let pump = ui.app.TurnPump<PlayerMsg>.Done
+    loop {
+        if shell_mode != 0u8 {
+            let mode = shell_mode
+            shell_mode = 0u8
+            if mode == 3u8 {
+                runner.sh.begin_change_probe(runner.slot_id(probe_slot), probe_info)
+            } else {
+                runner.sh.clear()
+            }
+            player_declare_shell(state, mut runner.sh)
+            if mode == 1u8 {
+                runner.reconcile_windows()
+                pump = runner.begin_pre_shell()
+            } else if mode == 3u8 {
+                pump = runner.finish_shell_change(probe_slot, probe_info)
+            }
+        }
+        match move pump {
+            .Done => {
+                if runner.is_post_route() { break }
+                if runner.should_exit() { clean = true; return false }
+                if runner.take_shell_dirty() {
+                    if shell_retries < 4u8 {
+                        shell_retries += 1u8
+                        shell_mode = 1u8
+                        pump = .Done
+                        continue
+                    }
+                    runner.wake_now()
+                }
+                if runner.take_shell_then_step() {
+                    let sp = runner.begin_step()
+                    if !(sp is .Done) {
+                        pump = move sp
+                        continue
+                    }
+                }
+                if runner.check_quit_after_step() { clean = true; return false }
+                if runner.open_count() == 0u64 { runner.sample_clock() }
+                let qp = runner.maybe_queue_quit()
+                if !(qp is .Done) {
+                    pump = move qp
+                    continue
+                }
+                runner.reconcile_wakes()
+                runner.begin_post_route()
+                pump = runner.poll_and_begin_route()
+            }
+            .Draw { slot } => {
+                let wid = runner.slot_id(slot)
+                let was_dirty = false
+                let leased = runner.take_slot(slot)
+                if move leased is .Some(lw) {
+                    was_dirty = lw.session.dirty
+                    defer runner.restore_slot(slot, move lw)
+                    draw(wid, state, mut lw.session.scene.draft)
+                }
+                pump = runner.after_draw()
+                if was_dirty {
+                    let now_dirty = true
+                    let after_slot = runner.take_slot(slot)
+                    if move after_slot is .Some(lw) {
+                        now_dirty = lw.session.dirty
+                        runner.restore_slot(slot, move lw)
+                    }
+                    if !now_dirty {
+                        player_note_frame_drawn(mut state, std.perf.now_ns())
+                    }
+                }
+            }
+            .On { slot, msg } => {
+                let sink = runner.begin_on_any(slot)
+                player_handle_msg(mut state, move msg, mut sink)
+                pump = runner.end_on_any(slot, move sink)
+            }
+            .ShellChange { slot, info } => {
+                probe_slot = slot
+                probe_info = info
+                shell_mode = 3u8
+                pump = .Done
+            }
+        }
+    }
+    clean = true
+    !runner.should_exit()
+}
+
 priv fn player_apply_film_metadata(mut state: PlayerState, film: PlayerFilm) {
     state.display_path = film.display_path.clone()
     state.film_path = film.path.clone()
@@ -172,5 +365,8 @@ priv fn player_build_report(state: PlayerState) -> PlayerReport {
         speed_changes: state.speed_changes
         paused_step_pts_ns: state.paused_step_pts_ns.clone()
         screenshots_saved: state.screenshots_saved
+        first_frame_us: state.first_frame_us
+        seek_complete_us: state.last_seek_us
+        seek_frame_pts_ns: state.last_seek_pts_ns
     }
 }
