@@ -155,6 +155,129 @@ priv fn decode_check_dispatch(
     }
 }
 
+priv fn decode_check_find_configs(
+    tracks: [bobine.demux.TrackInfo],
+    video_track_number: Option<u64>,
+    audio_track_number: Option<u64>,
+    ffmpeg_lib_dir: str,
+    hwdec: bobine.codec.HwdecMode = .Off,
+) -> (Option<bobine.codec.VideoDecoderConfig>, Option<(u64, bobine.codec.AudioDecoderConfig, u64)>, Option<i64>, Option<i64>) {
+    let video_cfg: Option<bobine.codec.VideoDecoderConfig> = .None
+    let audio_entry: Option<(u64, bobine.codec.AudioDecoderConfig, u64)> = .None
+    let video_edit_start_ns: Option<i64> = .None
+    let video_edit_end_ns: Option<i64> = .None
+    for track in tracks {
+        if video_track_number is .Some(vnum) && track.track_number == vnum && track.kind is .Video {
+            let vcodec = decode_check_video_codec(track)
+            if !(vcodec is .Unknown) && track.video is .Some(info) {
+                video_edit_start_ns = info.edit_start_ns
+                video_edit_end_ns = info.edit_end_ns
+                video_cfg = .Some(bobine.codec.VideoDecoderConfig {
+                    codec: vcodec
+                    width: info.pixel_width
+                    height: info.pixel_height
+                    timebase_num: 1i32
+                    timebase_den: 1_000_000_000i32
+                    extradata: track.codec_private.clone()
+                    lib_dir: ffmpeg_lib_dir.clone()
+                    container_colour: bobine.demux.ColourInfo {
+                        matrix_coefficients: info.colour.matrix_coefficients
+                        transfer_characteristics: info.colour.transfer_characteristics
+                        primaries: info.colour.primaries
+                        range: info.colour.range
+                        chroma_siting_horz: info.colour.chroma_siting_horz
+                        chroma_siting_vert: info.colour.chroma_siting_vert
+                    }
+                    hwdec: if vcodec is .Ffv1 { .Off } else { hwdec }
+                })
+            }
+        }
+        if audio_track_number is .Some(number) && track.track_number == number && track.kind is .Audio {
+            let acodec = decode_check_audio_codec(track)
+            if !(acodec is .Unknown) && track.audio is .Some(info) {
+                audio_entry = .Some((number, bobine.codec.AudioDecoderConfig {
+                    codec: acodec
+                    sample_rate: info.sample_rate.to_u32()
+                    channels: info.channels
+                    timebase_num: 1i32
+                    timebase_den: 1_000_000_000i32
+                    extradata: track.codec_private.clone()
+                    lib_dir: ffmpeg_lib_dir.clone()
+                }, track.codec_delay_ns))
+            }
+        }
+    }
+    (video_cfg, audio_entry, video_edit_start_ns, video_edit_end_ns)
+}
+
+priv const DECODE_CHECK_NV12_STRIP_BYTES: u64 = 4_194_304u64
+
+priv fn decode_check_convert_nv12(
+    info: bobine.codec.VideoFrameInfo,
+    y: [u8],
+    uv: [u8],
+    mut rgba: Vec<u8>,
+) -> Result<(), bobine.codec.DecoderError> {
+    let w: u64 = info.width.to_u64()
+    let h: u64 = info.height.to_u64()
+    let layout_res: Result<bobine.video.Nv12Layout, bobine.video.YuvError> =
+        try bobine.video.tight_nv12_layout(w, h, info.matrix, info.range, info.chroma)
+    let layout = match layout_res {
+        .Ok(value) => value
+        .Err(_) => return .Err(.Internal)
+    }
+    let uv_stride: u64 = layout.uv_stride
+    let total_uv_rows: u64 = (h + 1u64) / 2u64
+    if y.len() < w * h || uv.len() < total_uv_rows * uv_stride {
+        return .Err(.Internal)
+    }
+    // Convert in bounded even-row strips so 8K NV12 stays well below the 256 MiB ceiling.
+    let row_bytes: u64 = w * 4u64
+    let raw_rows: u64 = DECODE_CHECK_NV12_STRIP_BYTES / row_bytes
+    let even_rows: u64 = (raw_rows / 2u64) * 2u64
+    let strip_rows: u64 = if even_rows < 2u64 { 2u64 } else { even_rows }
+    let alloc_rows: u64 = if strip_rows > h { h } else { strip_rows }
+    let rgba_len: u64 = w * alloc_rows * 4u64
+    if rgba.len() < rgba_len {
+        rgba.resize_u8(rgba_len, 0u8)
+    }
+    let row_start: u64 = 0u64
+    while row_start < h {
+        let rem: u64 = h - row_start
+        let rows: u64 = if rem < strip_rows { rem } else { strip_rows }
+        let strip_layout_res: Result<bobine.video.Nv12Layout, bobine.video.YuvError> =
+            try bobine.video.tight_nv12_layout(w, rows, info.matrix, info.range, info.chroma)
+        let strip_layout = match strip_layout_res {
+            .Ok(value) => value
+            .Err(_) => return .Err(.Internal)
+        }
+        let y_start: u64 = row_start * w
+        let y_end: u64 = (row_start + rows) * w
+        let uv_start: u64 = (row_start / 2u64) * uv_stride
+        let uv_end: u64 = ((row_start / 2u64) + ((rows + 1u64) / 2u64)) * uv_stride
+        let out_len: u64 = w * rows * 4u64
+        let conv: Result<(), bobine.video.YuvError> = try bobine.video.nv12_to_rgba8(
+            strip_layout,
+            y[y_start..y_end],
+            uv[uv_start..uv_end],
+            mut rgba.slice_mut(0u64, out_len),
+        )
+        if conv is .Err(_) {
+            return .Err(.Internal)
+        }
+        row_start = row_start + rows
+    }
+    .Ok(())
+}
+
+priv fn decode_check_hwdec_label(active: bool) -> str {
+    if active { "vaapi" } else { "software" }
+}
+
+priv fn decode_check_pix_fmt_label(pix_fmt: bobine.codec.PixelFormat) -> str {
+    if pix_fmt is .Nv12 { "nv12" } else { "yuv420p" }
+}
+
 priv fn decode_check_take_video_duration(
     mut stats: DecodeCheckVideoStats,
     pts_ns: Option<i64>,

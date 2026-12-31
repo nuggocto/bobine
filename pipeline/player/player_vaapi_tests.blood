@@ -1,0 +1,267 @@
+namespace bobine.pipeline
+
+priv const VAAPI_PLAYER_H264: str = "fixtures/reference-h264-aac.mkv"
+priv const VAAPI_PLAYER_HEVC: str = "fixtures/reference-hevc-aac.mkv"
+priv const VAAPI_PLAYER_VP9: str = "fixtures/reference-vp9-opus.webm"
+priv const VAAPI_PLAYER_AV1: str = "fixtures/reference-av1-opus.webm"
+priv const VAAPI_PLAYER_ROTATED: str = "fixtures/rotated-90-vfr.mp4"
+priv const VAAPI_PLAYER_FFV1: str = "fixtures/reference-ffv1-pcm.mkv"
+
+priv const VAAPI_PLAYER_FLAC: str = "fixtures/reference-16bit-stereo.flac"
+
+priv fn player_vaapi_codec_enabled(
+    path: str,
+    env_dir: str,
+) -> bool needs { std.sys.Random, std.sys.Fs, bobine.codec.FfmpegRaw } {
+    let probed = player_probe_film(
+        std.path.OsPath.from_str(path), env_dir, .None, .None, .Vaapi,
+    )
+    match probed {
+        .Ok(_) => true
+        .Err(.Decoder { err: .UnsupportedFormat }) => false
+        .Err(_) => false
+    }
+}
+
+test "player --hwdec off forces software YUV420p report and inspector labels" {
+    provide {
+        std.os.Libc, std.sys.Stdio.Null, std.sys.SystemFs,
+        std.sys.SystemEnv, std.sys.Clock.Live,
+        ui.WindowHost, std.tasks.PoolTasks,
+        std.sys.HostTelemetry.Live, bobine.codec.FfmpegRaw,
+    } {
+        let env_dir: str = player_test_env_lib_dir()
+        if env_dir.len() > 0u64 {
+            let report = run_player_fake_headless(PlayerConfig {
+                path: std.path.OsPath.from_str(VAAPI_PLAYER_H264)
+                ffmpeg_lib_dir: env_dir
+                hwdec: .Off
+                private_mode: true
+                headless: true
+                duration_ms: 400u64
+            })?
+            assert report.frames_decoded > 0u64
+            assert !report.hwdec_active
+            assert report.video_pix_fmt is .Yuv420p
+            let text = format_player_report(report)
+            assert text.contains("hwdec=software (yuv420p)")
+        }
+
+        let state = player_transport_test_state(false)
+        state.has_film = true
+        state.has_video = true
+        state.video_codec = .H264
+        state.hwdec_active = false
+        state.video_pix_fmt = .Yuv420p
+        let sw_snap = player_build_inspector_snapshot(state)
+        assert sw_snap.video_decoder_label == "H.264 (FFmpeg LGPL)"
+        assert sw_snap.upload_path_label.contains("YUV420p")
+
+        state.hwdec_active = true
+        state.video_pix_fmt = .Nv12
+        let hw_snap = player_build_inspector_snapshot(state)
+        assert hw_snap.video_decoder_label == "H.264 (VA-API → NV12)"
+        assert hw_snap.upload_path_label == "VA-API → CPU NV12→RGBA8 (SIMD) → Window.replace_image (wgpu)"
+
+        state.video_codec = .Mjpeg
+        state.hwdec_active = true
+        state.video_pix_fmt = .Yuv420p
+        let mjpeg_snap = player_build_inspector_snapshot(state)
+        assert mjpeg_snap.video_decoder_label == "MJPEG (VA-API → YUV420p)"
+        assert mjpeg_snap.upload_path_label == "VA-API → CPU YUV420p→RGBA8 (SIMD) → Window.replace_image (wgpu)"
+
+        let flac_report = run_player_fake_headless(PlayerConfig {
+            path: std.path.OsPath.from_str(VAAPI_PLAYER_FLAC)
+            ffmpeg_lib_dir: ""
+            hwdec: .Auto
+            private_mode: true
+            headless: true
+            duration_ms: 250u64
+        })?
+        assert !flac_report.has_video
+        let flac_text = format_player_report(flac_report)
+        assert !flac_text.contains("hwdec=")
+        assert !flac_text.contains("(nv12)")
+        assert !flac_text.contains("(yuv420p)")
+    }
+}
+
+test "player probe forwards hwdec vaapi and rejected replacement preserves active playback" {
+    provide {
+        std.sys.Random.Fixed, std.sys.SystemFs,
+        std.sys.SystemEnv, bobine.codec.FfmpegRaw,
+    } {
+        let h264_path = std.path.OsPath.from_str(VAAPI_PLAYER_H264)
+        let env_dir: str = player_test_env_lib_dir()
+        if env_dir.len() > 0u64 {
+            let vaapi_res = player_probe_film(h264_path, env_dir, .None, .None, .Vaapi)
+            let dev_disabled: bool = match (try std.os.env("BOBINE_VAAPI_DEVICE")) {
+                .Ok(v) => v.len() == 0u64 || v == "/dev/null"
+                .Err(_) => false
+            }
+            if dev_disabled {
+                assert vaapi_res is .Err(.Decoder { err: .UnsupportedFormat })
+            }
+        }
+        let state = player_transport_test_state(false)
+        state.has_film = true
+        state.has_video = true
+        state.probe_active = true
+        let open_id: u64 = bobine.playback.begin_open(mut state.session)
+        state.probe_open_id = open_id
+        let failed = PlayerProbeOutcome {
+            open_id: open_id
+            path: h264_path
+            interactive: false
+            result: .Err(.Decoder { err: .UnsupportedFormat })
+        }
+        assert !player_apply_probe_outcome(mut state, move failed)
+        assert state.has_film
+        assert state.has_video
+        assert state.pending_film is .None
+        assert state.second_open_failed
+        assert state.transport.live_status.contains("Could not open")
+    }
+}
+
+@timeout(ms: 25000)
+test "player --hwdec auto uses VA-API NV12 when available and falls back cleanly otherwise" {
+    provide {
+        std.os.Libc, std.sys.Stdio.Null, std.sys.SystemFs, std.sys.Random.Fixed,
+        std.sys.SystemEnv, std.sys.Clock.Live,
+        ui.WindowHost, std.tasks.PoolTasks,
+        std.sys.HostTelemetry.Live, bobine.codec.FfmpegRaw,
+    } {
+        let env_dir: str = player_test_env_lib_dir()
+        if env_dir.len() == 0u64 {
+            assert env_dir.len() == 0u64
+        } else {
+            let fixtures: [str; 4] = [
+                VAAPI_PLAYER_H264,
+                VAAPI_PLAYER_HEVC,
+                VAAPI_PLAYER_VP9,
+                VAAPI_PLAYER_AV1,
+            ]
+            for path in fixtures {
+                let expect_hw: bool = player_vaapi_codec_enabled(path, env_dir)
+                let report = run_player_fake_headless(PlayerConfig {
+                    path: std.path.OsPath.from_str(path)
+                    ffmpeg_lib_dir: env_dir.clone()
+                    hwdec: .Auto
+                    private_mode: true
+                    headless: true
+                    play_to_end: true
+                })?
+                assert report.frames_decoded > 0u64
+                assert report.frames_rendered > 0u64
+                assert report.hwdec_active == expect_hw
+                let text = format_player_report(report)
+                if expect_hw {
+                    assert report.video_pix_fmt is .Nv12
+                    assert text.contains("hwdec=vaapi (nv12)")
+                } else {
+                    assert report.video_pix_fmt is .Yuv420p
+                    assert text.contains("hwdec=software (yuv420p)")
+                }
+            }
+
+            let ffv1_report = run_player_fake_headless(PlayerConfig {
+                path: std.path.OsPath.from_str(VAAPI_PLAYER_FFV1)
+                ffmpeg_lib_dir: env_dir
+                hwdec: .Auto
+                private_mode: true
+                headless: true
+                play_to_end: true
+            })?
+            assert ffv1_report.frames_decoded == 36u64
+            assert !ffv1_report.hwdec_active
+            assert ffv1_report.video_pix_fmt is .Yuv420p
+        }
+    }
+}
+
+@timeout(ms: 15000)
+test "rotated-90-vfr.mp4 produces matching geometry and frames under hwdec off and auto" {
+    provide {
+        std.os.Libc, std.sys.Stdio.Null, std.sys.SystemFs, std.sys.Random.Fixed,
+        std.sys.SystemEnv, std.sys.Clock.Live,
+        ui.WindowHost, std.tasks.PoolTasks,
+        std.sys.HostTelemetry.Live, bobine.codec.FfmpegRaw,
+    } {
+        let env_dir: str = player_test_env_lib_dir()
+        if env_dir.len() == 0u64 {
+            assert env_dir.len() == 0u64
+        } else {
+            let sw = run_player_fake_headless(PlayerConfig {
+                path: std.path.OsPath.from_str(VAAPI_PLAYER_ROTATED)
+                ffmpeg_lib_dir: env_dir.clone()
+                hwdec: .Off
+                private_mode: true
+                headless: true
+                play_to_end: true
+            })?
+            let auto_rep = run_player_fake_headless(PlayerConfig {
+                path: std.path.OsPath.from_str(VAAPI_PLAYER_ROTATED)
+                ffmpeg_lib_dir: env_dir.clone()
+                hwdec: .Auto
+                private_mode: true
+                headless: true
+                play_to_end: true
+            })?
+            let expect_hw: bool = player_vaapi_codec_enabled(VAAPI_PLAYER_ROTATED, env_dir)
+            assert !sw.hwdec_active
+            assert sw.video_pix_fmt is .Yuv420p
+            assert auto_rep.hwdec_active == expect_hw
+            assert auto_rep.rotation == sw.rotation
+            assert auto_rep.display_width == sw.display_width
+            assert auto_rep.display_height == sw.display_height
+            assert auto_rep.frames_decoded == sw.frames_decoded
+            assert auto_rep.frames_rendered > 0u64
+        }
+    }
+}
+
+test "NV12 strip rotation matches full-frame nv12_to_rgba8 and rotate_rgba8" {
+    let w: u64 = 16u64
+    let h: u64 = 12u64
+    let cw: u64 = (w + 1u64) / 2u64
+    let ch: u64 = (h + 1u64) / 2u64
+    let y: Vec<u8> = Vec.filled(w * h, 0u8)
+    let uv: Vec<u8> = Vec.filled(cw * 2u64 * ch, 0u8)
+    for py in 0u64..h {
+        for px in 0u64..w {
+            y[py * w + px] = (20u64 + (px * 11u64 + py * 7u64) % 200u64).to_u8()
+        }
+    }
+    for cy in 0u64..ch {
+        for cx in 0u64..cw {
+            let off: u64 = (cy * cw + cx) * 2u64
+            uv[off] = (64u64 + (cx * 15u64 + cy * 9u64) % 128u64).to_u8()
+            uv[off + 1u64] = (80u64 + (cx * 7u64 + cy * 13u64) % 128u64).to_u8()
+        }
+    }
+    let layout = bobine.video.tight_nv12_layout(w, h, .Bt709, .Limited, .Left)?
+    let rgba_len: u64 = w * h * 4u64
+    let base: Vec<u8> = Vec.filled(rgba_len, 0u8)
+    bobine.video.nv12_to_rgba8(layout, y.view_of(), uv.view_of(), mut base.slice_mut(0u64, rgba_len))?
+
+    let rots: [bobine.Rotation; 4] = [.Deg0, .Deg90, .Deg180, .Deg270]
+    let strip_uv: Vec<u8> = []
+    let strip_rgba: Vec<u8> = []
+    for rot in rots {
+        let expected: Vec<u8> = []
+        let _ = bobine.video.rotate_rgba8(base.view_of(), w, h, rot, mut expected)?
+        let actual: Vec<u8> = Vec.filled(rgba_len, 0u8)
+        let res = player_video_convert_rotated_strip_nv12(
+            layout, y.view_of(), uv.view_of(), rot,
+            mut strip_uv, mut strip_rgba, mut actual.slice_mut(0u64, rgba_len),
+        )
+        assert res.is_ok()
+        assert actual.len() == expected.len()
+        for i in 0u64..rgba_len {
+            let d: i32 = actual[i].to_i32() - expected[i].to_i32()
+            let abs_d: i32 = if d < 0i32 { -d } else { d }
+            assert abs_d <= 1i32
+        }
+    }
+}

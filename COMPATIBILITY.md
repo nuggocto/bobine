@@ -454,9 +454,10 @@ ffmpeg -i fixtures/reference-h264-aac.mkv -map 0:v:0 -map 0:a:0 -map 0:a:0 \
 Headless tests in `mpris/mpris_tests.blood`, `media/image_ops_tests.blood`,
 `pipeline/player/music_view_tests.blood`,
 `pipeline/player/player_inspector_step_tests.blood`,
-`pipeline/player/screenshot_toast_tests.blood`, and
-`pipeline/player/player_fault_privacy_tests.blood` pass alongside the full
-1,475-test suite:
+`pipeline/player/screenshot_toast_tests.blood`,
+`pipeline/player/player_fault_privacy_tests.blood`, and
+`pipeline/player/player_vaapi_tests.blood` pass alongside the full
+1,490-test suite:
 
 | Check | Result |
 | --- | --- |
@@ -490,5 +491,10 @@ audio interruption on resume, so the benchmark remains incomplete.
 ## Blood 0.0.28 test results
 
 With `BOBINE_FFMPEG_LIB_DIR=/tmp/bobine-ffmpeg-lgpl-prefix/lib`,
-`BLOOD_JOBS=2 blood test` reported
-`listed=0 picked=1475 executed=1475 passed=1475 failed=0 skipped=0 refused=0`.
+`BLOOD_JOBS=2 blood test` reported:
+
+- Default VA-API host (`--hwdec off` default, opt-in `--hwdec auto`/`vaapi`):
+  `listed=0 picked=1490 executed=1490 passed=1490 failed=0 skipped=0 refused=0`
+  (`past_gap.duration_ms` restored to `800` ms).
+- Software fallback (`BOBINE_VAAPI_DEVICE=/dev/null`):
+  `listed=0 picked=1490 executed=1490 passed=1490 failed=0 skipped=0 refused=0`.

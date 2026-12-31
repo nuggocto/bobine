@@ -1,0 +1,395 @@
+namespace bobine.codec
+
+priv const VAAPI_H264_FIXTURE: str = "fixtures/reference-h264-aac.mkv"
+priv const VAAPI_HEVC_FIXTURE: str = "fixtures/reference-hevc-aac.mkv"
+priv const VAAPI_VP9_FIXTURE: str = "fixtures/reference-vp9-opus.webm"
+priv const VAAPI_AV1_FIXTURE: str = "fixtures/reference-av1-opus.webm"
+priv const VAAPI_MJPEG_FIXTURE: str = "fixtures/reference-mjpeg-pcm.avi"
+
+priv fn env_vaapi_device() -> Option<str> needs { std.sys.Env } {
+    let result: Result<str, std.NotFound> = try std.os.env("BOBINE_VAAPI_DEVICE")
+    match result {
+        .Ok(value) => .Some(value)
+        .Err(_) => .None,
+    }
+}
+
+priv fn vaapi_device_explicitly_disabled() -> bool needs { std.sys.Env } {
+    match env_vaapi_device() {
+        .Some(dev) => dev.len() == 0u64 || dev == "/dev/null"
+        .None => false
+    }
+}
+
+priv struct DecodedSample {
+    frames: u64 = 0u64
+    hw_frames: u64 = 0u64
+    nv12_frames: u64 = 0u64
+    sw_frames: u64 = 0u64
+    yuv420p_frames: u64 = 0u64
+    first_width: u32 = 0u32
+    first_height: u32 = 0u32
+    first_rgba: Vec<u8> = []
+}
+
+priv fn convert_decoded_frame_to_rgba(
+    info: VideoFrameInfo,
+    y: [u8],
+    u: [u8],
+    v: [u8],
+) -> Vec<u8> {
+    let width: u64 = info.width.to_u64()
+    let height: u64 = info.height.to_u64()
+    let cw: u64 = (width + 1u64) / 2u64
+    let rgba_len: u64 = width * height * 4u64
+    let rgba: Vec<u8> = Vec.filled(rgba_len, 0u8)
+    let res: Result<(), bobine.video.YuvError> = if info.pix_fmt is .Nv12 {
+        let layout = bobine.video.Nv12Layout {
+            width,
+            height,
+            y_stride: width,
+            uv_stride: cw * 2u64,
+            matrix: info.matrix,
+            range: info.range,
+            chroma: info.chroma,
+        }
+        try bobine.video.nv12_to_rgba8(layout, y, u, mut rgba.slice_mut(0u64, rgba_len))
+    } else {
+        let layout = bobine.video.Yuv420Layout {
+            width,
+            height,
+            y_stride: width,
+            u_stride: cw,
+            v_stride: cw,
+            matrix: info.matrix,
+            range: info.range,
+            chroma: info.chroma,
+        }
+        try bobine.video.yuv420p_to_rgba8_simd(layout, y, u, v, mut rgba.slice_mut(0u64, rgba_len))
+    }
+    assert res.is_ok()
+    rgba
+}
+
+priv fn record_sample_frame(
+    info: VideoFrameInfo,
+    y: [u8],
+    u: [u8],
+    v: [u8],
+    mut sample: DecodedSample,
+) {
+    if sample.frames == 0u64 {
+        sample.first_width = info.width
+        sample.first_height = info.height
+        sample.first_rgba = convert_decoded_frame_to_rgba(info, y, u, v)
+    }
+    sample.frames += 1u64
+    if info.hwdec_active {
+        sample.hw_frames += 1u64
+    } else {
+        sample.sw_frames += 1u64
+    }
+    if info.pix_fmt is .Nv12 {
+        sample.nv12_frames += 1u64
+    } else {
+        sample.yuv420p_frames += 1u64
+    }
+}
+
+priv fn drain_video_into_sample(
+    mut y: Vec<u8>,
+    mut u: Vec<u8>,
+    mut v: Vec<u8>,
+    mut sample: DecodedSample,
+) needs { VideoDecoder } fails { DecoderError } {
+    let running: bool = true
+    while running {
+        match VideoDecoder.receive(mut y, mut u, mut v)? {
+            .Frame { value: info } => {
+                record_sample_frame(info, y.view_of(), u.view_of(), v.view_of(), mut sample)
+            }
+            .NeedInput | .Eof => {
+                running = false
+            }
+        }
+    }
+}
+
+priv fn load_fixture_video(
+    path: str,
+) -> (VideoDecoderConfig, Vec<std.bytes.Bytes>) needs { std.sys.Fs } fails { bobine.demux.DemuxError, std.sys.IoError } {
+    let raw = std.sys.Fs.read(path)?
+    provide { bobine.io.MediaReader.Memory(raw) } {
+        let d = bobine.demux.MediaDemuxer.open(bobine.demux.DemuxLimits {})?
+        let .Some(vnum) = bobine.demux.media_primary_video_track(d) else { fail bobine.demux.DemuxError.MissingTracks }
+        let codec: bobine.demux.VideoCodec = .Unknown
+        let ext: Vec<u8> = []
+        let width: u32 = 320u32
+        let height: u32 = 180u32
+        let colour = bobine.demux.ColourInfo {}
+        for t in bobine.demux.media_tracks(d) {
+            if t.track_number == vnum {
+                codec = t.video_codec
+                ext = t.codec_private.clone()
+                if t.video is .Some(v) {
+                    width = v.pixel_width
+                    height = v.pixel_height
+                    colour = v.colour
+                }
+            }
+        }
+        let pkts: Vec<std.bytes.Bytes> = []
+        while (bobine.demux.media_next_packet(mut d)?) is .Some(pkt) {
+            if pkt.track_number == vnum {
+                pkts.push(pkt.data)
+            }
+        }
+        let cfg = VideoDecoderConfig {
+            codec,
+            width,
+            height,
+            timebase_num: 1i32,
+            timebase_den: 1_000_000_000i32,
+            extradata: ext,
+            container_colour: colour,
+        }
+        (cfg, pkts)
+    }
+}
+
+priv fn decode_fixture_with_mode(
+    cfg: VideoDecoderConfig,
+    pkts: [std.bytes.Bytes],
+    hwdec: HwdecMode,
+    max_pkts: u64,
+) -> DecodedSample needs { FfmpegRaw } fails { DecoderError } {
+    let open_cfg = VideoDecoderConfig {
+        codec: cfg.codec,
+        width: cfg.width,
+        height: cfg.height,
+        timebase_num: cfg.timebase_num,
+        timebase_den: cfg.timebase_den,
+        extradata: cfg.extradata.clone(),
+        lib_dir: cfg.lib_dir.clone(),
+        container_colour: bobine.demux.ColourInfo {
+            matrix_coefficients: cfg.container_colour.matrix_coefficients,
+            transfer_characteristics: cfg.container_colour.transfer_characteristics,
+            primaries: cfg.container_colour.primaries,
+            range: cfg.container_colour.range,
+            chroma_siting_horz: cfg.container_colour.chroma_siting_horz,
+            chroma_siting_vert: cfg.container_colour.chroma_siting_vert,
+        },
+        hwdec,
+    }
+    provide { VideoDecoder.Ffmpeg } {
+        VideoDecoder.open(open_cfg)?
+        let y: Vec<u8> = []
+        let u: Vec<u8> = []
+        let v: Vec<u8> = []
+        let sample = DecodedSample {}
+        let limit: u64 = if max_pkts < pkts.len() { max_pkts } else { pkts.len() }
+        for i in 0u64..limit {
+            let meta = PacketMeta { pts_ns: .Some((i * 33_333_333u64).to_i64()), keyframe: i == 0u64 }
+            let sending: bool = true
+            while sending {
+                match VideoDecoder.send(pkts[i].view_of(), meta)? {
+                    .Accepted | .Eof => {
+                        sending = false
+                    }
+                    .NeedOutput => {
+                        drain_video_into_sample(mut y, mut u, mut v, mut sample)?
+                    }
+                }
+            }
+            drain_video_into_sample(mut y, mut u, mut v, mut sample)?
+        }
+        VideoDecoder.drain()?
+        drain_video_into_sample(mut y, mut u, mut v, mut sample)?
+        VideoDecoder.close()
+        sample
+    }
+}
+
+priv fn assert_first_frame_close(a: [u8], b: [u8], max_diff: i32) {
+    assert a.len() == b.len()
+    assert a.len() > 0u64
+    let sum_diff: u64 = 0u64
+    let max_seen: i32 = 0i32
+    for i in 0u64..a.len() {
+        let d: i32 = a[i].to_i32() - b[i].to_i32()
+        let abs_d: i32 = if d < 0i32 { -d } else { d }
+        sum_diff += abs_d.to_u64()
+        if abs_d > max_seen {
+            max_seen = abs_d
+        }
+    }
+    assert max_seen <= max_diff
+    let mean: u64 = sum_diff / a.len()
+    assert mean <= 2u64
+}
+
+test "HwdecMode.Off decodes H.264 HEVC VP9 AV1 and MJPEG strictly in software" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, FfmpegRaw } {
+        let probe = check_runtime_for_test()
+        if probe is .Some(_) {
+            let paths: [str; 5] = [
+                VAAPI_H264_FIXTURE,
+                VAAPI_HEVC_FIXTURE,
+                VAAPI_VP9_FIXTURE,
+                VAAPI_AV1_FIXTURE,
+                VAAPI_MJPEG_FIXTURE,
+            ]
+            for path in paths {
+                let (cfg, pkts) = load_fixture_video(path)?
+                let sample = decode_fixture_with_mode(cfg, pkts.view_of(), .Off, 12u64)?
+                assert sample.frames > 0u64
+                assert sample.hw_frames == 0u64
+                assert sample.nv12_frames == 0u64
+                assert sample.sw_frames == sample.frames
+                assert sample.yuv420p_frames == sample.frames
+            }
+        }
+    }
+}
+
+test "HwdecMode.Auto and HwdecMode.Vaapi honor BOBINE_VAAPI_DEVICE" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, FfmpegRaw } {
+        let probe = check_runtime_for_test()
+        if probe is .Some(_) {
+            if vaapi_device_explicitly_disabled() {
+                let paths: [str; 4] = [
+                    VAAPI_H264_FIXTURE,
+                    VAAPI_HEVC_FIXTURE,
+                    VAAPI_VP9_FIXTURE,
+                    VAAPI_AV1_FIXTURE,
+                ]
+                for path in paths {
+                    let (cfg, pkts) = load_fixture_video(path)?
+                    let sw = decode_fixture_with_mode(cfg, pkts.view_of(), .Off, 16u64)?
+                    let auto_fb = decode_fixture_with_mode(cfg, pkts.view_of(), .Auto, 16u64)?
+                    assert auto_fb.frames == sw.frames
+                    assert auto_fb.hw_frames == 0u64
+                    assert auto_fb.yuv420p_frames == sw.frames
+
+                    let forced_res: Result<DecodedSample, DecoderError> =
+                        try decode_fixture_with_mode(cfg, pkts.view_of(), .Vaapi, 4u64)
+                    assert match forced_res {
+                        .Err(.UnsupportedFormat) => true
+                        _ => false
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "HwdecMode.Auto decodes via VA-API when device and codec support it and falls back otherwise" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, FfmpegRaw } {
+        let probe = check_runtime_for_test()
+        if probe is .Some(_) {
+            let paths: [str; 4] = [
+                VAAPI_H264_FIXTURE,
+                VAAPI_HEVC_FIXTURE,
+                VAAPI_VP9_FIXTURE,
+                VAAPI_AV1_FIXTURE,
+            ]
+            for path in paths {
+                let (cfg, pkts) = load_fixture_video(path)?
+                let sw = decode_fixture_with_mode(cfg, pkts.view_of(), .Off, 16u64)?
+                let vaapi_probe: Result<DecodedSample, DecoderError> =
+                    try decode_fixture_with_mode(cfg, pkts.view_of(), .Vaapi, 4u64)
+                let hw = decode_fixture_with_mode(cfg, pkts.view_of(), .Auto, 16u64)?
+                assert sw.frames > 0u64
+                assert hw.frames == sw.frames
+                match vaapi_probe {
+                    .Ok(vp) => {
+                        assert vp.hw_frames == vp.frames
+                        assert hw.hw_frames == hw.frames
+                        assert hw.nv12_frames == hw.frames
+                        assert hw.first_width == sw.first_width
+                        assert hw.first_height == sw.first_height
+                        assert_first_frame_close(hw.first_rgba.view_of(), sw.first_rgba.view_of(), 8i32)
+                    }
+                    .Err(.UnsupportedFormat) => {
+                        assert hw.hw_frames == 0u64
+                        assert hw.yuv420p_frames == sw.frames
+                    }
+                    .Err(err) => fail err
+                }
+            }
+        }
+    }
+}
+
+test "HwdecMode.Auto decodes 16 packets across H.264 VP9 and AV1 cleanly across flush" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, FfmpegRaw } {
+        let probe = check_runtime_for_test()
+        if probe is .Some(_) {
+            let paths: [str; 3] = [
+                VAAPI_H264_FIXTURE,
+                VAAPI_VP9_FIXTURE,
+                VAAPI_AV1_FIXTURE,
+            ]
+            for path in paths {
+                let (cfg, pkts) = load_fixture_video(path)?
+                let open_cfg = VideoDecoderConfig {
+                    codec: cfg.codec,
+                    width: cfg.width,
+                    height: cfg.height,
+                    timebase_num: cfg.timebase_num,
+                    timebase_den: cfg.timebase_den,
+                    extradata: cfg.extradata.clone(),
+                    lib_dir: cfg.lib_dir.clone(),
+                    container_colour: bobine.demux.ColourInfo {
+                        matrix_coefficients: cfg.container_colour.matrix_coefficients,
+                        transfer_characteristics: cfg.container_colour.transfer_characteristics,
+                        primaries: cfg.container_colour.primaries,
+                        range: cfg.container_colour.range,
+                        chroma_siting_horz: cfg.container_colour.chroma_siting_horz,
+                        chroma_siting_vert: cfg.container_colour.chroma_siting_vert,
+                    },
+                    hwdec: .Auto,
+                }
+                provide { VideoDecoder.Ffmpeg } {
+                    VideoDecoder.open(open_cfg)?
+                    let y: Vec<u8> = []
+                    let u: Vec<u8> = []
+                    let v: Vec<u8> = []
+                    let first_pass = DecodedSample {}
+                    let second_pass = DecodedSample {}
+                    for i in 0u64..16u64 {
+                        let meta = PacketMeta { pts_ns: .Some((i * 33_333_333u64).to_i64()), keyframe: i == 0u64 }
+                        let sending: bool = true
+                        while sending {
+                            match VideoDecoder.send(pkts[i].view_of(), meta)? {
+                                .Accepted | .Eof => sending = false
+                                .NeedOutput => drain_video_into_sample(mut y, mut u, mut v, mut first_pass)?
+                            }
+                        }
+                        drain_video_into_sample(mut y, mut u, mut v, mut first_pass)?
+                    }
+                    VideoDecoder.drain()?
+                    drain_video_into_sample(mut y, mut u, mut v, mut first_pass)?
+                    assert first_pass.frames == 16u64
+
+                    VideoDecoder.discard()?
+                    for i in 0u64..16u64 {
+                        let meta = PacketMeta { pts_ns: .Some((i * 33_333_333u64).to_i64()), keyframe: i == 0u64 }
+                        let sending: bool = true
+                        while sending {
+                            match VideoDecoder.send(pkts[i].view_of(), meta)? {
+                                .Accepted | .Eof => sending = false
+                                .NeedOutput => drain_video_into_sample(mut y, mut u, mut v, mut second_pass)?
+                            }
+                        }
+                        drain_video_into_sample(mut y, mut u, mut v, mut second_pass)?
+                    }
+                    VideoDecoder.drain()?
+                    drain_video_into_sample(mut y, mut u, mut v, mut second_pass)?
+                    assert second_pass.frames == 16u64
+                    VideoDecoder.close()
+                }
+            }
+        }
+    }
+}

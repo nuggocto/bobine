@@ -17,6 +17,8 @@
   dbus,
   dav1d,
   libopus,
+  libva,
+  libdrm,
   vulkan-loader,
   mesa,
   git,
@@ -146,6 +148,8 @@ let
     buildInputs = [
       dav1d
       libopus
+      libva
+      libdrm
     ];
 
     enableParallelBuilding = true;
@@ -171,7 +175,9 @@ let
         --enable-avutil \
         --enable-libdav1d \
         --enable-libopus \
-        --enable-decoder=h264,hevc,vp9,libdav1d,mjpeg,aac,mp3,mp3float,vorbis,libopus \
+        --enable-vaapi \
+        --enable-hwaccel=h264_vaapi,hevc_vaapi,vp9_vaapi,av1_vaapi,mjpeg_vaapi \
+        --enable-decoder=h264,hevc,vp9,av1,libdav1d,mjpeg,aac,mp3,mp3float,vorbis,libopus \
         --enable-parser=h264,hevc,vp9,av1,mjpeg,aac,mpegaudio,vorbis,opus \
         --enable-bsf=h264_mp4toannexb,hevc_mp4toannexb,aac_adtstoasc \
         --enable-pic \
@@ -209,7 +215,7 @@ let
         exit 1
       fi
 
-      for component in AVCODEC AVUTIL; do
+      for component in AVCODEC AVUTIL VAAPI; do
         if ! grep -Eq "^[[:space:]]*CONFIG_''${component}=yes[[:space:]]*$" "$config_mak"; then
           echo "error: $config_mak does not set CONFIG_''${component}=yes" >&2
           exit 1
@@ -236,12 +242,23 @@ let
         fi
       done
 
-      allowed="libavutil libdav1d libopus libc libm libpthread libdl"
-      allowed_ext="libc libm libpthread libdl libgcc_s ld-linux-x86-64"
+      allowed="libavutil libdav1d libopus libva libva-drm libdrm libc libm libpthread libdl"
+      allowed_ext="libc libm libpthread libdl libgcc_s ld-linux-x86-64 libva libdrm"
+      allowed_transitive="libc libm libpthread libdl libgcc_s ld-linux-x86-64"
       audit_ext() {
         local lib_path="$1"
         local ext_needed="$2"
         local fallback_dir="$3"
+        local visited="''${4:- }"
+        local is_transitive="''${5:-0}"
+        local allowed_set="$allowed_ext"
+        if [ "$is_transitive" -eq 1 ]; then
+          allowed_set="$allowed_transitive"
+        fi
+        case "$visited" in
+          *" $ext_needed "*) return 0 ;;
+        esac
+        visited="''${visited}''${ext_needed} "
         local ext_path=""
         if command -v ldd >/dev/null 2>&1; then
           while IFS= read -r line; do
@@ -263,6 +280,7 @@ let
         local ext_entries
         ext_entries="$(readelf -d "$ext_path")"
         local ext_count=0
+        local children=()
         while IFS= read -r line; do
           [[ "$line" == *"(NEEDED)"* ]] || continue
           if [[ "$line" =~ \(NEEDED\).*Shared[[:space:]]+library:[[:space:]]+\[(.+)\] ]]; then
@@ -281,18 +299,24 @@ let
             echo "error: $ext_needed links an unexpected library entry: $needed" >&2
             exit 1
           fi
-          case " $allowed_ext " in
+          case " $allowed_set " in
             *" $base "*) ;;
             *)
               echo "error: $ext_needed links a disallowed library: $needed" >&2
               exit 1
               ;;
           esac
+          if [ "$is_transitive" -eq 0 ] && [ "$base" = "libdrm" ]; then
+            children+=("$needed")
+          fi
         done <<< "$ext_entries"
         if [ "$ext_count" -eq 0 ]; then
           echo "error: $ext_needed has no parsed NEEDED entries" >&2
           exit 1
         fi
+        for child in "''${children[@]}"; do
+          audit_ext "$ext_path" "$child" "${lib.getLib libdrm}/lib" "$visited" 1
+        done
       }
       for lib in libavcodec.so libavutil.so; do
         lib_path="$out/lib/$lib"
@@ -304,8 +328,7 @@ let
         needed_entries="$(readelf -d "$lib_path")"
         needed_count=0
         has_libavutil=0
-        dav1d_needed=""
-        opus_needed=""
+        ext_to_audit=()
         while IFS= read -r line; do
           [[ "$line" == *"(NEEDED)"* ]] || continue
           if [[ "$line" =~ \(NEEDED\).*Shared[[:space:]]+library:[[:space:]]+\[(.+)\] ]]; then
@@ -327,11 +350,11 @@ let
             echo "error: $lib links an unexpected library entry: $needed" >&2
             exit 1
           fi
-          if [ "$base" = "libdav1d" ]; then
-            dav1d_needed="$needed"
-          elif [ "$base" = "libopus" ]; then
-            opus_needed="$needed"
-          fi
+          case "$base" in
+            libdav1d | libopus | libva | libva-drm | libdrm)
+              ext_to_audit+=("$needed")
+              ;;
+          esac
           case " $allowed " in
             *" $base "*) ;;
             *)
@@ -349,12 +372,16 @@ let
           echo "error: $lib does not list libavutil.so* in its NEEDED entries" >&2
           exit 1
         fi
-        if [ "$lib" = "libavcodec.so" ] && [ -n "$dav1d_needed" ]; then
-          audit_ext "$lib_path" "$dav1d_needed" "${lib.getLib dav1d}/lib"
-        fi
-        if [ "$lib" = "libavcodec.so" ] && [ -n "$opus_needed" ]; then
-          audit_ext "$lib_path" "$opus_needed" "${lib.getLib libopus}/lib"
-        fi
+        for ext_needed in "''${ext_to_audit[@]}"; do
+          case "''${ext_needed%%.so*}" in
+            libdav1d) ext_dir="${lib.getLib dav1d}/lib" ;;
+            libopus) ext_dir="${lib.getLib libopus}/lib" ;;
+            libva | libva-drm) ext_dir="${lib.getLib libva}/lib" ;;
+            libdrm) ext_dir="${lib.getLib libdrm}/lib" ;;
+            *) ext_dir="$out/lib" ;;
+          esac
+          audit_ext "$lib_path" "$ext_needed" "$ext_dir"
+        done
       done
 
       for lib in libavcodec libavutil; do
@@ -535,6 +562,8 @@ stdenv.mkDerivation {
       ../../third_party/ffmpeg/COPYING.LGPLv2.1
       ../../third_party/dav1d/COPYING
       ../../third_party/opus/COPYING
+      ../../third_party/libva/COPYING
+      ../../third_party/libdrm/COPYING
     ];
   };
 
@@ -649,6 +678,8 @@ stdenv.mkDerivation {
     install -Dm644 third_party/ffmpeg/COPYING.LGPLv2.1 "$out/share/licenses/bobine/COPYING.LGPLv2.1"
     install -Dm644 third_party/dav1d/COPYING "$out/share/licenses/bobine/dav1d/COPYING"
     install -Dm644 third_party/opus/COPYING "$out/share/licenses/bobine/opus/COPYING"
+    install -Dm644 third_party/libva/COPYING "$out/share/licenses/bobine/libva/COPYING"
+    install -Dm644 third_party/libdrm/COPYING "$out/share/licenses/bobine/libdrm/COPYING"
     install -Dm644 packaging/linux/bobine.desktop "$out/share/applications/bobine.desktop"
     runHook postInstall
   '';

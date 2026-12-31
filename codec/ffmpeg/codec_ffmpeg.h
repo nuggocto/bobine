@@ -36,6 +36,17 @@ enum bobine_ffmpeg_codec_kind : uint32_t {
     BOBINE_FFMPEG_CODEC_OPUS = 8,
 };
 
+enum bobine_ffmpeg_pix_fmt : uint8_t {
+    BOBINE_FFMPEG_PIX_FMT_YUV420P = 0,
+    BOBINE_FFMPEG_PIX_FMT_NV12 = 1,
+};
+
+enum bobine_ffmpeg_hwdec_mode : uint32_t {
+    BOBINE_FFMPEG_HWDEC_OFF = 0,
+    BOBINE_FFMPEG_HWDEC_AUTO = 1,
+    BOBINE_FFMPEG_HWDEC_VAAPI = 2,
+};
+
 typedef struct bobine_ffmpeg_video_info {
     int64_t pts;
     uint32_t width;
@@ -50,6 +61,12 @@ typedef struct bobine_ffmpeg_video_info {
     uint8_t range;
     /* 0 = unspecified, 1 = left, 2 = center */
     uint8_t chroma;
+    /* 0 = YUV420P, 1 = NV12 (UV packed into u_dst, v_bytes = 0) */
+    uint8_t pix_fmt;
+    /* 0 = software, 1 = VA-API */
+    uint8_t hwdec_active;
+    uint16_t reserved;
+    uint32_t reserved2;
 } bobine_ffmpeg_video_info_t;
 
 typedef struct bobine_ffmpeg_audio_info {
@@ -94,6 +111,19 @@ typedef struct bobine_ffmpeg_runtime_meta {
     int32_t tb_den,
     uint32_t sample_rate,
     uint32_t channels,
+    const uint8_t *lib_dir,
+    size_t lib_dir_len,
+    int32_t *out_status);
+
+[[nodiscard]] bobine_ffmpeg_t *bobine_ffmpeg_open_video_ex(
+    uint32_t codec_kind,
+    const uint8_t *extradata,
+    size_t extradata_len,
+    uint32_t width,
+    uint32_t height,
+    int32_t tb_num,
+    int32_t tb_den,
+    uint32_t hwdec_mode,
     const uint8_t *lib_dir,
     size_t lib_dir_len,
     int32_t *out_status);

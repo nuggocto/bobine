@@ -6,6 +6,7 @@ priv struct PlayerVideoArgs {
     height: u64
     extradata: Vec<u8>
     lib_dir: str
+    hwdec: bobine.codec.HwdecMode = .Off
     colour_matrix: Option<u64>
     colour_transfer: Option<u64>
     colour_primaries: Option<u64>
@@ -42,6 +43,7 @@ priv struct PlayerVideoDecodeState {
     width: u64 = 0u64
     height: u64 = 0u64
     codec: bobine.demux.VideoCodec = .Unknown
+    hwdec: bobine.codec.HwdecMode = .Off
     generation: u64 = 0u64
     container_colour: bobine.demux.ColourInfo = bobine.demux.ColourInfo {}
     rotation: bobine.Rotation = .Deg0
@@ -79,97 +81,20 @@ priv fn player_video_push_picture_with_duration(
         player_bridge_fatal(shared, .Decoder { err: .UnsupportedFormat })
         return false
     }
-    let layout_result: Result<bobine.video.Yuv420Layout, bobine.video.YuvError> =
-        try bobine.video.tight_yuv420_layout(w, h, info.matrix, info.range, info.chroma)
-    let layout = match layout_result {
-        .Ok(value) => value
-        .Err(_) => {
-            player_bridge_fatal(shared, .Decoder { err: .Internal })
-            return false
-        }
-    }
     let (out_w, out_h) = bobine.video.rotated_dims(w, h, vs.rotation)
     let rgba_len: u64 = w * h * 4u64
     let rgba: Vec<u8> = Vec.filled(rgba_len, 0u8)
     let y_src: [u8] = if use_hold { vs.y_a.view_of() } else { vs.y_b.view_of() }
     let u_src: [u8] = if use_hold { vs.u_a.view_of() } else { vs.u_b.view_of() }
     let v_src: [u8] = if use_hold { vs.v_a.view_of() } else { vs.v_b.view_of() }
-    if vs.rotation is .Deg0 {
-        let convert_result: Result<(), bobine.video.YuvError> =
-            try bobine.video.yuv420p_to_rgba8_simd(
-                layout,
-                y_src,
-                u_src,
-                v_src,
-                mut rgba.slice_mut(0u64, rgba_len),
-            )
-        match convert_result {
-            .Ok(_) => ()
-            .Err(_) => {
-                player_bridge_fatal(shared, .Decoder { err: .Internal })
-                return false
-            }
-        }
-    } else if rgba_len > PLAYER_ROTATE_SCRATCH_MAX_RGBA_BYTES {
-        let strip_u = std.mem.replace(mut vs.strip_u, [])
-        let strip_v = std.mem.replace(mut vs.strip_v, [])
-        let strip_rgba = std.mem.replace(mut vs.strip_rgba, [])
-        let conv_result: Result<(), bobine.video.YuvError> =
-            player_video_convert_rotated_strip(
-                layout,
-                y_src,
-                u_src,
-                v_src,
-                vs.rotation,
-                mut strip_u,
-                mut strip_v,
-                mut strip_rgba,
-                mut rgba.slice_mut(0u64, rgba_len),
-            )
-        vs.strip_u = strip_u
-        vs.strip_v = strip_v
-        vs.strip_rgba = strip_rgba
-        match conv_result {
-            .Ok(_) => ()
-            .Err(_) => {
-                player_bridge_fatal(shared, .Decoder { err: .Internal })
-                return false
-            }
-        }
+    let conv_ok: bool = if info.pix_fmt is .Nv12 {
+        player_video_convert_nv12_frame(mut vs, info, w, h, y_src, u_src, mut rgba)
     } else {
-        if vs.scratch_rgba.len() != rgba_len {
-            vs.scratch_rgba.resize_u8(rgba_len, 0u8)
-        }
-        let convert_result: Result<(), bobine.video.YuvError> =
-            try bobine.video.yuv420p_to_rgba8_simd(
-                layout,
-                y_src,
-                u_src,
-                v_src,
-                mut vs.scratch_rgba.slice_mut(0u64, rgba_len),
-            )
-        match convert_result {
-            .Ok(_) => ()
-            .Err(_) => {
-                player_bridge_fatal(shared, .Decoder { err: .Internal })
-                return false
-            }
-        }
-        let rotate_result: Result<(u64, u64), bobine.video.RotateError> =
-            try bobine.video.rotate_rgba8(
-                vs.scratch_rgba.view_of(),
-                w,
-                h,
-                vs.rotation,
-                mut rgba,
-            )
-        match rotate_result {
-            .Ok(_) => ()
-            .Err(_) => {
-                player_bridge_fatal(shared, .Decoder { err: .Internal })
-                return false
-            }
-        }
+        player_video_convert_yuv420p_frame(mut vs, info, w, h, y_src, u_src, v_src, mut rgba)
+    }
+    if !conv_ok {
+        player_bridge_fatal(shared, .Decoder { err: .Internal })
+        return false
     }
     let item = PlayerPictureItem.Picture {
         generation: vs.generation
@@ -189,6 +114,99 @@ priv fn player_video_push_picture_with_duration(
             false
         }
     }
+}
+
+priv fn player_video_convert_yuv420p_frame(
+    mut vs: PlayerVideoDecodeState,
+    info: bobine.codec.VideoFrameInfo,
+    w: u64,
+    h: u64,
+    y_src: [u8],
+    u_src: [u8],
+    v_src: [u8],
+    mut dst_rgba: Vec<u8>,
+) -> bool {
+    let layout_res: Result<bobine.video.Yuv420Layout, bobine.video.YuvError> =
+        try bobine.video.tight_yuv420_layout(w, h, info.matrix, info.range, info.chroma)
+    let layout = match layout_res {
+        .Ok(value) => value
+        .Err(_) => return false
+    }
+    let rgba_len: u64 = w * h * 4u64
+    if vs.rotation is .Deg0 {
+        return (try bobine.video.yuv420p_to_rgba8_simd(
+            layout, y_src, u_src, v_src, mut dst_rgba.slice_mut(0u64, rgba_len),
+        )).is_ok()
+    }
+    if rgba_len > PLAYER_ROTATE_SCRATCH_MAX_RGBA_BYTES {
+        let strip_u = std.mem.replace(mut vs.strip_u, [])
+        let strip_v = std.mem.replace(mut vs.strip_v, [])
+        let strip_rgba = std.mem.replace(mut vs.strip_rgba, [])
+        let conv = player_video_convert_rotated_strip(
+            layout, y_src, u_src, v_src, vs.rotation,
+            mut strip_u, mut strip_v, mut strip_rgba, mut dst_rgba.slice_mut(0u64, rgba_len),
+        )
+        vs.strip_u = strip_u
+        vs.strip_v = strip_v
+        vs.strip_rgba = strip_rgba
+        return conv.is_ok()
+    }
+    if vs.scratch_rgba.len() != rgba_len {
+        vs.scratch_rgba.resize_u8(rgba_len, 0u8)
+    }
+    if (try bobine.video.yuv420p_to_rgba8_simd(
+        layout, y_src, u_src, v_src, mut vs.scratch_rgba.slice_mut(0u64, rgba_len),
+    )).is_err() {
+        return false
+    }
+    (try bobine.video.rotate_rgba8(
+        vs.scratch_rgba.view_of(), w, h, vs.rotation, mut dst_rgba,
+    )).is_ok()
+}
+
+priv fn player_video_convert_nv12_frame(
+    mut vs: PlayerVideoDecodeState,
+    info: bobine.codec.VideoFrameInfo,
+    w: u64,
+    h: u64,
+    y_src: [u8],
+    uv_src: [u8],
+    mut dst_rgba: Vec<u8>,
+) -> bool {
+    let layout_res: Result<bobine.video.Nv12Layout, bobine.video.YuvError> =
+        try bobine.video.tight_nv12_layout(w, h, info.matrix, info.range, info.chroma)
+    let layout = match layout_res {
+        .Ok(value) => value
+        .Err(_) => return false
+    }
+    let rgba_len: u64 = w * h * 4u64
+    if vs.rotation is .Deg0 {
+        return (try bobine.video.nv12_to_rgba8(
+            layout, y_src, uv_src, mut dst_rgba.slice_mut(0u64, rgba_len),
+        )).is_ok()
+    }
+    if rgba_len > PLAYER_ROTATE_SCRATCH_MAX_RGBA_BYTES {
+        let strip_uv = std.mem.replace(mut vs.strip_u, [])
+        let strip_rgba = std.mem.replace(mut vs.strip_rgba, [])
+        let conv = player_video_convert_rotated_strip_nv12(
+            layout, y_src, uv_src, vs.rotation,
+            mut strip_uv, mut strip_rgba, mut dst_rgba.slice_mut(0u64, rgba_len),
+        )
+        vs.strip_u = strip_uv
+        vs.strip_rgba = strip_rgba
+        return conv.is_ok()
+    }
+    if vs.scratch_rgba.len() != rgba_len {
+        vs.scratch_rgba.resize_u8(rgba_len, 0u8)
+    }
+    if (try bobine.video.nv12_to_rgba8(
+        layout, y_src, uv_src, mut vs.scratch_rgba.slice_mut(0u64, rgba_len),
+    )).is_err() {
+        return false
+    }
+    (try bobine.video.rotate_rgba8(
+        vs.scratch_rgba.view_of(), w, h, vs.rotation, mut dst_rgba,
+    )).is_ok()
 }
 
 priv fn player_copy_plane_into(mut dst: Vec<u8>, src: [u8]) {
@@ -214,6 +232,7 @@ priv fn player_video_frame_lands(
     shared: std.sync.Shared<std.sync.Mutex<PlayerShared>>,
 ) -> bool {
     player_bridge_inc_decoded(shared)
+    player_bridge_note_video_path(shared, info.hwdec_active, info.pix_fmt)
     let raw_pts: i64 = match info.pts_ns {
         .Some(value) => value
         .None => vs.last_pts_ns
@@ -451,6 +470,7 @@ priv fn player_video_worker_inner(move args: PlayerVideoArgs) needs {
         height: height,
         extradata: extradata,
         lib_dir: lib_dir,
+        hwdec: hwdec,
         colour_matrix: colour_matrix,
         colour_transfer: colour_transfer,
         colour_primaries: colour_primaries,
@@ -479,6 +499,7 @@ priv fn player_video_worker_inner(move args: PlayerVideoArgs) needs {
         width: width
         height: height
         codec: codec
+        hwdec: hwdec
         generation: generation
         container_colour: bobine.demux.ColourInfo {
             matrix_coefficients: colour_matrix

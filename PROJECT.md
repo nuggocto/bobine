@@ -714,7 +714,7 @@ private sessions leave saved state unchanged.
 
 ### Phase 5 · Two weeks at home · `0.0.5`
 
-- [ ] Evaluate VA-API and software fallback. Add NV12 conversion tests
+- [x] Evaluate VA-API and software fallback. Add NV12 conversion tests
       if that path needs CPU conversion. Document copies and measure
       whether GPU import is worth maintaining.
 - [ ] Run the allocation tests and [[#Benchmark recipe]] against mpv

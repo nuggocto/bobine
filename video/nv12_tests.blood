@@ -1,0 +1,351 @@
+namespace bobine.video
+
+priv fn interleave_uv(
+    u: [u8],
+    u_stride: u64,
+    v: [u8],
+    v_stride: u64,
+    cw: u64,
+    ch: u64,
+    uv_stride: u64,
+    mut uv: [u8],
+) {
+    for cy in 0..ch {
+        let u_row: u64 = cy * u_stride
+        let v_row: u64 = cy * v_stride
+        let uv_row: u64 = cy * uv_stride
+        for cx in 0..cw {
+            uv[uv_row + cx * 2u64] = u[u_row + cx]
+            uv[uv_row + cx * 2u64 + 1u64] = v[v_row + cx]
+        }
+    }
+}
+
+priv fn fill_nv12_pattern(
+    mut y: [u8],
+    mut uv: [u8],
+    layout: Nv12Layout,
+) {
+    let cw: u64 = (layout.width + 1u64) / 2u64
+    let ch: u64 = (layout.height + 1u64) / 2u64
+    for py in 0..layout.height {
+        let row: u64 = py * layout.y_stride
+        for px in 0..layout.width {
+            let val: u64 = (px * 13u64 + py * 7u64 + ((px * py) % 29u64) * 5u64 + 16u64) % 256u64
+            y[row + px] = val.to_u8()
+        }
+    }
+    for cy in 0..ch {
+        let row: u64 = cy * layout.uv_stride
+        for cx in 0..cw {
+            let uval: u64 = if cx % 2u64 == 0u64 {
+                32u64 + (cy * 17u64) % 32u64
+            } else {
+                224u64 - (cy * 13u64) % 32u64
+            }
+            let vval: u64 = if cy % 2u64 == 0u64 {
+                36u64 + (cx * 19u64) % 32u64
+            } else {
+                216u64 - (cx * 23u64) % 32u64
+            }
+            uv[row + cx * 2u64] = uval.to_u8()
+            uv[row + cx * 2u64 + 1u64] = vval.to_u8()
+        }
+    }
+}
+
+priv fn assert_rgba_exact(a: [u8], b: [u8]) {
+    assert a.len() == b.len()
+    for i in 0..a.len() {
+        assert a[i] == b[i]
+    }
+}
+
+priv fn assert_nv12_close(a: [u8], b: [u8], pixels: u64) {
+    for p in 0..pixels {
+        let off: u64 = p * 4u64
+        for channel in 0..3u64 {
+            let d: i32 = a[off + channel].to_i32() - b[off + channel].to_i32()
+            let abs_d: i32 = if d < 0i32 { -d } else { d }
+            assert abs_d <= 1i32
+        }
+        assert a[off + 3u64] == 255u8 && b[off + 3u64] == 255u8
+    }
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn nv12_scalar_warm(layout: Nv12Layout, y: [u8], uv: [u8], mut dst: [u8]) -> u64 {
+    let ok: bool = true
+    nv12_to_rgba8_scalar(layout, y, uv, mut dst) catch {
+        YuvError.InvalidDimensions | YuvError.InvalidStride | YuvError.BufferTooSmall => {
+            ok = false
+            ()
+        }
+    }
+    if ok { dst.len() } else { 0u64 }
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn nv12_simd_warm(layout: Nv12Layout, y: [u8], uv: [u8], mut dst: [u8]) -> u64 {
+    let ok: bool = true
+    nv12_to_rgba8_simd(layout, y, uv, mut dst) catch {
+        YuvError.InvalidDimensions | YuvError.InvalidStride | YuvError.BufferTooSmall => {
+            ok = false
+            ()
+        }
+    }
+    if ok { dst.len() } else { 0u64 }
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn nv12_dispatch_warm(layout: Nv12Layout, y: [u8], uv: [u8], mut dst: [u8]) -> u64 {
+    let ok: bool = true
+    nv12_to_rgba8(layout, y, uv, mut dst) catch {
+        YuvError.InvalidDimensions | YuvError.InvalidStride | YuvError.BufferTooSmall => {
+            ok = false
+            ()
+        }
+    }
+    if ok { dst.len() } else { 0u64 }
+}
+
+priv fn check_nv12_matches_yuv420p(width: u64, height: u64) fails { YuvError } {
+    let pixels: u64 = width * height
+    let cw: u64 = (width + 1u64) / 2u64
+    let ch: u64 = (height + 1u64) / 2u64
+    let chroma_pixels: u64 = cw * ch
+    let uv_len: u64 = cw * 2u64 * ch
+    let rgba_len: u64 = pixels * 4u64
+
+    let y: Vec<u8> = Vec.filled(pixels, 0u8)
+    let u: Vec<u8> = Vec.filled(chroma_pixels, 0u8)
+    let v: Vec<u8> = Vec.filled(chroma_pixels, 0u8)
+    let uv: Vec<u8> = Vec.filled(uv_len, 0u8)
+
+    let base_yuv = tight_yuv420_layout(width, height, .Bt709, .Limited, .Left)?
+    fill_yuv_pattern(
+        mut y.slice_mut(0u64, pixels),
+        mut u.slice_mut(0u64, chroma_pixels),
+        mut v.slice_mut(0u64, chroma_pixels),
+        base_yuv,
+    )
+    interleave_uv(
+        u.view_of(),
+        cw,
+        v.view_of(),
+        cw,
+        cw,
+        ch,
+        cw * 2u64,
+        mut uv.slice_mut(0u64, uv_len),
+    )
+
+    let matrices: [ColorMatrix; 2] = [.Bt601, .Bt709]
+    let ranges: [ColorRange; 2] = [.Limited, .Full]
+    let chromas: [ChromaLocation; 2] = [.Left, .Center]
+    for matrix in matrices {
+        for range in ranges {
+            for chroma in chromas {
+                let yuv_lay = tight_yuv420_layout(width, height, matrix, range, chroma)?
+                let nv12_lay = tight_nv12_layout(width, height, matrix, range, chroma)?
+                let yuv_s: Vec<u8> = Vec.filled(rgba_len, 0u8)
+                let yuv_v: Vec<u8> = Vec.filled(rgba_len, 0u8)
+                let nv12_s: Vec<u8> = Vec.filled(rgba_len, 0u8)
+                let nv12_v: Vec<u8> = Vec.filled(rgba_len, 0u8)
+                let nv12_d: Vec<u8> = Vec.filled(rgba_len, 0u8)
+
+                yuv420p_to_rgba8_scalar(
+                    yuv_lay,
+                    y.view_of(),
+                    u.view_of(),
+                    v.view_of(),
+                    mut yuv_s.slice_mut(0u64, rgba_len),
+                )?
+                yuv420p_to_rgba8_simd(
+                    yuv_lay,
+                    y.view_of(),
+                    u.view_of(),
+                    v.view_of(),
+                    mut yuv_v.slice_mut(0u64, rgba_len),
+                )?
+                nv12_to_rgba8_scalar(
+                    nv12_lay,
+                    y.view_of(),
+                    uv.view_of(),
+                    mut nv12_s.slice_mut(0u64, rgba_len),
+                )?
+                nv12_to_rgba8_simd(
+                    nv12_lay,
+                    y.view_of(),
+                    uv.view_of(),
+                    mut nv12_v.slice_mut(0u64, rgba_len),
+                )?
+                nv12_to_rgba8(
+                    nv12_lay,
+                    y.view_of(),
+                    uv.view_of(),
+                    mut nv12_d.slice_mut(0u64, rgba_len),
+                )?
+
+                assert_rgba_exact(nv12_s.view_of(), yuv_s.view_of())
+                assert_rgba_exact(nv12_v.view_of(), yuv_v.view_of())
+                assert_rgba_exact(nv12_d.view_of(), nv12_v.view_of())
+                assert_nv12_close(nv12_s.view_of(), nv12_v.view_of(), pixels)
+            }
+        }
+    }
+}
+
+test "nv12 matches yuv420p byte-for-byte across sizes matrices ranges and chroma" {
+    check_nv12_matches_yuv420p(1u64, 1u64)?
+    check_nv12_matches_yuv420p(3u64, 3u64)?
+    check_nv12_matches_yuv420p(17u64, 13u64)?
+    check_nv12_matches_yuv420p(33u64, 19u64)?
+    check_nv12_matches_yuv420p(64u64, 36u64)?
+}
+
+test "nv12 respects padded strides and leaves canary bytes intact" {
+    let width: u64 = 33u64
+    let height: u64 = 19u64
+    let pixels: u64 = width * height
+    let cw: u64 = (width + 1u64) / 2u64
+    let ch: u64 = (height + 1u64) / 2u64
+    let uv_row_len: u64 = cw * 2u64
+    let rgba_len: u64 = pixels * 4u64
+
+    let y_stride: u64 = width + 23u64
+    let uv_stride: u64 = uv_row_len + 17u64
+    let y_pad_len: u64 = y_stride * height
+    let uv_pad_len: u64 = uv_stride * ch
+    let canary: u8 = 0x5Au8
+
+    let y_pad: Vec<u8> = Vec.filled(y_pad_len, canary)
+    let uv_pad: Vec<u8> = Vec.filled(uv_pad_len, canary)
+    let y_tight: Vec<u8> = Vec.filled(pixels, 0u8)
+    let uv_tight: Vec<u8> = Vec.filled(uv_row_len * ch, 0u8)
+
+    let tight_lay = tight_nv12_layout(width, height, .Bt601, .Full, .Center)?
+    let pad_lay = Nv12Layout {
+        width,
+        height,
+        y_stride,
+        uv_stride,
+        matrix: .Bt601,
+        range: .Full,
+        chroma: .Center,
+    }
+    fill_nv12_pattern(mut y_pad.slice_mut(0u64, y_pad_len), mut uv_pad.slice_mut(0u64, uv_pad_len), pad_lay)
+    fill_nv12_pattern(mut y_tight.slice_mut(0u64, pixels), mut uv_tight.slice_mut(0u64, uv_row_len * ch), tight_lay)
+
+    let tight_s: Vec<u8> = Vec.filled(rgba_len, 0u8)
+    let tight_v: Vec<u8> = Vec.filled(rgba_len, 0u8)
+    let pad_s: Vec<u8> = Vec.filled(rgba_len, 0u8)
+    let pad_v: Vec<u8> = Vec.filled(rgba_len, 0u8)
+
+    nv12_to_rgba8_scalar(tight_lay, y_tight.view_of(), uv_tight.view_of(), mut tight_s.slice_mut(0u64, rgba_len))?
+    nv12_to_rgba8_simd(tight_lay, y_tight.view_of(), uv_tight.view_of(), mut tight_v.slice_mut(0u64, rgba_len))?
+    nv12_to_rgba8_scalar(pad_lay, y_pad.view_of(), uv_pad.view_of(), mut pad_s.slice_mut(0u64, rgba_len))?
+    nv12_to_rgba8_simd(pad_lay, y_pad.view_of(), uv_pad.view_of(), mut pad_v.slice_mut(0u64, rgba_len))?
+
+    assert_rgba_exact(pad_s.view_of(), tight_s.view_of())
+    assert_rgba_exact(pad_v.view_of(), tight_v.view_of())
+
+    for py in 0..height {
+        let row: u64 = py * y_stride
+        for px in width..y_stride {
+            assert y_pad[row + px] == canary
+        }
+    }
+    for cy in 0..ch {
+        let row: u64 = cy * uv_stride
+        for x in uv_row_len..uv_stride {
+            assert uv_pad[row + x] == canary
+        }
+    }
+}
+
+test "nv12 converters stay zero-allocation when warmed" {
+    let width: u64 = 64u64
+    let height: u64 = 36u64
+    let pixels: u64 = width * height
+    let uv_len: u64 = width * (height / 2u64)
+    let rgba_len: u64 = pixels * 4u64
+
+    let y: Vec<u8> = Vec.filled(pixels, 0u8)
+    let uv: Vec<u8> = Vec.filled(uv_len, 0u8)
+    let dst: Vec<u8> = Vec.filled(rgba_len, 0u8)
+    let layout = tight_nv12_layout(width, height, .Bt709, .Limited, .Left)?
+    fill_nv12_pattern(mut y.slice_mut(0u64, pixels), mut uv.slice_mut(0u64, uv_len), layout)
+
+    assert nv12_scalar_warm(layout, y.view_of(), uv.view_of(), mut dst.slice_mut(0u64, rgba_len)) == rgba_len
+    assert nv12_scalar_warm(layout, y.view_of(), uv.view_of(), mut dst.slice_mut(0u64, rgba_len)) == rgba_len
+    assert nv12_simd_warm(layout, y.view_of(), uv.view_of(), mut dst.slice_mut(0u64, rgba_len)) == rgba_len
+    assert nv12_simd_warm(layout, y.view_of(), uv.view_of(), mut dst.slice_mut(0u64, rgba_len)) == rgba_len
+    assert nv12_dispatch_warm(layout, y.view_of(), uv.view_of(), mut dst.slice_mut(0u64, rgba_len)) == rgba_len
+    assert nv12_dispatch_warm(layout, y.view_of(), uv.view_of(), mut dst.slice_mut(0u64, rgba_len)) == rgba_len
+    assert dst[3u64] == 255u8
+}
+
+priv fn nv12_error_code(
+    use_simd: bool,
+    layout: Nv12Layout,
+    y: [u8],
+    uv: [u8],
+    mut dst: [u8],
+) -> u8 {
+    let code: u8 = 0u8
+    let res: Result<(), YuvError> = if use_simd {
+        try nv12_to_rgba8_simd(layout, y, uv, mut dst)
+    } else {
+        try nv12_to_rgba8_scalar(layout, y, uv, mut dst)
+    }
+    match res {
+        .Ok(()) => 0u8
+        .Err(.InvalidDimensions) => {
+            code = 1u8
+            code
+        }
+        .Err(.InvalidStride) => {
+            code = 2u8
+            code
+        }
+        .Err(.BufferTooSmall) => {
+            code = 3u8
+            code
+        }
+    }
+}
+
+priv fn nv12_layout_error_code(width: u64, height: u64) -> u8 {
+    let _layout = tight_nv12_layout(width, height, .Bt709, .Limited, .Left) catch {
+        YuvError.InvalidDimensions => return 1u8,
+        YuvError.InvalidStride => return 2u8,
+        YuvError.BufferTooSmall => return 3u8,
+    }
+    0u8
+}
+
+test "nv12 rejects invalid dimensions strides and undersized buffers" {
+    assert nv12_layout_error_code(0u64, 4u64) == 1u8
+    assert nv12_layout_error_code(4u64, 0u64) == 1u8
+    assert nv12_layout_error_code(8193u64, 4u64) == 1u8
+    assert nv12_layout_error_code(4u64, 8193u64) == 1u8
+
+    let ok_layout = tight_nv12_layout(5u64, 4u64, .Bt709, .Limited, .Left)?
+    let y: Vec<u8> = Vec.filled(20u64, 0u8)
+    let uv: Vec<u8> = Vec.filled(12u64, 0u8)
+    let dst: Vec<u8> = Vec.filled(80u64, 0u8)
+
+    let bad_dim = Nv12Layout { width: 0u64, height: 4u64, y_stride: 4u64, uv_stride: 4u64 }
+    let bad_y_stride = Nv12Layout { width: 5u64, height: 4u64, y_stride: 4u64, uv_stride: 6u64 }
+    let bad_uv_stride = Nv12Layout { width: 5u64, height: 4u64, y_stride: 5u64, uv_stride: 5u64 }
+
+    for use_simd in [false, true] {
+        assert nv12_error_code(use_simd, bad_dim, y.view_of(), uv.view_of(), mut dst.slice_mut(0u64, 80u64)) == 1u8
+        assert nv12_error_code(use_simd, bad_y_stride, y.view_of(), uv.view_of(), mut dst.slice_mut(0u64, 80u64)) == 2u8
+        assert nv12_error_code(use_simd, bad_uv_stride, y.view_of(), uv.view_of(), mut dst.slice_mut(0u64, 80u64)) == 2u8
+        assert nv12_error_code(use_simd, ok_layout, y.view_of()[0u64..19u64], uv.view_of(), mut dst.slice_mut(0u64, 80u64)) == 3u8
+        assert nv12_error_code(use_simd, ok_layout, y.view_of(), uv.view_of()[0u64..11u64], mut dst.slice_mut(0u64, 80u64)) == 3u8
+        assert nv12_error_code(use_simd, ok_layout, y.view_of(), uv.view_of(), mut dst.slice_mut(0u64, 79u64)) == 3u8
+    }
+}

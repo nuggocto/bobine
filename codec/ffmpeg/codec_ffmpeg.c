@@ -11,19 +11,27 @@
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wconversion"
 #pragma clang diagnostic ignored "-Wsign-conversion"
+#elif defined(__GNUC__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wconversion"
+#pragma GCC diagnostic ignored "-Wsign-conversion"
 #endif
 
 #include <libavcodec/avcodec.h>
 #include <libavutil/avutil.h>
+#include <libavutil/buffer.h>
 #include <libavutil/channel_layout.h>
 #include <libavutil/error.h>
 #include <libavutil/frame.h>
+#include <libavutil/hwcontext.h>
 #include <libavutil/mem.h>
 #include <libavutil/pixfmt.h>
 #include <libavutil/samplefmt.h>
 
 #if defined(__clang__)
 #pragma clang diagnostic pop
+#elif defined(__GNUC__)
+#pragma GCC diagnostic pop
 #endif
 
 #include <link.h>
@@ -41,6 +49,8 @@
 #define BOBINE_FFMPEG_MAX_DIM 8192u
 #define BOBINE_FFMPEG_MAX_SAMPLE_RATE 768000u
 #define BOBINE_FFMPEG_MAX_CHANNELS 64u
+#define BOBINE_FFMPEG_MAX_REPLAY_PACKETS 64u
+#define BOBINE_FFMPEG_MAX_REPLAY_BYTES (8u * 1024u * 1024u)
 
 static_assert(LIBAVCODEC_VERSION_MAJOR == 62, "expected FFmpeg 8.0.1 libavcodec major 62");
 static_assert(LIBAVUTIL_VERSION_MAJOR == 60, "expected FFmpeg 8.0.1 libavutil major 60");
@@ -48,7 +58,7 @@ static_assert(AV_INPUT_BUFFER_PADDING_SIZE == 64, "expected FFmpeg 64-byte packe
 static_assert(sizeof(void *) == sizeof(void (*)(void)), "expected POSIX dlsym function pointer size");
 static_assert(sizeof(bobine_ffmpeg_status_t) == 4u, "status enum must match Blood i32");
 
-static_assert(sizeof(bobine_ffmpeg_video_info_t) == 32u, "video info size must match Blood");
+static_assert(sizeof(bobine_ffmpeg_video_info_t) == 40u, "video info size must match Blood");
 static_assert(_Alignof(bobine_ffmpeg_video_info_t) == 8u, "video info alignment must match Blood");
 static_assert(offsetof(bobine_ffmpeg_video_info_t, pts) == 0u, "video info pts offset");
 static_assert(offsetof(bobine_ffmpeg_video_info_t, width) == 8u, "video info width offset");
@@ -60,6 +70,10 @@ static_assert(offsetof(bobine_ffmpeg_video_info_t, has_pts) == 28u, "video info 
 static_assert(offsetof(bobine_ffmpeg_video_info_t, matrix) == 29u, "video info matrix offset");
 static_assert(offsetof(bobine_ffmpeg_video_info_t, range) == 30u, "video info range offset");
 static_assert(offsetof(bobine_ffmpeg_video_info_t, chroma) == 31u, "video info chroma offset");
+static_assert(offsetof(bobine_ffmpeg_video_info_t, pix_fmt) == 32u, "video info pix_fmt offset");
+static_assert(offsetof(bobine_ffmpeg_video_info_t, hwdec_active) == 33u, "video info hwdec_active offset");
+static_assert(offsetof(bobine_ffmpeg_video_info_t, reserved) == 34u, "video info reserved offset");
+static_assert(offsetof(bobine_ffmpeg_video_info_t, reserved2) == 36u, "video info reserved2 offset");
 
 static_assert(sizeof(bobine_ffmpeg_audio_info_t) == 24u, "audio info size must match Blood");
 static_assert(_Alignof(bobine_ffmpeg_audio_info_t) == 8u, "audio info alignment must match Blood");
@@ -94,6 +108,13 @@ typedef struct bobine_ffmpeg_libs {
     void (*av_channel_layout_default)(AVChannelLayout *, int);
     void (*av_channel_layout_uninit)(AVChannelLayout *);
 
+    // Optional VA-API hwaccel symbols; absent on builds without hwcontext support.
+    bool has_hwdec;
+    int (*av_hwdevice_ctx_create)(AVBufferRef **, enum AVHWDeviceType, const char *, AVDictionary *, int);
+    int (*av_hwframe_transfer_data)(AVFrame *, const AVFrame *, int);
+    AVBufferRef *(*av_buffer_ref)(const AVBufferRef *);
+    void (*av_buffer_unref)(AVBufferRef **);
+
     unsigned (*avcodec_version)(void);
     const char *(*avcodec_license)(void);
     const AVCodec *(*avcodec_find_decoder)(enum AVCodecID);
@@ -110,13 +131,75 @@ typedef struct bobine_ffmpeg_libs {
     int (*av_new_packet)(AVPacket *, int);
 } bobine_ffmpeg_libs_t;
 
+typedef struct bobine_replay_pkt {
+    uint8_t *data;
+    size_t len;
+    int64_t pts;
+    int64_t dts;
+    uint64_t gop_id;
+    uint8_t has_pts;
+    uint8_t has_dts;
+    uint8_t is_keyframe;
+    uint8_t is_closed_anchor;
+} bobine_replay_pkt_t;
+
+typedef struct bobine_param_nal {
+    uint8_t *data;
+    size_t len;
+} bobine_param_nal_t;
+
+static constexpr size_t BOBINE_FFMPEG_MAX_PARAM_NALS = 64u;
+static constexpr size_t BOBINE_FFMPEG_MAX_PARAM_BYTES = 65536u;
+
 struct bobine_ffmpeg {
     bobine_ffmpeg_libs_t libs;
     AVCodecContext *ctx;
     AVPacket *pkt;
     AVFrame *frame;
+    AVFrame *sw_frame;
+    AVBufferRef *hw_device_ctx;
     uint32_t codec_kind;
+    uint32_t hwdec_mode;
+    uint32_t width;
+    uint32_t height;
+    int32_t tb_num;
+    int32_t tb_den;
+    uint8_t *extradata_copy;
+    size_t extradata_len;
     bool has_pending_frame;
+    bool has_sw_frame;
+    bool hwdec_ctx_active;
+    bool vaapi_rejected;
+    bool can_fallback;
+    uint64_t next_gop_id;
+    bool current_gop_has_packets;
+    uint64_t active_emitted_gop;
+    size_t active_emitted_gop_frames;
+    bool active_emitted_gop_has_pts;
+    int64_t active_emitted_gop_max_pts;
+    size_t active_emitted_gop_max_pts_count;
+    bool active_emitted_gop_had_no_pts;
+    bool active_emitted_gop_pts_non_monotonic;
+    bool opaque_tracking_broken;
+    bool emitted_any_hw_frame;
+    size_t fallback_skip_frames;
+    bool drain_pending_before_fallback;
+    bobine_replay_pkt_t *replay_pkts;
+    size_t replay_count;
+    size_t replay_cap;
+    size_t replay_bytes;
+    size_t replay_read_idx;
+    bool replay_overflow;
+    uint64_t overflow_max_gop;
+    bool replay_barrier_active;
+    uint64_t replay_barrier_gop;
+    bool replay_eof_pending;
+    bool replay_param_pkt_pending;
+    bool replaying_sw;
+    bobine_param_nal_t pruned_param_nals[BOBINE_FFMPEG_MAX_PARAM_NALS];
+    size_t pruned_param_nal_count;
+    size_t pruned_param_nal_bytes;
+    bool pruned_param_nals_overflow;
 };
 
 static bool starts_with(const char *text, const char *prefix) {
@@ -250,7 +333,7 @@ static bool resolve_symbol(void *handle, const char *name, void *out_fn, size_t 
 static bool resolve_symbols(bobine_ffmpeg_libs_t *libs) {
     void *util = libs->avutil_so;
     void *codec = libs->avcodec_so;
-    return resolve_symbol(util, "avutil_version", &libs->avutil_version, sizeof libs->avutil_version)
+    bool ok = resolve_symbol(util, "avutil_version", &libs->avutil_version, sizeof libs->avutil_version)
         && resolve_symbol(util, "avutil_license", &libs->avutil_license, sizeof libs->avutil_license)
         && resolve_symbol(util, "av_malloc", &libs->av_malloc, sizeof libs->av_malloc)
         && resolve_symbol(util, "av_free", &libs->av_free, sizeof libs->av_free)
@@ -273,6 +356,15 @@ static bool resolve_symbols(bobine_ffmpeg_libs_t *libs) {
         && resolve_symbol(codec, "av_packet_free", &libs->av_packet_free, sizeof libs->av_packet_free)
         && resolve_symbol(codec, "av_packet_unref", &libs->av_packet_unref, sizeof libs->av_packet_unref)
         && resolve_symbol(codec, "av_new_packet", &libs->av_new_packet, sizeof libs->av_new_packet);
+    if (!ok) {
+        return false;
+    }
+    libs->has_hwdec =
+        resolve_symbol(util, "av_hwdevice_ctx_create", &libs->av_hwdevice_ctx_create, sizeof libs->av_hwdevice_ctx_create)
+        && resolve_symbol(util, "av_hwframe_transfer_data", &libs->av_hwframe_transfer_data, sizeof libs->av_hwframe_transfer_data)
+        && resolve_symbol(util, "av_buffer_ref", &libs->av_buffer_ref, sizeof libs->av_buffer_ref)
+        && resolve_symbol(util, "av_buffer_unref", &libs->av_buffer_unref, sizeof libs->av_buffer_unref);
+    return true;
 }
 
 static void libs_close(bobine_ffmpeg_libs_t *libs) {
@@ -411,7 +503,11 @@ static int audit_loaded_object_cb(struct dl_phdr_info *info, size_t size, void *
         *ok = false;
         return 1;
     }
-    if (starts_with(base, "libdav1d.so") || starts_with(base, "libopus.so")) {
+    if (starts_with(base, "libdav1d.so")
+        || starts_with(base, "libopus.so")
+        || starts_with(base, "libva.so")
+        || starts_with(base, "libva-drm.so")
+        || starts_with(base, "libdrm.so")) {
         char resolved[BOBINE_FFMPEG_PATH_MAX];
         if (realpath(path, resolved) == nullptr || access(resolved, R_OK) != 0) {
             *ok = false;
@@ -744,7 +840,7 @@ int32_t bobine_ffmpeg_probe_runtime(
     return BOBINE_FFMPEG_OK;
 }
 
-static int32_t map_send_result(int rc) {
+static int32_t map_send_result_for(const bobine_ffmpeg_t *h, int rc) {
     if (rc == 0) {
         return BOBINE_FFMPEG_OK;
     }
@@ -753,6 +849,14 @@ static int32_t map_send_result(int rc) {
     }
     if (rc == AVERROR_EOF) {
         return BOBINE_FFMPEG_EOF;
+    }
+    if (rc == AVERROR(ENOSYS)) {
+        return BOBINE_FFMPEG_ERR_UNSUPPORTED;
+    }
+    if (h != nullptr
+        && h->hwdec_mode == BOBINE_FFMPEG_HWDEC_VAAPI
+        && h->vaapi_rejected) {
+        return BOBINE_FFMPEG_ERR_UNSUPPORTED;
     }
     if (rc == AVERROR_INVALIDDATA) {
         return BOBINE_FFMPEG_ERR_CORRUPT;
@@ -775,7 +879,10 @@ static bool is_audio_codec(uint32_t kind) {
         || kind == BOBINE_FFMPEG_CODEC_OPUS;
 }
 
-static const AVCodec *find_decoder_for_kind(const bobine_ffmpeg_libs_t *libs, uint32_t kind) {
+static const AVCodec *find_decoder_for_kind(
+    const bobine_ffmpeg_libs_t *libs,
+    uint32_t kind,
+    bool prefer_hw_av1) {
     switch (kind) {
         case BOBINE_FFMPEG_CODEC_H264:
             return libs->avcodec_find_decoder(AV_CODEC_ID_H264);
@@ -784,6 +891,13 @@ static const AVCodec *find_decoder_for_kind(const bobine_ffmpeg_libs_t *libs, ui
         case BOBINE_FFMPEG_CODEC_VP9:
             return libs->avcodec_find_decoder(AV_CODEC_ID_VP9);
         case BOBINE_FFMPEG_CODEC_AV1: {
+            // Native av1 attaches to av1_vaapi; software fallback uses libdav1d.
+            if (prefer_hw_av1) {
+                const AVCodec *hw_dec = libs->avcodec_find_decoder_by_name("av1");
+                if (hw_dec != nullptr) {
+                    return hw_dec;
+                }
+            }
             const AVCodec *dec = libs->avcodec_find_decoder_by_name("libdav1d");
             return dec != nullptr ? dec : libs->avcodec_find_decoder(AV_CODEC_ID_AV1);
         }
@@ -806,7 +920,781 @@ static const AVCodec *find_decoder_for_kind(const bobine_ffmpeg_libs_t *libs, ui
     }
 }
 
-bobine_ffmpeg_t *bobine_ffmpeg_open(
+static enum AVPixelFormat select_vaapi_format(
+    AVCodecContext *ctx,
+    const enum AVPixelFormat *pix_fmts) {
+    bobine_ffmpeg_t *h = (bobine_ffmpeg_t *) ctx->opaque;
+    for (const enum AVPixelFormat *p = pix_fmts; p != nullptr && *p != AV_PIX_FMT_NONE; p += 1) {
+        if (*p == AV_PIX_FMT_VAAPI) {
+            return AV_PIX_FMT_VAAPI;
+        }
+    }
+    if (h != nullptr && h->hwdec_mode == BOBINE_FFMPEG_HWDEC_VAAPI) {
+        h->vaapi_rejected = true;
+        return AV_PIX_FMT_NONE;
+    }
+    if (pix_fmts != nullptr && pix_fmts[0] != AV_PIX_FMT_NONE) {
+        return pix_fmts[0];
+    }
+    return AV_PIX_FMT_NONE;
+}
+
+static void free_param_nals(bobine_ffmpeg_t *h) {
+    if (h == nullptr) {
+        return;
+    }
+    for (size_t i = 0u; i < h->pruned_param_nal_count; i += 1u) {
+        free(h->pruned_param_nals[i].data);
+        h->pruned_param_nals[i].data = nullptr;
+        h->pruned_param_nals[i].len = 0u;
+    }
+    h->pruned_param_nal_count = 0u;
+    h->pruned_param_nal_bytes = 0u;
+    h->pruned_param_nals_overflow = false;
+    h->replay_param_pkt_pending = false;
+}
+
+static void free_replay_queue(bobine_ffmpeg_t *h) {
+    if (h == nullptr) {
+        return;
+    }
+    for (size_t i = 0u; i < h->replay_count; i += 1u) {
+        free(h->replay_pkts[i].data);
+    }
+    free(h->replay_pkts);
+    h->replay_pkts = nullptr;
+    h->replay_count = 0u;
+    h->replay_cap = 0u;
+    h->replay_bytes = 0u;
+    h->replay_read_idx = 0u;
+    h->replay_overflow = false;
+    h->overflow_max_gop = 0u;
+    h->replay_eof_pending = false;
+    h->drain_pending_before_fallback = false;
+}
+
+static void save_param_nal(bobine_ffmpeg_t *h, const uint8_t *data, size_t len) {
+    if (h == nullptr || data == nullptr || len == 0u || h->pruned_param_nals_overflow) {
+        return;
+    }
+    // Keep chronological order while deduplicating repeated in-band SPS/PPS NALs.
+    for (size_t i = 0u; i < h->pruned_param_nal_count; i += 1u) {
+        if (h->pruned_param_nals[i].len == len
+            && memcmp(h->pruned_param_nals[i].data, data, len) == 0) {
+            bobine_param_nal_t existing = h->pruned_param_nals[i];
+            for (size_t j = i + 1u; j < h->pruned_param_nal_count; j += 1u) {
+                h->pruned_param_nals[j - 1u] = h->pruned_param_nals[j];
+            }
+            h->pruned_param_nals[h->pruned_param_nal_count - 1u] = existing;
+            return;
+        }
+    }
+    if (h->pruned_param_nal_count >= BOBINE_FFMPEG_MAX_PARAM_NALS
+        || len > BOBINE_FFMPEG_MAX_PARAM_BYTES
+        || h->pruned_param_nal_bytes > BOBINE_FFMPEG_MAX_PARAM_BYTES - len) {
+        h->pruned_param_nals_overflow = true;
+        return;
+    }
+    uint8_t *copy = malloc(len);
+    if (copy == nullptr) {
+        h->pruned_param_nals_overflow = true;
+        return;
+    }
+    memcpy(copy, data, len);
+    h->pruned_param_nals[h->pruned_param_nal_count] = (bobine_param_nal_t) {
+        .data = copy,
+        .len = len,
+    };
+    h->pruned_param_nal_count += 1u;
+    h->pruned_param_nal_bytes += len;
+}
+
+static size_t find_annexb_start_code(
+    const uint8_t *data,
+    size_t len,
+    size_t from,
+    size_t *out_sc_len) {
+    size_t i = from;
+    while (i + 3u <= len) {
+        if (data[i] == 0u && data[i + 1u] == 0u) {
+            if (data[i + 2u] == 1u) {
+                *out_sc_len = 3u;
+                return i;
+            }
+            if (i + 4u <= len && data[i + 2u] == 0u && data[i + 3u] == 1u) {
+                *out_sc_len = 4u;
+                return i;
+            }
+        }
+        i += 1u;
+    }
+    *out_sc_len = 0u;
+    return len;
+}
+
+static void collect_param_nals_from_pkt(bobine_ffmpeg_t *h, const uint8_t *data, size_t len) {
+    if (h == nullptr || data == nullptr || len == 0u) {
+        return;
+    }
+    if (h->codec_kind == BOBINE_FFMPEG_CODEC_H264) {
+        if (h->extradata_copy != nullptr && h->extradata_len >= 7u && h->extradata_copy[0] == 1u) {
+            size_t nal_len_size = (size_t) (h->extradata_copy[4] & 0x03u) + 1u;
+            size_t pos = 0u;
+            while (pos <= len && len - pos > nal_len_size) {
+                size_t nal_start = pos;
+                uint64_t nal_len = 0u;
+                for (size_t b = 0u; b < nal_len_size; b += 1u) {
+                    nal_len = (nal_len << 8) | (uint64_t) data[pos + b];
+                }
+                pos += nal_len_size;
+                if (nal_len == 0u || nal_len > (uint64_t) (len - pos)) {
+                    return;
+                }
+                uint8_t nal_type = data[pos] & 0x1Fu;
+                size_t nal_end = pos + (size_t) nal_len;
+                if (nal_type == 7u || nal_type == 8u || nal_type == 13u) {
+                    save_param_nal(h, data + nal_start, nal_end - nal_start);
+                }
+                pos = nal_end;
+            }
+            return;
+        }
+        size_t sc_len = 0u;
+        size_t pos = find_annexb_start_code(data, len, 0u, &sc_len);
+        while (pos < len && sc_len > 0u) {
+            size_t hdr = pos + sc_len;
+            size_t next_sc = 0u;
+            size_t next_pos = find_annexb_start_code(data, len, hdr, &next_sc);
+            if (hdr < next_pos) {
+                uint8_t nal_type = data[hdr] & 0x1Fu;
+                if (nal_type == 7u || nal_type == 8u || nal_type == 13u) {
+                    save_param_nal(h, data + pos, next_pos - pos);
+                }
+            }
+            pos = next_pos;
+            sc_len = next_sc;
+        }
+        return;
+    }
+    if (h->codec_kind == BOBINE_FFMPEG_CODEC_HEVC) {
+        if (h->extradata_copy != nullptr && h->extradata_len >= 23u && h->extradata_copy[0] == 1u) {
+            size_t nal_len_size = (size_t) (h->extradata_copy[21] & 0x03u) + 1u;
+            size_t pos = 0u;
+            while (pos <= len && len - pos > nal_len_size) {
+                size_t nal_start = pos;
+                uint64_t nal_len = 0u;
+                for (size_t b = 0u; b < nal_len_size; b += 1u) {
+                    nal_len = (nal_len << 8) | (uint64_t) data[pos + b];
+                }
+                pos += nal_len_size;
+                if (nal_len < 2u || nal_len > (uint64_t) (len - pos)) {
+                    return;
+                }
+                uint8_t nal_type = (data[pos] >> 1) & 0x3Fu;
+                size_t nal_end = pos + (size_t) nal_len;
+                if (nal_type == 32u || nal_type == 33u || nal_type == 34u) {
+                    save_param_nal(h, data + nal_start, nal_end - nal_start);
+                }
+                pos = nal_end;
+            }
+            return;
+        }
+        size_t sc_len = 0u;
+        size_t pos = find_annexb_start_code(data, len, 0u, &sc_len);
+        while (pos < len && sc_len > 0u) {
+            size_t hdr = pos + sc_len;
+            size_t next_sc = 0u;
+            size_t next_pos = find_annexb_start_code(data, len, hdr, &next_sc);
+            if (hdr + 1u < next_pos) {
+                uint8_t nal_type = (data[hdr] >> 1) & 0x3Fu;
+                if (nal_type == 32u || nal_type == 33u || nal_type == 34u) {
+                    save_param_nal(h, data + pos, next_pos - pos);
+                }
+            }
+            pos = next_pos;
+            sc_len = next_sc;
+        }
+    }
+}
+
+static bool h264_packet_is_idr(const bobine_ffmpeg_t *h, const uint8_t *data, size_t len) {
+    if (data == nullptr || len == 0u) {
+        return false;
+    }
+    if (h->extradata_copy != nullptr && h->extradata_len >= 7u && h->extradata_copy[0] == 1u) {
+        size_t nal_len_size = (size_t) (h->extradata_copy[4] & 0x03u) + 1u;
+        size_t pos = 0u;
+        while (pos <= len && len - pos > nal_len_size) {
+            uint64_t nal_len = 0u;
+            for (size_t b = 0u; b < nal_len_size; b += 1u) {
+                nal_len = (nal_len << 8) | (uint64_t) data[pos + b];
+            }
+            pos += nal_len_size;
+            if (nal_len == 0u || nal_len > (uint64_t) (len - pos)) {
+                return false;
+            }
+            if ((data[pos] & 0x1Fu) == 5u) {
+                return true;
+            }
+            pos += (size_t) nal_len;
+        }
+        return false;
+    }
+    size_t sc_len = 0u;
+    size_t pos = find_annexb_start_code(data, len, 0u, &sc_len);
+    while (pos < len && sc_len > 0u) {
+        size_t hdr = pos + sc_len;
+        if (hdr < len && (data[hdr] & 0x1Fu) == 5u) {
+            return true;
+        }
+        pos = find_annexb_start_code(data, len, hdr, &sc_len);
+    }
+    return false;
+}
+
+static bool hevc_packet_is_idr(const bobine_ffmpeg_t *h, const uint8_t *data, size_t len) {
+    if (data == nullptr || len < 2u) {
+        return false;
+    }
+    if (h->extradata_copy != nullptr && h->extradata_len >= 23u && h->extradata_copy[0] == 1u) {
+        size_t nal_len_size = (size_t) (h->extradata_copy[21] & 0x03u) + 1u;
+        size_t pos = 0u;
+        while (pos <= len && len - pos > nal_len_size) {
+            uint64_t nal_len = 0u;
+            for (size_t b = 0u; b < nal_len_size; b += 1u) {
+                nal_len = (nal_len << 8) | (uint64_t) data[pos + b];
+            }
+            pos += nal_len_size;
+            if (nal_len < 2u || nal_len > (uint64_t) (len - pos)) {
+                return false;
+            }
+            uint8_t nal_type = (data[pos] >> 1) & 0x3Fu;
+            if (nal_type == 19u || nal_type == 20u) {
+                return true;
+            }
+            pos += (size_t) nal_len;
+        }
+        return false;
+    }
+    size_t sc_len = 0u;
+    size_t pos = find_annexb_start_code(data, len, 0u, &sc_len);
+    while (pos < len && sc_len > 0u) {
+        size_t hdr = pos + sc_len;
+        if (hdr + 1u < len) {
+            uint8_t nal_type = (data[hdr] >> 1) & 0x3Fu;
+            if (nal_type == 19u || nal_type == 20u) {
+                return true;
+            }
+        }
+        pos = find_annexb_start_code(data, len, hdr, &sc_len);
+    }
+    return false;
+}
+
+// Open-GOP keyframes (H.264 non-IDR / HEVC CRA) cannot prune prior reference GOPs.
+static bool packet_is_closed_gop_anchor(
+    const bobine_ffmpeg_t *h,
+    const uint8_t *data,
+    size_t len,
+    uint8_t is_keyframe) {
+    if (is_keyframe == 0u) {
+        return false;
+    }
+    if (h->codec_kind == BOBINE_FFMPEG_CODEC_H264) {
+        return h264_packet_is_idr(h, data, len);
+    }
+    if (h->codec_kind == BOBINE_FFMPEG_CODEC_HEVC) {
+        return hevc_packet_is_idr(h, data, len);
+    }
+    return true;
+}
+
+static void arm_replay_barrier_for_gop(bobine_ffmpeg_t *h, uint64_t gop_id) {
+    if (gop_id == 0u || h->active_emitted_gop > gop_id) {
+        return;
+    }
+    if (!h->replay_barrier_active || gop_id > h->replay_barrier_gop) {
+        h->replay_barrier_gop = gop_id;
+    }
+    h->replay_barrier_active = true;
+}
+
+static bool active_gop_prefix_complete(const bobine_ffmpeg_t *h, size_t end_idx) {
+    if (h->opaque_tracking_broken
+        || h->active_emitted_gop == 0u
+        || !h->active_emitted_gop_has_pts
+        || h->active_emitted_gop_had_no_pts
+        || h->active_emitted_gop_pts_non_monotonic) {
+        return false;
+    }
+    size_t pkt_count = 0u;
+    bool has_max_pts = false;
+    int64_t max_pts = 0;
+    size_t max_pts_count = 0u;
+    for (size_t i = 0u; i < end_idx; i += 1u) {
+        if (h->replay_pkts[i].gop_id != h->active_emitted_gop) {
+            continue;
+        }
+        if (h->replay_pkts[i].has_pts == 0u) {
+            return false;
+        }
+        pkt_count += 1u;
+        if (!has_max_pts || h->replay_pkts[i].pts > max_pts) {
+            max_pts = h->replay_pkts[i].pts;
+            max_pts_count = 1u;
+            has_max_pts = true;
+        } else if (h->replay_pkts[i].pts == max_pts) {
+            max_pts_count += 1u;
+        }
+    }
+    if (!has_max_pts || pkt_count != h->active_emitted_gop_frames) {
+        return false;
+    }
+    if (h->active_emitted_gop_max_pts > max_pts) {
+        return true;
+    }
+    return h->active_emitted_gop_max_pts == max_pts
+        && h->active_emitted_gop_max_pts_count >= max_pts_count;
+}
+
+static void drop_replay_prefix(bobine_ffmpeg_t *h, size_t drop_until) {
+    if (drop_until == 0u) {
+        return;
+    }
+    for (size_t i = 0u; i < drop_until; i += 1u) {
+        collect_param_nals_from_pkt(h, h->replay_pkts[i].data, h->replay_pkts[i].len);
+        free(h->replay_pkts[i].data);
+        h->replay_bytes -= h->replay_pkts[i].len;
+    }
+    size_t remain = h->replay_count - drop_until;
+    if (remain > 0u) {
+        memmove(h->replay_pkts, h->replay_pkts + drop_until, remain * sizeof *h->replay_pkts);
+    }
+    h->replay_count = remain;
+}
+
+static void prune_replay_gops_before(bobine_ffmpeg_t *h, uint64_t gop_id) {
+    if (h == nullptr || h->replay_count == 0u || h->opaque_tracking_broken || gop_id == 0u) {
+        return;
+    }
+    size_t drop_until = 0u;
+    for (size_t i = 0u; i < h->replay_count; i += 1u) {
+        if (h->replay_pkts[i].gop_id < gop_id) {
+            drop_until = i + 1u;
+        } else {
+            break;
+        }
+    }
+    drop_replay_prefix(h, drop_until);
+}
+
+static void prune_completed_replay_gops(bobine_ffmpeg_t *h, bool incoming_closed_anchor) {
+    if (h == nullptr || h->replay_count == 0u || h->opaque_tracking_broken || h->active_emitted_gop == 0u) {
+        return;
+    }
+    // Every closed GOP strictly older than active_emitted_gop is guaranteed complete.
+    prune_replay_gops_before(h, h->active_emitted_gop);
+    if (incoming_closed_anchor && h->replay_count > 0u
+        && h->replay_pkts[h->replay_count - 1u].gop_id == h->active_emitted_gop
+        && active_gop_prefix_complete(h, h->replay_count)) {
+        drop_replay_prefix(h, h->replay_count);
+    }
+}
+
+static bool evict_oldest_gops_for_space(bobine_ffmpeg_t *h, size_t incoming_len) {
+    if (h == nullptr || h->replay_count < 2u || incoming_len > BOBINE_FFMPEG_MAX_REPLAY_BYTES) {
+        return false;
+    }
+    size_t dropped_bytes = 0u;
+    size_t cut = 0u;
+    for (size_t i = 1u; i < h->replay_count; i += 1u) {
+        dropped_bytes += h->replay_pkts[i - 1u].len;
+        if (h->replay_pkts[i].is_closed_anchor == 0u) {
+            continue;
+        }
+        size_t remain = h->replay_count - i;
+        size_t remain_bytes = h->replay_bytes - dropped_bytes;
+        if (remain < BOBINE_FFMPEG_MAX_REPLAY_PACKETS
+            && remain_bytes <= BOBINE_FFMPEG_MAX_REPLAY_BYTES - incoming_len) {
+            cut = i;
+            break;
+        }
+    }
+    if (cut == 0u) {
+        return false;
+    }
+    uint64_t max_gop = 0u;
+    for (size_t i = 0u; i < cut; i += 1u) {
+        if (h->replay_pkts[i].gop_id > max_gop) {
+            max_gop = h->replay_pkts[i].gop_id;
+        }
+    }
+    arm_replay_barrier_for_gop(h, max_gop);
+    drop_replay_prefix(h, cut);
+    return true;
+}
+
+static void evict_replay_queue_with_barrier(bobine_ffmpeg_t *h) {
+    uint64_t max_gop = h->overflow_max_gop;
+    for (size_t i = 0u; i < h->replay_count; i += 1u) {
+        collect_param_nals_from_pkt(h, h->replay_pkts[i].data, h->replay_pkts[i].len);
+        if (h->replay_pkts[i].gop_id > max_gop) {
+            max_gop = h->replay_pkts[i].gop_id;
+        }
+    }
+    arm_replay_barrier_for_gop(h, max_gop);
+    free_replay_queue(h);
+}
+
+static void enter_replay_overflow(bobine_ffmpeg_t *h, const uint8_t *data, size_t len, uint64_t gop_id) {
+    uint64_t max_gop = h->overflow_max_gop;
+    if (!h->replay_overflow) {
+        for (size_t i = 0u; i < h->replay_count; i += 1u) {
+            collect_param_nals_from_pkt(h, h->replay_pkts[i].data, h->replay_pkts[i].len);
+            if (h->replay_pkts[i].gop_id > max_gop) {
+                max_gop = h->replay_pkts[i].gop_id;
+            }
+        }
+        free_replay_queue(h);
+        h->replay_overflow = true;
+    }
+    if (gop_id > max_gop) {
+        max_gop = gop_id;
+    }
+    h->overflow_max_gop = max_gop;
+    collect_param_nals_from_pkt(h, data, len);
+}
+
+static void record_replay_packet(
+    bobine_ffmpeg_t *h,
+    const uint8_t *data,
+    size_t len,
+    int64_t pts,
+    int64_t dts,
+    uint8_t has_pts,
+    uint8_t has_dts,
+    uint8_t is_keyframe,
+    bool is_closed_anchor,
+    uint64_t gop_id) {
+    if (is_closed_anchor) {
+        if (h->replay_overflow) {
+            evict_replay_queue_with_barrier(h);
+        } else {
+            prune_completed_replay_gops(h, true);
+        }
+    }
+    if (h->replay_overflow) {
+        enter_replay_overflow(h, data, len, gop_id);
+        return;
+    }
+    bool fits = h->replay_count < BOBINE_FFMPEG_MAX_REPLAY_PACKETS
+        && len <= BOBINE_FFMPEG_MAX_REPLAY_BYTES
+        && h->replay_bytes <= BOBINE_FFMPEG_MAX_REPLAY_BYTES - len;
+    if (!fits && evict_oldest_gops_for_space(h, len)) {
+        fits = true;
+    }
+    if (!fits && is_closed_anchor && h->replay_count > 0u && len <= BOBINE_FFMPEG_MAX_REPLAY_BYTES) {
+        // Evict prior incomplete GOP under a barrier so the incoming IDR can re-arm replay.
+        evict_replay_queue_with_barrier(h);
+        fits = true;
+    }
+    if (!fits) {
+        enter_replay_overflow(h, data, len, gop_id);
+        return;
+    }
+    if (h->replay_count == h->replay_cap) {
+        size_t next_cap = h->replay_cap == 0u ? 8u : h->replay_cap * 2u;
+        if (next_cap > BOBINE_FFMPEG_MAX_REPLAY_PACKETS) {
+            next_cap = BOBINE_FFMPEG_MAX_REPLAY_PACKETS;
+        }
+        bobine_replay_pkt_t *grown = realloc(h->replay_pkts, next_cap * sizeof *grown);
+        if (grown == nullptr) {
+            enter_replay_overflow(h, data, len, gop_id);
+            return;
+        }
+        h->replay_pkts = grown;
+        h->replay_cap = next_cap;
+    }
+    uint8_t *copy = nullptr;
+    if (len > 0u) {
+        copy = malloc(len);
+        if (copy == nullptr) {
+            enter_replay_overflow(h, data, len, gop_id);
+            return;
+        }
+        memcpy(copy, data, len);
+    }
+    h->replay_pkts[h->replay_count] = (bobine_replay_pkt_t) {
+        .data = copy,
+        .len = len,
+        .pts = pts,
+        .dts = dts,
+        .gop_id = gop_id,
+        .has_pts = has_pts,
+        .has_dts = has_dts,
+        .is_keyframe = is_keyframe,
+        .is_closed_anchor = is_closed_anchor ? 1u : 0u,
+    };
+    h->replay_count += 1u;
+    h->replay_bytes += len;
+}
+
+static bool create_vaapi_device(const bobine_ffmpeg_libs_t *libs, AVBufferRef **out_ctx) {
+    *out_ctx = nullptr;
+    if (!libs->has_hwdec) {
+        return false;
+    }
+    const char *env_dev = getenv("BOBINE_VAAPI_DEVICE");
+    if (env_dev != nullptr) {
+        if (env_dev[0] == '\0') {
+            return false;
+        }
+        return libs->av_hwdevice_ctx_create(out_ctx, AV_HWDEVICE_TYPE_VAAPI, env_dev, nullptr, 0) >= 0;
+    }
+    char path[32];
+    for (int idx = 128; idx <= 135; idx += 1) {
+        int written = snprintf(path, sizeof path, "/dev/dri/renderD%d", idx);
+        if (written <= 0 || (size_t) written >= sizeof path) {
+            continue;
+        }
+        if (access(path, R_OK | W_OK) != 0) {
+            continue;
+        }
+        if (libs->av_hwdevice_ctx_create(out_ctx, AV_HWDEVICE_TYPE_VAAPI, path, nullptr, 0) >= 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void release_decoder_state(bobine_ffmpeg_t *h) {
+    if (h->sw_frame != nullptr) {
+        h->libs.av_frame_free(&h->sw_frame);
+    }
+    if (h->frame != nullptr) {
+        h->libs.av_frame_unref(h->frame);
+    }
+    if (h->ctx != nullptr) {
+        h->libs.av_channel_layout_uninit(&h->ctx->ch_layout);
+        h->libs.avcodec_free_context(&h->ctx);
+    }
+    if (h->hw_device_ctx != nullptr && h->libs.av_buffer_unref != nullptr) {
+        h->libs.av_buffer_unref(&h->hw_device_ctx);
+    }
+    h->has_pending_frame = false;
+    h->has_sw_frame = false;
+    h->hwdec_ctx_active = false;
+    h->vaapi_rejected = false;
+}
+
+static int32_t open_decoder_context(
+    bobine_ffmpeg_t *h,
+    uint32_t sample_rate,
+    uint32_t channels,
+    bool use_vaapi) {
+    bool is_video = is_video_codec(h->codec_kind);
+    const AVCodec *decoder = find_decoder_for_kind(&h->libs, h->codec_kind, use_vaapi);
+    if (decoder == nullptr) {
+        return BOBINE_FFMPEG_ERR_UNSUPPORTED;
+    }
+
+    h->ctx = h->libs.avcodec_alloc_context3(decoder);
+    if (h->ctx == nullptr) {
+        return BOBINE_FFMPEG_ERR_INTERNAL;
+    }
+
+    h->ctx->thread_count = 1;
+    h->ctx->time_base = (AVRational) { .num = h->tb_num, .den = h->tb_den };
+    h->ctx->pkt_timebase = (AVRational) { .num = h->tb_num, .den = h->tb_den };
+    h->ctx->opaque = h;
+    if (is_video) {
+        h->ctx->flags |= AV_CODEC_FLAG_COPY_OPAQUE;
+        h->ctx->width = (int) h->width;
+        h->ctx->height = (int) h->height;
+    } else {
+        if (sample_rate > 0u) {
+            h->ctx->sample_rate = (int) sample_rate;
+        }
+        if (channels > 0u) {
+            h->libs.av_channel_layout_default(&h->ctx->ch_layout, (int) channels);
+        }
+    }
+
+    if (h->extradata_len > 0u) {
+        size_t alloc_len = h->extradata_len + (size_t) AV_INPUT_BUFFER_PADDING_SIZE;
+        if (alloc_len < h->extradata_len) {
+            release_decoder_state(h);
+            return BOBINE_FFMPEG_ERR_INVALID;
+        }
+        uint8_t *copy = h->libs.av_malloc(alloc_len);
+        if (copy == nullptr) {
+            release_decoder_state(h);
+            return BOBINE_FFMPEG_ERR_INTERNAL;
+        }
+        memcpy(copy, h->extradata_copy, h->extradata_len);
+        memset(copy + h->extradata_len, 0, (size_t) AV_INPUT_BUFFER_PADDING_SIZE);
+        h->ctx->extradata = copy;
+        h->ctx->extradata_size = (int) h->extradata_len;
+    }
+
+    if (use_vaapi) {
+        if (!create_vaapi_device(&h->libs, &h->hw_device_ctx)) {
+            release_decoder_state(h);
+            return BOBINE_FFMPEG_ERR_UNSUPPORTED;
+        }
+        h->ctx->hw_device_ctx = h->libs.av_buffer_ref(h->hw_device_ctx);
+        if (h->ctx->hw_device_ctx == nullptr) {
+            release_decoder_state(h);
+            return BOBINE_FFMPEG_ERR_INTERNAL;
+        }
+        h->ctx->get_format = select_vaapi_format;
+        h->sw_frame = h->libs.av_frame_alloc();
+        if (h->sw_frame == nullptr) {
+            release_decoder_state(h);
+            return BOBINE_FFMPEG_ERR_INTERNAL;
+        }
+        h->hwdec_ctx_active = true;
+    }
+
+    int rc = h->libs.avcodec_open2(h->ctx, decoder, nullptr);
+    if (rc < 0) {
+        release_decoder_state(h);
+        if (rc == AVERROR(ENOMEM)) {
+            return BOBINE_FFMPEG_ERR_INTERNAL;
+        }
+        if (rc == AVERROR_INVALIDDATA) {
+            return BOBINE_FFMPEG_ERR_INVALID;
+        }
+        return BOBINE_FFMPEG_ERR_UNSUPPORTED;
+    }
+    return BOBINE_FFMPEG_OK;
+}
+
+// Feed queued replay packets incrementally so EAGAIN never drops or duplicates data.
+static int32_t pump_sw_replay(bobine_ffmpeg_t *h) {
+    while (h->replaying_sw && h->replay_read_idx < h->replay_count) {
+        const bobine_replay_pkt_t *rp = &h->replay_pkts[h->replay_read_idx];
+        // Prepend cached SPS/PPS onto replay_pkts[0]; H.264 rejects standalone param packets.
+        bool prepend_params = h->replay_read_idx == 0u
+            && h->replay_param_pkt_pending
+            && h->pruned_param_nal_bytes > 0u;
+        size_t prefix_len = prepend_params ? h->pruned_param_nal_bytes : 0u;
+        if (rp->len > (size_t) INT_MAX - prefix_len) {
+            return BOBINE_FFMPEG_ERR_INTERNAL;
+        }
+        size_t total_len = prefix_len + rp->len;
+        int rc = h->libs.av_new_packet(h->pkt, (int) total_len);
+        if (rc < 0) {
+            return BOBINE_FFMPEG_ERR_INTERNAL;
+        }
+        if (prepend_params) {
+            size_t off = 0u;
+            for (size_t i = 0u; i < h->pruned_param_nal_count; i += 1u) {
+                memcpy(
+                    h->pkt->data + off,
+                    h->pruned_param_nals[i].data,
+                    h->pruned_param_nals[i].len);
+                off += h->pruned_param_nals[i].len;
+            }
+        }
+        if (rp->len > 0u) {
+            memcpy(h->pkt->data + prefix_len, rp->data, rp->len);
+        }
+        h->pkt->pts = rp->has_pts != 0u ? rp->pts : AV_NOPTS_VALUE;
+        h->pkt->dts = rp->has_dts != 0u ? rp->dts : AV_NOPTS_VALUE;
+        h->pkt->flags = rp->is_keyframe != 0u ? AV_PKT_FLAG_KEY : 0;
+        h->pkt->opaque = (void *) (uintptr_t) rp->gop_id;
+        rc = h->libs.avcodec_send_packet(h->ctx, h->pkt);
+        h->libs.av_packet_unref(h->pkt);
+        if (rc == AVERROR(EAGAIN)) {
+            return BOBINE_FFMPEG_AGAIN;
+        }
+        if (prepend_params) {
+            h->replay_param_pkt_pending = false;
+        }
+        if (rc == AVERROR_EOF) {
+            h->replay_read_idx = h->replay_count;
+            h->replay_eof_pending = false;
+            break;
+        }
+        if (rc < 0) {
+            return map_send_result_for(h, rc);
+        }
+        h->replay_read_idx += 1u;
+    }
+    if (h->replaying_sw && h->replay_read_idx == h->replay_count && h->replay_eof_pending) {
+        int drc = h->libs.avcodec_send_packet(h->ctx, nullptr);
+        if (drc == AVERROR(EAGAIN)) {
+            return BOBINE_FFMPEG_AGAIN;
+        }
+        if (drc < 0 && drc != AVERROR_EOF) {
+            return map_send_result_for(h, drc);
+        }
+        h->replay_eof_pending = false;
+    }
+    if (h->replaying_sw && h->replay_read_idx == h->replay_count && !h->replay_eof_pending) {
+        free_replay_queue(h);
+        h->replaying_sw = false;
+    }
+    return BOBINE_FFMPEG_OK;
+}
+
+static bool fallback_to_software(bobine_ffmpeg_t *h) {
+    if (!h->can_fallback
+        || !h->hwdec_ctx_active
+        || h->hwdec_mode != BOBINE_FFMPEG_HWDEC_AUTO
+        || h->replay_overflow
+        || h->replay_barrier_active
+        || h->pruned_param_nals_overflow) {
+        return false;
+    }
+    if (h->opaque_tracking_broken && h->emitted_any_hw_frame) {
+        return false;
+    }
+    if (h->replay_count == 0u && !h->drain_pending_before_fallback) {
+        return false;
+    }
+
+    size_t skip_frames = 0u;
+    if (h->active_emitted_gop > 0u) {
+        if (h->replay_count == 0u) {
+            return false;
+        }
+        uint64_t queue_base_gop = h->replay_pkts[0].gop_id;
+        if (queue_base_gop < h->active_emitted_gop) {
+            return false;
+        }
+        if (queue_base_gop == h->active_emitted_gop) {
+            skip_frames = h->active_emitted_gop_frames;
+        }
+    }
+
+    bool replay_drain = h->drain_pending_before_fallback;
+    release_decoder_state(h);
+    h->can_fallback = false;
+    if (open_decoder_context(h, 0u, 0u, false) != BOBINE_FFMPEG_OK) {
+        free_replay_queue(h);
+        h->replaying_sw = false;
+        return false;
+    }
+
+    h->replaying_sw = true;
+    h->replay_read_idx = 0u;
+    h->replay_eof_pending = replay_drain;
+    h->replay_param_pkt_pending = h->pruned_param_nal_count > 0u && h->replay_count > 0u;
+    h->drain_pending_before_fallback = false;
+    h->fallback_skip_frames = skip_frames;
+
+    int32_t prc = pump_sw_replay(h);
+    if (prc == BOBINE_FFMPEG_OK || prc == BOBINE_FFMPEG_AGAIN) {
+        return true;
+    }
+    free_replay_queue(h);
+    h->replaying_sw = false;
+    return false;
+}
+
+static bobine_ffmpeg_t *open_internal(
     uint32_t codec_kind,
     const uint8_t *extradata,
     size_t extradata_len,
@@ -816,6 +1704,7 @@ bobine_ffmpeg_t *bobine_ffmpeg_open(
     int32_t tb_den,
     uint32_t sample_rate,
     uint32_t channels,
+    uint32_t hwdec_mode,
     const uint8_t *lib_dir,
     size_t lib_dir_len,
     int32_t *out_status) {
@@ -827,6 +1716,9 @@ bobine_ffmpeg_t *bobine_ffmpeg_open(
     bool is_video = is_video_codec(codec_kind);
     bool is_audio = is_audio_codec(codec_kind);
     if (!is_video && !is_audio) {
+        return nullptr;
+    }
+    if (hwdec_mode > BOBINE_FFMPEG_HWDEC_VAAPI) {
         return nullptr;
     }
     if (extradata_len > BOBINE_FFMPEG_MAX_EXTRADATA) {
@@ -847,6 +1739,7 @@ bobine_ffmpeg_t *bobine_ffmpeg_open(
         if (sample_rate > BOBINE_FFMPEG_MAX_SAMPLE_RATE || channels > BOBINE_FFMPEG_MAX_CHANNELS) {
             return nullptr;
         }
+        hwdec_mode = BOBINE_FFMPEG_HWDEC_OFF;
     }
 
     bobine_ffmpeg_libs_t libs = {0};
@@ -863,61 +1756,21 @@ bobine_ffmpeg_t *bobine_ffmpeg_open(
         return nullptr;
     }
     h->libs = libs;
-
-    const AVCodec *decoder = find_decoder_for_kind(&h->libs, codec_kind);
-    if (decoder == nullptr) {
-        status = BOBINE_FFMPEG_ERR_UNSUPPORTED;
-        goto fail;
-    }
-
-    h->ctx = h->libs.avcodec_alloc_context3(decoder);
-    if (h->ctx == nullptr) {
-        status = BOBINE_FFMPEG_ERR_INTERNAL;
-        goto fail;
-    }
-
-    h->ctx->thread_count = 1;
-    h->ctx->time_base = (AVRational) { .num = tb_num, .den = tb_den };
-    h->ctx->pkt_timebase = (AVRational) { .num = tb_num, .den = tb_den };
-    if (is_video) {
-        h->ctx->width = (int) width;
-        h->ctx->height = (int) height;
-    } else {
-        if (sample_rate > 0u) {
-            h->ctx->sample_rate = (int) sample_rate;
-        }
-        if (channels > 0u) {
-            h->libs.av_channel_layout_default(&h->ctx->ch_layout, (int) channels);
-        }
-    }
+    h->codec_kind = codec_kind;
+    h->hwdec_mode = hwdec_mode;
+    h->width = width;
+    h->height = height;
+    h->tb_num = tb_num;
+    h->tb_den = tb_den;
 
     if (extradata_len > 0u) {
-        size_t alloc_len = extradata_len + (size_t) AV_INPUT_BUFFER_PADDING_SIZE;
-        if (alloc_len < extradata_len) {
-            status = BOBINE_FFMPEG_ERR_INVALID;
-            goto fail;
-        }
-        uint8_t *copy = h->libs.av_malloc(alloc_len);
-        if (copy == nullptr) {
+        h->extradata_copy = malloc(extradata_len);
+        if (h->extradata_copy == nullptr) {
             status = BOBINE_FFMPEG_ERR_INTERNAL;
             goto fail;
         }
-        memcpy(copy, extradata, extradata_len);
-        memset(copy + extradata_len, 0, (size_t) AV_INPUT_BUFFER_PADDING_SIZE);
-        h->ctx->extradata = copy;
-        h->ctx->extradata_size = (int) extradata_len;
-    }
-
-    int rc = h->libs.avcodec_open2(h->ctx, decoder, nullptr);
-    if (rc < 0) {
-        if (rc == AVERROR(ENOMEM)) {
-            status = BOBINE_FFMPEG_ERR_INTERNAL;
-        } else if (rc == AVERROR_INVALIDDATA) {
-            status = BOBINE_FFMPEG_ERR_INVALID;
-        } else {
-            status = BOBINE_FFMPEG_ERR_UNSUPPORTED;
-        }
-        goto fail;
+        memcpy(h->extradata_copy, extradata, extradata_len);
+        h->extradata_len = extradata_len;
     }
 
     h->pkt = h->libs.av_packet_alloc();
@@ -927,26 +1780,106 @@ bobine_ffmpeg_t *bobine_ffmpeg_open(
         goto fail;
     }
 
-    h->codec_kind = codec_kind;
-    h->has_pending_frame = false;
+    if (is_video && hwdec_mode != BOBINE_FFMPEG_HWDEC_OFF) {
+        status = open_decoder_context(h, 0u, 0u, true);
+        if (status != BOBINE_FFMPEG_OK) {
+            if (hwdec_mode == BOBINE_FFMPEG_HWDEC_AUTO) {
+                status = open_decoder_context(h, 0u, 0u, false);
+            }
+            if (status != BOBINE_FFMPEG_OK) {
+                goto fail;
+            }
+        }
+    } else {
+        status = open_decoder_context(h, sample_rate, channels, false);
+        if (status != BOBINE_FFMPEG_OK) {
+            goto fail;
+        }
+    }
+
+    h->next_gop_id = 1u;
+    h->can_fallback = is_video && h->hwdec_mode == BOBINE_FFMPEG_HWDEC_AUTO && h->hwdec_ctx_active;
     *out_status = BOBINE_FFMPEG_OK;
     return h;
 
 fail:
+    release_decoder_state(h);
+    free_replay_queue(h);
+    free_param_nals(h);
+    free(h->extradata_copy);
     if (h->frame != nullptr) {
         h->libs.av_frame_free(&h->frame);
     }
     if (h->pkt != nullptr) {
         h->libs.av_packet_free(&h->pkt);
     }
-    if (h->ctx != nullptr) {
-        h->libs.av_channel_layout_uninit(&h->ctx->ch_layout);
-        h->libs.avcodec_free_context(&h->ctx);
-    }
     libs_close(&h->libs);
     free(h);
     *out_status = status;
     return nullptr;
+}
+
+bobine_ffmpeg_t *bobine_ffmpeg_open(
+    uint32_t codec_kind,
+    const uint8_t *extradata,
+    size_t extradata_len,
+    uint32_t width,
+    uint32_t height,
+    int32_t tb_num,
+    int32_t tb_den,
+    uint32_t sample_rate,
+    uint32_t channels,
+    const uint8_t *lib_dir,
+    size_t lib_dir_len,
+    int32_t *out_status) {
+    return open_internal(
+        codec_kind,
+        extradata,
+        extradata_len,
+        width,
+        height,
+        tb_num,
+        tb_den,
+        sample_rate,
+        channels,
+        BOBINE_FFMPEG_HWDEC_OFF,
+        lib_dir,
+        lib_dir_len,
+        out_status);
+}
+
+bobine_ffmpeg_t *bobine_ffmpeg_open_video_ex(
+    uint32_t codec_kind,
+    const uint8_t *extradata,
+    size_t extradata_len,
+    uint32_t width,
+    uint32_t height,
+    int32_t tb_num,
+    int32_t tb_den,
+    uint32_t hwdec_mode,
+    const uint8_t *lib_dir,
+    size_t lib_dir_len,
+    int32_t *out_status) {
+    if (!is_video_codec(codec_kind)) {
+        if (out_status != nullptr) {
+            *out_status = BOBINE_FFMPEG_ERR_INVALID;
+        }
+        return nullptr;
+    }
+    return open_internal(
+        codec_kind,
+        extradata,
+        extradata_len,
+        width,
+        height,
+        tb_num,
+        tb_den,
+        0u,
+        0u,
+        hwdec_mode,
+        lib_dir,
+        lib_dir_len,
+        out_status);
 }
 
 int32_t bobine_ffmpeg_send_packet(
@@ -968,6 +1901,24 @@ int32_t bobine_ffmpeg_send_packet(
         return BOBINE_FFMPEG_ERR_INVALID;
     }
 
+    if (handle->replaying_sw) {
+        int32_t prc = pump_sw_replay(handle);
+        if (prc == BOBINE_FFMPEG_AGAIN) {
+            return BOBINE_FFMPEG_AGAIN;
+        }
+        if (prc != BOBINE_FFMPEG_OK) {
+            return prc;
+        }
+    }
+
+    bool track_replay = handle->can_fallback && handle->hwdec_ctx_active;
+    bool is_closed_anchor = track_replay
+        && packet_is_closed_gop_anchor(handle, data, len, is_keyframe);
+    uint64_t pkt_gop_id = handle->next_gop_id;
+    if (track_replay && is_closed_anchor && handle->current_gop_has_packets) {
+        pkt_gop_id += 1u;
+    }
+
     int rc = handle->libs.av_new_packet(handle->pkt, (int) len);
     if (rc < 0) {
         return BOBINE_FFMPEG_ERR_INTERNAL;
@@ -978,21 +1929,77 @@ int32_t bobine_ffmpeg_send_packet(
     handle->pkt->pts = has_pts != 0u ? pts : AV_NOPTS_VALUE;
     handle->pkt->dts = has_dts != 0u ? dts : AV_NOPTS_VALUE;
     handle->pkt->flags = is_keyframe != 0u ? AV_PKT_FLAG_KEY : 0;
+    handle->pkt->opaque = (void *) (uintptr_t) pkt_gop_id;
 
     rc = handle->libs.avcodec_send_packet(handle->ctx, handle->pkt);
     handle->libs.av_packet_unref(handle->pkt);
-    return map_send_result(rc);
+
+    if (track_replay && rc == 0) {
+        handle->next_gop_id = pkt_gop_id;
+        handle->current_gop_has_packets = true;
+        record_replay_packet(
+            handle,
+            data,
+            len,
+            pts,
+            dts,
+            has_pts,
+            has_dts,
+            is_keyframe,
+            is_closed_anchor,
+            pkt_gop_id);
+    } else if (track_replay && rc < 0 && rc != AVERROR(EAGAIN) && rc != AVERROR_EOF) {
+        handle->next_gop_id = pkt_gop_id;
+        handle->current_gop_has_packets = true;
+        record_replay_packet(
+            handle,
+            data,
+            len,
+            pts,
+            dts,
+            has_pts,
+            has_dts,
+            is_keyframe,
+            is_closed_anchor,
+            pkt_gop_id);
+        if (fallback_to_software(handle)) {
+            return BOBINE_FFMPEG_OK;
+        }
+    }
+    return map_send_result_for(handle, rc);
 }
 
 int32_t bobine_ffmpeg_send_drain(bobine_ffmpeg_t *handle) {
     if (handle == nullptr || handle->ctx == nullptr) {
         return BOBINE_FFMPEG_ERR_INVALID;
     }
+    if (handle->replaying_sw) {
+        handle->replay_eof_pending = true;
+        int32_t prc = pump_sw_replay(handle);
+        if (prc == BOBINE_FFMPEG_AGAIN) {
+            // EOS stays deferred until receive_video finishes feeding replay packets.
+            return BOBINE_FFMPEG_OK;
+        }
+        return prc;
+    }
+    bool track_replay = handle->can_fallback && handle->hwdec_ctx_active;
+    if (track_replay) {
+        handle->drain_pending_before_fallback = true;
+    }
     int rc = handle->libs.avcodec_send_packet(handle->ctx, nullptr);
-    return map_send_result(rc);
+    if (track_replay && rc < 0 && rc != AVERROR(EAGAIN) && rc != AVERROR_EOF) {
+        if (fallback_to_software(handle)) {
+            return BOBINE_FFMPEG_OK;
+        }
+    }
+    return map_send_result_for(handle, rc);
 }
 
 static void reset_pending_frame(bobine_ffmpeg_t *handle) {
+    if (handle->has_sw_frame && handle->sw_frame != nullptr) {
+        handle->libs.av_frame_unref(handle->sw_frame);
+        handle->has_sw_frame = false;
+    }
     handle->libs.av_frame_unref(handle->frame);
     handle->has_pending_frame = false;
 }
@@ -1007,6 +2014,13 @@ static int32_t receive_next_frame(bobine_ffmpeg_t *handle) {
     }
     if (rc == AVERROR_EOF) {
         return BOBINE_FFMPEG_EOF;
+    }
+    if (rc == AVERROR(ENOSYS)) {
+        return BOBINE_FFMPEG_ERR_UNSUPPORTED;
+    }
+    if (handle->hwdec_mode == BOBINE_FFMPEG_HWDEC_VAAPI
+        && handle->vaapi_rejected) {
+        return BOBINE_FFMPEG_ERR_UNSUPPORTED;
     }
     if (rc == AVERROR_INVALIDDATA) {
         return BOBINE_FFMPEG_ERR_CORRUPT;
@@ -1135,73 +2149,244 @@ int32_t bobine_ffmpeg_receive_video(
         return BOBINE_FFMPEG_ERR_INVALID;
     }
 
-    int32_t rc = receive_next_frame(handle);
-    if (rc != BOBINE_FFMPEG_OK) {
-        return rc;
-    }
+    bool fallback_attempted = false;
+    for (;;) {
+        if (handle->replaying_sw && !handle->has_pending_frame) {
+            int32_t prc = pump_sw_replay(handle);
+            if (prc != BOBINE_FFMPEG_OK && prc != BOBINE_FFMPEG_AGAIN) {
+                return prc;
+            }
+        }
 
-    AVFrame *frame = handle->frame;
-    int format = frame->format;
-    bool is_420 = format == AV_PIX_FMT_YUV420P || format == AV_PIX_FMT_YUVJ420P;
-    bool is_422 = format == AV_PIX_FMT_YUV422P || format == AV_PIX_FMT_YUVJ422P;
-    bool is_444 = format == AV_PIX_FMT_YUV444P || format == AV_PIX_FMT_YUVJ444P;
-    if (!is_420 && !is_422 && !is_444) {
+        int32_t rc = receive_next_frame(handle);
+        if (rc != BOBINE_FFMPEG_OK) {
+            if (rc == BOBINE_FFMPEG_AGAIN && handle->replaying_sw) {
+                size_t before_idx = handle->replay_read_idx;
+                bool before_eof = handle->replay_eof_pending;
+                int32_t prc = pump_sw_replay(handle);
+                if (prc != BOBINE_FFMPEG_OK && prc != BOBINE_FFMPEG_AGAIN) {
+                    return prc;
+                }
+                if (handle->replay_read_idx > before_idx
+                    || handle->replay_eof_pending != before_eof
+                    || !handle->replaying_sw) {
+                    continue;
+                }
+                return BOBINE_FFMPEG_AGAIN;
+            }
+            if (rc == BOBINE_FFMPEG_EOF && handle->replaying_sw) {
+                free_replay_queue(handle);
+                handle->replaying_sw = false;
+                return BOBINE_FFMPEG_EOF;
+            }
+            if (rc != BOBINE_FFMPEG_AGAIN && rc != BOBINE_FFMPEG_EOF
+                && !fallback_attempted && fallback_to_software(handle)) {
+                fallback_attempted = true;
+                continue;
+            }
+            return rc;
+        }
+
+        AVFrame *hw_frame = handle->frame;
+        AVFrame *frame = hw_frame;
+        if (handle->can_fallback && handle->hwdec_ctx_active && !handle->opaque_tracking_broken) {
+            uint64_t recv_gop = (uint64_t) (uintptr_t) hw_frame->opaque;
+            if (recv_gop > 0u && recv_gop >= handle->active_emitted_gop) {
+                // Receiving a new closed GOP proves prior GOP frames finished draining.
+                if (handle->replay_barrier_active && recv_gop > handle->replay_barrier_gop) {
+                    handle->replay_barrier_active = false;
+                }
+                if (recv_gop > handle->active_emitted_gop) {
+                    prune_replay_gops_before(handle, recv_gop);
+                }
+            }
+        }
+        bool is_hw_frame = false;
+        if (hw_frame->format == AV_PIX_FMT_VAAPI) {
+            is_hw_frame = true;
+            if (!handle->has_sw_frame) {
+                if (handle->sw_frame == nullptr || !handle->libs.has_hwdec) {
+                    reset_pending_frame(handle);
+                    if (!fallback_attempted && fallback_to_software(handle)) {
+                        fallback_attempted = true;
+                        continue;
+                    }
+                    return BOBINE_FFMPEG_ERR_UNSUPPORTED;
+                }
+                int trc = handle->libs.av_hwframe_transfer_data(handle->sw_frame, hw_frame, 0);
+                if (trc < 0) {
+                    reset_pending_frame(handle);
+                    if (!fallback_attempted && fallback_to_software(handle)) {
+                        fallback_attempted = true;
+                        continue;
+                    }
+                    return BOBINE_FFMPEG_ERR_INTERNAL;
+                }
+                handle->has_sw_frame = true;
+            }
+            frame = handle->sw_frame;
+        } else if (handle->hwdec_mode == BOBINE_FFMPEG_HWDEC_VAAPI) {
+            reset_pending_frame(handle);
+            return BOBINE_FFMPEG_ERR_UNSUPPORTED;
+        }
+
+        int format = frame->format;
+        bool is_nv12 = format == AV_PIX_FMT_NV12;
+        bool is_420 = format == AV_PIX_FMT_YUV420P || format == AV_PIX_FMT_YUVJ420P;
+        bool is_422 = format == AV_PIX_FMT_YUV422P || format == AV_PIX_FMT_YUVJ422P;
+        bool is_444 = format == AV_PIX_FMT_YUV444P || format == AV_PIX_FMT_YUVJ444P;
+        if (!is_nv12 && !is_420 && !is_422 && !is_444) {
+            reset_pending_frame(handle);
+            if (is_hw_frame && !fallback_attempted && fallback_to_software(handle)) {
+                fallback_attempted = true;
+                continue;
+            }
+            return BOBINE_FFMPEG_ERR_UNSUPPORTED;
+        }
+
+        if (handle->fallback_skip_frames > 0u) {
+            handle->fallback_skip_frames -= 1u;
+            reset_pending_frame(handle);
+            continue;
+        }
+
+        int width = frame->width;
+        int height = frame->height;
+        if (width < 1 || width > (int) BOBINE_FFMPEG_MAX_DIM
+            || height < 1 || height > (int) BOBINE_FFMPEG_MAX_DIM) {
+            reset_pending_frame(handle);
+            return BOBINE_FFMPEG_ERR_CORRUPT;
+        }
+        int chroma_w = (width + 1) / 2;
+        int chroma_h = (height + 1) / 2;
+
+        int64_t pts = 0;
+        if (frame_pts(hw_frame, &pts) || frame_pts(frame, &pts)) {
+            out_info->pts = pts;
+            out_info->has_pts = 1u;
+        }
+        uint8_t matrix = video_matrix_code(frame);
+        if (matrix == 0u && is_hw_frame) {
+            matrix = video_matrix_code(hw_frame);
+        }
+        uint8_t range = video_range_code(frame, format);
+        if (range == 0u && is_hw_frame) {
+            range = video_range_code(hw_frame, hw_frame->format);
+        }
+        uint8_t chroma = video_chroma_code(frame);
+        if (chroma == 0u && is_hw_frame) {
+            chroma = video_chroma_code(hw_frame);
+        }
+        out_info->width = (uint32_t) width;
+        out_info->height = (uint32_t) height;
+        out_info->matrix = matrix;
+        out_info->range = range;
+        out_info->chroma = chroma;
+        out_info->hwdec_active = is_hw_frame ? 1u : 0u;
+
+        if (is_nv12) {
+            int uv_row_len = chroma_w * 2;
+            if (frame->data[0] == nullptr || frame->data[1] == nullptr
+                || frame->linesize[0] < width
+                || frame->linesize[1] < uv_row_len) {
+                reset_pending_frame(handle);
+                return BOBINE_FFMPEG_ERR_CORRUPT;
+            }
+            uint32_t y_bytes = (uint32_t) ((uint64_t) width * (uint64_t) height);
+            uint32_t uv_bytes = (uint32_t) ((uint64_t) uv_row_len * (uint64_t) chroma_h);
+            out_info->y_bytes = y_bytes;
+            out_info->u_bytes = uv_bytes;
+            out_info->v_bytes = 0u;
+            out_info->pix_fmt = BOBINE_FFMPEG_PIX_FMT_NV12;
+
+            if (y_cap < (size_t) y_bytes || u_cap < (size_t) uv_bytes
+                || y_dst == nullptr || u_dst == nullptr) {
+                return BOBINE_FFMPEG_ERR_BUF_SMALL;
+            }
+            for (int row = 0; row < height; row += 1) {
+                memcpy(
+                    y_dst + (size_t) row * (size_t) width,
+                    frame->data[0] + (size_t) row * (size_t) frame->linesize[0],
+                    (size_t) width);
+            }
+            for (int row = 0; row < chroma_h; row += 1) {
+                memcpy(
+                    u_dst + (size_t) row * (size_t) uv_row_len,
+                    frame->data[1] + (size_t) row * (size_t) frame->linesize[1],
+                    (size_t) uv_row_len);
+            }
+        } else {
+            int min_chroma_stride = is_444 ? width : chroma_w;
+            if (frame->data[0] == nullptr || frame->data[1] == nullptr || frame->data[2] == nullptr
+                || frame->linesize[0] < width
+                || frame->linesize[1] < min_chroma_stride
+                || frame->linesize[2] < min_chroma_stride) {
+                reset_pending_frame(handle);
+                return BOBINE_FFMPEG_ERR_CORRUPT;
+            }
+            uint32_t y_bytes = (uint32_t) ((uint64_t) width * (uint64_t) height);
+            uint32_t c_bytes = (uint32_t) ((uint64_t) chroma_w * (uint64_t) chroma_h);
+            out_info->y_bytes = y_bytes;
+            out_info->u_bytes = c_bytes;
+            out_info->v_bytes = c_bytes;
+            out_info->pix_fmt = BOBINE_FFMPEG_PIX_FMT_YUV420P;
+
+            if (y_cap < (size_t) y_bytes || u_cap < (size_t) c_bytes || v_cap < (size_t) c_bytes
+                || y_dst == nullptr || u_dst == nullptr || v_dst == nullptr) {
+                // Retain the decoded frame so callers can grow planes and retry without losing it.
+                return BOBINE_FFMPEG_ERR_BUF_SMALL;
+            }
+            for (int row = 0; row < height; row += 1) {
+                memcpy(
+                    y_dst + (size_t) row * (size_t) width,
+                    frame->data[0] + (size_t) row * (size_t) frame->linesize[0],
+                    (size_t) width);
+            }
+            copy_chroma_to_420(u_dst, frame->data[1], frame->linesize[1], format, width, height, chroma_w, chroma_h);
+            copy_chroma_to_420(v_dst, frame->data[2], frame->linesize[2], format, width, height, chroma_w, chroma_h);
+        }
+
+        handle->vaapi_rejected = false;
+        if (handle->can_fallback && handle->hwdec_ctx_active) {
+            handle->emitted_any_hw_frame = true;
+            uint64_t frame_gop = (uint64_t) (uintptr_t) hw_frame->opaque;
+            if (frame_gop == 0u || frame_gop < handle->active_emitted_gop) {
+                handle->opaque_tracking_broken = true;
+            } else {
+                if (frame_gop > handle->active_emitted_gop) {
+                    handle->active_emitted_gop = frame_gop;
+                    handle->active_emitted_gop_frames = 1u;
+                    handle->active_emitted_gop_has_pts = false;
+                    handle->active_emitted_gop_max_pts = 0;
+                    handle->active_emitted_gop_max_pts_count = 0u;
+                    handle->active_emitted_gop_had_no_pts = false;
+                    handle->active_emitted_gop_pts_non_monotonic = false;
+                } else {
+                    handle->active_emitted_gop_frames += 1u;
+                }
+                if (out_info->has_pts != 0u) {
+                    if (!handle->active_emitted_gop_has_pts
+                        || out_info->pts > handle->active_emitted_gop_max_pts) {
+                        handle->active_emitted_gop_has_pts = true;
+                        handle->active_emitted_gop_max_pts = out_info->pts;
+                        handle->active_emitted_gop_max_pts_count = 1u;
+                    } else if (out_info->pts == handle->active_emitted_gop_max_pts) {
+                        handle->active_emitted_gop_max_pts_count += 1u;
+                    } else {
+                        handle->active_emitted_gop_pts_non_monotonic = true;
+                    }
+                } else {
+                    handle->active_emitted_gop_had_no_pts = true;
+                }
+                if (handle->replay_barrier_active && frame_gop > handle->replay_barrier_gop) {
+                    handle->replay_barrier_active = false;
+                }
+                prune_completed_replay_gops(handle, false);
+            }
+        }
         reset_pending_frame(handle);
-        return BOBINE_FFMPEG_ERR_UNSUPPORTED;
+        return BOBINE_FFMPEG_OK;
     }
-
-    int width = frame->width;
-    int height = frame->height;
-    if (width < 1 || width > (int) BOBINE_FFMPEG_MAX_DIM
-        || height < 1 || height > (int) BOBINE_FFMPEG_MAX_DIM) {
-        reset_pending_frame(handle);
-        return BOBINE_FFMPEG_ERR_CORRUPT;
-    }
-    int chroma_w = (width + 1) / 2;
-    int chroma_h = (height + 1) / 2;
-    int min_chroma_stride = is_444 ? width : chroma_w;
-    if (frame->data[0] == nullptr || frame->data[1] == nullptr || frame->data[2] == nullptr
-        || frame->linesize[0] < width
-        || frame->linesize[1] < min_chroma_stride
-        || frame->linesize[2] < min_chroma_stride) {
-        reset_pending_frame(handle);
-        return BOBINE_FFMPEG_ERR_CORRUPT;
-    }
-
-    uint32_t y_bytes = (uint32_t) ((uint64_t) width * (uint64_t) height);
-    uint32_t c_bytes = (uint32_t) ((uint64_t) chroma_w * (uint64_t) chroma_h);
-    out_info->width = (uint32_t) width;
-    out_info->height = (uint32_t) height;
-    out_info->y_bytes = y_bytes;
-    out_info->u_bytes = c_bytes;
-    out_info->v_bytes = c_bytes;
-
-    int64_t pts = 0;
-    if (frame_pts(frame, &pts)) {
-        out_info->pts = pts;
-        out_info->has_pts = 1u;
-    }
-    out_info->matrix = video_matrix_code(frame);
-    out_info->range = video_range_code(frame, format);
-    out_info->chroma = video_chroma_code(frame);
-
-    if (y_cap < (size_t) y_bytes || u_cap < (size_t) c_bytes || v_cap < (size_t) c_bytes
-        || y_dst == nullptr || u_dst == nullptr || v_dst == nullptr) {
-        // Retain the decoded frame so callers can grow planes and retry without losing it.
-        return BOBINE_FFMPEG_ERR_BUF_SMALL;
-    }
-
-    for (int row = 0; row < height; row += 1) {
-        memcpy(
-            y_dst + (size_t) row * (size_t) width,
-            frame->data[0] + (size_t) row * (size_t) frame->linesize[0],
-            (size_t) width);
-    }
-    copy_chroma_to_420(u_dst, frame->data[1], frame->linesize[1], format, width, height, chroma_w, chroma_h);
-    copy_chroma_to_420(v_dst, frame->data[2], frame->linesize[2], format, width, height, chroma_w, chroma_h);
-
-    reset_pending_frame(handle);
-    return BOBINE_FFMPEG_OK;
 }
 
 static void convert_audio_to_stereo_f32(
@@ -1367,6 +2552,28 @@ int32_t bobine_ffmpeg_flush(bobine_ffmpeg_t *handle) {
         return BOBINE_FFMPEG_ERR_INVALID;
     }
     reset_pending_frame(handle);
+    for (size_t i = 0u; i < handle->replay_count; i += 1u) {
+        collect_param_nals_from_pkt(handle, handle->replay_pkts[i].data, handle->replay_pkts[i].len);
+    }
+    free_replay_queue(handle);
+    handle->replaying_sw = false;
+    handle->replay_param_pkt_pending = false;
+    handle->fallback_skip_frames = 0u;
+    handle->next_gop_id = 1u;
+    handle->current_gop_has_packets = false;
+    handle->active_emitted_gop = 0u;
+    handle->active_emitted_gop_frames = 0u;
+    handle->active_emitted_gop_has_pts = false;
+    handle->active_emitted_gop_max_pts = 0;
+    handle->active_emitted_gop_max_pts_count = 0u;
+    handle->active_emitted_gop_had_no_pts = false;
+    handle->active_emitted_gop_pts_non_monotonic = false;
+    handle->opaque_tracking_broken = false;
+    handle->emitted_any_hw_frame = false;
+    handle->replay_barrier_active = false;
+    handle->replay_barrier_gop = 0u;
+    handle->vaapi_rejected = false;
+    handle->can_fallback = handle->hwdec_mode == BOBINE_FFMPEG_HWDEC_AUTO && handle->hwdec_ctx_active;
     handle->libs.avcodec_flush_buffers(handle->ctx);
     return BOBINE_FFMPEG_OK;
 }
@@ -1375,15 +2582,15 @@ void bobine_ffmpeg_close(bobine_ffmpeg_t *handle) {
     if (handle == nullptr) {
         return;
     }
+    release_decoder_state(handle);
+    free_replay_queue(handle);
+    free_param_nals(handle);
+    free(handle->extradata_copy);
     if (handle->frame != nullptr) {
         handle->libs.av_frame_free(&handle->frame);
     }
     if (handle->pkt != nullptr) {
         handle->libs.av_packet_free(&handle->pkt);
-    }
-    if (handle->ctx != nullptr) {
-        handle->libs.av_channel_layout_uninit(&handle->ctx->ch_layout);
-        handle->libs.avcodec_free_context(&handle->ctx);
     }
     libs_close(&handle->libs);
     free(handle);
