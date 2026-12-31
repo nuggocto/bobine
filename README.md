@@ -177,5 +177,6 @@ album, artwork URL, and duration.
 ## Documentation
 
 - [docs/book.md](docs/book.md): setup, architecture, and diagnostic commands
+- [docs/benchmarks.md](docs/benchmarks.md): allocation profile, `@budget` results, and benchmark measurements ([`scripts/bench-bobine.sh`](scripts/bench-bobine.sh))
 - [COMPATIBILITY.md](COMPATIBILITY.md): verified fixtures and test status
 - [docs/linux-host-gaps.md](docs/linux-host-gaps.md): Linux host limitations in Blood `0.0.28` and their workarounds

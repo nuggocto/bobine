@@ -54,6 +54,7 @@ priv fn player_try_paused_step_realign(
     match gen_opt {
         .Some(_) => {
             state.seek_target_ns = target
+            player_note_seek_dispatched(mut state, std.perf.now_ns())
             .Some(target)
         }
         .None => .None
@@ -88,10 +89,11 @@ priv fn player_prepare_silent_buffering_open(
     start_paused: bool,
     has_video: bool,
     silent_leading_edit: bool,
-) {
+) needs { std.sys.HostTelemetry } {
+    let now_ns: u64 = std.perf.now_ns()
     state.clock_anchored = true
     if silent_leading_edit || start_paused || !has_video {
-        state.phase_paused = start_paused
+        player_set_phase_paused(mut state, start_paused, now_ns)
         state.first_frame_hold = false
         state.clock.paused = start_paused
         if start_paused && has_video {
@@ -99,7 +101,7 @@ priv fn player_prepare_silent_buffering_open(
             player_bridge_set_paused_seek_active(bridge, true)
         }
     } else {
-        state.phase_paused = false
+        player_set_phase_paused(mut state, false, now_ns)
         state.first_frame_hold = true
         state.clock.paused = true
     }
@@ -109,7 +111,7 @@ priv fn player_complete_paused_blank_seek(
     mut runner: ui.app.Runner<PlayerWinId, PlayerMsg>,
     mut state: PlayerState,
     bridge: std.sync.Shared<std.sync.Mutex<PlayerShared>>,
-) needs { ui.WindowHost } {
+) needs { ui.WindowHost, std.sys.HostTelemetry } {
     player_bridge_mark_paused_target_delivered(bridge)
     player_clear_presented_frame(mut runner, mut state)
     player_finish_paused_target(mut state, bridge)
@@ -118,28 +120,42 @@ priv fn player_complete_paused_blank_seek(
 priv fn player_finish_paused_target(
     mut state: PlayerState,
     bridge: std.sync.Shared<std.sync.Mutex<PlayerShared>>,
-) {
+) needs { std.sys.HostTelemetry } {
     player_bridge_mark_paused_target_delivered(bridge)
     state.paused_target_pending = false
     state.paused_target_retry_ns = .None
     state.first_picture_after_seek = false
+    let finish_now_ns: u64 = std.perf.now_ns()
+    if !state.pending_seek_draw && state.seek_dispatch_mono_ns is .Some(dispatch_ns) {
+        if player_shows_video_frame(state) {
+            state.last_seek_us = .Some(std.u64.saturating_sub(finish_now_ns, dispatch_ns) / 1_000u64)
+            state.last_seek_pts_ns = state.last_shown_pts_ns
+            state.seek_dispatch_mono_ns = .None
+        } else if state.has_video && !state.frame_id.is_none() {
+            // Compact music mode hid the landed frame; queue it for the next visible video draw.
+            state.pending_seek_draw = true
+            state.pending_seek_draw_pts_ns = state.last_shown_pts_ns
+        } else {
+            state.seek_dispatch_mono_ns = .None
+        }
+    }
     if state.session.state is .Seeking {
         let gen: u64 = state.session.generation
         let target: i64 = state.seek_target_ns
         if bobine.playback.complete_seek(mut state.session, gen, target) {
             player_note_seek_completed(mut state, target)
         }
+        let now_ns: u64 = finish_now_ns
         if state.session.state is .Paused {
             let clk = state.clock
             clk.paused = true
             state.clock = clk
-            state.phase_paused = true
+            player_set_phase_paused(mut state, true, now_ns)
         } else {
             let clk = state.clock
             if clk.paused {
-                let resume_now: u64 = std.perf.now_ns()
                 let res: Result<(), bobine.playback.ClockError> =
-                    try bobine.playback.MediaClock.resume(mut clk, .None, resume_now)
+                    try bobine.playback.MediaClock.resume(mut clk, .None, now_ns)
                 match res {
                     .Ok(_) => ()
                     .Err(_) => ()
@@ -147,7 +163,7 @@ priv fn player_finish_paused_target(
             }
             clk.paused = false
             state.clock = clk
-            state.phase_paused = false
+            player_set_phase_paused(mut state, false, now_ns)
         }
     }
 }
@@ -157,7 +173,7 @@ priv fn player_paused_target_tick(
     mut state: PlayerState,
     bridge: std.sync.Shared<std.sync.Mutex<PlayerShared>>,
     pic_q: Option<BoundedQueue<PlayerPictureItem>>,
-) -> PlayerStepOutcome needs { ui.WindowHost } {
+) -> PlayerStepOutcome needs { ui.WindowHost, std.sys.HostTelemetry } {
     state.next_frame_deadline_ns = .None
     if state.session.state is .Seeking {
         player_bridge_set_ui_media_ns(bridge, state.seek_target_ns)
@@ -217,8 +233,7 @@ priv fn player_paused_target_tick(
                                         state.paused_target_retry_ns = .None
                                         return .ImageFailed
                                     }
-                                    state.frames_rendered += 1u64
-                                    state.gen_frames_rendered += 1u64
+                                    player_note_frame_rendered(mut state, .Some(shown_pts))
                                     player_note_shown_picture(
                                         mut state,
                                         shown_pts,
@@ -276,7 +291,7 @@ priv fn player_paused_step_back_tick(
     bridge: std.sync.Shared<std.sync.Mutex<PlayerShared>>,
     pic_q: Option<BoundedQueue<PlayerPictureItem>>,
     before_ns: i64,
-) -> PlayerStepOutcome needs { ui.WindowHost } {
+) -> PlayerStepOutcome needs { ui.WindowHost, std.sys.HostTelemetry } {
     let .Some(pq) = pic_q else { return .Ok }
     let last_pts: Option<i64> = .None
     let last_dur: Option<u64> = .None
@@ -322,16 +337,18 @@ priv fn player_paused_step_back_tick(
             state.paused_step_back_before_ns = .None
             return .ImageFailed
         }
-        state.frames_rendered += 1u64
-        state.gen_frames_rendered += 1u64
+        let step_now_ns: u64 = std.perf.now_ns()
+        if saw_boundary {
+            state.paused_step_back_before_ns = .None
+        }
+        player_note_frame_rendered(mut state, .Some(shown_pts))
         player_note_shown_picture(mut state, shown_pts, last_dur)
         state.seek_target_ns = shown_pts
         let clk = state.clock
-        bobine.playback.seek(mut clk, shown_pts, .None, std.perf.now_ns())
+        bobine.playback.seek(mut clk, shown_pts, .None, step_now_ns)
         clk.paused = true
         state.clock = clk
         if saw_boundary {
-            state.paused_step_back_before_ns = .None
             state.paused_step_realign_ns = .Some(shown_pts)
             player_bridge_note_paused_audio_realign(bridge)
             player_finish_paused_target(mut state, bridge)
@@ -374,7 +391,7 @@ priv fn player_paused_step_tick(
     mut state: PlayerState,
     bridge: std.sync.Shared<std.sync.Mutex<PlayerShared>>,
     pic_q: Option<BoundedQueue<PlayerPictureItem>>,
-) -> PlayerStepOutcome needs { ui.WindowHost } {
+) -> PlayerStepOutcome needs { ui.WindowHost, std.sys.HostTelemetry } {
     state.next_frame_deadline_ns = .None
     if !state.has_video {
         state.pending_step_forward_count = 0u64

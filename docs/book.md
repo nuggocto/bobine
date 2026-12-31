@@ -474,7 +474,7 @@ never runs a storage query during playback. See
   identity, persistent SQLite write failures), write-audited `--private` runs,
   MPRIS2 metadata/redaction/bounds/sync, deferred cover art upload, VFR backward
   frame stepping, PNG screenshot round-trips, saved-toast trigger/expiry/escape
-  paths, and inspector snapshot tests (1,490 total tests across the repository).
+  paths, and inspector snapshot tests (1,509 total tests passing with FFmpeg enabled).
 
 ## Diagnostic commands
 
@@ -518,6 +518,11 @@ Run from the repository root after `blood build`:
 - `./scripts/build-ffmpeg-lgpl.sh`: downloads, builds, and audits pinned
   LGPL FFmpeg `8.0.1` and verifies vendored headers (`--verify-headers`); pass
   `--help` for usage.
+- `./scripts/bench-bobine.sh [--quick] [--skip-profile] [--ffmpeg-lib-dir DIR]`:
+  reproduces the release size, 10,000-cue dialogue search, paired launch/seek,
+  60 s paused CPU, sustained 1080p60/4K60, 100 open/close cycle, and
+  `blood profile --alloc --heap-live` measurements published in
+  [docs/benchmarks.md](benchmarks.md).
 - `nix build`: builds `./result/bin/bobine` offline in the Nix sandbox. Check
   with `readelf -d ./result/bin/bobine` (no FFmpeg `NEEDED` entries),
   `nix path-info -r ./result | grep ffmpeg-lgpl`, and

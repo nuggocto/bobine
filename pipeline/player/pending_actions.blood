@@ -127,6 +127,7 @@ priv fn player_replay_from_ended(mut state: PlayerState) -> PlayerStepOutcome {
             state.study.on_playback_ended()
             state.study_cue_end = .None
             state.seek_target_ns = 0i64
+            player_note_seek_dispatched(mut state, std.perf.now_ns())
             state.pending_step_forward_count = 0u64
             state.paused_step_realign_ns = .None
             state.reached_ended = false
@@ -186,6 +187,11 @@ priv fn player_begin_replaced_film(
     state.reached_ended = false
     state.last_shown_pts_ns = .None
     state.last_shown_end_ns = .None
+    state.seek_dispatch_mono_ns = .None
+    state.pending_seek_draw = false
+    state.pending_seek_draw_pts_ns = .None
+    state.last_seek_us = .None
+    state.last_seek_pts_ns = .None
     state.transport.needs_repaint = true
     player_clear_pending_film_actions(mut state)
     restored
@@ -194,12 +200,13 @@ priv fn player_begin_replaced_film(
 priv fn player_arm_paused_seek_target(
     runner: ui.app.Runner<PlayerWinId, PlayerMsg>,
     mut state: PlayerState,
-) {
-    state.phase_paused = true
+) needs { std.sys.HostTelemetry } {
+    let now_ns: u64 = std.perf.now_ns()
+    player_set_phase_paused(mut state, true, now_ns)
     if !state.paused_target_pending {
         state.paused_target_pending = true
         state.paused_target_deadline_ns = std.u64.saturating_add(
-            std.perf.now_ns(),
+            now_ns,
             PLAYER_TARGET_PICTURE_TIMEOUT_NS,
         )
         state.paused_target_retry_ns = .Some(player_current_runner_ns(runner))
@@ -473,6 +480,7 @@ priv fn player_process_pending_actions(
                 if seek_paused {
                     state.pending_resume = false
                     let _ = bobine.playback.PlaybackSession.pause(mut state.session)
+                    player_set_phase_paused(mut state, true, now_ns)
                 } else {
                     state.paused_step_back_before_ns = .None
                     if resume_seek {
@@ -482,6 +490,7 @@ priv fn player_process_pending_actions(
                     }
                 }
                 state.seek_target_ns = clamped
+                player_note_seek_dispatched(mut state, now_ns)
                 state.seek_target_this_epoch_ns = .Some(clamped)
                 state.eof_from_seek = state.duration_ns is .Some(dur) && dur > 0u64 && clamped >= dur.to_i64()
                 if !(state.session.intent is .Pause) {

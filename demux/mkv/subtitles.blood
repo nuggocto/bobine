@@ -5,6 +5,7 @@ priv struct SubtitleStream {
     default_ns: Option<u64>
     delay_ns: u64
     retained_bytes: u64 = 0
+    raw_text_bytes: u64 = 0
     header: Option<bobine.subtitles.AssHeader> = .None
     track: bobine.subtitles.SubtitleTrackData
 }
@@ -13,6 +14,7 @@ priv struct SubtitleScan {
     streams: Vec<SubtitleStream> = []
     remaining: u64 = bobine.subtitles.MAX_SUBTITLE_BYTES
     metadata_left: u64
+    decoded_text_left: u64 = bobine.subtitles.MAX_SESSION_SUBTITLE_TEXT_BYTES
 }
 
 priv fn disable_subtitles(mut stream: SubtitleStream, reason: str) {
@@ -22,9 +24,16 @@ priv fn disable_subtitles(mut stream: SubtitleStream, reason: str) {
     stream.track.warning = .Some(reason.clone())
 }
 
-priv fn disable_subtitles_refund(mut stream: SubtitleStream, mut metadata_left: u64, reason: str) {
+priv fn disable_subtitles_refund(
+    mut stream: SubtitleStream,
+    mut metadata_left: u64,
+    mut decoded_text_left: u64,
+    reason: str,
+) {
     metadata_left += stream.retained_bytes
     stream.retained_bytes = 0
+    decoded_text_left = std.u64.saturating_add(decoded_text_left, stream.raw_text_bytes)
+    stream.raw_text_bytes = 0
     disable_subtitles(mut stream, reason)
 }
 
@@ -73,15 +82,16 @@ priv fn add_subtitle(
     timestamp_ns: i64,
     duration_ns: Option<u64>,
     mut metadata_left: u64,
+    mut decoded_text_left: u64,
 ) {
     let duration = duration_ns ?? stream.default_ns ?? 0u64
     if duration == 0 || duration > std.i64.MAX.to_u64() || stream.delay_ns > std.i64.MAX.to_u64() {
-        disable_subtitles_refund(mut stream, mut metadata_left, "Missing or invalid subtitle duration or delay")
+        disable_subtitles_refund(mut stream, mut metadata_left, mut decoded_text_left, "Missing or invalid subtitle duration or delay")
         return
     }
     let start = std.i64.checked_sub(timestamp_ns, stream.delay_ns.to_i64()) catch {
         std.Overflow { .. } => {
-            disable_subtitles_refund(mut stream, mut metadata_left, "Subtitle timestamp overflow")
+            disable_subtitles_refund(mut stream, mut metadata_left, mut decoded_text_left, "Subtitle timestamp overflow")
             return
         }
     }
@@ -99,21 +109,38 @@ priv fn add_subtitle(
         .Ok(cue) => {
             if cue.plain_text.is_empty() { return }
 
-            // Charge both struct overhead and retained cue strings against the metadata budget.
-            let text_bytes: u64 = cue.plain_text.len() + cue.style_name.len()
-            for span in cue.spans { text_bytes += span.text.len() }
+            let raw_text_bytes: u64 = cue.plain_text.len()
+            for span in cue.spans {
+                raw_text_bytes = std.u64.saturating_add(raw_text_bytes, span.text.len())
+            }
+            if raw_text_bytes > decoded_text_left {
+                disable_subtitles_refund(
+                    mut stream,
+                    mut metadata_left,
+                    mut decoded_text_left,
+                    "exceeds 64 MiB session subtitle text limit",
+                )
+                return
+            }
+
+            // Charge struct overhead, cue strings, and a 1.5x UTF-8 lowercase cache bound.
+            let text_bytes: u64 = raw_text_bytes + cue.style_name.len()
+            let lower_est: u64 = ((cue.plain_text.len() * 3u64 + 1u64) / 2u64) + std.mem.size_of<str>()
             let cost = std.mem.size_of<bobine.subtitles.SubtitleCue>()
                 + cue.spans.len() * std.mem.size_of<bobine.subtitles.SubtitleSpan>()
                 + text_bytes
+                + lower_est
             if cost > metadata_left {
-                disable_subtitles_refund(mut stream, mut metadata_left, "Subtitle index exceeds the metadata limit")
+                disable_subtitles_refund(mut stream, mut metadata_left, mut decoded_text_left, "Subtitle index exceeds the metadata limit")
                 return
             }
             metadata_left -= cost
             stream.retained_bytes += cost
+            decoded_text_left -= raw_text_bytes
+            stream.raw_text_bytes += raw_text_bytes
             stream.track.cues.push(move cue)
         }
-        .Err(err) => disable_subtitles_refund(mut stream, mut metadata_left, "Subtitle event: $err")
+        .Err(err) => disable_subtitles_refund(mut stream, mut metadata_left, mut decoded_text_left, "Subtitle event: $err")
     }
 }
 
@@ -140,25 +167,25 @@ priv fn subtitle_block(
     for stream in mut scan.streams {
         if stream.number != vint.value || !stream.track.searchable { continue }
         if size < width + 3 {
-            disable_subtitles_refund(mut stream, mut scan.metadata_left, "Truncated subtitle block")
+            disable_subtitles_refund(mut stream, mut scan.metadata_left, mut scan.decoded_text_left, "Truncated subtitle block")
             break
         }
         let length = size - width - 3
         if size > d.limits.max_packet_bytes || length > 8192 || length > scan.remaining {
-            disable_subtitles_refund(mut stream, mut scan.metadata_left, "Subtitle packet or total byte limit exceeded")
+            disable_subtitles_refund(mut stream, mut scan.metadata_left, mut scan.decoded_text_left, "Subtitle packet or total byte limit exceeded")
             break
         }
         let high = read_u8(mut d)?
         let low = read_u8(mut d)?
         let flags = read_u8(mut d)?
         if (flags & 0x06) != 0 {
-            disable_subtitles_refund(mut stream, mut scan.metadata_left, "Laced subtitles are unsupported")
+            disable_subtitles_refund(mut stream, mut scan.metadata_left, mut scan.decoded_text_left, "Laced subtitles are unsupported")
             break
         }
         let ticks = std.bytes.load_i16_be([high, low], 0)
         let timestamp = block_timestamp_ns(mut d, cluster_time, ticks) catch {
             err => {
-                disable_subtitles_refund(mut stream, mut scan.metadata_left, "Invalid subtitle timestamp: $err")
+                disable_subtitles_refund(mut stream, mut scan.metadata_left, mut scan.decoded_text_left, "Invalid subtitle timestamp: $err")
                 break
             }
         }
@@ -168,7 +195,7 @@ priv fn subtitle_block(
         }
         scan.remaining -= length
         let payload = read_exact_payload(mut d, length, end)?
-        add_subtitle(mut stream, payload.view_of(), timestamp, duration, mut scan.metadata_left)
+        add_subtitle(mut stream, payload.view_of(), timestamp, duration, mut scan.metadata_left, mut scan.decoded_text_left)
         break
     }
     d.pos = end
@@ -252,9 +279,11 @@ priv fn scan_subtitles(
 
 pub fn MkvDemuxer.extract_subtitle_tracks(
     mut d: MkvDemuxer,
+    max_decoded_bytes: u64 = bobine.subtitles.MAX_SESSION_SUBTITLE_TEXT_BYTES,
 ) -> Result<Vec<bobine.subtitles.SubtitleTrackData>, DemuxError> needs { bobine.io.MediaReader, std.sys.Random } {
     let scan = SubtitleScan {
         metadata_left: std.u64.saturating_sub(d.limits.max_metadata_bytes, d.metadata_charged)
+        decoded_text_left: max_decoded_bytes
     }
     let has_text = false
     for track in d.tracks {
@@ -280,7 +309,7 @@ pub fn MkvDemuxer.extract_subtitle_tracks(
                 effect_cost += std.mem.size_of<str>() + effect.len()
             }
             if effect_cost > scan.metadata_left {
-                disable_subtitles_refund(mut stream, mut scan.metadata_left, "Subtitle index exceeds the metadata limit")
+                disable_subtitles_refund(mut stream, mut scan.metadata_left, mut scan.decoded_text_left, "Subtitle index exceeds the metadata limit")
             } else {
                 scan.metadata_left -= effect_cost
                 stream.retained_bytes += effect_cost
