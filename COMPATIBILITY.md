@@ -431,7 +431,7 @@ access denied.
 | Check | Result |
 | --- | --- |
 | Custom TOML theme | A raw non-UTF-8 theme path loads. The empty canvas, transport, menu, browser, palette and shortcut views pass the contrast audit. Cycling restores a built-in theme. |
-| Preference edits | Theme, reduced motion and a rebound pause key survive reopening. All 40 commands have shortcut entries. The initially unbound subtitle delay action round-trips as `Alt+X`. Comments survive edits. Missing saved themes fall back and malformed preferences stay intact. |
+| Preference edits | Theme, reduced motion and a rebound pause key survive reopening. All 55 commands have shortcut entries. The initially unbound subtitle delay action round-trips as `Alt+X`. Comments survive edits. Missing saved themes fall back and malformed preferences stay intact. |
 | Storage worker | Playback presents frames while a 250 KB commented preferences edit waits in the queue. Closing the queue and joining the worker preserves the comment and the change. A failed save produces a visible warning, a live announcement and a stderr line. |
 | Profile permissions | A pre-existing `0755` directory becomes `0700`. The SQLite database, staged preferences and published `prefs.toml` are `0600`. New SQLite sidecars inherit the database mode. |
 | Path identity | A symlink followed by `..` selects the kernel-resolved directory. Headless CLI runs in directories named `\xff` and `\xfe` produced distinct SQLite BLOB keys for `ep.mp4` in the same profile. |
@@ -453,15 +453,16 @@ ffmpeg -i fixtures/reference-h264-aac.mkv -map 0:v:0 -map 0:a:0 -map 0:a:0 \
 
 Headless tests in `mpris/mpris_tests.blood`, `media/image_ops_tests.blood`,
 `pipeline/player/music_view_tests.blood`,
-`pipeline/player/player_inspector_step_tests.blood`, and
+`pipeline/player/player_inspector_step_tests.blood`,
+`pipeline/player/screenshot_toast_tests.blood`, and
 `pipeline/player/player_fault_privacy_tests.blood` pass alongside the full
-1,469-test suite:
+1,475-test suite:
 
 | Check | Result |
 | --- | --- |
 | Compact music mode & cover art | Real PNG cover art decodes via `pkg/image` (bounded to 512 px), defers upload until window `.Main` opens, uploads via `Window.upload_image`, and releases cleanly on film replace and close. Inline music queue keyboard navigation transfers focus cleanly across pages of 60+ tracks. |
 | Frame stepping | Forward (`.`) steps decoded frames while paused; backward (`,`) pauses playback (including from `.Ended`) and targets the exact previous presented PTS or scans backward from `cur_ns - 1` after a random seek. Audio-only media reports a safe no-op message. |
-| Screenshots | Encodes valid PNGs (verified by `image.decode`) immediately on capture, holding only compressed bytes in `state.screenshot_pending_png` while `ScreenshotDialog` is open (no second raw RGBA buffer; `state.last_frame_rgba` keeps updating live; 256 MiB budget covers `last_frame_rgba` plus the single transient PNG encode copy), avoids clobbering existing files with `-2.png` suffixes, and gates `--private` screenshots behind `ScreenshotDialog`. |
+| Screenshots | Encodes valid PNGs (verified by `image.decode`) immediately on capture, holding only compressed bytes in `state.screenshot_pending_png` while `ScreenshotDialog` is open (no second raw RGBA buffer; `state.last_frame_rgba` keeps updating live; 256 MiB budget covers `last_frame_rgba` plus the single transient PNG encode copy), avoids clobbering existing files with `-2.png` suffixes, and gates `--private` screenshots behind `ScreenshotDialog`. After a save succeeds, a toast shows the resolved full path for 5 seconds (via a single `Shell.at` timer cleared on dismiss) and clears on **Dismiss**, `Esc` before leaving fullscreen, or shutdown. |
 | Pipeline inspector | Reports demuxer, pure-Blood vs. LGPL FFmpeg decoders, upload path, dimensions, rendered/dropped frames, live A/V offset, underruns, privacy badge, and MPRIS2 status across MKV H.264/AAC, FFV1/PCM MKV, AV1/Opus WebM, and FLAC. Direct and deferred `Escape` close the inspector before leaving fullscreen. |
 | MPRIS2 D-Bus & fake backend | C shim validates UTF-8 without mid-scalar truncation, validates D-Bus object paths, advertises `CanRaise = false` and `SupportedUriSchemes = []`, rejects non-finite/negative `Rate` or non-finite `Volume` (`Rate == 0.0` pauses), and checks `MPRIS_PRIVATE_TRACK_ID` in private `SetPosition`. `MprisBackend.Fake` verifies `active_open_id` track IDs, `Stop`, paused `Next`/`Previous`, `Seek`/`SetPosition` bounds, paused property sync, settled `Seeked` emission, and strict `MprisPrivacy.Private` redaction. |
 | Full disk, partial & interrupted writes | `ENOSPC`, partial-write, and interrupted `rename_os`/`link_os` faults during `prefs.toml`, `.bobine-playlist`, and `.png` saves leave pre-existing files byte-for-byte intact with zero leftover `.tmp`/`.blood-tmp-`/`.bobine-shot-` files. Real persistent SQLite write failures surface a notice and preserve pre-existing rows on reopen. |
@@ -488,6 +489,6 @@ audio interruption on resume, so the benchmark remains incomplete.
 
 ## Blood 0.0.28 test results
 
-With `BOBINE_FFMPEG_LIB_DIR=/tmp/bobine-ffmpeg-lgpl-prefix/lib`, both
-`blood test` and `BLOOD_THREADS=1 blood test` reported
-`listed=0 picked=1469 executed=1469 passed=1469 failed=0 skipped=0 refused=0`.
+With `BOBINE_FFMPEG_LIB_DIR=/tmp/bobine-ffmpeg-lgpl-prefix/lib`,
+`BLOOD_JOBS=2 blood test` reported
+`listed=0 picked=1475 executed=1475 passed=1475 failed=0 skipped=0 refused=0`.

@@ -1,6 +1,7 @@
 namespace bobine.pipeline
 
 priv const PLAYER_COVER_ART_MAX_DIM: u32 = 512u32
+priv const PLAYER_SCREENSHOT_TOAST_NS: u64 = 5_000_000_000u64
 priv const PLAYER_MPRIS_SYNC_INTERVAL_NS: u64 = 500_000_000u64
 priv const PLAYER_MPRIS_PAUSED_POLL_NS: u64 = 100_000_000u64
 
@@ -142,8 +143,59 @@ priv fn player_close_competing_popovers_for_screenshot(mut state: PlayerState) {
     }
 }
 
+priv fn player_resolve_toast_path(
+    state: PlayerState,
+    path: std.path.OsPath,
+) -> str needs { std.sys.Fs } {
+    if (try path.to_str()) is .Ok(raw) {
+        if (try std.sys.Fs.resolve(raw)) is .Ok(resolved)
+            && std.path.OsPath.from_str(resolved).is_absolute() {
+            return resolved
+        }
+    }
+    if !path.is_absolute() {
+        let joined = player_resolve_from_cwd(path, state.initial_cwd)
+        if !joined.is_empty() {
+            return joined.normalize().display_safe()
+        }
+    }
+    path.normalize().display_safe()
+}
+
+priv fn player_show_screenshot_toast(
+    mut state: PlayerState,
+    path: std.path.OsPath,
+    now_ns: u64,
+) needs { std.sys.Fs } {
+    state.screenshot_toast_path = player_resolve_toast_path(state, path)
+    // Defer the countdown while a modal covers the toast so the user sees the full window.
+    state.screenshot_toast_until_ns = if !state.overlays.has_any() && now_ns > 0u64 {
+        std.u64.saturating_add(now_ns, PLAYER_SCREENSHOT_TOAST_NS)
+    } else {
+        0u64
+    }
+}
+
+priv fn player_arm_screenshot_toast_after_save(
+    mut runner: ui.app.Runner<PlayerWinId, PlayerMsg>,
+    mut state: PlayerState,
+) needs { ui.WindowHost } {
+    if state.screenshot_toast_path.is_empty() {
+        return
+    }
+    if state.overlays.has_any() {
+        state.screenshot_toast_until_ns = 0u64
+        return
+    }
+    // Sample the clock after encoding and writing so slow 4K saves do not shorten visibility.
+    runner.sample_clock()
+    let after_ns: u64 = player_current_runner_ns(runner)
+    state.screenshot_toast_until_ns = std.u64.saturating_add(after_ns, PLAYER_SCREENSHOT_TOAST_NS)
+}
+
 priv fn player_take_screenshot_now(
     mut state: PlayerState,
+    now_ns: u64 = 0u64,
 ) -> bool needs { std.sys.Fs } {
     if !state.has_film || !state.has_video || state.last_frame_rgba.is_empty()
         || state.last_frame_w == 0u32 || state.last_frame_h == 0u32 {
@@ -193,7 +245,9 @@ priv fn player_take_screenshot_now(
     match save_res {
         .Ok(_) => {
             state.screenshots_saved += 1u64
-            state.transport.live_status = "Screenshot saved: ${default_path.display_safe()}"
+            let toast_now = if now_ns > 0u64 { now_ns } else { std.perf.now_ns() }
+            player_show_screenshot_toast(mut state, default_path, toast_now)
+            state.transport.live_status = "Screenshot saved: ${state.screenshot_toast_path}"
             state.transport.needs_repaint = true
             false
         }
@@ -207,6 +261,7 @@ priv fn player_take_screenshot_now(
 
 priv fn player_confirm_screenshot_now(
     mut state: PlayerState,
+    now_ns: u64 = 0u64,
 ) -> bool needs { std.sys.Fs } {
     if !state.overlays.is_open(.ScreenshotDialog) {
         return false
@@ -233,7 +288,9 @@ priv fn player_confirm_screenshot_now(
             state.screenshots_saved += 1u64
             state.overlays.close(.ScreenshotDialog)
             player_clear_screenshot_dialog(mut state)
-            state.transport.live_status = "Screenshot saved: ${target_path.display_safe()}"
+            let toast_now = if now_ns > 0u64 { now_ns } else { std.perf.now_ns() }
+            player_show_screenshot_toast(mut state, target_path, toast_now)
+            state.transport.live_status = "Screenshot saved: ${state.screenshot_toast_path}"
             state.transport.needs_repaint = true
             true
         }
@@ -331,17 +388,38 @@ priv fn player_extras_turn(
             runner.invalidate(.Main)
         }
     }
+    let now_ns: u64 = player_current_runner_ns(runner)
+    if !state.screenshot_toast_path.is_empty() {
+        if state.overlays.has_any() {
+            state.screenshot_toast_until_ns = 0u64
+        } else if state.screenshot_toast_until_ns == 0u64 {
+            state.screenshot_toast_until_ns = std.u64.saturating_add(now_ns, PLAYER_SCREENSHOT_TOAST_NS)
+            state.transport.needs_repaint = true
+            runner.invalidate(.Main)
+        } else if now_ns >= state.screenshot_toast_until_ns {
+            player_clear_screenshot_toast(mut state)
+            state.transport.needs_repaint = true
+            runner.invalidate(.Main)
+        }
+    }
     if state.pending_take_screenshot {
         state.pending_take_screenshot = false
+        let before_count = state.screenshots_saved
         if player_take_screenshot_now(mut state) {
             let focus_id = player_queue_modal_id("screenshot").child("screenshot-path")
             let _ = runner.send(mut state, .Main, .FocusNode { id: focus_id }, player_handle_msg)
+        } else if state.screenshots_saved > before_count {
+            player_arm_screenshot_toast_after_save(mut runner, mut state)
         }
         runner.invalidate(.Main)
     }
     if state.pending_screenshot_confirm {
         state.pending_screenshot_confirm = false
+        let before_count = state.screenshots_saved
         if player_confirm_screenshot_now(mut state) {
+            if state.screenshots_saved > before_count {
+                player_arm_screenshot_toast_after_save(mut runner, mut state)
+            }
             let _ = runner.send(mut state, .Main, .FocusTopOverlay, player_handle_msg)
         }
         runner.invalidate(.Main)
@@ -681,18 +759,20 @@ priv fn player_shutdown_extras(
     player_mpris_close(mut state)
     player_release_cover_art(mut runner, mut state)
     player_clear_screenshot_dialog(mut state)
+    player_clear_screenshot_toast(mut state)
     player_clear_last_frame_rgba(mut state)
 }
 
-priv fn player_try_escape_inspector(
-    mut state: PlayerState,
-    mut cmds: ui.Cmds<PlayerMsg>,
-) -> bool {
-    if state.overlays.topmost() is .None && state.inspector_open {
+priv fn player_dismiss_top_hud(mut state: PlayerState) -> bool {
+    if state.inspector_open {
         state.inspector_open = false
         state.transport.live_status = "Pipeline inspector hidden"
         state.transport.needs_repaint = true
-        player_focus_top_overlay(mut state, mut cmds)
+        return true
+    }
+    if !state.screenshot_toast_path.is_empty() {
+        player_clear_screenshot_toast(mut state)
+        state.transport.needs_repaint = true
         return true
     }
     false

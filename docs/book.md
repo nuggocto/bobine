@@ -8,7 +8,7 @@ today.
 ## Toolchain and host setup
 
 Bobine pins Blood `0.0.28` in `package.blood` (`toolchain: "0.0.28"`), separate
-from Bobine's own package version (`0.0.2`).
+from Bobine's own package version (`0.0.4`).
 
 ### Linux x86_64 prerequisites
 
@@ -433,6 +433,12 @@ never runs a storage query during playback. See
     transport without taking focus. Its details scroll independently.
     `screenshot_dialog_view.blood` keeps the destination and confirmation
     buttons visible while long errors scroll, with a warning in private mode.
+    The screenshot notification shows the resolved saved file path without
+    taking playback focus. Long paths wrap and scroll below Dismiss. It
+    auto-dismisses after 5 seconds (scheduling a single `Shell.at` timer only
+    while visible and removing that screenshot timer on dismissal) and clears
+    immediately on **Dismiss**, `Esc` before leaving fullscreen, or shutdown. On narrow screens
+    the inspector moves below the notification until it closes.
 
 ### Tests, fixtures, and CI
 
@@ -461,14 +467,14 @@ never runs a storage query during playback. See
   `screenshot_dialog_view.blood`: runtime wiring for compact music mode, cover
   art lifecycle, reusable displayed-frame capture, backward frame stepping,
   live pipeline inspector HUD, and MPRIS2 command dispatch.
-- `pipeline/player/player_fault_privacy_tests.blood` and
-  `player_inspector_step_tests.blood`: fault-injection (`ENOSPC`, partial and
-  interrupted writes with `.tmp`/`.blood-tmp-` cleanup checks, deleted queue
-  items, mismatched file identity, persistent SQLite write failures),
-  write-audited `--private` runs, MPRIS2 metadata/redaction/bounds/sync,
-  deferred cover art upload, VFR backward frame stepping, PNG screenshot
-  round-trips, and inspector snapshot tests (1,469 total tests across the
-  repository).
+- `pipeline/player/player_fault_privacy_tests.blood`,
+  `player_inspector_step_tests.blood`, and `screenshot_toast_tests.blood`:
+  fault-injection (`ENOSPC`, partial and interrupted writes with
+  `.tmp`/`.blood-tmp-` cleanup checks, deleted queue items, mismatched file
+  identity, persistent SQLite write failures), write-audited `--private` runs,
+  MPRIS2 metadata/redaction/bounds/sync, deferred cover art upload, VFR backward
+  frame stepping, PNG screenshot round-trips, saved-toast trigger/expiry/escape
+  paths, and inspector snapshot tests (1,475 total tests across the repository).
 
 ## Diagnostic commands
 

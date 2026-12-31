@@ -91,6 +91,107 @@ test "inspector and screenshot keep their actions visible during private playbac
     }
 }
 
+priv fn player_screenshot_toast_id() -> ui.Id {
+    player_root_id().child("screenshot-toast-layer").child("screenshot-toast")
+}
+
+test "screenshot notification fits between notices and transport without covering the inspector" {
+    let toast = player_screenshot_toast_id()
+    let header = toast.child("header")
+    let dismiss = header.child("screenshot-toast-dismiss")
+    let path = toast.child("destination").child("screenshot-toast-path")
+    let hud = player_root_id().child("inspector-layer").child("inspector")
+    for viewport in [(320.0f32, 180.0f32), (720.0, 360.0), (960.0, 540.0), (1280.0, 720.0)] {
+        for theme in [bobine.controls.ThemeKind.Dark, .Light, .HighContrast] {
+            let state = player_transport_test_state(false)
+            state.vp_w = viewport.0
+            state.vp_h = viewport.1
+            state.theme = theme
+            state.storage_notice = .Some("Read-only profile")
+            state.inspector_open = true
+            state.screenshot_toast_path = "/home/zoe/Pictures/Scene-01.png"
+            let scene = player_controls_scene_open(state)
+            player_check_stage(scene, state)
+            let card = scene.rect_of(toast) ?? ui.Rect.zero()
+            let inspector = scene.rect_of(hud) ?? ui.Rect.zero()
+            let bottom = player_transport_bar_rect(state).y
+            for rect in [card, inspector] {
+                assert player_controls_inside(rect, state.vp_w, bottom)
+                assert rect.y > player_storage_notice_h(state)
+                assert rect.y + rect.h < bottom
+            }
+            assert inspector.x + inspector.w < card.x || card.y + card.h < inspector.y
+            if state.vp_w >= 960.0 { assert inspector.x + inspector.w < card.x }
+            for id in [header.child("title"), dismiss, path] {
+                let rect = scene.rect_of(id) ?? ui.Rect.zero()
+                assert rect.w > 0.0 && rect.h > 0.0 && player_controls_within(rect, card)
+            }
+            assert scene.a11y.speak(header.child("title")).contains("Screenshot saved")
+            assert scene.a11y.speak(path).contains(state.screenshot_toast_path)
+            assert scene.a11y.speak(dismiss).contains("Dismiss screenshot notification")
+            assert scene.a11y.speak(toast).contains(state.screenshot_toast_path)
+
+            state.overlays.open(.ScreenshotDialog)
+            assert player_controls_scene_open(state).rect_of(toast).is_none()
+        }
+    }
+}
+
+test "long screenshot destinations wrap and scroll without taking playback focus or blocking transport" {
+    provide { ui.WindowHost } {
+        let state = player_transport_test_state(true)
+        state.storage_notice = .Some("Storage warning")
+        let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+        defer runner.close()
+        player_transport_test_open_runner(mut runner, mut state)
+        let play = player_transport_play_id()
+        let _ = runner.send(mut state, .Main, .FocusNode { id: play }, player_handle_msg)
+        let _ = player_transport_test_turn(mut runner, mut state)
+        assert player_transport_test_focus(mut runner) == play
+
+        state.screenshot_toast_path = "/home/Zoë/Pictures/"
+        for _ in 0..18u64 { state.screenshot_toast_path.push("long-folder-name/") }
+        state.screenshot_toast_path.push("capture.png")
+        state.screenshot_toast_until_ns = std.u64.MAX
+        player_transport_test_redraw(mut runner, mut state)
+        assert player_transport_test_focus(mut runner) == play
+        let toast = player_screenshot_toast_id()
+        let scroll = toast.child("destination")
+        let dismiss = toast.child("header").child("screenshot-toast-dismiss")
+        let path = scroll.child("screenshot-toast-path")
+        let body = player_transport_test_rect(mut runner, scroll) ?? ui.Rect.zero()
+        let text = player_transport_test_rect(mut runner, path) ?? ui.Rect.zero()
+        assert body.h > 0.0 && text.h > body.h && text.w <= body.w
+        qv4_post_scroll(runner.window_handle(.Main), body.x + 8.0, body.y + 8.0, 96.0)
+        let _ = player_transport_test_turn(mut runner, mut state)
+        let .Some(index) = runner.find_slot(.Main) else { assert false; return }
+        let .Some(slot) = runner.take_slot(index) else { assert false; return }
+        player_check_stage(slot.session.scene, state)
+        // Access.speak substitutes '?' for non-ASCII bytes, so check the native label.
+        let nodes: Vec<ui.engine.A11yNode> = []
+        let removed: Vec<u64> = []
+        let bytes: Vec<u8> = []
+        let _ = slot.session.scene.a11y.pack_full(mut nodes, mut removed, mut bytes)
+        let label: Vec<u8> = []
+        for node in nodes {
+            if node.id == path.bits {
+                let start = node.label_at.to_u64()
+                label = bytes.slice(start, start + node.label_len.to_u64())
+            }
+        }
+        assert label == std.bytes.of_str(state.screenshot_toast_path)
+        assert slot.session.scene.scroll_of(scroll) > 0.0
+        runner.restore_slot(index, move slot)
+
+        player_transport_test_click_id(mut runner, mut state, play)
+        assert state.pending_toggle_pause
+        player_transport_test_click_id(mut runner, mut state, dismiss)
+        assert state.screenshot_toast_path.is_empty()
+        assert state.screenshot_toast_until_ns == 0u64
+        assert player_transport_test_rect(mut runner, toast).is_none()
+    }
+}
+
 test "overflow playback commands fit beside the original menu actions" {
     for viewport in [(320.0f32, 180.0f32), (540.0, 360.0), (640.0, 280.0),
         (640.0, 360.0), (640.0, 440.0), (960.0, 540.0)] {
