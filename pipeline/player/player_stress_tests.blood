@@ -1,0 +1,651 @@
+namespace bobine.pipeline
+
+priv const STRESS_JUMP_300S_NS: u64 = 300_000_000_000u64
+priv const STRESS_JUMP_3600S_NS: u64 = 3_600_000_000_000u64
+
+@derive(Copy)
+priv struct SuspendRetryAudioState {
+    pause_timeouts_left: u32 = 0u32
+    resume_timeouts_left: u32 = 0u32
+    pause_calls: u32 = 0u32
+    resume_calls: u32 = 0u32
+    frames_written: u64 = 0u64
+}
+
+priv struct SuspendRetryRig {
+    state: std.sync.Shared<std.sync.Mutex<SuspendRetryAudioState>>
+}
+
+priv layer AudioOutput.SuspendRetry(rig: SuspendRetryRig): bobine.audio.AudioOutput {
+    fn open(_device: str, cfg: bobine.audio.OutputConfig) -> bobine.audio.OutputConfig fails { bobine.audio.AudioError } {
+        bobine.audio.OutputConfig {
+            sample_rate: if cfg.sample_rate > 0u32 { cfg.sample_rate } else { 48_000u32 }
+            channels: if cfg.channels > 0u16 { cfg.channels } else { 2u16 }
+            format: .F32Le
+            buffer_frames: if cfg.buffer_frames > 0u32 { cfg.buffer_frames } else { 4_096u32 }
+            period_frames: if cfg.period_frames > 0u32 { cfg.period_frames } else { 1_024u32 }
+            can_pause: true
+        }
+    }
+
+    fn write_f32(samples: [f32]) -> u64 fails { bobine.audio.AudioError } {
+        let frames: u64 = samples.len() / 2u64
+        std.sync.Shared.with_mutex<SuspendRetryAudioState, ()>(rig.state) { mut st =>
+            st.frames_written += frames
+        }
+        frames
+    }
+
+    fn wait_ready(_timeout_ms: u32) -> bool fails { bobine.audio.AudioError } { true }
+
+    fn query_position() -> bobine.audio.OutputPosition fails { bobine.audio.AudioError } {
+        std.sync.Shared.with_mutex<SuspendRetryAudioState, bobine.audio.OutputPosition>(rig.state) { mut st =>
+            bobine.audio.OutputPosition {
+                frames_written: st.frames_written
+                frames_played: st.frames_written
+                delay_frames: 0u64
+                underruns: 0u64
+            }
+        }
+    }
+
+    fn pause() fails { bobine.audio.AudioError } {
+        let retry = std.sync.Shared.with_mutex<SuspendRetryAudioState, bool>(rig.state) { mut st =>
+            st.pause_calls += 1u32
+            if st.pause_timeouts_left > 0u32 {
+                st.pause_timeouts_left -= 1u32
+                true
+            } else {
+                false
+            }
+        }
+        if retry { fail .Timeout }
+    }
+
+    fn resume() fails { bobine.audio.AudioError } {
+        let retry = std.sync.Shared.with_mutex<SuspendRetryAudioState, bool>(rig.state) { mut st =>
+            st.resume_calls += 1u32
+            if st.resume_timeouts_left > 0u32 {
+                st.resume_timeouts_left -= 1u32
+                true
+            } else {
+                false
+            }
+        }
+        if retry { fail .Timeout }
+    }
+
+    fn drain() fails { bobine.audio.AudioError } {}
+    fn discard() fails { bobine.audio.AudioError } {}
+    fn close() {}
+}
+
+priv fn stress_make_rgba(w: u64, h: u64, r: u8, g: u8, b: u8) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(w * h * 4u64)
+    let pixels: u64 = w * h
+    for _ in 0u64..pixels {
+        out.push(r)
+        out.push(g)
+        out.push(b)
+        out.push(255u8)
+    }
+    out
+}
+
+priv fn stress_make_subtitle_track() -> PlayerSubtitleTrack {
+    let cues: Vec<bobine.subtitles.SubtitleCue> = [
+        bobine.subtitles.SubtitleCue {
+            id: 1u64
+            start_ns: 0i64
+            end_ns: 10_000_000_000i64
+            align: .TopCenter
+            spans: [bobine.subtitles.SubtitleSpan { text: "Top overlapping cue" }]
+            plain_text: "Top overlapping cue"
+        },
+        bobine.subtitles.SubtitleCue {
+            id: 2u64
+            start_ns: 0i64
+            end_ns: 10_000_000_000i64
+            align: .MiddleCenter
+            spans: [bobine.subtitles.SubtitleSpan { text: "Middle cue", italic: true }]
+            plain_text: "Middle cue"
+        },
+        bobine.subtitles.SubtitleCue {
+            id: 3u64
+            start_ns: 0i64
+            end_ns: 10_000_000_000i64
+            align: .BottomCenter
+            spans: [bobine.subtitles.SubtitleSpan { text: "Bottom long dialogue line for wrapping under tiny viewports", bold: true }]
+            plain_text: "Bottom long dialogue line for wrapping under tiny viewports"
+        },
+    ]
+    PlayerSubtitleTrack {
+        data: bobine.subtitles.SubtitleTrackData {
+            key: "sub-1"
+            title: "English"
+            language: "eng"
+            format: .Srt
+        }
+        index: bobine.subtitles.SubtitleIndex.new(move cues)
+        active: [0u64, 1u64, 2u64]
+        active_at: .Some((2_000_000_000i64, 0i64))
+    }
+}
+
+priv fn stress_resize_and_check(
+    mut runner: ui.app.Runner<PlayerWinId, PlayerMsg>,
+    mut state: PlayerState,
+    w: f32,
+    h: f32,
+    scale: f32,
+) needs { ui.WindowHost } {
+    let cmds = ui.Cmds.new<PlayerMsg>()
+    player_handle_msg(
+        mut state,
+        .Changed { info: ui.WindowInfo { w, h, scale, focused: true } },
+        mut cmds,
+    )
+    let rect = bobine.fit_rect(
+        state.vp_w,
+        state.vp_h,
+        state.img_w,
+        state.img_h,
+        state.sar_num,
+        state.sar_den,
+        state.rotation,
+    )
+    assert rect.x.is_finite() && rect.y.is_finite() && rect.w.is_finite() && rect.h.is_finite()
+    assert rect.x >= 0.0f32 && rect.y >= 0.0f32 && rect.w >= 0.0f32 && rect.h >= 0.0f32
+    assert state.vp_w >= 0.0f32 && state.vp_h >= 0.0f32
+    assert state.scale.is_finite() && state.scale > 0.0f32
+    player_transport_test_redraw(mut runner, mut state)
+}
+
+test "suspend and resume monotonic jumps preserve paused position and prevent silent EOF" {
+    let base: u64 = 10_000_000_000u64
+    let jumps: [u64; 2] = [STRESS_JUMP_300S_NS, STRESS_JUMP_3600S_NS]
+
+    provide { std.sys.HostTelemetry.Live } {
+        for jump in jumps {
+            // Audio-master clock caps monotonic extrapolation even across an hour jump.
+            let aclk = bobine.playback.MediaClock.new(2_000_000_000i64, base, 48_000u32, .AudioMaster)?
+            let est = bobine.playback.estimated_media_ns(mut aclk, base + jump, 25_000_000u64)?
+            assert est == 2_025_000_000i64
+            assert player_live_media_ns(mut aclk, base + jump) == 2_025_000_000i64
+
+            // Paused clock keeps exact position and does not drift on resume after suspend.
+            let pclk = bobine.playback.MediaClock.new(2_000_000_000i64, base, 48_000u32, .MonotonicFallback)?
+            bobine.playback.MediaClock.pause(mut pclk, base)?
+            assert bobine.playback.media_ns(mut pclk, base + jump)? == 2_000_000_000i64
+            bobine.playback.MediaClock.resume(mut pclk, .None, base + jump)?
+            assert bobine.playback.media_ns(mut pclk, base + jump + 16_000_000u64)? == 2_016_000_000i64
+
+            // Silent-fallback video and audio-only silent playback rebase on suspend jumps.
+            let state = player_transport_test_state(false)
+            state.duration_ns = .Some(10_000_000_000u64)
+            state.session.audio_silent_fallback = true
+            state.audio_worker_stopped = true
+            state.last_wall_ns = base
+            state.audio_pending_deadline_ns = base + 2_000_000_000u64
+            state.paused_target_deadline_ns = base + 2_000_000_000u64
+            let sclk = player_make_media_clock(2_000_000_000i64, base, 48_000u32, .MonotonicFallback)
+            sclk.paused = false
+            state.clock = sclk
+            assert player_rebase_on_suspend_jump(mut state, base + jump)
+            assert state.audio_pending_deadline_ns == base + jump + 2_000_000_000u64
+            assert state.paused_target_deadline_ns == base + jump + 2_000_000_000u64
+            let c_after = state.clock
+            assert player_live_media_ns(mut c_after, base + jump) == 2_000_000_000i64
+            assert player_live_media_ns(mut c_after, base + jump + 16_000_000u64) == 2_016_000_000i64
+            assert !state.audio_eof && !state.video_eof && !state.reached_ended
+            assert state.session.end_advances == 0u64
+
+            // Audio-only silent jump must not falsely hit duration EOF.
+            let ao = player_transport_test_state(false)
+            ao.has_video = false
+            ao.has_audio = false
+            ao.duration_ns = .Some(10_000_000_000u64)
+            ao.last_wall_ns = base
+            let aoclk = player_make_media_clock(4_000_000_000i64, base, 48_000u32, .MonotonicFallback)
+            aoclk.paused = false
+            ao.clock = aoclk
+            assert player_rebase_on_suspend_jump(mut ao, base + jump)
+            let ao_after = ao.clock
+            assert player_live_media_ns(mut ao_after, base + jump) == 4_000_000_000i64
+            assert !ao.audio_eof && !ao.reached_ended && ao.session.end_advances == 0u64
+        }
+    }
+
+    // Near u64.MAX monotonic deltas remain saturating and never wrap negative.
+    let near_max: u64 = std.u64.MAX - 1_000u64
+    let mclk = bobine.playback.MediaClock.new(1_000_000_000i64, near_max - 50_000_000u64, 48_000u32, .AudioMaster)?
+    assert bobine.playback.estimated_media_ns(mut mclk, near_max, 25_000_000u64)? == 1_025_000_000i64
+    let dl = bobine.playback.next_deadline_from_ns(mclk, 1_000_000_000i64, 5_000_000_000i64, near_max)
+    assert dl == .Some(std.u64.MAX)
+}
+
+@timeout(ms: 8000)
+test "audio worker retries ALSA suspend timeout on pause and resume without losing device" {
+    let rig_state = std.sync.Shared.new_mutex<SuspendRetryAudioState>(SuspendRetryAudioState {
+        pause_timeouts_left: 2u32
+        resume_timeouts_left: 2u32
+    })
+    let rig = SuspendRetryRig { state: rig_state.share() }
+    let bridge = std.sync.Shared.new_mutex<PlayerShared>(PlayerShared { generation: 1u64 })
+    let cmd_ch = std.sync.Channel.new<PlayerAudioCmd>(8u64)
+    let reply_ch = std.sync.Channel.new<PlayerAudioReply>(8u64)
+    let st = PlayerAudioState {
+        generation: 1u64
+        out_rate: 48_000u32
+        period_frames: 1_024u64
+        device_buffer_frames: 4_096u64
+        can_pause: true
+        max_queued_frames: 4_096u64
+        start_anchor_known: true
+        ring: player_replay_ring_new(4_096u64)
+    }
+
+    provide {
+        AudioOutput.SuspendRetry(rig),
+        std.tasks.PoolTasks,
+    } {
+        // Prior exhausted write timeout slices must not starve pause/resume retries.
+        st.write_timeout_slices = PLAYER_AUDIO_SUSPEND_MAX_SLICES
+        assert player_audio_pause(mut st, bridge, reply_ch, cmd_ch, 1u64) is .Applied
+        assert st.paused && !st.device_failed && !st.stop
+        st.write_timeout_slices = PLAYER_AUDIO_SUSPEND_MAX_SLICES
+        assert player_audio_resume(mut st, bridge, reply_ch, cmd_ch, 2u64) is .Applied
+        assert !st.paused && !st.device_failed && !st.stop
+
+        // Stop cancellation during timeout retry returns .Cancelled without device_lost.
+        std.sync.Shared.with_mutex<SuspendRetryAudioState, ()>(rig.state) { mut s =>
+            s.pause_timeouts_left = 10u32
+            s.resume_timeouts_left = 10u32
+        }
+        player_bridge_set_audio_stop(bridge)
+        assert player_audio_pause(mut st, bridge, reply_ch, cmd_ch, 3u64) is .Cancelled
+        assert !st.device_failed && st.stop
+        st.stop = false
+        st.paused = true
+        assert player_audio_resume(mut st, bridge, reply_ch, cmd_ch, 4u64) is .Cancelled
+        assert !st.device_failed && st.stop
+    }
+
+    let snap = player_bridge_snapshot(bridge)
+    assert !snap.device_lost
+    let (pause_calls, resume_calls) =
+        std.sync.Shared.with_mutex<SuspendRetryAudioState, (u32, u32)>(rig.state) { mut s =>
+            (s.pause_calls, s.resume_calls)
+        }
+    assert pause_calls == 4u32
+    assert resume_calls == 4u32
+    let p_reply = reply_ch.try_recv()
+    let r_reply = reply_ch.try_recv()
+    let p_cancel_reply = reply_ch.try_recv()
+    let r_cancel_reply = reply_ch.try_recv()
+    assert p_reply is .Ok(.Paused { seq: 1u64, .. })
+    assert r_reply is .Ok(.Resumed { seq: 2u64, .. })
+    assert p_cancel_reply is .Ok(.PauseFailed { seq: 3u64 })
+    assert r_cancel_reply is .Ok(.ResumeFailed { seq: 4u64 })
+
+    let SuspendRetryRig { state: rig_owned } = move rig
+    std.sync.Channel.release<PlayerAudioCmd>(move cmd_ch)
+    std.sync.Channel.release<PlayerAudioReply>(move reply_ch)
+    std.sync.Shared.release_mutex<PlayerShared>(move bridge)
+    std.sync.Shared.release_mutex<SuspendRetryAudioState>(move rig_owned)
+    std.sync.Shared.release_mutex<SuspendRetryAudioState>(move rig_state)
+}
+
+@timeout(ms: 15000)
+test "display switches and extreme resizes preserve state across scales, HUDs, modals, and cover art" {
+    provide { ui.WindowHost } {
+        let sizes: [(f32, f32); 7] = [
+            (1920.0f32, 1080.0f32),
+            (320.0f32, 180.0f32),
+            (2560.0f32, 1440.0f32),
+            (1.0f32, 1.0f32),
+            (0.0f32, 0.0f32),
+            (800.0f32, 600.0f32),
+            (1920.0f32, 1080.0f32),
+        ]
+        let scales: [ui.BackingScale; 2] = [.Scale1x, .Retina2x]
+
+        for backing in scales {
+            let scale_f: f32 = if backing is .Retina2x { 2.0f32 } else { 1.0f32 }
+            let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(backing)
+            defer runner.close()
+            let state = player_transport_test_state(false)
+            player_transport_test_add_tracks(mut state)
+            state.has_video = true
+            state.img_w = 1280u64
+            state.img_h = 720u64
+            state.sar_num = 1u64
+            state.sar_den = 1u64
+            state.clock.last_media_ns = 2_000_000_000i64
+            state.subtitle_track_key = "sub-1"
+            state.subtitles.tracks = [stress_make_subtitle_track()]
+            state.inspector_open = true
+            state.screenshot_toast_path = "/tmp/bobine-stress-shot.png"
+            state.screenshot_toast_until_ns = std.u64.MAX
+            state.transport.visible = true
+
+            player_transport_test_open_runner(mut runner, mut state)
+            let frame_rgba = stress_make_rgba(16u64, 9u64, 40u8, 120u8, 200u8)
+            let cover_rgba = stress_make_rgba(16u64, 16u64, 220u8, 140u8, 40u8)
+            let frame_id: ui.ImageId = ui.ImageId.none()
+            let cover_id: ui.ImageId = ui.ImageId.none()
+            let _ = runner.with_window(.Main) { mut w =>
+                frame_id = w.upload_image(frame_rgba.view_of(), 16u64, 9u64)
+                cover_id = w.upload_image(cover_rgba.view_of(), 16u64, 16u64)
+            }
+            assert !frame_id.is_none() && !cover_id.is_none()
+            state.frame_id = frame_id
+            state.cover_art_image = .Some(cover_id)
+            state.cover_art_w = 16u32
+            state.cover_art_h = 16u32
+
+            // Video + overlapping subtitles + transport + inspector + toast + fullscreen toggles.
+            let was_full = state.fullscreen
+            for i in 0u64..sizes.len() {
+                let (w, h) = sizes[i]
+                if i % 2u64 == 0u64 {
+                    let cmds = ui.Cmds.new<PlayerMsg>()
+                    player_handle_msg(mut state, .ToggleFullscreen, mut cmds)
+                }
+                stress_resize_and_check(mut runner, mut state, w, h, scale_f)
+            }
+            assert state.fullscreen == was_full
+
+            // Negative and NaN WindowInfo must never poison viewport or scale.
+            let bad_cmds = ui.Cmds.new<PlayerMsg>()
+            let nan_val: f32 = 0.0f32 / 0.0f32
+            player_handle_msg(
+                mut state,
+                .Changed { info: ui.WindowInfo { w: -50.0f32, h: nan_val, scale: 0.0f32, focused: true } },
+                mut bad_cmds,
+            )
+            assert state.vp_w == 0.0f32 && state.vp_h == 0.0f32
+            assert state.scale == scale_f
+
+            // Cycle every modal across extreme resizes.
+            let modals: [bobine.controls.OverlayKind; 5] = [
+                .FileBrowser, .Palette, .DialoguePanel, .ScreenshotDialog, .ResumePrompt,
+            ]
+            for modal in modals {
+                state.overlays.open(modal)
+                if modal is .FileBrowser { state.file_browser.open = true }
+                if modal is .Palette { state.palette.open = true }
+                if modal is .ResumePrompt {
+                    player_open_resume_prompt(mut state, bobine.storage.ResumePoint {
+                        position_ns: 2_000_000_000i64
+                        duration_ns: 10_000_000_000i64
+                        updated_at: 100
+                    })
+                }
+                for (w, h) in sizes {
+                    stress_resize_and_check(mut runner, mut state, w, h, scale_f)
+                }
+                state.overlays.close(modal)
+                if modal is .ResumePrompt {
+                    state.resume_prompt_point = .None
+                    state.resume_prompt_focus_pending = false
+                }
+            }
+
+            // Cycle Track, Speed, and Overflow menus across extreme resizes.
+            let menus: [PlayerTransportMenu; 3] = [.AudioTracks, .Speed, .Overflow]
+            for menu in menus {
+                state.transport.active_menu = menu
+                state.overlays.open(.Menu)
+                for (w, h) in sizes {
+                    stress_resize_and_check(mut runner, mut state, w, h, scale_f)
+                }
+                state.transport.active_menu = .None
+                state.overlays.close(.Menu)
+            }
+
+            // Compact music mode with uploaded cover art.
+            state.compact_music_mode = true
+            state.media_title = "Stress Test Track"
+            state.media_artist = "Bobine QA"
+            for (w, h) in sizes {
+                stress_resize_and_check(mut runner, mut state, w, h, scale_f)
+            }
+            state.compact_music_mode = false
+
+            // Explicitly release uploaded image handles before closing runner.
+            let _ = runner.with_window(.Main) { mut w => w.release_image(state.frame_id) }
+            state.frame_id = ui.ImageId.none()
+            player_release_cover_art(mut runner, mut state)
+            assert state.cover_art_image is .None
+        }
+    }
+}
+
+@timeout(ms: 20000)
+test "ten consecutive video headphone unplug cycles enter silent fallback and replug cleanly" {
+    provide {
+        std.os.Libc, std.sys.Stdio.Null, std.sys.SystemFs, std.sys.Random.Fixed,
+        std.sys.SystemEnv, std.sys.Clock.Live, ui.WindowHost, std.tasks.PoolTasks,
+        std.sys.HostTelemetry.Live, bobine.codec.FfmpegRaw,
+        bobine.browser.DirReader.Memory(bobine.browser.MemoryDirTree { dirs: [] }),
+    } {
+        let env_dir: str = player_test_env_lib_dir()
+        if env_dir.len() == 0u64 {
+            assert env_dir.len() == 0u64
+        } else {
+            let wake = bobine.audio.FakeWakeState.new()
+            let wake_output = wake.share()
+            provide {
+                bobine.audio.AudioOutput.Fake(move wake_output),
+                bobine.audio.AudioWake.Fake(move wake),
+                bobine.mpris.MprisNull,
+            } {
+                bobine.audio.FakeAudio.set_realtime_pacing(true)
+                for cycle in 0u64..10u64 {
+                    bobine.audio.FakeAudio.reset_script()
+                    bobine.audio.FakeAudio.set_realtime_pacing(true)
+                    let prior_opens: u64 = bobine.audio.FakeAudio.open_count()
+                    let done = std.sync.Shared.new<std.sync.WaitFlag>(std.sync.WaitFlag.new())
+                    let done_w = done.share()
+                    let pre_played = std.sync.Shared.new_mutex<u64>(0u64)
+                    let pre_played_w = pre_played.share()
+                    let unplug_res: Result<PlayerReport, PlayerError> = .Err(.InvalidConfig)
+                    scope {
+                        let watcher = fork {
+                            loop {
+                                if bobine.audio.FakeAudio.open_count() > prior_opens
+                                    && bobine.audio.FakeAudio.active_handles() > 0u64 {
+                                    let pos = bobine.audio.FakeAudio.position()
+                                    if pos.frames_played > 0u64 {
+                                        std.sync.Shared.with_mutex<u64, ()>(pre_played_w) { mut v => v = pos.frames_played }
+                                        bobine.audio.FakeAudio.inject_device_lost()
+                                        break
+                                    }
+                                }
+                                let stop = done_w.with { f => f.wait_timeout(2_000_000u64) }
+                                if stop { break }
+                            }
+                        }
+                        unplug_res = player_run(PlayerConfig {
+                            path: std.path.OsPath.from_str(PLAYER_REFERENCE_FIXTURE)
+                            ffmpeg_lib_dir: env_dir.clone()
+                            headless: true
+                            pause_at_ms: 120u64
+                            pause_ms: 40u64
+                            seek_at_ms: 190u64
+                            seek_target_ns: .Some(2_000_000_000i64)
+                            duration_ms: 350u64
+                        })
+                        done.with { f => f.notify_all() }
+                        let _ = watcher.join()
+                    }
+                    let played_before = std.sync.Shared.with_mutex<u64, u64>(pre_played) { mut v => v }
+                    std.sync.Shared.release_mutex<u64>(move pre_played_w)
+                    std.sync.Shared.release_mutex<u64>(move pre_played)
+                    std.sync.Shared.release<std.sync.WaitFlag>(move done_w)
+                    std.sync.Shared.release<std.sync.WaitFlag>(move done)
+                    let unplug_report = unplug_res?
+                    assert played_before > 0u64
+                    assert unplug_report.silent_fallback
+                    assert unplug_report.audio_interrupted
+                    assert !unplug_report.reached_ended
+                    assert unplug_report.frames_rendered > 0u64
+                    assert unplug_report.seeks_completed >= 1u64
+                    assert bobine.audio.FakeAudio.active_handles() == 0u64
+
+                    // Replug recovers audio without silent fallback.
+                    bobine.audio.FakeAudio.reset_script()
+                    bobine.audio.FakeAudio.set_realtime_pacing(true)
+                    let ok_report = player_run(PlayerConfig {
+                        path: std.path.OsPath.from_str(PLAYER_REFERENCE_FIXTURE)
+                        ffmpeg_lib_dir: env_dir.clone()
+                        headless: true
+                        duration_ms: 120u64
+                    })?
+                    assert !ok_report.silent_fallback
+                    assert !ok_report.audio_interrupted
+                    assert ok_report.audio_frames_played > 0u64
+                    assert bobine.audio.FakeAudio.active_handles() == 0u64
+                    assert bobine.audio.FakeAudio.open_count() == bobine.audio.FakeAudio.close_count()
+                    let _ = cycle
+                }
+            }
+        }
+    }
+
+    // Calling player_enter_silent_fallback twice stays idempotent.
+    let fb_state = player_transport_test_state(false)
+    let fb_bridge = std.sync.Shared.new_mutex<PlayerShared>(PlayerShared {
+        generation: fb_state.session.generation
+    })
+    defer std.sync.Shared.release_mutex<PlayerShared>(move fb_bridge)
+    let empty_q: Option<BoundedQueue<PlayerPacket>> = .None
+    let wake2 = bobine.audio.FakeWakeState.new()
+    provide { bobine.audio.AudioWake.Fake(move wake2) } {
+        player_enter_silent_fallback(mut fb_state, fb_bridge, empty_q, 10_000_000_000u64)
+        let anchor_first = fb_state.clock.anchor_mono_ns
+        player_enter_silent_fallback(mut fb_state, fb_bridge, empty_q, 99_000_000_000u64)
+        assert fb_state.clock.anchor_mono_ns == anchor_first
+        assert fb_state.session.audio_silent_fallback
+        assert fb_state.audio_worker_stopped
+    }
+    player_release_optional_queue(move empty_q)
+}
+
+@timeout(ms: 20000)
+test "ten consecutive audio-only headphone unplug cycles preserve resume state and recover" {
+    provide {
+        std.os.Libc, std.sys.Stdio.Null, std.sys.SystemFs, std.sys.Random.Fixed,
+        std.sys.SystemEnv, std.sys.Clock.Live, ui.WindowHost, std.tasks.PoolTasks,
+        std.sys.HostTelemetry.Live, bobine.codec.FfmpegRaw,
+        bobine.browser.DirReader.Memory(bobine.browser.MemoryDirTree { dirs: [] }),
+    } {
+        let temp = std.test.TempDir.with_prefix("bobine-stress-unplug-ao")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let profile = temp.join("profile")?
+        let flac_path = std.path.OsPath.from_str("fixtures/reference-16bit-stereo.flac")
+        let wav_path = std.path.OsPath.from_str("fixtures/reference-pcm16-stereo.wav")
+        let wake = bobine.audio.FakeWakeState.new()
+        let wake_output = wake.share()
+
+        provide {
+            bobine.audio.AudioOutput.Fake(move wake_output),
+            bobine.audio.AudioWake.Fake(move wake),
+            bobine.mpris.MprisNull,
+        } {
+            for cycle in 0u64..10u64 {
+                let target = if cycle % 2u64 == 0u64 { flac_path.clone() } else { wav_path.clone() }
+                let next_q = if cycle % 2u64 == 0u64 { wav_path.clone() } else { flac_path.clone() }
+
+                // Seed a confirmed resume point, then unplug before playback completes.
+                let probed = player_probe_film(target, "")?
+                let identity = probed.file_identity
+                let key_state = player_transport_test_state(false)
+                key_state.no_resume = true
+                let key_cfg = PlayerConfig {
+                    path: target.clone()
+                    config_dir: profile.clone()
+                    data_dir: profile.clone()
+                    no_resume: true
+                }
+                let restored = queue_test_restore_worker(mut key_state, key_cfg, move probed)
+                let file_key = key_state.storage_file.clone()
+                player_apply_film_metadata(mut key_state, restored)
+                let saved_ns: i64 = 500_000_000i64 + (cycle * 10_000_000u64).to_i64()
+                player_record_history_snapshot(mut key_state, saved_ns, true)
+                player_record_resume_snapshot(mut key_state, saved_ns, true)
+                queue_test_flush_worker(mut key_state, key_cfg)
+
+                bobine.audio.FakeAudio.reset_script()
+                bobine.audio.FakeAudio.set_realtime_pacing(true)
+                let prior_opens: u64 = bobine.audio.FakeAudio.open_count()
+                let done = std.sync.Shared.new<std.sync.WaitFlag>(std.sync.WaitFlag.new())
+                let done_w = done.share()
+                let pre_played = std.sync.Shared.new_mutex<u64>(0u64)
+                let pre_played_w = pre_played.share()
+                let unplug_res: Result<PlayerReport, PlayerError> = .Err(.InvalidConfig)
+                scope {
+                    let watcher = fork {
+                        loop {
+                            if bobine.audio.FakeAudio.open_count() > prior_opens
+                                && bobine.audio.FakeAudio.active_handles() > 0u64 {
+                                let pos = bobine.audio.FakeAudio.position()
+                                if pos.frames_played > 0u64 {
+                                    std.sync.Shared.with_mutex<u64, ()>(pre_played_w) { mut v => v = pos.frames_played }
+                                    bobine.audio.FakeAudio.inject_device_lost()
+                                    break
+                                }
+                            }
+                            let stop = done_w.with { f => f.wait_timeout(2_000_000u64) }
+                            if stop { break }
+                        }
+                    }
+                    unplug_res = player_run(PlayerConfig {
+                        path: target.clone()
+                        queue_paths: [target.clone(), next_q]
+                        auto_advance: true
+                        config_dir: profile.clone()
+                        data_dir: profile.clone()
+                        no_resume: true
+                        headless: true
+                        play_to_end: true
+                    })
+                    done.with { f => f.notify_all() }
+                    let _ = watcher.join()
+                }
+                let played_before = std.sync.Shared.with_mutex<u64, u64>(pre_played) { mut v => v }
+                std.sync.Shared.release_mutex<u64>(move pre_played_w)
+                std.sync.Shared.release_mutex<u64>(move pre_played)
+                std.sync.Shared.release<std.sync.WaitFlag>(move done_w)
+                std.sync.Shared.release<std.sync.WaitFlag>(move done)
+                assert played_before > 0u64
+                assert unplug_res is .Err(.AudioUnavailable)
+                assert bobine.audio.FakeAudio.active_handles() == 0u64
+
+                let db_path = std.path.join(profile, "bobine.sqlite")
+                let .Some(id) = identity else { fail PlayerError.InvalidConfig }
+                let store = bobine.storage.BobineStore.open(.Persistent(db_path))?
+                let rp = try store.load_resume_point(file_key.view_of(), id)
+                bobine.storage.BobineStore.close(move store)
+                assert rp is .Ok(.Some(point)) && point.position_ns > 0i64
+
+                // Replug opens audio cleanly again.
+                bobine.audio.FakeAudio.reset_script()
+                bobine.audio.FakeAudio.set_realtime_pacing(true)
+                let ok_report = player_run(PlayerConfig {
+                    path: target
+                    config_dir: profile.clone()
+                    data_dir: profile.clone()
+                    no_resume: true
+                    headless: true
+                    duration_ms: 80u64
+                })?
+                assert !ok_report.silent_fallback
+                assert ok_report.audio_frames_played > 0u64
+                assert bobine.audio.FakeAudio.active_handles() == 0u64
+                assert bobine.audio.FakeAudio.open_count() == bobine.audio.FakeAudio.close_count()
+            }
+        }
+    }
+}

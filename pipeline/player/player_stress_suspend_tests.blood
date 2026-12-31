@@ -1,0 +1,333 @@
+namespace bobine.pipeline
+
+priv fn stress_step_film() -> PlayerFilm {
+    let film = player_controls_test_film(std.path.OsPath.from_str("stress-step.mkv"))
+    film.duration_ns = .Some(8_000_000_000u64)
+    film
+}
+
+priv fn stress_step_jump_base(now_ns: u64) -> (u64, u64) {
+    let want: u64 = STRESS_JUMP_300S_NS
+    let jump: u64 = if now_ns > want + 2_000_000_000u64 {
+        want
+    } else if now_ns > 12_000_000_000u64 {
+        10_000_000_000u64
+    } else {
+        6_000_000_000u64
+    }
+    (std.u64.saturating_sub(now_ns, jump), jump)
+}
+
+priv fn stress_step_setup_audio_master(base: u64) -> (PlayerState, std.sync.Shared<std.sync.Mutex<PlayerShared>>) {
+    let state = player_transport_test_state(false)
+    state.has_video = true
+    state.has_audio = true
+    state.duration_ns = .Some(8_000_000_000u64)
+    state.audio_started = true
+    state.clock_anchored = true
+    state.session.state = .Playing
+    state.session.intent = .Play
+    state.last_wall_ns = base
+    state.last_cpu_ns = 1u64
+    let clk = player_make_media_clock(2_000_000_000i64, base, 48_000u32, .AudioMaster)
+    clk.anchor_audio_frames = 96_000u64
+    clk.last_audio_frames = 96_000u64
+    clk.paused = false
+    state.clock = clk
+    assert state.queue.set_items([
+        bobine.queue.QueueItem.from_path(std.path.OsPath.from_str("first.mkv")),
+        bobine.queue.QueueItem.from_path(std.path.OsPath.from_str("second.mkv")),
+    ])
+    state.queue.auto_advance = true
+    let bridge = std.sync.Shared.new_mutex<PlayerShared>(PlayerShared {
+        generation: state.session.generation
+        audio_opened: true
+        start_anchor_known: true
+        start_media_ns: 0i64
+        start_media_frames: 0u64
+        sample_rate: 48_000u32
+        frames_played: 96_000u64
+        device_frames_consumed: 96_000u64
+        last_update_mono_ns: base + 50_000_000u64
+    })
+    (state, bridge)
+}
+
+test "player_step rebases AudioMaster to MonotonicFallback on audio EOF across a 300s jump" {
+    let wake = bobine.audio.FakeWakeState.new()
+    provide {
+        ui.WindowHost,
+        bobine.audio.AudioWake.Fake(move wake),
+        bobine.codec.FfmpegRaw,
+        std.sys.HostTelemetry.Live,
+    } {
+        let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+        defer runner.close()
+        let now_ns = std.perf.now_ns()
+        let (base, _jump) = stress_step_jump_base(now_ns)
+        let (state, bridge) = stress_step_setup_audio_master(base)
+        std.sync.Shared.with_mutex<PlayerShared, ()>(bridge) { mut b =>
+            b.audio_eof = true
+            b.audio_eof_mono_ns = base + 50_000_000u64
+        }
+        let cmd_ch = std.sync.Channel.new<PlayerAudioCmd>(4u64)
+        let reply_ch = std.sync.Channel.new<PlayerAudioReply>(4u64)
+        let no_pic: Option<BoundedQueue<PlayerPictureItem>> = .None
+        let no_pkt: Option<BoundedQueue<PlayerPacket>> = .None
+        let cfg = PlayerConfig { path: std.path.OsPath.from_str("stress-step.mkv") }
+        let out = player_step(
+            mut runner, mut state, bridge, cmd_ch, reply_ch,
+            no_pic, no_pkt, stress_step_film(), cfg,
+        )
+        assert out is .Ok
+        assert state.clock.source is .MonotonicFallback
+        let after_now = std.perf.now_ns()
+        let c = state.clock
+        let media_now = player_live_media_ns(mut c, after_now)
+        assert media_now >= 2_000_000_000i64 && media_now < 3_000_000_000i64
+        let bridge_ns = player_bridge_ui_media_ns(bridge)
+        assert bridge_ns >= 2_000_000_000i64 && bridge_ns < 3_000_000_000i64
+        assert !state.reached_ended
+        assert state.session.end_advances == 0u64
+        assert state.queue.current == .Some(0u64)
+        assert state.last_wall_ns >= now_ns
+        assert state.last_cpu_ns > 1u64
+        player_release_optional_pic_queue(move no_pic)
+        player_release_optional_queue(move no_pkt)
+        std.sync.Channel.release<PlayerAudioCmd>(move cmd_ch)
+        std.sync.Channel.release<PlayerAudioReply>(move reply_ch)
+        std.sync.Shared.release_mutex<PlayerShared>(move bridge)
+    }
+}
+
+test "player_step rebases AudioMaster packet-wait transition across a 300s jump" {
+    let wake = bobine.audio.FakeWakeState.new()
+    provide {
+        ui.WindowHost,
+        bobine.audio.AudioWake.Fake(move wake),
+        bobine.codec.FfmpegRaw,
+        std.sys.HostTelemetry.Live,
+    } {
+        let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+        defer runner.close()
+        let now_ns = std.perf.now_ns()
+        let (base, _jump) = stress_step_jump_base(now_ns)
+        let (state, bridge) = stress_step_setup_audio_master(base)
+        std.sync.Shared.with_mutex<PlayerShared, ()>(bridge) { mut b =>
+            b.audio_waiting_for_packets = true
+        }
+        let cmd_ch = std.sync.Channel.new<PlayerAudioCmd>(4u64)
+        let reply_ch = std.sync.Channel.new<PlayerAudioReply>(4u64)
+        let no_pic: Option<BoundedQueue<PlayerPictureItem>> = .None
+        let no_pkt: Option<BoundedQueue<PlayerPacket>> = .None
+        let cfg = PlayerConfig { path: std.path.OsPath.from_str("stress-step.mkv") }
+        let out = player_step(
+            mut runner, mut state, bridge, cmd_ch, reply_ch,
+            no_pic, no_pkt, stress_step_film(), cfg,
+        )
+        assert out is .Ok
+        assert state.clock.source is .MonotonicFallback
+        let after_now = std.perf.now_ns()
+        let c = state.clock
+        let media_now = player_live_media_ns(mut c, after_now)
+        assert media_now >= 2_000_000_000i64 && media_now < 3_000_000_000i64
+        let bridge_ns = player_bridge_ui_media_ns(bridge)
+        assert bridge_ns >= 2_000_000_000i64 && bridge_ns < 3_000_000_000i64
+        assert !state.reached_ended
+        assert state.session.end_advances == 0u64
+        assert state.last_cpu_ns > 1u64
+        player_release_optional_pic_queue(move no_pic)
+        player_release_optional_queue(move no_pkt)
+        std.sync.Channel.release<PlayerAudioCmd>(move cmd_ch)
+        std.sync.Channel.release<PlayerAudioReply>(move reply_ch)
+        std.sync.Shared.release_mutex<PlayerShared>(move bridge)
+    }
+}
+
+test "player_step credits normal idle pause over 5s and refreshes cpu on playing suspend jump" {
+    let wake = bobine.audio.FakeWakeState.new()
+    provide {
+        ui.WindowHost,
+        bobine.audio.AudioWake.Fake(move wake),
+        bobine.codec.FfmpegRaw,
+        std.sys.HostTelemetry.Live,
+    } {
+        let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+        defer runner.close()
+        let cmd_ch = std.sync.Channel.new<PlayerAudioCmd>(4u64)
+        let reply_ch = std.sync.Channel.new<PlayerAudioReply>(4u64)
+        let no_pic: Option<BoundedQueue<PlayerPictureItem>> = .None
+        let no_pkt: Option<BoundedQueue<PlayerPacket>> = .None
+        let cfg = PlayerConfig { path: std.path.OsPath.from_str("stress-step.mkv") }
+
+        // Normal idle pause exceeding 5s must be credited to paused_wall_ns.
+        let now_ns = std.perf.now_ns()
+        let (pause_base, pause_jump) = stress_step_jump_base(now_ns)
+        let p_state = player_transport_test_state(false)
+        p_state.phase_paused = true
+        p_state.session.state = .Paused
+        p_state.session.intent = .Pause
+        p_state.audio_pending = .None
+        p_state.paused_target_pending = false
+        p_state.clock = player_make_media_clock(2_000_000_000i64, pause_base, 48_000u32, .MonotonicFallback)
+        p_state.clock.paused = true
+        p_state.last_wall_ns = pause_base
+        p_state.last_cpu_ns = 0u64
+        let p_bridge = std.sync.Shared.new_mutex<PlayerShared>(PlayerShared {
+            generation: p_state.session.generation
+        })
+        let p_out = player_step(
+            mut runner, mut p_state, p_bridge, cmd_ch, reply_ch,
+            no_pic, no_pkt, stress_step_film(), cfg.clone(),
+        )
+        assert p_out is .Ok
+        assert p_state.paused_wall_ns >= pause_jump
+        assert p_state.last_wall_ns >= now_ns
+        assert p_state.last_cpu_ns > 0u64
+        std.sync.Shared.release_mutex<PlayerShared>(move p_bridge)
+
+        // Genuine playing suspend jump skips telemetry accumulation, rebases ui_media_ns, and refreshes last_cpu_ns.
+        let now2 = std.perf.now_ns()
+        let (play_base, _play_jump) = stress_step_jump_base(now2)
+        let s_state = player_transport_test_state(false)
+        s_state.has_video = true
+        s_state.has_audio = false
+        s_state.duration_ns = .Some(8_000_000_000u64)
+        s_state.session.audio_silent_fallback = true
+        s_state.audio_worker_stopped = true
+        s_state.session.state = .Playing
+        s_state.session.intent = .Play
+        s_state.clock = player_make_media_clock(2_000_000_000i64, play_base, 48_000u32, .MonotonicFallback)
+        s_state.clock.paused = false
+        s_state.last_wall_ns = play_base
+        s_state.last_cpu_ns = 1u64
+        let s_bridge = std.sync.Shared.new_mutex<PlayerShared>(PlayerShared {
+            generation: s_state.session.generation
+        })
+        let s_out = player_step(
+            mut runner, mut s_state, s_bridge, cmd_ch, reply_ch,
+            no_pic, no_pkt, stress_step_film(), cfg,
+        )
+        assert s_out is .Ok
+        let s_bridge_ns = player_bridge_ui_media_ns(s_bridge)
+        assert s_bridge_ns >= 2_000_000_000i64 && s_bridge_ns < 3_000_000_000i64
+        assert s_state.active_wall_ns == 0u64
+        assert s_state.last_wall_ns >= now2
+        assert s_state.last_cpu_ns > 1u64
+        std.sync.Shared.release_mutex<PlayerShared>(move s_bridge)
+
+        player_release_optional_pic_queue(move no_pic)
+        player_release_optional_queue(move no_pkt)
+        std.sync.Channel.release<PlayerAudioCmd>(move cmd_ch)
+        std.sync.Channel.release<PlayerAudioReply>(move reply_ch)
+    }
+}
+
+test "stale pre-suspend audio timestamp cannot regress anchor_mono_ns or trigger premature EOF" {
+    let wake = bobine.audio.FakeWakeState.new()
+    provide {
+        ui.WindowHost,
+        bobine.audio.AudioWake.Fake(move wake),
+        bobine.codec.FfmpegRaw,
+        std.sys.HostTelemetry.Live,
+    } {
+        let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+        defer runner.close()
+        let cmd_ch = std.sync.Channel.new<PlayerAudioCmd>(4u64)
+        let reply_ch = std.sync.Channel.new<PlayerAudioReply>(4u64)
+        let no_pic: Option<BoundedQueue<PlayerPictureItem>> = .None
+        let no_pkt: Option<BoundedQueue<PlayerPacket>> = .None
+        let now_ns = std.perf.now_ns()
+        let (pre_mono, _jump) = stress_step_jump_base(now_ns)
+
+        let state = player_transport_test_state(false)
+        state.has_video = true
+        state.has_audio = true
+        state.duration_ns = .Some(8_000_000_000u64)
+        state.session.state = .Playing
+        state.session.intent = .Play
+        state.clock_anchored = true
+        state.clock = player_make_media_clock(2_000_000_000i64, pre_mono, 48_000u32, .AudioMaster)
+        state.clock.anchor_audio_frames = 96_000u64
+        state.clock.last_audio_frames = 96_000u64
+        state.clock.paused = false
+        state.last_wall_ns = pre_mono
+        let gen = state.session.generation
+
+        // Bridge holds a stale pre-suspend timestamp with 480 more played frames.
+        let bridge = std.sync.Shared.new_mutex<PlayerShared>(PlayerShared {
+            generation: gen
+            audio_opened: true
+            start_anchor_known: true
+            frames_played: 96_480u64
+            device_frames_consumed: 96_480u64
+            sample_rate: 48_000u32
+            last_update_mono_ns: pre_mono + 10_000_000u64
+        })
+        let cfg = PlayerConfig {
+            path: std.path.OsPath.from_str("stress-step.mkv")
+            queue_paths: [
+                std.path.OsPath.from_str("stress-step.mkv"),
+                std.path.OsPath.from_str("stress-next.mkv"),
+            ]
+            auto_advance: true
+        }
+
+        // Step 1: suspend jump rebases anchor_mono_ns; stale bridge timestamp must not roll it back.
+        let out1 = player_step(
+            mut runner, mut state, bridge, cmd_ch, reply_ch,
+            no_pic, no_pkt, stress_step_film(), cfg.clone(),
+        )
+        assert out1 is .Ok
+        assert state.clock.anchor_mono_ns >= now_ns
+
+        // Step 2: packet-wait transitions AudioMaster -> MonotonicFallback without a +300s leap.
+        std.sync.Shared.with_mutex<PlayerShared, ()>(bridge) { mut s =>
+            s.audio_waiting_for_packets = true
+        }
+        let out2 = player_step(
+            mut runner, mut state, bridge, cmd_ch, reply_ch,
+            no_pic, no_pkt, stress_step_film(), cfg,
+        )
+        assert out2 is .Ok
+        assert state.clock.last_media_ns >= 2_000_000_000i64
+        assert state.clock.last_media_ns < 3_000_000_000i64
+        assert !state.reached_ended
+        assert state.session.end_advances == 0u64
+
+        player_release_optional_pic_queue(move no_pic)
+        player_release_optional_queue(move no_pkt)
+        std.sync.Channel.release<PlayerAudioCmd>(move cmd_ch)
+        std.sync.Channel.release<PlayerAudioReply>(move reply_ch)
+        std.sync.Shared.release_mutex<PlayerShared>(move bridge)
+    }
+}
+
+test "destructive audio reprepare rewinds replay ring for discarded buffered frames" {
+    let bridge = std.sync.Shared.new_mutex<PlayerShared>(PlayerShared { generation: 1u64 })
+    defer std.sync.Shared.release_mutex<PlayerShared>(move bridge)
+    let st = PlayerAudioState {
+        generation: 1u64
+        out_rate: 48_000u32
+        period_frames: 960u64
+        device_buffer_frames: 4_800u64
+        can_pause: true
+        max_queued_frames: 48_000u64
+        decoded_rate: 48_000u32
+        ring: player_replay_ring_new(4_096u64)
+    }
+    let chunk = std.Vec.filled(3_072u64 * 2u64, 0.25f32)
+    player_replay_ring_append_written(mut st.ring, chunk.view_of(), 3_072u64)
+    assert player_replay_ring_pending(st.ring) == 0u64
+
+    // Simulate ALSA -ENOSYS re-prepare after only 1,024 of 3,072 queued frames played.
+    st.reprepare_rewind_pending = true
+    player_audio_record_position(mut st, bridge, bobine.audio.OutputPosition {
+        frames_written: 3_072u64
+        frames_played: 1_024u64
+        delay_frames: 0u64
+        underruns: 1u64
+    })
+    player_audio_apply_pending_replay(mut st)
+    assert player_replay_ring_pending(st.ring) == 2_048u64
+}

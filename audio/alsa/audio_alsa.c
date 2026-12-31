@@ -136,6 +136,14 @@ static bobine_alsa_status_t map_pcm_error(bobine_alsa_t *h, int rc) {
             // Leave retry pacing to callers so PoolTasks workers never run native poll().
             return BOBINE_ALSA_ERR_TIMEOUT;
         }
+        // Drivers without hardware resume return -ENOSYS; re-prepare drops the stale ring.
+        if (-resumed == ENOSYS) {
+            if (snd_pcm_prepare(h->pcm) < 0) {
+                h->dead = true;
+                return BOBINE_ALSA_ERR_DEVICE_LOST;
+            }
+            return BOBINE_ALSA_ERR_REPREPARED;
+        }
         h->dead = true;
         return BOBINE_ALSA_ERR_DEVICE_LOST;
     }
@@ -551,6 +559,16 @@ bobine_alsa_status_t bobine_alsa_pause(bobine_alsa_t *handle, bool enable) {
     for (unsigned int attempt = 0u; attempt < BOBINE_ALSA_OP_ATTEMPTS; attempt += 1u) {
         // ALSA rejects snd_pcm_pause with -EBADFD when no stream is running yet.
         snd_pcm_state_t state = snd_pcm_state(h->pcm);
+        if (state == SND_PCM_STATE_SUSPENDED) {
+            bobine_alsa_status_t recovered = map_pcm_error(h, -ESTRPIPE);
+            if (recovered != BOBINE_ALSA_ERR_AGAIN) {
+                return recovered;
+            }
+            state = snd_pcm_state(h->pcm);
+            if (state == SND_PCM_STATE_SUSPENDED) {
+                continue;
+            }
+        }
         if (state == SND_PCM_STATE_PREPARED || state == SND_PCM_STATE_SETUP) {
             return BOBINE_ALSA_OK;
         }
@@ -630,8 +648,8 @@ bobine_alsa_status_t bobine_alsa_discard(bobine_alsa_t *handle) {
     }
     bobine_alsa_status_t prepared = prepare_bounded(h);
     if (prepared != BOBINE_ALSA_OK) {
-        if (prepared == BOBINE_ALSA_ERR_TIMEOUT) {
-            return BOBINE_ALSA_ERR_TIMEOUT;
+        if (prepared == BOBINE_ALSA_ERR_TIMEOUT || prepared == BOBINE_ALSA_ERR_REPREPARED) {
+            return prepared;
         }
         h->dead = true;
         return BOBINE_ALSA_ERR_DEVICE_LOST;
@@ -660,10 +678,6 @@ bobine_alsa_status_t bobine_alsa_drain(
     if (pcm_state == SND_PCM_STATE_PAUSED) {
         return BOBINE_ALSA_ERR_INVALID;
     }
-    if (pcm_state == SND_PCM_STATE_SUSPENDED) {
-        h->dead = true;
-        return BOBINE_ALSA_ERR_DEVICE_LOST;
-    }
 
     if (consume_wake_fd(h)) {
         *out_remaining_delay = pending_delay_bound(h);
@@ -681,58 +695,76 @@ bobine_alsa_status_t bobine_alsa_drain(
         if (pcm_state == SND_PCM_STATE_PAUSED) {
             return BOBINE_ALSA_ERR_INVALID;
         }
-        if (pcm_state == SND_PCM_STATE_SUSPENDED || pcm_state == SND_PCM_STATE_DISCONNECTED) {
+        if (pcm_state == SND_PCM_STATE_DISCONNECTED) {
             h->dead = true;
             return BOBINE_ALSA_ERR_DEVICE_LOST;
         }
-        if (pcm_state == SND_PCM_STATE_XRUN || pcm_state == SND_PCM_STATE_SETUP
-            || pcm_state == SND_PCM_STATE_PREPARED || pcm_state == SND_PCM_STATE_OPEN) {
-            *out_remaining_delay = 0u;
-            result = BOBINE_ALSA_OK;
-            break;
-        }
-        if (pcm_state != SND_PCM_STATE_RUNNING && pcm_state != SND_PCM_STATE_DRAINING) {
-            *out_remaining_delay = 0u;
-            result = BOBINE_ALSA_OK;
-            break;
-        }
 
         uint64_t wait_bound = UINT64_MAX;
-        snd_pcm_sframes_t avail = 0;
-        snd_pcm_sframes_t delay = 0;
-        int rc = (int) snd_pcm_avail_delay(h->pcm, &avail, &delay);
-        if (rc < 0) {
-            int err = -rc;
-            if (err == EPIPE) {
+        bool retry_sleep = false;
+        if (pcm_state == SND_PCM_STATE_SUSPENDED) {
+            bobine_alsa_status_t rc = map_pcm_error(h, -ESTRPIPE);
+            if (rc == BOBINE_ALSA_ERR_AGAIN) {
+                continue;
+            }
+            if (rc == BOBINE_ALSA_ERR_TIMEOUT) {
+                wait_bound = UINT64_MAX;
+                retry_sleep = true;
+            } else {
+                result = rc;
+                break;
+            }
+        }
+
+        if (!retry_sleep) {
+            if (pcm_state == SND_PCM_STATE_XRUN || pcm_state == SND_PCM_STATE_SETUP
+                || pcm_state == SND_PCM_STATE_PREPARED || pcm_state == SND_PCM_STATE_OPEN) {
                 *out_remaining_delay = 0u;
                 result = BOBINE_ALSA_OK;
                 break;
             }
-            if (err == EINTR) {
-                *out_remaining_delay = pending_delay_bound(h);
-                result = BOBINE_ALSA_ERR_INTERRUPTED;
+            if (pcm_state != SND_PCM_STATE_RUNNING && pcm_state != SND_PCM_STATE_DRAINING) {
+                *out_remaining_delay = 0u;
+                result = BOBINE_ALSA_OK;
                 break;
             }
-            bobine_alsa_status_t mapped = map_pcm_error(h, rc);
-            if (mapped == BOBINE_ALSA_ERR_AGAIN || mapped == BOBINE_ALSA_ERR_TIMEOUT) {
-                wait_bound = UINT64_MAX;
-            } else if (mapped == BOBINE_ALSA_ERR_INTERRUPTED) {
-                *out_remaining_delay = pending_delay_bound(h);
-                result = BOBINE_ALSA_ERR_INTERRUPTED;
+
+            snd_pcm_sframes_t avail = 0;
+            snd_pcm_sframes_t delay = 0;
+            int rc = (int) snd_pcm_avail_delay(h->pcm, &avail, &delay);
+            if (rc < 0) {
+                int err = -rc;
+                if (err == EPIPE) {
+                    *out_remaining_delay = 0u;
+                    result = BOBINE_ALSA_OK;
+                    break;
+                }
+                if (err == EINTR) {
+                    *out_remaining_delay = pending_delay_bound(h);
+                    result = BOBINE_ALSA_ERR_INTERRUPTED;
+                    break;
+                }
+                bobine_alsa_status_t mapped = map_pcm_error(h, rc);
+                if (mapped == BOBINE_ALSA_ERR_AGAIN || mapped == BOBINE_ALSA_ERR_TIMEOUT) {
+                    wait_bound = UINT64_MAX;
+                } else if (mapped == BOBINE_ALSA_ERR_INTERRUPTED) {
+                    *out_remaining_delay = pending_delay_bound(h);
+                    result = BOBINE_ALSA_ERR_INTERRUPTED;
+                    break;
+                } else if (mapped == BOBINE_ALSA_ERR_DEVICE_LOST) {
+                    h->dead = true;
+                    return BOBINE_ALSA_ERR_DEVICE_LOST;
+                } else {
+                    result = mapped;
+                    break;
+                }
+            } else if (delay <= 0) {
+                *out_remaining_delay = 0u;
+                result = BOBINE_ALSA_OK;
                 break;
-            } else if (mapped == BOBINE_ALSA_ERR_DEVICE_LOST) {
-                h->dead = true;
-                return BOBINE_ALSA_ERR_DEVICE_LOST;
             } else {
-                result = mapped;
-                break;
+                wait_bound = (uint64_t) delay;
             }
-        } else if (delay <= 0) {
-            *out_remaining_delay = 0u;
-            result = BOBINE_ALSA_OK;
-            break;
-        } else {
-            wait_bound = (uint64_t) delay;
         }
 
         // Share the deadline and wake check between a known delay and an -EAGAIN retry.

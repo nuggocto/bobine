@@ -19,6 +19,7 @@ typedef enum bobine_alsa_status : int32_t {
     BOBINE_ALSA_ERR_INVALID = 5,
     BOBINE_ALSA_ERR_AGAIN = 6,
     BOBINE_ALSA_ERR_TIMEOUT = 7,
+    BOBINE_ALSA_ERR_REPREPARED = -8,
 } bobine_alsa_status_t;
 
 enum bobine_alsa_format : uint8_t {

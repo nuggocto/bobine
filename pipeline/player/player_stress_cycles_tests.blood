@@ -1,0 +1,145 @@
+namespace bobine.pipeline
+
+priv fn stress_cycle_fixture(index: u64, has_ffmpeg: bool) -> str {
+    if !has_ffmpeg {
+        let idx = index % 3u64
+        return if idx == 0u64 {
+            "fixtures/reference-ffv1-pcm.mkv"
+        } else if idx == 1u64 {
+            "fixtures/reference-16bit-stereo.flac"
+        } else {
+            "fixtures/reference-pcm16-stereo.wav"
+        }
+    }
+    let idx = index % 12u64
+    if idx == 0u64 { "fixtures/reference-h264-aac.mkv" }
+    else if idx == 1u64 { "fixtures/reference-h264-aac.mp4" }
+    else if idx == 2u64 { "fixtures/reference-vp9-opus.webm" }
+    else if idx == 3u64 { "fixtures/reference-av1-opus.webm" }
+    else if idx == 4u64 { "fixtures/reference-hevc-aac.mkv" }
+    else if idx == 5u64 { "fixtures/reference-mjpeg-pcm.avi" }
+    else if idx == 6u64 { "fixtures/reference-ffv1-pcm.mkv" }
+    else if idx == 7u64 { "fixtures/reference-16bit-stereo.flac" }
+    else if idx == 8u64 { "fixtures/reference-pcm16-stereo.wav" }
+    else if idx == 9u64 { "fixtures/reference-stereo.mp3" }
+    else if idx == 10u64 { "fixtures/reference-stereo.ogg" }
+    else { "fixtures/reference-stereo.opus" }
+}
+
+priv fn stress_run_one_session(
+    index: u64,
+    has_ffmpeg: bool,
+    lib_dir: str,
+    profile: str,
+) needs {
+    std.sys.Stdio, std.os.Libc,
+    std.sys.Fs,
+    std.sys.Clock,
+    ui.WindowHost,
+    bobine.codec.FfmpegRaw,
+    std.tasks.Tasks,
+    std.sys.HostTelemetry,
+} {
+    let mpris_state = std.sync.Shared.new_mutex<bobine.mpris.MprisFakeState>(bobine.mpris.MprisFakeState {})
+    let mpris_layer = mpris_state.share()
+    let wake = bobine.audio.FakeWakeState.new()
+    let wake_output = wake.share()
+    let primary = std.path.OsPath.from_str(stress_cycle_fixture(index, has_ffmpeg))
+    let replace = index % 5u64 == 0u64
+    let second_opt: Option<std.path.OsPath> = if replace {
+        .Some(std.path.OsPath.from_str(stress_cycle_fixture(index + 1u64, has_ffmpeg)))
+    } else {
+        .None
+    }
+
+    let res = provide {
+        std.sys.Random.Fixed,
+        bobine.audio.AudioOutput.Fake(move wake_output),
+        bobine.audio.AudioWake.Fake(move wake),
+        bobine.browser.DirReader.Memory(bobine.browser.MemoryDirTree { dirs: [] }),
+        bobine.mpris.MprisBackend.Fake(move mpris_layer),
+    } {
+        bobine.audio.FakeAudio.set_realtime_pacing(true)
+        let report = player_run(PlayerConfig {
+            path: primary
+            second_path: second_opt
+            open_second_at_ms: if replace { 15u64 } else { 0u64 }
+            ffmpeg_lib_dir: lib_dir.clone()
+            config_dir: profile.clone()
+            data_dir: profile.clone()
+            no_resume: true
+            headless: true
+            duration_ms: if replace { 250u64 } else { 30u64 }
+        })
+        let .Ok(rep) = report else {
+            assert false
+            return
+        }
+        if replace {
+            assert rep.second_open_succeeded
+        }
+        assert bobine.audio.FakeAudio.active_handles() == 0u64
+        assert bobine.audio.FakeAudio.open_count() == bobine.audio.FakeAudio.close_count()
+        rep
+    }
+    let _ = res
+    let (mpris_open, mpris_closes) =
+        std.sync.Shared.with_mutex<bobine.mpris.MprisFakeState, (bool, u64)>(mpris_state) { mut s =>
+            (s.open, s.close_count)
+        }
+    assert !mpris_open
+    assert mpris_closes == 1u64
+    std.sync.Shared.release_mutex<bobine.mpris.MprisFakeState>(move mpris_state)
+}
+
+@timeout(ms: 60000)
+test "100 full-session open close and rapid replace cycles leak no fds handles or unbounded rss" {
+    provide {
+        std.os.Libc, std.sys.SystemStdio, std.sys.SystemFs,
+        std.sys.SystemEnv, std.sys.Clock.Live,
+        ui.WindowHost, std.tasks.PoolTasks,
+        std.sys.HostTelemetry.Live, bobine.codec.FfmpegRaw,
+    } {
+        let lib_dir = player_test_env_lib_dir()
+        let has_ffmpeg = !lib_dir.is_empty()
+        let temp = std.test.TempDir.with_prefix("bobine-stress-100-sessions")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let profile = temp.join("profile")?
+
+        // 10 warm-up cycles plus 100 measured full headless sessions (110 total).
+        for i in 0u64..10u64 {
+            stress_run_one_session(i, has_ffmpeg, lib_dir, profile)
+        }
+
+        let .Some(warmup_fd) = stability_fd_count() else {
+            assert false
+            return
+        }
+        let .Some(warmup_rss_kib) = stability_rss_kib() else {
+            assert false
+            return
+        }
+
+        for i in 10u64..110u64 {
+            stress_run_one_session(i, has_ffmpeg, lib_dir, profile)
+        }
+
+        let .Some(end_fd) = stability_fd_count() else {
+            assert false
+            return
+        }
+        let .Some(end_rss_kib) = stability_rss_kib() else {
+            assert false
+            return
+        }
+
+        let delta_fd = end_fd.to_i64() - warmup_fd.to_i64()
+        let delta_rss = end_rss_kib.to_i64() - warmup_rss_kib.to_i64()
+        std.sys.Stdio.eprintln("stress_100_sessions: ffmpeg=${has_ffmpeg} warmup_rss_kib=${warmup_rss_kib} end_rss_kib=${end_rss_kib} delta_rss_kib=${delta_rss} warmup_fd=${warmup_fd} end_fd=${end_fd} delta_fd=${delta_fd}")
+
+        assert warmup_fd > 0u64
+        assert warmup_rss_kib > 0u64
+        assert delta_fd == 0i64
+        assert end_rss_kib <= warmup_rss_kib + 32_768u64
+    }
+}

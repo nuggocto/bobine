@@ -10,23 +10,6 @@ priv fn player_clock_sample_rate(snapshot: PlayerShared, fallback: u32) -> u32 {
     }
 }
 
-priv fn player_scaled_elapsed_ns(elapsed_ns: u64, rate_milli: u32) -> u64 {
-    let wide = std.u64.mul_wide(elapsed_ns, rate_milli.to_u64())
-    let qr = std.u64.div_rem_wide(wide, 1000u64) catch {
-        std.DivByZero { .. } | std.Overflow { .. } => return 0u64
-    }
-    qr.0
-}
-
-priv fn player_saturating_add_delta_ns(base: i64, delta_ns: u64) -> i64 {
-    let delta: i64 = if delta_ns > std.i64.MAX.to_u64() {
-        std.i64.MAX
-    } else {
-        delta_ns.to_i64()
-    }
-    std.i64.saturating_add(base, delta)
-}
-
 priv fn player_accumulate_audio_progress(mut state: PlayerState, snap: PlayerShared) {
     if snap.generation == state.session.generation {
         state.last_audio_snapshot = player_shared_copy(snap)
@@ -266,7 +249,7 @@ priv fn player_update_clock_from_bridge(
         let sr: u32 = player_clock_sample_rate(snapshot, c.sample_rate)
         let sample = player_clock_sample(snapshot.frames_played, sr, delay_frames)
         let sample_mono: u64 = if snapshot.last_update_mono_ns != 0u64 {
-            snapshot.last_update_mono_ns
+            std.num.max(snapshot.last_update_mono_ns, c.anchor_mono_ns)
         } else {
             now_ns
         }
@@ -459,12 +442,57 @@ priv fn player_apply_silent_seek(mut state: PlayerState, target_ns: i64, now_ns:
     state.next_frame_deadline_ns = .None
 }
 
+priv fn player_rebase_on_suspend_jump(mut state: PlayerState, now_ns: u64) -> bool needs {
+    std.sys.HostTelemetry,
+} {
+    if state.last_wall_ns == 0u64 {
+        return false
+    }
+    // Normal idle pauses exceed the suspend threshold and must be credited by telemetry.
+    if state.phase_paused
+        && state.clock.paused
+        && state.audio_pending is .None
+        && !state.paused_target_pending {
+        return false
+    }
+    let jump_ns: u64 = std.u64.saturating_sub(now_ns, state.last_wall_ns)
+    if jump_ns <= PLAYER_SUSPEND_JUMP_THRESHOLD_NS {
+        return false
+    }
+    if state.audio_pending_deadline_ns != 0u64 {
+        state.audio_pending_deadline_ns =
+            std.u64.saturating_add(state.audio_pending_deadline_ns, jump_ns)
+    }
+    if state.paused_target_deadline_ns != 0u64 {
+        state.paused_target_deadline_ns =
+            std.u64.saturating_add(state.paused_target_deadline_ns, jump_ns)
+    }
+    let clk = state.clock
+    if clk.paused {
+        clk.anchor_mono_ns = now_ns
+    } else if clk.source is .MonotonicFallback {
+        // Rebase after a suspend jump so fallback playback does not skip ahead or fire EOF.
+        clk.anchor_media_ns = clk.last_media_ns
+        clk.anchor_mono_ns = now_ns
+    } else {
+        // Keep AudioMaster's frame anchor intact while moving its monotonic reference forward.
+        clk.anchor_mono_ns = now_ns
+    }
+    state.clock = clk
+    state.last_wall_ns = now_ns
+    state.last_cpu_ns = std.sys.HostTelemetry.sample().proc_cpu_ns
+    true
+}
+
 priv fn player_enter_silent_fallback(
     mut state: PlayerState,
     bridge: std.sync.Shared<std.sync.Mutex<PlayerShared>>,
     audio_pkt_q: Option<BoundedQueue<PlayerPacket>>,
     now_ns: u64,
 ) needs { bobine.audio.AudioWake } {
+    if state.audio_worker_stopped && state.session.audio_silent_fallback {
+        return
+    }
     state.audio_worker_stopped = true
     state.audio_interrupted = true
     state.audio_eof = true
@@ -673,7 +701,7 @@ priv fn player_present_due_picture(
         )
         let sample = player_clock_sample(fresh_snap.frames_played, sr, delay_frames)
         let sample_mono: u64 = if fresh_snap.last_update_mono_ns != 0u64 {
-            fresh_snap.last_update_mono_ns
+            std.num.max(fresh_snap.last_update_mono_ns, clk_post.anchor_mono_ns)
         } else {
             upload_end
         }
@@ -684,9 +712,7 @@ priv fn player_present_due_picture(
             .Err(_) => ()
         }
         state.clock = clk_post
-        let elapsed: u64 = std.u64.saturating_sub(upload_end, clk_post.anchor_mono_ns)
-        let delta_ns: u64 = player_scaled_elapsed_ns(elapsed, clk_post.rate_milli)
-        present_media_ns = player_saturating_add_delta_ns(clk_post.last_media_ns, delta_ns)
+        present_media_ns = player_live_media_ns(mut clk_post, upload_end)
     } else if clk_post.source is .MonotonicFallback {
         let clk_fallback = clk_post
         let res: Result<i64, bobine.playback.ClockError> =

@@ -457,7 +457,7 @@ Headless tests in `mpris/mpris_tests.blood`, `media/image_ops_tests.blood`,
 `pipeline/player/screenshot_toast_tests.blood`,
 `pipeline/player/player_fault_privacy_tests.blood`, and
 `pipeline/player/player_vaapi_tests.blood` pass alongside the full
-1,509-test suite:
+1,521-test suite:
 
 | Check | Result |
 | --- | --- |
@@ -495,12 +495,33 @@ XWayland, PipeWire-ALSA) using the `--opt 3 --lto thin` `./bobine` binary:
 Input latency was not measured. The 320×180 pause run also reported an
 audio interruption on resume, so the benchmark remains incomplete.
 
+## Stress-test summary
+
+Deterministic and live headless stress tests in
+`pipeline/player/player_stress_tests.blood`,
+`pipeline/player/player_stress_suspend_tests.blood`, and
+`pipeline/player/player_stress_cycles_tests.blood` exercise suspend/resume,
+display switches, headphone unplugs, and repeated full-session open/close
+cycles:
+
+| Area | Verified behavior and measured result |
+| --- | --- |
+| Suspend and resume | `+300 s` and `+3600 s` monotonic jumps (plus near-`u64.MAX` deltas) keep paused position exact without drift on resume, cap audio-master extrapolation at `25 ms` (including frame presentation), shift pending reply/target deadlines forward, and rebase both `MonotonicFallback` and `AudioMaster` monotonic references before updating bridge `ui_media_ns`. Real `player_step` tests verify `AudioMaster -> MonotonicFallback` transitions on audio EOF and packet-wait across a `+300 s` jump keep media time near `2 s` without firing `Ended` or advancing the queue, credit normal `> 5 s` idle pauses to telemetry, and refresh `last_cpu_ns` alongside `last_wall_ns` on genuine playing suspend jumps. `player_audio_pause`/`resume` use an operation-local retry slice counter, retry `Timeout` replies (from ALSA `-ESTRPIPE` returning `-EAGAIN`) up to 500 ms without dropping the device, and return a 3-way `AudioPauseRetry` so stop cancellation returns `.Cancelled` without setting `device_lost`. `audio_alsa.c` reports `-ENOSYS` re-prepares as `BOBINE_ALSA_ERR_REPREPARED` (preserving the last confirmed played position without crediting discarded ring frames), routes suspended `drain` recovery through one in-loop path with bounded wake/timeout polling and skips `drop_and_prepare` on recovery errors, and recovers suspended `pause` calls before invoking `snd_pcm_pause`. |
+| Display switches and extreme resizes | Headless `ui.app.Runner` runs across `Scale1x` and `Retina2x` cycle `1920x1080 -> 320x180 -> 2560x1440 -> 1x1 -> 0x0 -> 800x600 -> 1920x1080` (plus negative and `NaN` `WindowInfo` inputs) with active video, overlapping top/middle/bottom subtitles, transport bar, Pipeline Inspector HUD, screenshot saved toast, all modals (File Browser, Command Palette, Dialogue Search, Track/Speed/Overflow menus, Screenshot Dialog, and a populated Resume Prompt), compact music mode with uploaded cover art, and interleaved fullscreen toggles. `player_draw_huds` skips zero/negative regions and clamps HUD/toast dimensions so tiny viewports never pass negative `max_h` or padding. |
+| Headphone unplugs | 10 consecutive video+audio mid-playback device-loss cycles confirm `frames_played > 0` before unplugging, enter silent fallback cleanly (preserving pause/seek/resume without stalling or advancing the queue), confirm `player_enter_silent_fallback` is idempotent, and replug cleanly with zero active audio handles. 10 consecutive audio-only mid-playback cycles alternating FLAC and WAV confirm `frames_played > 0` before unplugging, fail cleanly with `AudioUnavailable`, never reach `Ended` or advance the queue, preserve non-zero resume points in SQLite, and reopen cleanly. |
+| 100 full-session open/close and rapid replace cycles | 10 warm-up + 100 measured headless `player_run` sessions (110 total) cycling across all 12 format fixtures with mid-playback file replacement every 5th cycle (asserting `second_open_succeeded` for all 22 replacements), `FakeAudio`, `MprisBackend.Fake`, and persistent SQLite reported `warmup_fd=63 end_fd=63 delta_fd=0`, `warmup_rss_kib=117004 end_rss_kib=123092 delta_rss_kib=6088` (~5.9 MiB), zero leaked audio handles (`active_handles == 0`, `open_count == close_count`), and clean MPRIS teardown. |
+
+These tests run against injected monotonic jumps, fake audio loss/timeout
+layers, and headless windows; live physical lid-close suspend/resume and live
+physical headphone-jack unplug/replug tests on desktop hardware happen during
+the two-week daily-driver run.
+
 ## Blood 0.0.28 test results
 
 With `BOBINE_FFMPEG_LIB_DIR=/tmp/bobine-ffmpeg-lgpl-prefix/lib`,
 `BLOOD_JOBS=2 blood test` reported:
 
 - Default VA-API host (`--hwdec off` default, opt-in `--hwdec auto`/`vaapi`):
-  full run passed `1509/1509` (`listed=0 picked=1509 executed=1509 passed=1509 failed=0 skipped=0 refused=0`).
+  full run passed `1521/1521` (`listed=0 picked=1521 executed=1521 passed=1521 failed=0 skipped=0 refused=0`).
 - Software fallback (`BOBINE_VAAPI_DEVICE=/dev/null`):
   prior full run passed `1490/1490` (`past_gap.duration_ms` restored to `800` ms).
