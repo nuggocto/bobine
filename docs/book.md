@@ -468,13 +468,19 @@ never runs a storage query during playback. See
   art lifecycle, reusable displayed-frame capture, backward frame stepping,
   live pipeline inspector HUD, and MPRIS2 command dispatch.
 - `pipeline/player/player_fault_privacy_tests.blood`,
-  `player_inspector_step_tests.blood`, and `screenshot_toast_tests.blood`:
+  `player_inspector_step_tests.blood`, `screenshot_toast_tests.blood`,
+  `player_stress_tests.blood`, `player_stress_suspend_tests.blood`, and
+  `player_stress_cycles_tests.blood`:
   fault-injection (`ENOSPC`, partial and interrupted writes with
   `.tmp`/`.blood-tmp-` cleanup checks, deleted queue items, mismatched file
   identity, persistent SQLite write failures), write-audited `--private` runs,
   MPRIS2 metadata/redaction/bounds/sync, deferred cover art upload, VFR backward
   frame stepping, PNG screenshot round-trips, saved-toast trigger/expiry/escape
-  paths, and inspector snapshot tests (1,509 total tests passing with FFmpeg enabled).
+  paths, inspector snapshot tests, suspend/resume monotonic jump, `player_step`
+  rebase/telemetry, ALSA `-ENOSYS` re-prepare, and timeout-retry/cancel tests,
+  display-scale/extreme-resize layout checks, repeated mid-playback headphone
+  unplug/recovery cycles, and 100 full-session open/close plus rapid
+  replacement cycles (1,521 total tests passing with FFmpeg enabled).
 
 ## Diagnostic commands
 

@@ -631,6 +631,48 @@ test "alsa pause and resume record underrun recovery and complete transition" {
     assert s_resume.last_reported_played == 3_840u64
 }
 
+test "alsa reprepare preserves confirmed position without crediting unplayed window" {
+    let s_write = AlsaSession {
+        frames_written: 3_840u64
+        window_frames: 2_880u64
+        played_anchor: 960u64
+        last_reported_played: 1_920u64
+        underruns: 0u64
+        paused: false
+    }
+    let write_res: Result<u64, AudioError> = try alsa_apply_write(mut s_write, ALSA_ERR_REPREPARED, 0u64, 960u64)
+    assert write_res is .Err(.Underrun)
+    assert s_write.underruns == 1u64
+    assert s_write.window_frames == 0u64
+    assert s_write.played_anchor == 1_920u64
+    assert s_write.last_reported_played == 1_920u64
+    assert !s_write.paused
+
+    let s_pause = AlsaSession {
+        frames_written: 3_840u64
+        window_frames: 1_920u64
+        played_anchor: 1_920u64
+        last_reported_played: 2_400u64
+        underruns: 0u64
+        paused: false
+    }
+    let pause_res: Result<(), AudioError> = try alsa_apply_pause_status(mut s_pause, ALSA_ERR_REPREPARED, true)
+    assert pause_res is .Ok(_)
+    assert s_pause.underruns == 1u64
+    assert s_pause.window_frames == 0u64
+    assert s_pause.played_anchor == 2_400u64
+    assert s_pause.last_reported_played == 2_400u64
+    assert s_pause.paused
+
+    let resume_res: Result<(), AudioError> = try alsa_apply_pause_status(mut s_pause, ALSA_ERR_REPREPARED, false)
+    assert resume_res is .Ok(_)
+    assert s_pause.underruns == 2u64
+    assert s_pause.window_frames == 0u64
+    assert s_pause.played_anchor == 2_400u64
+    assert !s_pause.paused
+    assert alsa_status_error(ALSA_ERR_REPREPARED) is .Underrun
+}
+
 test "fake blocked drain refreshes wait flags and consumes pending interrupts" {
     let wake = fake_wake_new()
     let wake_output = fake_wake_share(wake)

@@ -178,6 +178,7 @@ priv fn player_playback_step(
     let seen_underrun_epoch_before: u64 = state.seen_underrun_epoch
     let seen_audio_underruns_before: u64 = state.seen_audio_underruns
     let now_ns: u64 = std.perf.now_ns()
+    let _ = player_rebase_on_suspend_jump(mut state, now_ns)
     let audio_current: bool = !state.audio_worker_stopped
         && !state.session.audio_silent_fallback
         && snap.generation == state.session.generation
@@ -199,7 +200,7 @@ priv fn player_playback_step(
         )
         let sample = player_clock_sample(snap.frames_played, sr, underrun_delay)
         let sample_mono: u64 = if snap.last_update_mono_ns != 0u64 {
-            snap.last_update_mono_ns
+            std.num.max(snap.last_update_mono_ns, state.clock.anchor_mono_ns)
         } else {
             now_ns
         }
@@ -238,7 +239,8 @@ priv fn player_playback_step(
         && snap.audio_waiting_for_packets
         && state.clock.source is .AudioMaster {
         let sample_mono: u64 = if snap.last_update_mono_ns != 0u64
-            && snap.last_update_mono_ns <= now_ns {
+            && snap.last_update_mono_ns <= now_ns
+            && snap.last_update_mono_ns >= state.clock.anchor_mono_ns {
             snap.last_update_mono_ns
         } else {
             now_ns
@@ -593,11 +595,13 @@ priv fn player_step(
     std.sys.HostTelemetry,
 } {
     let wall_now: u64 = std.perf.now_ns()
+    // Rebase before writing bridge media time so suspend jumps never leak to readers.
+    let jumped: bool = player_rebase_on_suspend_jump(mut state, wall_now)
     let ui_clock = state.clock
     let ui_media_ns: i64 = player_live_media_ns(mut ui_clock, wall_now)
     player_bridge_set_ui_media_ns(bridge, ui_media_ns)
     // Sampling /proc and cgroup telemetry on every poll tick allocates ~110 KiB per call.
-    if std.u64.saturating_sub(wall_now, state.last_wall_ns) >= 500_000_000u64 {
+    if !jumped && std.u64.saturating_sub(wall_now, state.last_wall_ns) >= 500_000_000u64 {
         player_telemetry_accumulate(mut state, wall_now)
     }
     let snap = player_observe_audio_health(mut state, bridge, wall_now)

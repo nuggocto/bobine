@@ -8,6 +8,7 @@ priv const ALSA_ERR_INTERRUPTED: i32 = 4i32
 priv const ALSA_ERR_INVALID: i32 = 5i32
 priv const ALSA_ERR_AGAIN: i32 = 6i32
 priv const ALSA_ERR_TIMEOUT: i32 = 7i32
+priv const ALSA_ERR_REPREPARED: i32 = -8i32
 
 priv const ALSA_DRAIN_TIMEOUT_MS: u32 = 2_000u32
 
@@ -98,7 +99,7 @@ priv fn alsa_status_error(code: i32) -> AudioError {
         .Unavailable
     } else if code == ALSA_ERR_DEVICE_LOST {
         .DeviceLost
-    } else if code == ALSA_ERR_UNDERRUN {
+    } else if code == ALSA_ERR_UNDERRUN || code == ALSA_ERR_REPREPARED {
         .Underrun
     } else if code == ALSA_ERR_INTERRUPTED {
         .Interrupted
@@ -170,9 +171,25 @@ priv fn alsa_note_recovery(mut s: AlsaSession) {
     }
 }
 
+priv fn alsa_note_reprepared(mut s: AlsaSession) {
+    s.underruns += 1u64
+    // Re-prepare dropped unplayed frames; keep played_anchor at the last confirmed position.
+    if s.last_reported_played > s.played_anchor {
+        s.played_anchor = s.last_reported_played
+    }
+    s.window_frames = 0u64
+    s.paused = false
+    s.pause_needs_rebase = false
+}
+
 priv fn alsa_apply_pause_status(mut s: AlsaSession, rc: i32, enable: bool) fails { AudioError } {
     if rc == ALSA_ERR_UNDERRUN {
         alsa_note_recovery(mut s)
+        s.paused = enable
+        return
+    }
+    if rc == ALSA_ERR_REPREPARED {
+        alsa_note_reprepared(mut s)
         s.paused = enable
         return
     }
@@ -191,6 +208,10 @@ priv fn alsa_apply_write(mut s: AlsaSession, rc: i32, written_in: u64, frames: u
     }
     if rc == ALSA_ERR_UNDERRUN {
         alsa_note_recovery(mut s)
+        fail .Underrun
+    }
+    if rc == ALSA_ERR_REPREPARED {
+        alsa_note_reprepared(mut s)
         fail .Underrun
     }
     if rc == ALSA_ERR_AGAIN {
@@ -407,6 +428,9 @@ pub layer AudioOutput.Alsa(move wake: AlsaWakeState): AudioOutput needs { AlsaRa
             } else if rc == ALSA_ERR_UNDERRUN {
                 alsa_note_recovery(mut s)
                 ready = false
+            } else if rc == ALSA_ERR_REPREPARED {
+                alsa_note_reprepared(mut s)
+                ready = false
             } else {
                 err_out = .Some(alsa_status_error(rc))
             }
@@ -443,6 +467,14 @@ pub layer AudioOutput.Alsa(move wake: AlsaWakeState): AudioOutput needs { AlsaRa
                 }
             } else if rc == ALSA_ERR_UNDERRUN {
                 alsa_note_recovery(mut s)
+                pos = OutputPosition {
+                    frames_written: s.frames_written,
+                    delay_frames: 0u64,
+                    frames_played: s.last_reported_played,
+                    underruns: s.underruns,
+                }
+            } else if rc == ALSA_ERR_REPREPARED {
+                alsa_note_reprepared(mut s)
                 pos = OutputPosition {
                     frames_written: s.frames_written,
                     delay_frames: 0u64,
@@ -493,25 +525,35 @@ pub layer AudioOutput.Alsa(move wake: AlsaWakeState): AudioOutput needs { AlsaRa
             } else if qrc == ALSA_ERR_UNDERRUN {
                 alsa_note_recovery(mut s)
                 s.last_reported_played
+            } else if qrc == ALSA_ERR_REPREPARED {
+                alsa_note_reprepared(mut s)
+                s.last_reported_played
             } else {
                 err_out = .Some(alsa_status_error(qrc))
                 return
             }
             let rc = AlsaRaw.discard(handle)
-            if rc != ALSA_OK && rc != ALSA_ERR_UNDERRUN {
+            if rc != ALSA_OK && rc != ALSA_ERR_UNDERRUN && rc != ALSA_ERR_REPREPARED {
                 err_out = .Some(alsa_status_error(rc))
                 return
             }
             if rc == ALSA_ERR_UNDERRUN {
                 s.underruns += 1u64
+            } else if rc == ALSA_ERR_REPREPARED {
+                alsa_note_reprepared(mut s)
+            }
+            let confirmed: u64 = if rc == ALSA_ERR_REPREPARED {
+                s.played_anchor
+            } else {
+                snapshot
             }
             s.paused = true
-            s.paused_snapshot = snapshot
-            s.played_anchor = snapshot
+            s.paused_snapshot = confirmed
+            s.played_anchor = confirmed
             s.window_frames = 0u64
             s.pause_needs_rebase = true
-            if snapshot > s.last_reported_played {
-                s.last_reported_played = snapshot
+            if confirmed > s.last_reported_played {
+                s.last_reported_played = confirmed
             }
         })
 
@@ -604,6 +646,9 @@ pub layer AudioOutput.Alsa(move wake: AlsaWakeState): AudioOutput needs { AlsaRa
                 alsa_note_recovery(mut s)
                 s.paused = false
                 s.pause_needs_rebase = false
+            } else if rc == ALSA_ERR_REPREPARED {
+                alsa_note_reprepared(mut s)
+                err_out = .Some(.Underrun)
             } else {
                 err_out = .Some(alsa_status_error(rc))
             }
@@ -632,25 +677,35 @@ pub layer AudioOutput.Alsa(move wake: AlsaWakeState): AudioOutput needs { AlsaRa
             } else if qrc == ALSA_ERR_UNDERRUN {
                 alsa_note_recovery(mut s)
                 s.last_reported_played
+            } else if qrc == ALSA_ERR_REPREPARED {
+                alsa_note_reprepared(mut s)
+                s.last_reported_played
             } else {
                 err_out = .Some(alsa_status_error(qrc))
                 return
             }
 
             let rc = AlsaRaw.discard(handle)
-            if rc != ALSA_OK && rc != ALSA_ERR_UNDERRUN {
+            if rc != ALSA_OK && rc != ALSA_ERR_UNDERRUN && rc != ALSA_ERR_REPREPARED {
                 err_out = .Some(alsa_status_error(rc))
                 return
             }
             if rc == ALSA_ERR_UNDERRUN {
                 s.underruns += 1u64
+            } else if rc == ALSA_ERR_REPREPARED {
+                alsa_note_reprepared(mut s)
             }
-            s.played_anchor = snapshot
+            let confirmed: u64 = if rc == ALSA_ERR_REPREPARED {
+                s.played_anchor
+            } else {
+                snapshot
+            }
+            s.played_anchor = confirmed
             s.window_frames = 0u64
             s.paused = false
             s.pause_needs_rebase = false
-            if snapshot > s.last_reported_played {
-                s.last_reported_played = snapshot
+            if confirmed > s.last_reported_played {
+                s.last_reported_played = confirmed
             }
         })
 

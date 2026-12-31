@@ -158,6 +158,7 @@ priv struct PlayerAudioState {
     pending_start_seq: Option<u64> = .None
     pending_resume_seq: Option<u64> = .None
     pending_replay_from: Option<u64> = .None
+    reprepare_rewind_pending: bool = false
     last_seen_underruns: u64 = 0u64
     query_timeout_slices: u32 = 0u32
     write_timeout_slices: u32 = 0u32
@@ -252,9 +253,19 @@ priv fn player_audio_record_position(
         live_delay,
     )
     if pos.underruns > st.last_seen_underruns {
+        if pos.delay_frames == 0u64 && pos.frames_played < st.ring.replay_cursor {
+            st.pending_replay_from = .Some(pos.frames_played)
+        }
+        st.reprepare_rewind_pending = false
         st.last_seen_underruns = pos.underruns
         player_bridge_note_underrun(bridge, pos, played, pos.frames_played, delay)
     } else {
+        if st.reprepare_rewind_pending
+            && pos.delay_frames == 0u64
+            && pos.frames_played < st.ring.replay_cursor {
+            st.pending_replay_from = .Some(pos.frames_played)
+        }
+        st.reprepare_rewind_pending = false
         player_bridge_note_position(bridge, pos, played, pos.frames_played, delay)
     }
 }
@@ -327,7 +338,7 @@ priv fn player_audio_timeout_slice(
     reply_ch: std.sync.Channel<PlayerAudioReply>,
     cmd_ch: std.sync.Channel<PlayerAudioCmd>,
     is_write: bool,
-) -> bool needs { bobine.audio.AudioOutput } {
+) -> bool needs { bobine.audio.AudioOutput, std.tasks.Tasks } {
     let slices: u32 = if is_write { st.write_timeout_slices } else { st.query_timeout_slices }
     if slices >= PLAYER_AUDIO_SUSPEND_MAX_SLICES {
         player_bridge_mark_device_lost(bridge)
@@ -356,7 +367,7 @@ priv fn player_audio_wait_cmd(
     reply_ch: std.sync.Channel<PlayerAudioReply>,
     cmd_ch: std.sync.Channel<PlayerAudioCmd>,
     wait_ns: u64,
-) needs { bobine.audio.AudioOutput } {
+) needs { bobine.audio.AudioOutput, std.tasks.Tasks } {
     match cmd_ch.recv_timeout(wait_ns) {
         .Ok(cmd) => player_audio_handle_cmd(mut st, bridge, reply_ch, cmd_ch, cmd)
         .Err(.Closed) => {
@@ -371,7 +382,7 @@ priv fn player_audio_query_position(
     bridge: std.sync.Shared<std.sync.Mutex<PlayerShared>>,
     reply_ch: std.sync.Channel<PlayerAudioReply>,
     cmd_ch: std.sync.Channel<PlayerAudioCmd>,
-) -> Option<bobine.audio.OutputPosition> needs { bobine.audio.AudioOutput } {
+) -> Option<bobine.audio.OutputPosition> needs { bobine.audio.AudioOutput, std.tasks.Tasks } {
     let pos_out: Option<bobine.audio.OutputPosition> = .None
     let attempts: u32 = 0u32
     while attempts < 4u32 && !st.stop {
@@ -392,6 +403,7 @@ priv fn player_audio_query_position(
                 attempts += 1u32
             }
             .Err(.Underrun) => {
+                st.reprepare_rewind_pending = true
                 player_audio_note_underrun(mut st, bridge)
                 attempts += 1u32
             }
@@ -414,14 +426,59 @@ priv fn player_audio_query_position(
     pos_out
 }
 
+@derive(Copy, Eq)
+priv enum AudioPauseRetry {
+    Applied
+    Cancelled
+    Failed
+}
+
+priv fn player_audio_wait_suspend_slice(
+    mut slices: u32,
+    bridge: std.sync.Shared<std.sync.Mutex<PlayerShared>>,
+) -> AudioPauseRetry needs { std.tasks.Tasks } {
+    if player_bridge_want_stop(bridge) || player_bridge_audio_stop(bridge) {
+        return .Cancelled
+    }
+    if slices >= PLAYER_AUDIO_SUSPEND_MAX_SLICES {
+        return .Failed
+    }
+    slices += 1u32
+    player_sleep_ns(PLAYER_AUDIO_SUSPEND_SLICE_NS)
+    if player_bridge_want_stop(bridge) || player_bridge_audio_stop(bridge) {
+        return .Cancelled
+    }
+    .Applied
+}
+
 priv fn player_audio_pause(
     mut st: PlayerAudioState,
     bridge: std.sync.Shared<std.sync.Mutex<PlayerShared>>,
     reply_ch: std.sync.Channel<PlayerAudioReply>,
     cmd_ch: std.sync.Channel<PlayerAudioCmd>,
     seq: u64,
-) needs { bobine.audio.AudioOutput } {
+) -> AudioPauseRetry needs { bobine.audio.AudioOutput, std.tasks.Tasks } {
+    let slices: u32 = 0u32
     let pause_result: Result<(), bobine.audio.AudioError> = try bobine.audio.AudioOutput.pause()
+    while pause_result is .Err(.Timeout) {
+        match player_audio_wait_suspend_slice(mut slices, bridge) {
+            .Applied => {
+                pause_result = try bobine.audio.AudioOutput.pause()
+            }
+            .Cancelled => {
+                st.stop = true
+                let _ = reply_ch.try_send(.PauseFailed { seq: seq })
+                return .Cancelled
+            }
+            .Failed => {
+                player_bridge_mark_device_lost(bridge)
+                st.device_failed = true
+                st.stop = true
+                let _ = reply_ch.try_send(.PauseFailed { seq: seq })
+                return .Failed
+            }
+        }
+    }
     match pause_result {
         .Ok(_) => {
             st.query_timeout_slices = 0u32
@@ -459,18 +516,21 @@ priv fn player_audio_pause(
                         delay_frames: pos.delay_frames
                         underruns: pos.underruns
                     })
+                    .Applied
                 }
                 .None => {
+                    if player_bridge_want_stop(bridge) || player_bridge_audio_stop(bridge) {
+                        st.stop = true
+                        let _ = reply_ch.try_send(.PauseFailed { seq: seq })
+                        return .Cancelled
+                    }
                     if !st.stop {
-                        if player_bridge_want_stop(bridge) || player_bridge_audio_stop(bridge) {
-                            st.stop = true
-                        } else {
-                            player_bridge_mark_device_lost(bridge)
-                            st.device_failed = true
-                            st.stop = true
-                        }
+                        player_bridge_mark_device_lost(bridge)
+                        st.device_failed = true
+                        st.stop = true
                     }
                     let _ = reply_ch.try_send(.PauseFailed { seq: seq })
+                    if st.device_failed { .Failed } else { .Cancelled }
                 }
             }
         }
@@ -480,22 +540,27 @@ priv fn player_audio_pause(
             st.device_failed = true
             st.stop = true
             let _ = reply_ch.try_send(.PauseFailed { seq: seq })
+            .Failed
         }
         .Err(.Interrupted) => {
             if player_bridge_want_stop(bridge) || player_bridge_audio_stop(bridge) {
                 st.stop = true
+                let _ = reply_ch.try_send(.PauseFailed { seq: seq })
+                .Cancelled
             } else {
                 player_bridge_mark_device_lost(bridge)
                 st.device_failed = true
                 st.stop = true
+                let _ = reply_ch.try_send(.PauseFailed { seq: seq })
+                .Failed
             }
-            let _ = reply_ch.try_send(.PauseFailed { seq: seq })
         }
         .Err(_) => {
             player_bridge_mark_device_lost(bridge)
             st.device_failed = true
             st.stop = true
             let _ = reply_ch.try_send(.PauseFailed { seq: seq })
+            .Failed
         }
     }
 }
@@ -506,8 +571,28 @@ priv fn player_audio_resume(
     reply_ch: std.sync.Channel<PlayerAudioReply>,
     cmd_ch: std.sync.Channel<PlayerAudioCmd>,
     seq: u64,
-) needs { bobine.audio.AudioOutput } {
+) -> AudioPauseRetry needs { bobine.audio.AudioOutput, std.tasks.Tasks } {
+    let slices: u32 = 0u32
     let resume_result: Result<(), bobine.audio.AudioError> = try bobine.audio.AudioOutput.resume()
+    while resume_result is .Err(.Timeout) {
+        match player_audio_wait_suspend_slice(mut slices, bridge) {
+            .Applied => {
+                resume_result = try bobine.audio.AudioOutput.resume()
+            }
+            .Cancelled => {
+                st.stop = true
+                let _ = reply_ch.try_send(.ResumeFailed { seq: seq })
+                return .Cancelled
+            }
+            .Failed => {
+                player_bridge_mark_device_lost(bridge)
+                st.device_failed = true
+                st.stop = true
+                let _ = reply_ch.try_send(.ResumeFailed { seq: seq })
+                return .Failed
+            }
+        }
+    }
     match resume_result {
         .Ok(_) => {
             st.paused = false
@@ -547,18 +632,21 @@ priv fn player_audio_resume(
                         st.pending_resume_seq = .Some(seq)
                         player_audio_flush_pending_replies(mut st, bridge, reply_ch)
                     }
+                    .Applied
                 }
                 .None => {
+                    if player_bridge_want_stop(bridge) || player_bridge_audio_stop(bridge) {
+                        st.stop = true
+                        let _ = reply_ch.try_send(.ResumeFailed { seq: seq })
+                        return .Cancelled
+                    }
                     if !st.stop {
-                        if player_bridge_want_stop(bridge) || player_bridge_audio_stop(bridge) {
-                            st.stop = true
-                        } else {
-                            player_bridge_mark_device_lost(bridge)
-                            st.device_failed = true
-                            st.stop = true
-                        }
+                        player_bridge_mark_device_lost(bridge)
+                        st.device_failed = true
+                        st.stop = true
                     }
                     let _ = reply_ch.try_send(.ResumeFailed { seq: seq })
+                    if st.device_failed { .Failed } else { .Cancelled }
                 }
             }
         }
@@ -568,22 +656,27 @@ priv fn player_audio_resume(
             st.device_failed = true
             st.stop = true
             let _ = reply_ch.try_send(.ResumeFailed { seq: seq })
+            .Failed
         }
         .Err(.Interrupted) => {
             if player_bridge_want_stop(bridge) || player_bridge_audio_stop(bridge) {
                 st.stop = true
+                let _ = reply_ch.try_send(.ResumeFailed { seq: seq })
+                .Cancelled
             } else {
                 player_bridge_mark_device_lost(bridge)
                 st.device_failed = true
                 st.stop = true
+                let _ = reply_ch.try_send(.ResumeFailed { seq: seq })
+                .Failed
             }
-            let _ = reply_ch.try_send(.ResumeFailed { seq: seq })
         }
         .Err(_) => {
             player_bridge_mark_device_lost(bridge)
             st.device_failed = true
             st.stop = true
             let _ = reply_ch.try_send(.ResumeFailed { seq: seq })
+            .Failed
         }
     }
 }
@@ -594,7 +687,7 @@ priv fn player_audio_handle_cmd(
     reply_ch: std.sync.Channel<PlayerAudioReply>,
     cmd_ch: std.sync.Channel<PlayerAudioCmd>,
     cmd: PlayerAudioCmd,
-) needs { bobine.audio.AudioOutput } {
+) needs { bobine.audio.AudioOutput, std.tasks.Tasks } {
     match cmd {
         .Stop => {
             st.stop = true
@@ -611,8 +704,8 @@ priv fn player_audio_handle_cmd(
             }
         }
         .Pause { seq: pause_seq } => {
-            if !st.paused {
-                player_audio_pause(mut st, bridge, reply_ch, cmd_ch, pause_seq)
+            let applied: bool = if !st.paused {
+                player_audio_pause(mut st, bridge, reply_ch, cmd_ch, pause_seq) is .Applied
             } else {
                 let _ = reply_ch.try_send(.Paused {
                     seq: pause_seq
@@ -620,14 +713,17 @@ priv fn player_audio_handle_cmd(
                     delay_frames: 0u64
                     underruns: st.last_seen_underruns
                 })
+                true
             }
             st.started = true
-            player_bridge_set_audio_paused(bridge, true)
+            if applied {
+                player_bridge_set_audio_paused(bridge, true)
+            }
         }
         .Resume { seq: resume_seq } => {
             st.started = true
-            if st.paused {
-                player_audio_resume(mut st, bridge, reply_ch, cmd_ch, resume_seq)
+            let applied: bool = if st.paused {
+                player_audio_resume(mut st, bridge, reply_ch, cmd_ch, resume_seq) is .Applied
             } else {
                 if !st.start_anchor_known {
                     player_bridge_note_temporary_anchor(bridge, st.target_ns)
@@ -638,8 +734,11 @@ priv fn player_audio_handle_cmd(
                     delay_frames: 0u64
                     underruns: st.last_seen_underruns
                 })
+                true
             }
-            player_bridge_set_audio_paused(bridge, false)
+            if applied {
+                player_bridge_set_audio_paused(bridge, false)
+            }
         }
     }
 }

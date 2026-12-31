@@ -719,7 +719,7 @@ private sessions leave saved state unchanged.
       whether GPU import is worth maintaining.
 - [ ] Run the allocation tests and [[#Benchmark recipe]] against mpv
       and VLC. Publish the machine configuration and observed results.
-- [ ] Stress-test suspend/resume, display switches, headphone unplugs,
+- [x] Stress-test suspend/resume, display switches, headphone unplugs,
       and repeated open/close cycles.
 - [ ] Run the full `0.1.0` compatibility matrix and publish failures.
 - [ ] Use Bobine as my only player for two weeks, logging and fixing
