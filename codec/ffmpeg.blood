@@ -13,6 +13,13 @@ priv const FFMPEG_ERR_BUF_SMALL: i32 = 9i32
 
 priv const FFMPEG_CODEC_H264: u32 = 0u32
 priv const FFMPEG_CODEC_AAC: u32 = 1u32
+priv const FFMPEG_CODEC_HEVC: u32 = 2u32
+priv const FFMPEG_CODEC_VP9: u32 = 3u32
+priv const FFMPEG_CODEC_AV1: u32 = 4u32
+priv const FFMPEG_CODEC_MJPEG: u32 = 5u32
+priv const FFMPEG_CODEC_MP3: u32 = 6u32
+priv const FFMPEG_CODEC_VORBIS: u32 = 7u32
+priv const FFMPEG_CODEC_OPUS: u32 = 8u32
 priv const FFMPEG_INITIAL_STR_CAP: u64 = 512u64
 
 @repr(transparent)
@@ -115,6 +122,7 @@ pub shareable extern service FfmpegRaw {
 
 priv struct FfmpegVideoSession {
     priv handle: Option<FfmpegHandle> = .None
+    priv codec: bobine.demux.VideoCodec = .H264
     priv drain_pending: bool = false
     priv container_matrix: Option<u64> = .None
     priv container_range: Option<u64> = .None
@@ -309,12 +317,34 @@ priv fn audio_frame_info_from_raw(raw: FfmpegAudioInfoRaw) -> AudioFrameInfo {
     }
 }
 
+priv fn ffmpeg_video_codec_kind(codec: bobine.demux.VideoCodec) -> u32 fails { DecoderError } {
+    match codec {
+        .H264 => FFMPEG_CODEC_H264
+        .Hevc => FFMPEG_CODEC_HEVC
+        .Vp9 => FFMPEG_CODEC_VP9
+        .Av1 => FFMPEG_CODEC_AV1
+        .Mjpeg => FFMPEG_CODEC_MJPEG
+        .Ffv1 | .Unknown => fail .UnsupportedFormat
+    }
+}
+
+priv fn ffmpeg_audio_codec_kind(codec: bobine.demux.AudioCodec) -> u32 fails { DecoderError } {
+    match codec {
+        .Aac => FFMPEG_CODEC_AAC
+        .Mp3 => FFMPEG_CODEC_MP3
+        .Vorbis => FFMPEG_CODEC_VORBIS
+        .Opus => FFMPEG_CODEC_OPUS
+        .Pcm { .. } | .Flac | .Unknown => fail .UnsupportedFormat
+    }
+}
+
 pub layer VideoDecoder.Ffmpeg: VideoDecoder needs { FfmpegRaw } {
     let state: std.sync.Shared<std.sync.Mutex<FfmpegVideoSession>> =
         std.sync.Shared.new_mutex<FfmpegVideoSession>(FfmpegVideoSession {})
     defer release_ffmpeg_video_session(move state)
 
     fn open(cfg: VideoDecoderConfig) fails { DecoderError } {
+        let codec_kind = ffmpeg_video_codec_kind(cfg.codec)?
         let err_out: Option<DecoderError> = .None
         std.sync.Shared.with_mutex<FfmpegVideoSession, ()>(state, |mut s: FfmpegVideoSession| {
             if s.handle.is_some() {
@@ -323,20 +353,15 @@ pub layer VideoDecoder.Ffmpeg: VideoDecoder needs { FfmpegRaw } {
             }
             let initial_extradata: Vec<u8> = cfg.extradata.clone()
             let extradata: [u8] = initial_extradata.view_of()
-            let tracker = H264ChromaTracker.from_avcc(extradata)
-            let lib_dir: [u8] = cfg.lib_dir
+            let tracker = if cfg.codec is .H264 {
+                H264ChromaTracker.from_avcc(extradata)
+            } else {
+                H264ChromaTracker.from_avcc([])
+            }
             let status: i32 = 0i32
             let opened = FfmpegRaw.open(
-                FFMPEG_CODEC_H264,
-                extradata,
-                cfg.width,
-                cfg.height,
-                cfg.timebase_num,
-                cfg.timebase_den,
-                0u32,
-                0u32,
-                lib_dir,
-                mut status,
+                codec_kind, extradata, cfg.width, cfg.height,
+                cfg.timebase_num, cfg.timebase_den, 0u32, 0u32, cfg.lib_dir, mut status,
             )
             let handle = match opened {
                 .Some(value) => value,
@@ -346,6 +371,7 @@ pub layer VideoDecoder.Ffmpeg: VideoDecoder needs { FfmpegRaw } {
                 }
             }
             s.handle = .Some(handle)
+            s.codec = cfg.codec
             s.drain_pending = false
             s.container_matrix = cfg.container_colour.matrix_coefficients
             s.container_range = cfg.container_colour.range
@@ -378,7 +404,9 @@ pub layer VideoDecoder.Ffmpeg: VideoDecoder needs { FfmpegRaw } {
             let rc = FfmpegRaw.send_packet(handle, data, pts, dts, has_pts, has_dts, is_key)
             if rc == FFMPEG_OK {
                 outcome = .Accepted
-                H264ChromaTracker.observe_packet(mut s.tracker, data, meta.pts_ns)
+                if s.codec is .H264 {
+                    H264ChromaTracker.observe_packet(mut s.tracker, data, meta.pts_ns)
+                }
             } else if rc == FFMPEG_AGAIN {
                 outcome = .NeedOutput
             } else if rc == FFMPEG_EOF {
@@ -459,16 +487,15 @@ pub layer VideoDecoder.Ffmpeg: VideoDecoder needs { FfmpegRaw } {
             }
             if rc == FFMPEG_OK {
                 let frame_pts: Option<i64> = if raw.has_pts != 0u8 { .Some(raw.pts) } else { .None }
-                let tracked = H264ChromaTracker.take_for_frame(mut s.tracker, frame_pts)
-                let bitstream_chroma = bitstream_chroma_from_tracked(tracked, raw.chroma)
+                let bitstream_chroma: Option<bobine.video.ChromaLocation> = if s.codec is .H264 {
+                    bitstream_chroma_from_tracked(H264ChromaTracker.take_for_frame(mut s.tracker, frame_pts), raw.chroma)
+                } else {
+                    match raw.chroma { 2u8 => .Some(.Center), 1u8 => .Some(.Left), _ => .None }
+                }
                 outcome = .Frame {
                     value: video_frame_info_from_raw(
-                        raw,
-                        s.container_matrix,
-                        s.container_range,
-                        s.container_chroma_horz,
-                        s.container_chroma_vert,
-                        bitstream_chroma,
+                        raw, s.container_matrix, s.container_range,
+                        s.container_chroma_horz, s.container_chroma_vert, bitstream_chroma,
                     ),
                 }
             } else if rc == FFMPEG_AGAIN {
@@ -522,8 +549,9 @@ pub layer VideoDecoder.Ffmpeg: VideoDecoder needs { FfmpegRaw } {
             let rc = FfmpegRaw.flush(handle)
             if rc == FFMPEG_OK {
                 s.drain_pending = false
-                let restored = H264ChromaTracker.from_avcc(s.initial_extradata.view_of())
-                s.tracker = restored
+                if s.codec is .H264 {
+                    s.tracker = H264ChromaTracker.from_avcc(s.initial_extradata.view_of())
+                }
             } else {
                 err_out = .Some(ffmpeg_status_error(rc))
             }
@@ -553,26 +581,17 @@ pub layer AudioDecoder.Ffmpeg: AudioDecoder needs { FfmpegRaw } {
     defer release_ffmpeg_audio_session(move state)
 
     fn open(cfg: AudioDecoderConfig) fails { DecoderError } {
+        let codec_kind = ffmpeg_audio_codec_kind(cfg.codec)?
         let err_out: Option<DecoderError> = .None
         std.sync.Shared.with_mutex<FfmpegAudioSession, ()>(state, |mut s: FfmpegAudioSession| {
             if s.handle.is_some() {
                 err_out = .Some(.InvalidConfig)
                 return
             }
-            let extradata: [u8] = cfg.extradata.view_of()
-            let lib_dir: [u8] = cfg.lib_dir
             let status: i32 = 0i32
             let opened = FfmpegRaw.open(
-                FFMPEG_CODEC_AAC,
-                extradata,
-                0u32,
-                0u32,
-                cfg.timebase_num,
-                cfg.timebase_den,
-                cfg.sample_rate,
-                cfg.channels,
-                lib_dir,
-                mut status,
+                codec_kind, cfg.extradata.view_of(), 0u32, 0u32,
+                cfg.timebase_num, cfg.timebase_den, cfg.sample_rate, cfg.channels, cfg.lib_dir, mut status,
             )
             let handle = match opened {
                 .Some(value) => value,

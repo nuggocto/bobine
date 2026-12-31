@@ -1,0 +1,439 @@
+namespace bobine.demux
+
+priv const AVI_FOURCC_RIFF: u32 = 0x52494646u32
+priv const AVI_FOURCC_AVI: u32 = 0x41564920u32
+priv const AVI_FOURCC_LIST: u32 = 0x4C495354u32
+priv const AVI_FOURCC_HDRL: u32 = 0x6864726Cu32
+priv const AVI_FOURCC_AVIH: u32 = 0x61766968u32
+priv const AVI_FOURCC_STRL: u32 = 0x7374726Cu32
+priv const AVI_FOURCC_STRH: u32 = 0x73747268u32
+priv const AVI_FOURCC_STRF: u32 = 0x73747266u32
+priv const AVI_FOURCC_MOVI: u32 = 0x6D6F7669u32
+priv const AVI_FOURCC_IDX1: u32 = 0x69647831u32
+priv const AVI_FOURCC_INFO: u32 = 0x494E464Fu32
+priv const AVI_FOURCC_REC: u32 = 0x72656320u32
+priv const AVI_FOURCC_VIDS: u32 = 0x76696473u32
+priv const AVI_FOURCC_AUDS: u32 = 0x61756473u32
+priv const AVI_FOURCC_MJPG: u32 = 0x4D4A5047u32
+priv const AVI_FOURCC_MJPG_LO: u32 = 0x6D6A7067u32
+priv const AVI_MAX_CHUNKS: u64 = 16_384u64
+priv const AVI_MAX_HEADER_BYTES: u64 = 4_194_304u64
+priv const AVI_MAX_IDX1_BYTES: u64 = 16_777_216u64
+priv const AVI_INDEX_ENTRY_BYTES: u64 = 32u64
+
+@derive(Copy, Eq)
+priv struct AviStreamMeta {
+    kind: TrackKind = .Other
+    scale: u32 = 1u32
+    rate: u32 = 1u32
+    length: u32 = 0u32
+    sample_size: u32 = 0u32
+    block_align: u16 = 0u16
+    sample_rate: u32 = 0u32
+    bits_per_sample: u16 = 0u16
+    channels: u16 = 0u16
+    width: u32 = 0u32
+    height: u32 = 0u32
+    supported: bool = false
+    track_number: u64 = 0u64
+    codec_id: CodecId = .Unsupported
+}
+
+@derive(Copy, Eq)
+priv struct AviIndexEntry {
+    stream_idx: u8
+    keyframe: bool
+    offset: u64
+    size: u32
+    pts_ns: i64
+    duration_ns: u64
+}
+
+priv fn avi_checked_add(a: u64, b: u64) -> u64 fails { DemuxError } {
+    std.u64.checked_add(a, b) catch {
+        std.Overflow { .. } => fail .OutOfBounds,
+    }
+}
+
+priv fn avi_checked_pts_i64(pts_ns: u64) -> i64 fails { DemuxError } {
+    if pts_ns > std.i64.MAX.to_u64() {
+        fail .TimestampOverflow
+    }
+    pts_ns.to_i64()
+}
+
+priv fn avi_charge_metadata(
+    mut charged: u64,
+    bytes: u64,
+    limits: DemuxLimits,
+) -> () fails { DemuxError } {
+    let next = std.u64.checked_add(charged, bytes) catch {
+        std.Overflow { .. } => fail .MetadataLimitExceeded,
+    }
+    if next > limits.max_metadata_bytes {
+        fail .MetadataLimitExceeded
+    }
+    charged = next
+}
+
+priv fn avi_check_depth(depth: u64, limits: DemuxLimits) -> () fails { DemuxError } {
+    if depth > limits.max_nesting {
+        fail .NestingLimitExceeded
+    }
+}
+
+priv fn avi_read_exact(
+    offset: u64,
+    len: u64,
+    mut buf: std.bytes.Bytes,
+) -> () needs { bobine.io.MediaReader } fails { DemuxError } {
+    bobine.io.read_exact(offset, len, mut buf) catch {
+        bobine.io.MediaIoError.UnexpectedEof => fail .Truncated
+        bobine.io.MediaIoError.OutOfBounds => fail .Truncated
+        err => fail .Io { err: err },
+    }
+}
+
+priv fn avi_ticks_to_ns(count: u64, scale: u32, rate: u32) -> u64 fails { DemuxError } {
+    if rate == 0u32 {
+        fail .TimestampOverflow
+    }
+    let scaled = std.u64.checked_mul(count, scale.to_u64()) catch {
+        std.Overflow { .. } => fail .TimestampOverflow,
+    }
+    let prod = std.u64.mul_wide(scaled, 1_000_000_000u64)
+    let denom: u64 = rate.to_u64()
+    if prod.hi >= denom {
+        fail .TimestampOverflow
+    }
+    let (q, _r) = std.u64.div_rem_wide(prod, denom) catch {
+        _ => fail .TimestampOverflow,
+    }
+    q
+}
+
+priv fn avi_build_pcm_private(channels: u16, sample_rate: u32, bits: u16, block_align: u16) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(12u64)
+    b.push_byte(0u8)
+    b.push_byte(bits.to_u8())
+    b.push_u16_le(channels)
+    b.push_u32_le(sample_rate)
+    b.push_u16_le(block_align)
+    b.push_u16_le(bits)
+    b.into_vec()
+}
+
+priv fn avi_parse_stream_list(
+    raw: [u8],
+    limits: DemuxLimits,
+    track_number: u64,
+    depth: u64,
+) -> (AviStreamMeta, Option<TrackInfo>) fails { DemuxError } {
+    avi_check_depth(depth, limits)?
+    let meta = AviStreamMeta { track_number: track_number }
+    let has_strh: bool = false
+    let has_strf: bool = false
+    let pos: u64 = 0u64
+    let chunks: u64 = 0u64
+
+    while pos + 8u64 <= raw.len() && chunks < AVI_MAX_CHUNKS {
+        chunks += 1u64
+        let id: u32 = std.bytes.load_u32_be(raw, pos)
+        let size: u64 = std.bytes.load_u32_le(raw, pos + 4u64).to_u64()
+        let start: u64 = pos + 8u64
+        if size > raw.len() - start {
+            fail .Truncated
+        }
+        let payload: [u8] = raw[start..start + size]
+
+        if id == AVI_FOURCC_LIST {
+            avi_check_depth(depth + 1u64, limits)?
+        } else if id == AVI_FOURCC_STRH && payload.len() >= 48u64 {
+            let fcc_type: u32 = std.bytes.load_u32_be(payload, 0u64)
+            let scale: u32 = std.bytes.load_u32_le(payload, 20u64)
+            let rate: u32 = std.bytes.load_u32_le(payload, 24u64)
+            let length: u32 = std.bytes.load_u32_le(payload, 32u64)
+            let sample_size: u32 = std.bytes.load_u32_le(payload, 44u64)
+            if scale == 0u32 || rate == 0u32 {
+                fail .InvalidElement
+            }
+            meta.scale = scale
+            meta.rate = rate
+            meta.length = length
+            meta.sample_size = sample_size
+            if fcc_type == AVI_FOURCC_VIDS {
+                meta.kind = .Video
+            } else if fcc_type == AVI_FOURCC_AUDS {
+                meta.kind = .Audio
+            }
+            has_strh = true
+        } else if id == AVI_FOURCC_STRF && has_strh {
+            if meta.kind is .Video && payload.len() >= 40u64 {
+                let w_i32: i32 = std.bytes.load_i32_le(payload, 4u64)
+                let h_i32: i32 = std.bytes.load_i32_le(payload, 8u64)
+                let comp_be: u32 = std.bytes.load_u32_be(payload, 16u64)
+                // Reject i32::MIN before unsigned_abs so top-down heights never trap.
+                if w_i32 <= 0i32 || h_i32 == 0i32 || h_i32 == std.i32.MIN {
+                    fail .InvalidDimensions
+                }
+                let w: u32 = w_i32.to_u32()
+                let h: u32 = std.i32.unsigned_abs(h_i32)
+                if w > limits.max_video_dim || h > limits.max_video_dim {
+                    fail .DimensionsTooLarge
+                }
+                meta.width = w
+                meta.height = h
+                if comp_be == AVI_FOURCC_MJPG || comp_be == AVI_FOURCC_MJPG_LO {
+                    meta.supported = true
+                    meta.codec_id = .Mjpeg
+                }
+                has_strf = true
+            } else if meta.kind is .Audio && payload.len() >= 16u64 {
+                let fmt_tag: u16 = std.bytes.load_u16_le(payload, 0u64)
+                let channels: u16 = std.bytes.load_u16_le(payload, 2u64)
+                let sr: u32 = std.bytes.load_u32_le(payload, 4u64)
+                let block_align: u16 = std.bytes.load_u16_le(payload, 12u64)
+                let bits: u16 = std.bytes.load_u16_le(payload, 14u64)
+                if fmt_tag == 1u16
+                    && (channels == 1u16 || channels == 2u16)
+                    && sr >= 8_000u32 && sr <= 384_000u32
+                    && (bits == 8u16 || bits == 16u16 || bits == 24u16 || bits == 32u16)
+                    && block_align.to_u32() == channels.to_u32() * (bits.to_u32() / 8u32) {
+                    meta.channels = channels
+                    meta.sample_rate = sr
+                    meta.bits_per_sample = bits
+                    meta.block_align = block_align
+                    meta.supported = true
+                    meta.codec_id = .Pcm
+                }
+                has_strf = true
+            }
+        }
+
+        let step: u64 = size + (size & 1u64)
+        if step > raw.len() - start {
+            break
+        }
+        pos = start + step
+    }
+
+    if !has_strh || !has_strf || !meta.supported {
+        return (meta, .None)
+    }
+    if meta.kind is .Video {
+        let frame_dur_ns: u64 = avi_ticks_to_ns(1u64, meta.scale, meta.rate)?
+        let track = TrackInfo {
+            track_number: track_number
+            kind: .Video
+            codec_id: .Mjpeg
+            codec_id_str: "MJPG"
+            video_codec: .Mjpeg
+            codec_private: []
+            default_duration_ns: if frame_dur_ns > 0u64 { .Some(frame_dur_ns) } else { .None }
+            video: .Some(VideoTrackInfo {
+                pixel_width: meta.width
+                pixel_height: meta.height
+            })
+        }
+        (meta, .Some(track))
+    } else {
+        let desc = avi_build_pcm_private(meta.channels, meta.sample_rate, meta.bits_per_sample, meta.block_align)
+        let track = TrackInfo {
+            track_number: track_number
+            kind: .Audio
+            codec_id: .Pcm
+            codec_id_str: "pcm"
+            audio_codec: .Pcm { bits_per_sample: meta.bits_per_sample, is_float: false }
+            codec_private: desc
+            audio: .Some(AudioTrackInfo {
+                sample_rate: meta.sample_rate.to_f64()
+                channels: meta.channels.to_u32()
+                bit_depth: .Some(meta.bits_per_sample.to_u32())
+                timestamp_scale_ns: .Some(1u64)
+            })
+        }
+        (meta, .Some(track))
+    }
+}
+
+priv fn avi_parse_hdrl(
+    raw: [u8],
+    limits: DemuxLimits,
+    depth: u64,
+) -> (Vec<AviStreamMeta>, Vec<TrackInfo>, Option<u64>) fails { DemuxError } {
+    avi_check_depth(depth, limits)?
+    let streams: Vec<AviStreamMeta> = []
+    let tracks: Vec<TrackInfo> = []
+    let avih_dur_ns: Option<u64> = .None
+    let pos: u64 = 0u64
+    let chunks: u64 = 0u64
+
+    while pos + 8u64 <= raw.len() && chunks < AVI_MAX_CHUNKS {
+        chunks += 1u64
+        let id: u32 = std.bytes.load_u32_be(raw, pos)
+        let size: u64 = std.bytes.load_u32_le(raw, pos + 4u64).to_u64()
+        let start: u64 = pos + 8u64
+        if size > raw.len() - start {
+            fail .Truncated
+        }
+        if id == AVI_FOURCC_AVIH && size >= 40u64 {
+            let us_per_frame: u64 = std.bytes.load_u32_le(raw, start).to_u64()
+            let total_frames: u64 = std.bytes.load_u32_le(raw, start + 16u64).to_u64()
+            if us_per_frame > 0u64 && total_frames > 0u64 {
+                let us = std.u64.checked_mul(us_per_frame, total_frames) catch {
+                    std.Overflow { .. } => fail .TimestampOverflow,
+                }
+                let ns = std.u64.checked_mul(us, 1_000u64) catch {
+                    std.Overflow { .. } => fail .TimestampOverflow,
+                }
+                avih_dur_ns = .Some(ns)
+            }
+        } else if id == AVI_FOURCC_LIST && size >= 4u64 {
+            avi_check_depth(depth + 1u64, limits)?
+            let list_type: u32 = std.bytes.load_u32_be(raw, start)
+            if list_type == AVI_FOURCC_STRL {
+                if streams.len() >= limits.max_tracks {
+                    fail .TooManyTracks
+                }
+                let track_num: u64 = streams.len() + 1u64
+                let (meta, track_opt) = avi_parse_stream_list(
+                    raw[start + 4u64..start + size], limits, track_num, depth + 1u64,
+                )?
+                streams.push(meta)
+                if track_opt is .Some(t) {
+                    tracks.push(t)
+                }
+            }
+        }
+        let step: u64 = size + (size & 1u64)
+        if step > raw.len() - start {
+            break
+        }
+        pos = start + step
+    }
+    (streams, tracks, avih_dur_ns)
+}
+
+priv fn avi_parse_stream_chunk_id(id: u32) -> Option<u8> {
+    let d0: u32 = (id >> 24u32) & 0xFFu32
+    let d1: u32 = (id >> 16u32) & 0xFFu32
+    if d0 < 0x30u32 || d0 > 0x39u32 || d1 < 0x30u32 || d1 > 0x39u32 {
+        return .None
+    }
+    let idx: u8 = ((d0 - 0x30u32) * 10u32 + (d1 - 0x30u32)).to_u8()
+    let t0: u32 = (id >> 8u32) & 0xFFu32
+    let t1: u32 = id & 0xFFu32
+    // Match dc (compressed video), db (uncompressed video), and wb (audio).
+    let is_media: bool = (t0 == 0x64u32 && (t1 == 0x63u32 || t1 == 0x62u32))
+        || (t0 == 0x77u32 && t1 == 0x62u32)
+    if is_media { .Some(idx) } else { .None }
+}
+
+priv fn avi_parse_idx1(
+    raw: [u8],
+    movi_list_offset: u64,
+    movi_data_start: u64,
+    movi_end: u64,
+    streams: [AviStreamMeta],
+    limits: DemuxLimits,
+    mut metadata_charged: u64,
+) -> Vec<AviIndexEntry> needs { bobine.io.MediaReader } fails { DemuxError } {
+    let count: u64 = raw.len() / 16u64
+    if count > limits.max_cues {
+        fail .MetadataLimitExceeded
+    }
+
+    // Detect whether idx1 offsets are movi-list-relative or file-absolute within movi.
+    let use_movi_rel: bool = true
+    if count > 0u64 {
+        let probe_id: u32 = std.bytes.load_u32_be(raw, 0u64)
+        let probe_off: u64 = std.bytes.load_u32_le(raw, 8u64).to_u64()
+        let rel_abs: u64 = avi_checked_add(movi_list_offset, probe_off)?
+        let tmp = std.bytes.Bytes.with_capacity(8u64)
+        let matched_rel: bool = false
+        if rel_abs >= movi_data_start && rel_abs + 8u64 <= movi_end {
+            if (try bobine.io.read_exact(rel_abs, 4u64, mut tmp)) is .Ok(_) {
+                matched_rel = std.bytes.load_u32_be(tmp.view_of(), 0u64) == probe_id
+            }
+        }
+        if !matched_rel && probe_off >= movi_data_start && probe_off + 8u64 <= movi_end {
+            if (try bobine.io.read_exact(probe_off, 4u64, mut tmp)) is .Ok(_) {
+                if std.bytes.load_u32_be(tmp.view_of(), 0u64) == probe_id {
+                    use_movi_rel = false
+                }
+            }
+        }
+    }
+
+    let video_counts: Vec<u64> = Vec.filled(streams.len(), 0u64)
+    let audio_bytes: Vec<u64> = Vec.filled(streams.len(), 0u64)
+    let out: Vec<AviIndexEntry> = []
+    let hdr_tmp = std.bytes.Bytes.with_capacity(8u64)
+
+    for i in 0u64..count {
+        let base: u64 = i * 16u64
+        let ckid: u32 = std.bytes.load_u32_be(raw, base)
+        let flags: u32 = std.bytes.load_u32_le(raw, base + 4u64)
+        let off_raw: u64 = std.bytes.load_u32_le(raw, base + 8u64).to_u64()
+        let size: u32 = std.bytes.load_u32_le(raw, base + 12u64)
+        if ckid == AVI_FOURCC_REC {
+            continue
+        }
+        let header_pos: u64 = if use_movi_rel {
+            avi_checked_add(movi_list_offset, off_raw)?
+        } else {
+            off_raw
+        }
+        let payload_pos: u64 = avi_checked_add(header_pos, 8u64)?
+        let payload_end: u64 = avi_checked_add(payload_pos, size.to_u64())?
+        if header_pos < movi_data_start || payload_end > movi_end {
+            fail .OutOfBounds
+        }
+        avi_read_exact(header_pos, 8u64, mut hdr_tmp)?
+        let hraw: [u8] = hdr_tmp.view_of()
+        let actual_id: u32 = std.bytes.load_u32_be(hraw, 0u64)
+        let actual_size: u32 = std.bytes.load_u32_le(hraw, 4u64)
+        if actual_id != ckid || actual_size != size {
+            fail .InvalidElement
+        }
+
+        let .Some(sidx) = avi_parse_stream_chunk_id(ckid) else { continue }
+        let sidx_u: u64 = sidx.to_u64()
+        if sidx_u >= streams.len() || !streams[sidx_u].supported {
+            continue
+        }
+        if size.to_u64() > limits.max_packet_bytes {
+            fail .PacketTooLarge
+        }
+
+        let st = streams[sidx_u]
+        let pts_ns: u64 = 0u64
+        let dur_ns: u64 = 0u64
+        if st.kind is .Video {
+            let fnum: u64 = video_counts[sidx_u]
+            video_counts[sidx_u] = fnum + 1u64
+            pts_ns = avi_ticks_to_ns(fnum, st.scale, st.rate)?
+            dur_ns = avi_ticks_to_ns(1u64, st.scale, st.rate)?
+        } else {
+            let ab: u64 = audio_bytes[sidx_u]
+            audio_bytes[sidx_u] = ab + size.to_u64()
+            let align: u64 = st.block_align.to_u64()
+            let samples_before: u64 = if align > 0u64 { ab / align } else { 0u64 }
+            let samples_len: u64 = if align > 0u64 { size.to_u64() / align } else { 0u64 }
+            pts_ns = samples_to_ns_checked(samples_before, st.sample_rate)?
+            dur_ns = samples_to_ns_checked(samples_len, st.sample_rate)?
+        }
+        let pts_i64: i64 = avi_checked_pts_i64(pts_ns)?
+        let kf: bool = (flags & 0x10u32) != 0u32 || st.codec_id is .Mjpeg || st.codec_id is .Pcm
+        avi_charge_metadata(mut metadata_charged, AVI_INDEX_ENTRY_BYTES, limits)?
+        out.push(AviIndexEntry {
+            stream_idx: sidx
+            keyframe: kf
+            offset: payload_pos
+            size: size
+            pts_ns: pts_i64
+            duration_ns: dur_ns
+        })
+    }
+    out
+}

@@ -1,0 +1,323 @@
+namespace bobine.pipeline
+
+priv const FMT_HEVC_AAC_MKV: str = "fixtures/reference-hevc-aac.mkv"
+priv const FMT_VP9_OPUS_WEBM: str = "fixtures/reference-vp9-opus.webm"
+priv const FMT_AV1_OPUS_WEBM: str = "fixtures/reference-av1-opus.webm"
+priv const FMT_MJPEG_PCM_AVI: str = "fixtures/reference-mjpeg-pcm.avi"
+priv const FMT_FFV1_PCM_MKV: str = "fixtures/reference-ffv1-pcm.mkv"
+priv const FMT_STEREO_MP3: str = "fixtures/reference-stereo.mp3"
+priv const FMT_STEREO_OGG: str = "fixtures/reference-stereo.ogg"
+priv const FMT_STEREO_OPUS: str = "fixtures/reference-stereo.opus"
+
+priv fn fmt_assert_av_eof(
+    path: str,
+    lib_dir: str,
+    expected_format: bobine.demux.ContainerFormat,
+    expected_video: bobine.demux.VideoCodec,
+    expected_audio: bobine.demux.AudioCodec,
+) -> PlayerReport needs {
+    std.os.Libc, std.sys.Stdio, std.sys.Fs, std.sys.Clock,
+    ui.WindowHost, std.tasks.Tasks, std.sys.HostTelemetry,
+    bobine.codec.FfmpegRaw,
+} fails { PlayerError } {
+    let report = run_player_fake_headless(PlayerConfig {
+        path: std.path.OsPath.from_str(path)
+        ffmpeg_lib_dir: lib_dir.clone()
+        private_mode: true
+        headless: true
+        play_to_end: true
+    })?
+    assert report.has_film
+    assert report.has_video
+    assert report.has_audio
+    assert report.format == expected_format
+    assert report.video_codec == expected_video
+    assert report.audio_codec == expected_audio
+    assert report.video_eof
+    assert report.audio_eof
+    assert report.reached_ended
+    assert report.end_advances == 1u64
+    assert report.frames_decoded == 36u64
+    assert report.frames_rendered > 0u64
+    assert report.audio_frames_played > 0u64
+    assert report.underruns == 0u64
+    assert !report.audio_interrupted
+    assert !report.silent_fallback
+    assert report.sync_verdict is .WithinTarget
+    report
+}
+
+priv fn fmt_assert_av_seek(
+    path: str,
+    lib_dir: str,
+) needs {
+    std.os.Libc, std.sys.Stdio, std.sys.Fs, std.sys.Clock,
+    ui.WindowHost, std.tasks.Tasks, std.sys.HostTelemetry,
+    bobine.codec.FfmpegRaw,
+} fails { PlayerError } {
+    let report = run_player_fake_headless(PlayerConfig {
+        path: std.path.OsPath.from_str(path)
+        ffmpeg_lib_dir: lib_dir.clone()
+        private_mode: true
+        headless: true
+        pause_at_ms: 120u64
+        pause_ms: 200u64
+        seek_at_ms: 180u64
+        seek_target_ns: .Some(950_000_000i64)
+        second_seek_at_ms: 420u64
+        second_seek_target_ns: .Some(250_000_000i64)
+        duration_ms: 850u64
+    })?
+    assert report.seeks_completed >= 2u64
+    assert report.paused_ms >= 80u64
+    assert report.frames_rendered > 0u64
+    assert report.audio_frames_played > 0u64
+    assert report.underruns == 0u64
+    assert !report.audio_interrupted
+    assert !report.silent_fallback
+}
+
+priv fn fmt_assert_audio_eof_and_seek(
+    path: str,
+    lib_dir: str,
+    expected_format: bobine.demux.ContainerFormat,
+    expected_codec: bobine.demux.AudioCodec,
+    expected_title: str,
+    expected_artist: str,
+    expected_album: str,
+) -> PlayerReport needs {
+    std.os.Libc, std.sys.Stdio, std.sys.Fs, std.sys.Clock,
+    ui.WindowHost, std.tasks.Tasks, std.sys.HostTelemetry,
+    bobine.codec.FfmpegRaw,
+} fails { PlayerError } {
+    let eof = run_player_fake_headless(PlayerConfig {
+        path: std.path.OsPath.from_str(path)
+        ffmpeg_lib_dir: lib_dir.clone()
+        private_mode: true
+        headless: true
+        play_to_end: true
+    })?
+    assert eof.has_film
+    assert !eof.has_video
+    assert eof.has_audio
+    assert eof.format == expected_format
+    assert eof.audio_codec == expected_codec
+    assert eof.media_title == expected_title
+    assert eof.media_artist == expected_artist
+    assert eof.media_album == expected_album
+    assert eof.video_eof
+    assert eof.audio_eof
+    assert eof.reached_ended
+    assert eof.end_advances == 1u64
+    assert eof.frames_rendered == 0u64
+    assert eof.audio_frames_played > 0u64
+    assert eof.underruns == 0u64
+    assert !eof.audio_interrupted
+    assert !eof.silent_fallback
+
+    let seeked = run_player_fake_headless(PlayerConfig {
+        path: std.path.OsPath.from_str(path)
+        ffmpeg_lib_dir: lib_dir.clone()
+        private_mode: true
+        headless: true
+        pause_at_ms: 120u64
+        pause_ms: 200u64
+        seek_at_ms: 180u64
+        seek_target_ns: .Some(900_000_000i64)
+        second_seek_at_ms: 420u64
+        second_seek_target_ns: .Some(200_000_000i64)
+        duration_ms: 850u64
+    })?
+    assert !seeked.has_video
+    assert seeked.seeks_completed >= 2u64
+    assert seeked.paused_ms >= 80u64
+    assert seeked.audio_frames_played > 0u64
+    assert seeked.underruns == 0u64
+    assert !seeked.audio_interrupted
+    assert !seeked.silent_fallback
+    eof
+}
+
+@timeout(ms: 20000)
+test "live FFV1 and PCM Matroska plays to EOF and seeks with zero FFmpeg" {
+    provide {
+        std.os.Libc, std.sys.Stdio.Null, std.sys.SystemFs,
+        std.sys.Clock.Live, ui.WindowHost, std.tasks.PoolTasks,
+        std.sys.HostTelemetry.Live, bobine.codec.FfmpegRaw,
+    } {
+        let eof = fmt_assert_av_eof(
+            FMT_FFV1_PCM_MKV,
+            "",
+            .Mkv,
+            .Ffv1,
+            .Pcm { bits_per_sample: 16u16, is_float: false },
+        )?
+        assert eof.audio_frames_played == 72_000u64
+        fmt_assert_av_seek(FMT_FFV1_PCM_MKV, "")?
+    }
+}
+
+@timeout(ms: 25000)
+test "live HEVC AAC MKV, VP9 Opus WebM, AV1 Opus WebM, and MJPEG PCM AVI play and seek" {
+    provide {
+        std.os.Libc, std.sys.Stdio.Null, std.sys.SystemFs,
+        std.sys.SystemEnv, std.sys.Clock.Live,
+        ui.WindowHost, std.tasks.PoolTasks,
+        std.sys.HostTelemetry.Live, bobine.codec.FfmpegRaw,
+    } {
+        let env_dir: str = player_test_env_lib_dir()
+        if env_dir.len() == 0u64 {
+            assert env_dir.len() == 0u64
+        } else {
+            let _ = fmt_assert_av_eof(FMT_HEVC_AAC_MKV, env_dir, .Mkv, .Hevc, .Aac)?
+            fmt_assert_av_seek(FMT_HEVC_AAC_MKV, env_dir)?
+
+            let _ = fmt_assert_av_eof(FMT_VP9_OPUS_WEBM, env_dir, .Webm, .Vp9, .Opus)?
+            fmt_assert_av_seek(FMT_VP9_OPUS_WEBM, env_dir)?
+
+            let _ = fmt_assert_av_eof(FMT_AV1_OPUS_WEBM, env_dir, .Webm, .Av1, .Opus)?
+            fmt_assert_av_seek(FMT_AV1_OPUS_WEBM, env_dir)?
+
+            let avi = fmt_assert_av_eof(
+                FMT_MJPEG_PCM_AVI,
+                env_dir,
+                .Avi,
+                .Mjpeg,
+                .Pcm { bits_per_sample: 16u16, is_float: false },
+            )?
+            assert avi.audio_frames_played == 72_000u64
+            fmt_assert_av_seek(FMT_MJPEG_PCM_AVI, env_dir)?
+        }
+    }
+}
+
+@timeout(ms: 25000)
+test "live MP3, Ogg Vorbis, and Ogg Opus play to EOF with tags, Opus pre-skip, and seeking" {
+    provide {
+        std.os.Libc, std.sys.Stdio.Null, std.sys.SystemFs,
+        std.sys.SystemEnv, std.sys.Clock.Live,
+        ui.WindowHost, std.tasks.PoolTasks,
+        std.sys.HostTelemetry.Live, bobine.codec.FfmpegRaw,
+    } {
+        let env_dir: str = player_test_env_lib_dir()
+        if env_dir.len() == 0u64 {
+            assert env_dir.len() == 0u64
+        } else {
+            let _ = fmt_assert_audio_eof_and_seek(
+                FMT_STEREO_MP3,
+                env_dir,
+                .Mp3,
+                .Mp3,
+                "Bobine Reference MP3",
+                "Bobine CC0",
+                "Format Fixtures",
+            )?
+            let _ = fmt_assert_audio_eof_and_seek(
+                FMT_STEREO_OGG,
+                env_dir,
+                .Ogg,
+                .Vorbis,
+                "Bobine Reference Ogg Vorbis",
+                "Bobine CC0",
+                "Format Fixtures",
+            )?
+            let opus = fmt_assert_audio_eof_and_seek(
+                FMT_STEREO_OPUS,
+                env_dir,
+                .Ogg,
+                .Opus,
+                "Bobine Reference Ogg Opus",
+                "Bobine CC0",
+                "Format Fixtures",
+            )?
+            // 1.5 s at 48 kHz after trimming Opus pre_skip (312) and EOS discard_padding (648).
+            assert opus.audio_frames_played == 72_000u64
+        }
+    }
+}
+
+@timeout(ms: 20000)
+test "live mixed format queue transitions across FFV1 MKV, Ogg Opus, and VP9 WebM" {
+    provide {
+        std.os.Libc, std.sys.Stdio.Null, std.sys.SystemFs,
+        std.sys.SystemEnv, std.sys.Clock.Live,
+        ui.WindowHost, std.tasks.PoolTasks,
+        std.sys.HostTelemetry.Live, bobine.codec.FfmpegRaw,
+    } {
+        let env_dir: str = player_test_env_lib_dir()
+        if env_dir.len() == 0u64 {
+            assert env_dir.len() == 0u64
+        } else {
+            let report = run_player_fake_headless(PlayerConfig {
+                path: std.path.OsPath.from_str(FMT_FFV1_PCM_MKV)
+                queue_paths: [
+                    std.path.OsPath.from_str(FMT_FFV1_PCM_MKV),
+                    std.path.OsPath.from_str(FMT_STEREO_OPUS),
+                    std.path.OsPath.from_str(FMT_VP9_OPUS_WEBM),
+                ]
+                auto_advance: true
+                no_resume: true
+                ffmpeg_lib_dir: env_dir
+                private_mode: true
+                headless: true
+                play_to_end: true
+            })?
+            assert report.has_film
+            assert report.has_video
+            assert report.format is .Webm
+            assert report.video_codec is .Vp9
+            assert report.audio_codec is .Opus
+            assert report.reached_ended
+            assert report.end_advances == 3u64
+            assert report.frames_rendered > 0u64
+            assert report.audio_frames_played > 0u64
+            assert report.underruns == 0u64
+            assert !report.audio_interrupted
+            assert !report.silent_fallback
+        }
+    }
+}
+
+test "audio-only spec line formats MP3, Ogg Vorbis, and Ogg Opus cleanly" {
+    let mp3 = player_controls_test_state()
+    mp3.format = .Mp3
+    mp3.audio_codec = .Mp3
+    mp3.audio_sample_rate = 48_000u32
+    mp3.active_audio_track = .Some(1u64)
+    mp3.available_audio_tracks = [PlayerAudioTrackInfo {
+        track_number: 1u64
+        audio_codec: .Mp3
+        sample_rate: 48_000u32
+        channels: 2u16
+        codec_private: []
+    }]
+    assert player_audio_spec_line(mp3) == "MP3 · 48 kHz · Stereo"
+
+    let vorbis = player_controls_test_state()
+    vorbis.format = .Ogg
+    vorbis.audio_codec = .Vorbis
+    vorbis.audio_sample_rate = 48_000u32
+    vorbis.active_audio_track = .Some(1u64)
+    vorbis.available_audio_tracks = [PlayerAudioTrackInfo {
+        track_number: 1u64
+        audio_codec: .Vorbis
+        sample_rate: 48_000u32
+        channels: 2u16
+        codec_private: []
+    }]
+    assert player_audio_spec_line(vorbis) == "Ogg Vorbis · 48 kHz · Stereo"
+
+    let opus = player_controls_test_state()
+    opus.format = .Ogg
+    opus.audio_codec = .Opus
+    opus.audio_sample_rate = 48_000u32
+    opus.active_audio_track = .Some(1u64)
+    opus.available_audio_tracks = [PlayerAudioTrackInfo {
+        track_number: 1u64
+        audio_codec: .Opus
+        sample_rate: 48_000u32
+        channels: 2u16
+        codec_private: []
+    }]
+    assert player_audio_spec_line(opus) == "Ogg Opus · 48 kHz · Stereo"
+}

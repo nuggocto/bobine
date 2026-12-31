@@ -1,0 +1,566 @@
+namespace bobine.demux
+
+priv const MP3_READ_BUF_BYTES: u64 = 65_536u64
+priv const MP3_SYNC_SCAN_LIMIT: u64 = 131_072u64
+priv const MP3_PREROLL_FRAMES: u64 = 16u64
+priv const MP3_MAX_ANCHORS: u64 = 4_096u64
+// mp3float synthesis filterbank delay used to align LAME encoder delay/padding.
+priv const MP3_DECODER_DELAY_SAMPLES: u64 = 529u64
+
+@derive(Copy, Eq)
+priv struct Mp3FrameAnchor {
+    frame_index: u64
+    byte_offset: u64
+}
+
+pub struct Mp3Demuxer {
+    priv limits: DemuxLimits
+    priv metadata_charged: u64
+    priv info: ContainerInfo
+    priv track: TrackInfo
+    priv header: Mp3FrameHeader
+    priv audio_start: u64
+    priv audio_end: u64
+    priv total_frames: u64
+    priv total_samples: u64
+    priv tail_padding_samples: u64
+    priv current_pos: u64
+    priv current_frame: u64
+    priv anchors: Vec<Mp3FrameAnchor>
+    priv max_anchors: u64
+    priv anchor_stride: u64
+    priv indexed_pos: u64
+    priv indexed_frame: u64
+    priv buf: std.bytes.Bytes
+    priv io_tmp: std.bytes.Bytes
+    priv buf_file_pos: u64
+    priv buf_pos: u64
+    priv eof: bool
+}
+
+priv fn mp3_has_id3v1_footer(file_len: u64, min_off: u64) -> bool needs { bobine.io.MediaReader } {
+    if file_len < 128u64 || file_len - 128u64 < min_off {
+        return false
+    }
+    let tail = std.bytes.Bytes.with_capacity(3u64)
+    let res = try bobine.io.read_exact(file_len - 128u64, 3u64, mut tail)
+    if res is .Err(_) {
+        return false
+    }
+    let r: [u8] = tail.view_of()
+    r.len() == 3u64 && r[0u64] == 0x54u8 && r[1u64] == 0x41u8 && r[2u64] == 0x47u8
+}
+
+priv fn mp3_find_sync_in(
+    raw: [u8],
+    start: u64,
+    require_next: bool,
+    match_sr: u32,
+) -> Option<(u64, Mp3FrameHeader)> {
+    let pos: u64 = start
+    while pos + 4u64 <= raw.len() {
+        if raw[pos] == 0xFFu8 && (raw[pos + 1u64] & 0xE0u8) == 0xE0u8 {
+            if mp3_parse_frame_header(raw, pos) is .Some(hdr) {
+                if match_sr == 0u32 || hdr.sample_rate == match_sr {
+                    let next_off: u64 = pos + hdr.frame_len
+                    if next_off <= raw.len() {
+                        if !require_next || next_off + 4u64 > raw.len() {
+                            return .Some((pos, hdr))
+                        }
+                        if mp3_parse_frame_header(raw, next_off) is .Some(next_hdr) {
+                            if next_hdr.sample_rate == hdr.sample_rate
+                                && next_hdr.mpeg_version == hdr.mpeg_version {
+                                return .Some((pos, hdr))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        pos += 1u64
+    }
+    .None
+}
+
+// Finds a valid header even if its declared frame body extends past raw.len().
+priv fn mp3_find_header_at_or_after(
+    raw: [u8],
+    start: u64,
+    match_sr: u32,
+) -> Option<(u64, Mp3FrameHeader)> {
+    let pos: u64 = start
+    while pos + 4u64 <= raw.len() {
+        if raw[pos] == 0xFFu8 && (raw[pos + 1u64] & 0xE0u8) == 0xE0u8 {
+            if mp3_parse_frame_header(raw, pos) is .Some(hdr) {
+                if match_sr == 0u32 || hdr.sample_rate == match_sr {
+                    return .Some((pos, hdr))
+                }
+            }
+        }
+        pos += 1u64
+    }
+    .None
+}
+
+priv fn mp3_probe_first_frame(
+    start_off: u64,
+    audio_end: u64,
+) -> Option<(u64, Mp3FrameHeader)> needs { bobine.io.MediaReader } fails { DemuxError } {
+    if start_off >= audio_end {
+        return .None
+    }
+    let avail: u64 = audio_end - start_off
+    let want: u64 = if avail < MP3_SYNC_SCAN_LIMIT { avail } else { MP3_SYNC_SCAN_LIMIT }
+    let buf = std.bytes.Bytes.with_capacity(want)
+    bobine.io.read_exact(start_off, want, mut buf) catch {
+        err => fail .Io { err: err },
+    }
+    let .Some((rel, hdr)) = mp3_find_sync_in(buf.view_of(), 0u64, true, 0u32) else {
+        return .None
+    }
+    .Some((start_off + rel, hdr))
+}
+
+priv fn mp3_compute_duration_ns(
+    hdr: Mp3FrameHeader,
+    vbr: Mp3VbrHeader,
+    audio_bytes: u64,
+) -> (u64, u64, u64) fails { DemuxError } {
+    let spf: u64 = hdr.samples_per_frame.to_u64()
+    let sr: u64 = hdr.sample_rate.to_u64()
+    let min_bps: u64 = if hdr.mpeg_version == 1u8 { 32_000u64 } else { 8_000u64 }
+    let max_bps: u64 = if hdr.mpeg_version == 1u8 { 320_000u64 } else { 160_000u64 }
+    let min_frame_bytes: u64 = ((spf / 8u64) * min_bps) / sr
+    let max_frame_bytes: u64 = ((spf / 8u64) * max_bps) / sr + 1u64
+    let min_sane_frames: u64 = if audio_bytes == 0u64 {
+        0u64
+    } else {
+        (audio_bytes - 1u64) / max_frame_bytes + 1u64
+    }
+    let max_sane_frames: u64 = if min_frame_bytes == 0u64 {
+        0u64
+    } else {
+        audio_bytes / min_frame_bytes
+    }
+    let gapless_trim: u64 = vbr.encoder_delay_samples.to_u64() + vbr.encoder_padding_samples.to_u64()
+    if vbr.total_frames >= min_sane_frames && vbr.total_frames > 0u64 && vbr.total_frames <= max_sane_frames {
+        let total_samples: u64 = std.u64.checked_mul(vbr.total_frames, spf) catch {
+            std.Overflow { .. } => fail .TimestampOverflow,
+        }
+        let playable_samples: u64 = if total_samples > gapless_trim {
+            total_samples - gapless_trim
+        } else {
+            total_samples
+        }
+        let dur_ns: u64 = samples_to_ns_checked(playable_samples, hdr.sample_rate)?
+        return (vbr.total_frames, total_samples, dur_ns)
+    }
+    let bits_wide = std.u64.mul_wide(audio_bytes, 8_000_000_000u64)
+    let br: u64 = hdr.bitrate_bps.to_u64()
+    if bits_wide.hi >= br {
+        fail .TimestampOverflow
+    }
+    let (raw_dur_ns, _r) = std.u64.div_rem_wide(bits_wide, br) catch {
+        _ => fail .TimestampOverflow,
+    }
+    let est_samples: u64 = ns_to_samples_checked(raw_dur_ns, hdr.sample_rate)?
+    let playable_samples: u64 = if est_samples > gapless_trim {
+        est_samples - gapless_trim
+    } else {
+        est_samples
+    }
+    let dur_ns: u64 = samples_to_ns_checked(playable_samples, hdr.sample_rate)?
+    let est_frames: u64 = if spf > 0u64 { est_samples / spf } else { 0u64 }
+    (est_frames, est_samples, dur_ns)
+}
+
+// Shrinks requested capacity until the allocator's backing buffer fits within budget_slots.
+priv fn mp3_alloc_bounded_anchors(budget_slots: u64) -> (Vec<Mp3FrameAnchor>, u64) {
+    let req: u64 = std.num.min(MP3_MAX_ANCHORS, budget_slots)
+    while req > 0u64 {
+        let v: Vec<Mp3FrameAnchor> = Vec.with_capacity(req)
+        if v.cap() <= budget_slots {
+            return (v, std.num.min(v.cap(), budget_slots))
+        }
+        req = req / 2u64
+    }
+    ([], 0u64)
+}
+
+pub fn Mp3Demuxer.open(
+    limits: DemuxLimits,
+) -> Mp3Demuxer needs { bobine.io.MediaReader } fails { DemuxError } {
+    let file_len: u64 = bobine.io.MediaReader.file_len()
+    if file_len < MP3_MIN_FRAME_BYTES {
+        fail .Truncated
+    }
+    let metadata_charged: u64 = 0u64
+    let id3 = mp3_parse_id3v2(file_len, limits, mut metadata_charged)?
+    let audio_end: u64 = if mp3_has_id3v1_footer(file_len, id3.audio_offset) {
+        file_len - 128u64
+    } else {
+        file_len
+    }
+    if id3.audio_offset >= audio_end {
+        fail .Truncated
+    }
+    let .Some((sync_off, hdr)) = mp3_probe_first_frame(id3.audio_offset, audio_end)? else {
+        fail .UnsupportedDocType
+    }
+    let first_buf = std.bytes.Bytes.with_capacity(hdr.frame_len)
+    bobine.io.read_exact(sync_off, hdr.frame_len, mut first_buf) catch {
+        err => fail .Io { err: err },
+    }
+    let vbr = mp3_parse_vbr_header(first_buf.view_of(), hdr)
+    if vbr.present {
+        mp3_charge_metadata(mut metadata_charged, hdr.frame_len, limits)?
+    }
+    let audio_start: u64 = if vbr.present { sync_off + hdr.frame_len } else { sync_off }
+    if audio_start > audio_end {
+        fail .Truncated
+    }
+    let audio_hdr: Mp3FrameHeader = hdr
+    if vbr.present && audio_start + 4u64 <= audio_end {
+        let peek = std.bytes.Bytes.with_capacity(4u64)
+        bobine.io.read_exact(audio_start, 4u64, mut peek) catch {
+            err => fail .Io { err: err },
+        }
+        if mp3_parse_frame_header(peek.view_of(), 0u64) is .Some(ahdr) {
+            audio_hdr = ahdr
+        } else if mp3_probe_first_frame(audio_start, audio_end)? is .Some((_off, ahdr)) {
+            audio_hdr = ahdr
+        }
+    }
+    let audio_bytes: u64 = audio_end - audio_start
+    let (total_frames, total_samples, dur_ns) = mp3_compute_duration_ns(audio_hdr, vbr, audio_bytes)?
+    let info = id3.info
+    info.duration_ns = .Some(dur_ns)
+
+    let has_gapless: bool = vbr.encoder_delay_samples > 0u32 || vbr.encoder_padding_samples > 0u32
+    let codec_delay_samples: u64 = if has_gapless {
+        vbr.encoder_delay_samples.to_u64() + MP3_DECODER_DELAY_SAMPLES
+    } else {
+        0u64
+    }
+    let tail_padding_samples: u64 = if has_gapless
+        && vbr.encoder_padding_samples.to_u64() > MP3_DECODER_DELAY_SAMPLES {
+        vbr.encoder_padding_samples.to_u64() - MP3_DECODER_DELAY_SAMPLES
+    } else {
+        0u64
+    }
+    let codec_delay_ns: u64 = if codec_delay_samples > 0u64 {
+        samples_to_ns_checked(codec_delay_samples, hdr.sample_rate)?
+    } else {
+        0u64
+    }
+    let track = TrackInfo {
+        track_number: 1u64
+        kind: .Audio
+        codec_id: .Mp3
+        codec_id_str: "mp3"
+        audio_codec: .Mp3
+        codec_private: []
+        codec_delay_ns: codec_delay_ns
+        audio: .Some(AudioTrackInfo {
+            sample_rate: hdr.sample_rate.to_f64()
+            channels: hdr.channels.to_u32()
+            timestamp_scale_ns: .Some(1u64)
+        })
+    }
+    let avail_anchor_bytes: u64 = std.u64.saturating_sub(limits.max_metadata_bytes, metadata_charged)
+    let (anchors, max_anchors) = mp3_alloc_bounded_anchors(avail_anchor_bytes / 16u64)
+    Mp3Demuxer {
+        limits: limits
+        metadata_charged: metadata_charged
+        info: info
+        track: track
+        header: hdr
+        audio_start: audio_start
+        audio_end: audio_end
+        total_frames: total_frames
+        total_samples: total_samples
+        tail_padding_samples: tail_padding_samples
+        current_pos: audio_start
+        current_frame: 0u64
+        anchors: anchors
+        max_anchors: max_anchors
+        anchor_stride: 1u64
+        indexed_pos: audio_start
+        indexed_frame: 0u64
+        buf: std.bytes.Bytes.with_capacity(MP3_READ_BUF_BYTES)
+        io_tmp: std.bytes.Bytes.with_capacity(MP3_READ_BUF_BYTES)
+        buf_file_pos: audio_start
+        buf_pos: 0u64
+        eof: audio_start >= audio_end
+    }
+}
+
+pub fn Mp3Demuxer.info(d: Mp3Demuxer) -> ContainerInfo {
+    d.info.clone()
+}
+
+pub fn Mp3Demuxer.track(d: Mp3Demuxer) -> TrackInfo {
+    d.track.clone()
+}
+
+pub fn Mp3Demuxer.eof(d: Mp3Demuxer) -> bool {
+    d.eof
+}
+
+pub fn Mp3Demuxer.next_packet_bytes(d: Mp3Demuxer) -> Option<u64> {
+    if d.eof { .None } else { .None }
+}
+
+priv fn mp3_fill_buf(
+    mut d: Mp3Demuxer,
+    want_avail: u64,
+) -> u64 needs { bobine.io.MediaReader } fails { DemuxError } {
+    if d.buf_pos > 0u64 {
+        d.buf.consume(d.buf_pos)
+        d.buf_file_pos += d.buf_pos
+        d.buf_pos = 0u64
+    }
+    let avail: u64 = d.buf.len()
+    if avail >= want_avail {
+        return avail
+    }
+    let read_off: u64 = d.buf_file_pos + avail
+    if read_off >= d.audio_end {
+        return avail
+    }
+    let file_rem: u64 = d.audio_end - read_off
+    let need: u64 = want_avail - avail
+    let want: u64 = if need < file_rem { need } else { file_rem }
+    let got: u64 = bobine.io.MediaReader.read_at(read_off, want, mut d.io_tmp) catch {
+        err => fail .Io { err: err },
+    }
+    if got > 0u64 {
+        d.buf.push_bytes(d.io_tmp.view_of()[0u64..got])
+    }
+    d.buf.len()
+}
+
+pub fn Mp3Demuxer.next_packet(
+    mut d: Mp3Demuxer,
+) -> Option<DemuxPacket> needs { bobine.io.MediaReader } fails { DemuxError } {
+    if d.eof {
+        return .None
+    }
+    let avail: u64 = mp3_fill_buf(mut d, MP3_READ_BUF_BYTES)?
+    if avail < 4u64 {
+        if avail >= 2u64 {
+            let tail_raw: [u8] = d.buf.view_of()
+            if tail_raw[0u64] == 0xFFu8 && (tail_raw[1u64] & 0xE0u8) == 0xE0u8 {
+                fail .Truncated
+            }
+        }
+        d.eof = true
+        return .None
+    }
+    let raw: [u8] = d.buf.view_of()
+    let .Some((rel, hdr)) = mp3_find_header_at_or_after(raw, d.buf_pos, d.header.sample_rate) else {
+        d.eof = true
+        return .None
+    }
+    if hdr.frame_len > d.limits.max_packet_bytes {
+        fail .PacketTooLarge
+    }
+    if rel + hdr.frame_len > raw.len() {
+        fail .Truncated
+    }
+    let data = std.bytes.Bytes.with_capacity(hdr.frame_len)
+    data.push_bytes(raw[rel..rel + hdr.frame_len])
+    d.buf_pos = rel + hdr.frame_len
+    d.current_pos = d.buf_file_pos + d.buf_pos
+
+    let spf: u64 = hdr.samples_per_frame.to_u64()
+    let pts_samples: u64 = std.u64.checked_mul(d.current_frame, spf) catch {
+        std.Overflow { .. } => fail .TimestampOverflow,
+    }
+    let pts_ns: u64 = samples_to_ns_checked(pts_samples, d.header.sample_rate)?
+    let dur_ns: u64 = samples_to_ns_checked(spf, d.header.sample_rate)?
+    if pts_ns > std.i64.MAX.to_u64() {
+        fail .TimestampOverflow
+    }
+    d.current_frame += 1u64
+    let discard_padding_ns: i64 = 0i64
+    if d.current_pos >= d.audio_end {
+        d.eof = true
+        if d.tail_padding_samples > 0u64 {
+            discard_padding_ns = samples_to_ns_checked(
+                d.tail_padding_samples,
+                d.header.sample_rate,
+            )?.to_i64()
+        }
+    }
+    .Some(DemuxPacket {
+        track_number: 1u64
+        pts_ns: .Some(pts_ns.to_i64())
+        dts_ns: .Some(pts_ns.to_i64())
+        duration_ns: .Some(dur_ns)
+        discard_padding_ns: discard_padding_ns
+        keyframe: true
+        discardable: false
+        invisible: false
+        data: data
+    })
+}
+
+priv fn mp3_record_anchor(mut d: Mp3Demuxer, frame_index: u64, byte_offset: u64) {
+    if d.max_anchors == 0u64 {
+        return
+    }
+    if frame_index % d.anchor_stride != 0u64 {
+        return
+    }
+    if d.anchors.len() > 0u64 && d.anchors[d.anchors.len() - 1u64].frame_index >= frame_index {
+        return
+    }
+    if d.anchors.len() >= d.max_anchors {
+        if d.max_anchors <= 1u64 {
+            return
+        }
+        // Compact in place so the preallocated backing buffer never reallocates past max_anchors.
+        let write_idx: u64 = 0u64
+        let read_idx: u64 = 0u64
+        while read_idx < d.anchors.len() {
+            d.anchors[write_idx] = d.anchors[read_idx]
+            write_idx += 1u64
+            read_idx += 2u64
+        }
+        d.anchors.truncate(write_idx)
+        if d.anchor_stride <= std.u64.MAX / 2u64 {
+            d.anchor_stride = d.anchor_stride * 2u64
+        }
+        if frame_index % d.anchor_stride != 0u64 || d.anchors.len() >= d.max_anchors {
+            return
+        }
+    }
+    d.anchors.push(Mp3FrameAnchor { frame_index: frame_index, byte_offset: byte_offset })
+}
+
+// Walks exact MPEG frame headers from the nearest bounded anchor to target_frame.
+priv fn mp3_resolve_exact_frame(
+    mut d: Mp3Demuxer,
+    target_frame: u64,
+) -> (u64, u64) needs { bobine.io.MediaReader } fails { DemuxError } {
+    let scan_buf = std.bytes.Bytes.with_capacity(MP3_READ_BUF_BYTES)
+    let scan_tmp = std.bytes.Bytes.with_capacity(MP3_READ_BUF_BYTES)
+    let start_pos: u64 = d.indexed_pos
+    let start_frame: u64 = d.indexed_frame
+    let from_anchor: bool = false
+
+    if target_frame <= d.indexed_frame {
+        if d.anchors.len() > 0u64 && target_frame >= d.anchors[0u64].frame_index {
+            let lo: u64 = 0u64
+            let hi: u64 = d.anchors.len()
+            let best: u64 = 0u64
+            while lo < hi {
+                let mid: u64 = lo + (hi - lo) / 2u64
+                if d.anchors[mid].frame_index <= target_frame {
+                    best = mid
+                    lo = mid + 1u64
+                } else {
+                    hi = mid
+                }
+            }
+            start_pos = d.anchors[best].byte_offset
+            start_frame = d.anchors[best].frame_index
+            from_anchor = true
+        } else {
+            start_pos = d.audio_start
+            start_frame = 0u64
+            from_anchor = true
+        }
+    }
+
+    let file_pos: u64 = start_pos
+    let buf_pos: u64 = 0u64
+    let cur_frame: u64 = start_frame
+
+    while cur_frame < target_frame {
+        if buf_pos > 0u64 {
+            scan_buf.consume(buf_pos)
+            file_pos += buf_pos
+            buf_pos = 0u64
+        }
+        let avail: u64 = scan_buf.len()
+        if avail < MP3_MAX_FRAME_BYTES {
+            let read_off: u64 = file_pos + avail
+            if read_off < d.audio_end {
+                let rem: u64 = d.audio_end - read_off
+                let need: u64 = MP3_READ_BUF_BYTES - avail
+                let want: u64 = if need < rem { need } else { rem }
+                let got: u64 = bobine.io.MediaReader.read_at(read_off, want, mut scan_tmp) catch {
+                    err => fail .Io { err: err },
+                }
+                if got > 0u64 {
+                    scan_buf.push_bytes(scan_tmp.view_of()[0u64..got])
+                }
+            }
+        }
+        let raw: [u8] = scan_buf.view_of()
+        if raw.len() < 4u64 {
+            if !from_anchor {
+                d.indexed_pos = d.audio_end
+                d.indexed_frame = cur_frame
+            }
+            return (cur_frame, d.audio_end)
+        }
+        let .Some((rel, hdr)) = mp3_find_header_at_or_after(raw, buf_pos, d.header.sample_rate) else {
+            if !from_anchor {
+                d.indexed_pos = d.audio_end
+                d.indexed_frame = cur_frame
+            }
+            return (cur_frame, d.audio_end)
+        }
+        let frame_off: u64 = file_pos + rel
+        if rel + hdr.frame_len > raw.len() {
+            fail .Truncated
+        }
+        if !from_anchor {
+            mp3_record_anchor(mut d, cur_frame, frame_off)
+        }
+        buf_pos = rel + hdr.frame_len
+        cur_frame += 1u64
+        if !from_anchor {
+            d.indexed_pos = file_pos + buf_pos
+            d.indexed_frame = cur_frame
+        }
+    }
+
+    let final_off: u64 = file_pos + buf_pos
+    (cur_frame, if final_off > d.audio_end { d.audio_end } else { final_off })
+}
+
+pub fn Mp3Demuxer.seek_to(
+    mut d: Mp3Demuxer,
+    target_ns: i64,
+) -> CueEntry needs { bobine.io.MediaReader } fails { DemuxError } {
+    let clamped_ns: u64 = if target_ns <= 0i64 { 0u64 } else { target_ns.to_u64() }
+    let spf: u64 = d.header.samples_per_frame.to_u64()
+    let target_samples: u64 = ns_to_samples_checked(clamped_ns, d.header.sample_rate)?
+    let target_frame: u64 = if spf > 0u64 { target_samples / spf } else { 0u64 }
+    let preroll_frame: u64 = if target_frame > MP3_PREROLL_FRAMES {
+        target_frame - MP3_PREROLL_FRAMES
+    } else {
+        0u64
+    }
+    let (land_frame, land_off) = mp3_resolve_exact_frame(mut d, preroll_frame)?
+    d.buf.clear()
+    d.buf_pos = 0u64
+    d.buf_file_pos = land_off
+    d.current_pos = land_off
+    d.current_frame = land_frame
+    d.eof = land_off >= d.audio_end
+    let landed_samples: u64 = std.u64.checked_mul(land_frame, spf) catch {
+        std.Overflow { .. } => fail .TimestampOverflow,
+    }
+    let landed_ns: u64 = samples_to_ns_checked(landed_samples, d.header.sample_rate)?
+    CueEntry {
+        time_ticks: landed_samples
+        time_ns: landed_ns.to_i64()
+        track_number: 1u64
+        cluster_pos: land_off
+    }
+}

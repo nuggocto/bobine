@@ -35,6 +35,126 @@ priv fn decode_check_record_video_duration(
     }
 }
 
+priv fn decode_check_video_codec(track: bobine.demux.TrackInfo) -> bobine.demux.VideoCodec {
+    match track.video_codec {
+        .Unknown => match track.codec_id {
+            .H264 => .H264
+            .Hevc => .Hevc
+            .Vp9 => .Vp9
+            .Av1 => .Av1
+            .Mjpeg => .Mjpeg
+            .Ffv1 => .Ffv1
+            _ => .Unknown
+        }
+        other => other
+    }
+}
+
+priv fn decode_check_audio_codec(track: bobine.demux.TrackInfo) -> bobine.demux.AudioCodec {
+    match track.audio_codec {
+        .Unknown => match track.codec_id {
+            .Aac => .Aac
+            .Mp3 => .Mp3
+            .Vorbis => .Vorbis
+            .Opus => .Opus
+            .Flac => .Flac
+            .Pcm => .Pcm { bits_per_sample: 16u16, is_float: false }
+            _ => .Unknown
+        }
+        other => other
+    }
+}
+
+priv fn decode_check_audio_uses_ffmpeg(codec: bobine.demux.AudioCodec) -> bool {
+    match codec {
+        .Aac | .Mp3 | .Vorbis | .Opus => true
+        .Pcm { .. } | .Flac | .Unknown => false
+    }
+}
+
+priv fn decode_check_run_with_audio(
+    mut demuxer: bobine.demux.MediaDemuxer,
+    display_path: str,
+    runtime: Option<bobine.codec.FfmpegRuntimeInfo>,
+    video_track_number: u64,
+    video_cfg: Option<bobine.codec.VideoDecoderConfig>,
+    audio_entry: Option<(u64, bobine.codec.AudioDecoderConfig, u64)>,
+    video_edit_start_ns: Option<i64>,
+    video_edit_end_ns: Option<i64>,
+) -> u8 needs {
+    std.sys.Stdio,
+    bobine.codec.VideoDecoder,
+    bobine.codec.FfmpegRaw,
+    bobine.io.MediaReader,
+} {
+    let audio_codec: bobine.demux.AudioCodec = match audio_entry {
+        .Some(entry) => entry.1.codec
+        .None => .Pcm { bits_per_sample: 16u16, is_float: false }
+    }
+    match audio_codec {
+        .Pcm { .. } => provide { bobine.codec.AudioDecoder.Pcm } {
+            decode_check_exec(
+                mut demuxer, display_path, runtime, video_track_number,
+                video_cfg, audio_entry, video_edit_start_ns, video_edit_end_ns,
+            )
+        }
+        .Flac => provide { bobine.codec.AudioDecoder.Flac } {
+            decode_check_exec(
+                mut demuxer, display_path, runtime, video_track_number,
+                video_cfg, audio_entry, video_edit_start_ns, video_edit_end_ns,
+            )
+        }
+        .Aac | .Mp3 | .Vorbis | .Opus => provide { bobine.codec.AudioDecoder.Ffmpeg } {
+            decode_check_exec(
+                mut demuxer, display_path, runtime, video_track_number,
+                video_cfg, audio_entry, video_edit_start_ns, video_edit_end_ns,
+            )
+        }
+        .Unknown => {
+            std.sys.Stdio.eprintln("bobine --decode-check: unsupported audio codec")
+            1u8
+        }
+    }
+}
+
+priv fn decode_check_dispatch(
+    mut demuxer: bobine.demux.MediaDemuxer,
+    display_path: str,
+    runtime: Option<bobine.codec.FfmpegRuntimeInfo>,
+    video_track_number: u64,
+    video_cfg: Option<bobine.codec.VideoDecoderConfig>,
+    audio_entry: Option<(u64, bobine.codec.AudioDecoderConfig, u64)>,
+    video_edit_start_ns: Option<i64>,
+    video_edit_end_ns: Option<i64>,
+) -> u8 needs {
+    std.sys.Stdio,
+    bobine.codec.FfmpegRaw,
+    bobine.io.MediaReader,
+} {
+    let video_codec: bobine.demux.VideoCodec = match video_cfg {
+        .Some(cfg) => cfg.codec
+        .None => .Ffv1
+    }
+    match video_codec {
+        .Ffv1 => provide { bobine.codec.VideoDecoder.Ffv1 } {
+            decode_check_run_with_audio(
+                mut demuxer, display_path, runtime, video_track_number,
+                video_cfg, audio_entry, video_edit_start_ns, video_edit_end_ns,
+            )
+        }
+        .H264 | .Hevc | .Vp9 | .Av1 | .Mjpeg => provide { bobine.codec.VideoDecoder.Ffmpeg } {
+            decode_check_run_with_audio(
+                mut demuxer, display_path, runtime, video_track_number,
+                video_cfg, audio_entry, video_edit_start_ns, video_edit_end_ns,
+            )
+        }
+        .Unknown => {
+            std.sys.Stdio.eprintln("bobine --decode-check: unsupported video codec")
+            1u8
+        }
+    }
+}
+
 priv fn decode_check_take_video_duration(
     mut stats: DecodeCheckVideoStats,
     pts_ns: Option<i64>,

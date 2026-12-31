@@ -1,195 +1,52 @@
 namespace bobine.pipeline
 
 priv fn player_video_decoder_open(
-    mut vs: PlayerVideoDecodeState,
+    vs: PlayerVideoDecodeState,
     extradata: Vec<u8>,
     lib_dir: str,
-) -> Result<(), bobine.codec.DecoderError> needs { bobine.codec.FfmpegRaw } {
-    let lib_bytes: [u8] = lib_dir
-    let status: i32 = 0i32
-    let opened = bobine.codec.FfmpegRaw.open(
-        PLAYER_FFMPEG_CODEC_H264,
-        extradata.view_of(),
-        vs.width.to_u32(),
-        vs.height.to_u32(),
-        1i32,
-        1_000_000_000i32,
-        0u32,
-        0u32,
-        lib_bytes,
-        mut status,
-    )
-    match opened {
-        .Some(handle) => {
-            vs.handle = .Some(handle)
-            vs.drain_pending = false
-            .Ok(())
-        }
-        .None => .Err(player_ffmpeg_status_error(status))
+) -> Result<(), bobine.codec.DecoderError> needs { bobine.codec.VideoDecoder } {
+    let cfg = bobine.codec.VideoDecoderConfig {
+        codec: vs.codec
+        width: vs.width.to_u32()
+        height: vs.height.to_u32()
+        timebase_num: 1i32
+        timebase_den: 1_000_000_000i32
+        extradata: extradata.clone()
+        lib_dir: lib_dir.clone()
+        container_colour: vs.container_colour.clone()
     }
+    try bobine.codec.VideoDecoder.open(cfg)
 }
 
 priv fn player_video_decoder_send(
-    mut vs: PlayerVideoDecodeState,
     data: [u8],
     meta: bobine.codec.PacketMeta,
-) -> Result<bobine.codec.SendOutcome, bobine.codec.DecoderError> needs { bobine.codec.FfmpegRaw } {
-    let handle = match vs.handle {
-        .Some(value) => value
-        .None => return .Err(.Closed)
-    }
-    let pts: i64 = meta.pts_ns ?? 0i64
-    let dts: i64 = meta.dts_ns ?? 0i64
-    let has_pts: u8 = if meta.pts_ns.is_some() { 1u8 } else { 0u8 }
-    let has_dts: u8 = if meta.dts_ns.is_some() { 1u8 } else { 0u8 }
-    let is_key: u8 = if meta.keyframe { 1u8 } else { 0u8 }
-    let rc: i32 = bobine.codec.FfmpegRaw.send_packet(
-        handle,
-        data,
-        pts,
-        dts,
-        has_pts,
-        has_dts,
-        is_key,
-    )
-    if rc == PLAYER_FFMPEG_OK {
-        bobine.codec.H264ChromaTracker.observe_packet(mut vs.tracker, data, meta.pts_ns)
-        .Ok(.Accepted)
-    } else if rc == PLAYER_FFMPEG_AGAIN {
-        .Ok(.NeedOutput)
-    } else if rc == PLAYER_FFMPEG_EOF {
-        .Ok(.Eof)
-    } else {
-        .Err(player_ffmpeg_status_error(rc))
-    }
+) -> Result<bobine.codec.SendOutcome, bobine.codec.DecoderError> needs { bobine.codec.VideoDecoder } {
+    try bobine.codec.VideoDecoder.send(data, meta)
 }
 
 priv fn player_video_decoder_receive(
     mut vs: PlayerVideoDecodeState,
-) -> Result<bobine.codec.ReceiveOutcome<bobine.codec.VideoFrameInfo>, bobine.codec.DecoderError> needs { bobine.codec.FfmpegRaw } {
-    let handle = match vs.handle {
-        .Some(value) => value
-        .None => return .Err(.Closed)
-    }
-    if vs.drain_pending {
-        let drc: i32 = bobine.codec.FfmpegRaw.send_drain(handle)
-        if drc == PLAYER_FFMPEG_OK || drc == PLAYER_FFMPEG_EOF {
-            vs.drain_pending = false
-        } else if drc != PLAYER_FFMPEG_AGAIN {
-            return .Err(player_ffmpeg_status_error(drc))
-        }
-    }
-    let raw = bobine.codec.FfmpegVideoInfoRaw {}
-    let y_len: u64 = vs.y_b.len()
-    let u_len: u64 = vs.u_b.len()
-    let v_len: u64 = vs.v_b.len()
-    let mut_rc: i32 = bobine.codec.FfmpegRaw.receive_video(
-        handle,
-        mut vs.y_b.slice_mut(0u64, y_len),
-        mut vs.u_b.slice_mut(0u64, u_len),
-        mut vs.v_b.slice_mut(0u64, v_len),
-        mut raw,
-    )
-    if mut_rc == PLAYER_FFMPEG_ERR_BUF_SMALL {
-        let w: u32 = raw.width
-        let hh: u32 = raw.height
-        if w.to_u64() != vs.width || hh.to_u64() != vs.height
-            || player_picture_queue_capacity(
-                w.to_u64(),
-                hh.to_u64(),
-                !(vs.rotation is .Deg0),
-            ) is .None {
-            return .Err(.UnsupportedFormat)
-        }
-        let w64: u64 = w.to_u64()
-        let h64: u64 = hh.to_u64()
-        let cw: u64 = (w64 + 1u64) / 2u64
-        let ch: u64 = (h64 + 1u64) / 2u64
-        let y_need: u64 = raw.y_bytes.to_u64()
-        let u_need: u64 = raw.u_bytes.to_u64()
-        let v_need: u64 = raw.v_bytes.to_u64()
-        if y_need != w64 * h64 || u_need != cw * ch || v_need != cw * ch {
-            return .Err(.Internal)
-        }
-        vs.y_b.resize_u8(y_need, 0u8)
-        vs.u_b.resize_u8(u_need, 0u8)
-        vs.v_b.resize_u8(v_need, 0u8)
-        let y_new: u64 = vs.y_b.len()
-        let u_new: u64 = vs.u_b.len()
-        let v_new: u64 = vs.v_b.len()
-        mut_rc = bobine.codec.FfmpegRaw.receive_video(
-            handle,
-            mut vs.y_b.slice_mut(0u64, y_new),
-            mut vs.u_b.slice_mut(0u64, u_new),
-            mut vs.v_b.slice_mut(0u64, v_new),
-            mut raw,
-        )
-    }
-    if mut_rc == PLAYER_FFMPEG_OK {
-        if raw.width.to_u64() != vs.width || raw.height.to_u64() != vs.height {
-            return .Err(.UnsupportedFormat)
-        }
-        let frame_pts: Option<i64> = if raw.has_pts != 0u8 { .Some(raw.pts) } else { .None }
-        let tracked = bobine.codec.H264ChromaTracker.take_for_frame(mut vs.tracker, frame_pts)
-        let bit_chroma = player_video_raw_chroma(tracked, raw.chroma)
-        let container = bobine.demux.ColourInfo {
-            matrix_coefficients: vs.container_matrix
-            transfer_characteristics: .None
-            primaries: .None
-            range: vs.container_range
-            chroma_siting_horz: vs.container_chroma_horz
-            chroma_siting_vert: .None
-        }
-        let (matrix, range, chroma) = bobine.codec.resolve_video_color(
-            player_video_matrix_from_raw(raw.matrix),
-            player_video_range_from_raw(raw.range),
-            bit_chroma,
-            container,
-            raw.height,
-        )
-        .Ok(.Frame {
-            value: bobine.codec.VideoFrameInfo {
-                pts_ns: frame_pts
-                width: raw.width
-                height: raw.height
-                matrix: matrix
-                range: range
-                chroma: chroma
-            }
-        })
-    } else if mut_rc == PLAYER_FFMPEG_AGAIN {
-        .Ok(.NeedInput)
-    } else if mut_rc == PLAYER_FFMPEG_EOF {
-        .Ok(.Eof)
-    } else {
-        .Err(player_ffmpeg_status_error(mut_rc))
-    }
+) -> Result<bobine.codec.ReceiveOutcome<bobine.codec.VideoFrameInfo>, bobine.codec.DecoderError> needs {
+    bobine.codec.VideoDecoder,
+} {
+    let y = std.mem.replace(mut vs.y_b, [])
+    let u = std.mem.replace(mut vs.u_b, [])
+    let v = std.mem.replace(mut vs.v_b, [])
+    let outcome: Result<bobine.codec.ReceiveOutcome<bobine.codec.VideoFrameInfo>, bobine.codec.DecoderError> =
+        try bobine.codec.VideoDecoder.receive(mut y, mut u, mut v)
+    vs.y_b = y
+    vs.u_b = u
+    vs.v_b = v
+    outcome
 }
 
-priv fn player_video_decoder_drain(
-    mut vs: PlayerVideoDecodeState,
-) -> Result<(), bobine.codec.DecoderError> needs { bobine.codec.FfmpegRaw } {
-    let handle = match vs.handle {
-        .Some(value) => value
-        .None => return .Err(.Closed)
-    }
-    let rc: i32 = bobine.codec.FfmpegRaw.send_drain(handle)
-    if rc == PLAYER_FFMPEG_OK || rc == PLAYER_FFMPEG_EOF {
-        vs.drain_pending = false
-        .Ok(())
-    } else if rc == PLAYER_FFMPEG_AGAIN {
-        vs.drain_pending = true
-        .Ok(())
-    } else {
-        .Err(player_ffmpeg_status_error(rc))
-    }
+priv fn player_video_decoder_drain() -> Result<(), bobine.codec.DecoderError> needs {
+    bobine.codec.VideoDecoder,
+} {
+    try bobine.codec.VideoDecoder.drain()
 }
 
-priv fn player_video_decoder_close(mut vs: PlayerVideoDecodeState) needs { bobine.codec.FfmpegRaw } {
-    match vs.handle {
-        .Some(handle) => bobine.codec.FfmpegRaw.close(handle)
-        .None => ()
-    }
-    vs.handle = .None
-    vs.drain_pending = false
+priv fn player_video_decoder_close() needs { bobine.codec.VideoDecoder } {
+    bobine.codec.VideoDecoder.close()
 }

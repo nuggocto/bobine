@@ -1,0 +1,146 @@
+namespace bobine.demux
+
+priv const MKV_OPUS_SEEK_PREROLL_NS: u64 = 80_000_000u64
+priv const MKV_FLAC_MAGIC: u32 = 0x664C6143u32
+priv const MKV_FLAC_STREAMINFO_LEN: u64 = 34u64
+priv const MKV_BMP_HEADER_LEN: u64 = 40u64
+priv const MKV_FOURCC_FFV1_LE: u32 = 0x31564646u32
+
+priv fn mkv_codec_from_str(name: str) -> CodecId {
+    match name {
+        "V_MPEG4/ISO/AVC" => .H264
+        "V_MPEGH/ISO/HEVC" => .Hevc
+        "V_VP9" => .Vp9
+        "V_AV1" => .Av1
+        "V_FFV1" => .Ffv1
+        "A_AAC" => .Aac
+        "A_OPUS" => .Opus
+        "A_VORBIS" => .Vorbis
+        "A_MPEG/L3" => .Mp3
+        "A_FLAC" => .Flac
+        "A_PCM/INT/LIT" => .Pcm
+        _ => .Unsupported
+    }
+}
+
+priv fn mkv_is_vfw_ffv1(codec_private: [u8]) -> bool {
+    if codec_private.len() < MKV_BMP_HEADER_LEN {
+        return false
+    }
+    let bi_size: u32 = std.bytes.load_u32_le(codec_private, 0u64)
+    if bi_size < 40u32 || bi_size.to_u64() > codec_private.len() {
+        return false
+    }
+    let compression: u32 = std.bytes.load_u32_le(codec_private, 16u64)
+    compression == MKV_FOURCC_FFV1_LE
+}
+
+priv fn mkv_strip_vfw_header(codec_private: [u8]) -> Vec<u8> {
+    // FFmpeg VFW headers may store total size (40 + extradata) in biSize.
+    if codec_private.len() <= MKV_BMP_HEADER_LEN {
+        return []
+    }
+    let out: Vec<u8> = Vec.with_capacity(codec_private.len() - MKV_BMP_HEADER_LEN)
+    out.push_bytes(codec_private[MKV_BMP_HEADER_LEN..codec_private.len()])
+    out
+}
+
+priv fn mkv_normalize_flac_private(codec_private: [u8]) -> Vec<u8> fails { DemuxError } {
+    if codec_private.len() == MKV_FLAC_STREAMINFO_LEN {
+        let out: Vec<u8> = Vec.with_capacity(MKV_FLAC_STREAMINFO_LEN)
+        out.push_bytes(codec_private)
+        return out
+    }
+    if codec_private.len() >= 42u64
+        && std.bytes.load_u32_be(codec_private, 0u64) == MKV_FLAC_MAGIC {
+        let block_type: u8 = codec_private[4u64] & 0x7Fu8
+        let block_len: u32 = std.bytes.load_u24_be(codec_private, 5u64)
+        if block_type == 0u8
+            && block_len.to_u64() == MKV_FLAC_STREAMINFO_LEN
+            && codec_private.len() >= 8u64 + MKV_FLAC_STREAMINFO_LEN {
+            let out: Vec<u8> = Vec.with_capacity(MKV_FLAC_STREAMINFO_LEN)
+            out.push_bytes(codec_private[8u64..8u64 + MKV_FLAC_STREAMINFO_LEN])
+            return out
+        }
+    }
+    fail .InvalidElement
+}
+
+priv fn mkv_build_pcm_private(audio: AudioTrackInfo) -> (u16, Vec<u8>) fails { DemuxError } {
+    let bits: u32 = match audio.bit_depth {
+        .Some(v) => v
+        .None => 16u32
+    }
+    if bits != 8u32 && bits != 16u32 && bits != 24u32 && bits != 32u32 {
+        fail .UnsupportedCodec
+    }
+    if audio.channels == 0u32 || audio.channels > 2u32 {
+        fail .UnsupportedCodec
+    }
+    if !audio.sample_rate.is_finite()
+        || audio.sample_rate < 8_000.0f64
+        || audio.sample_rate > 384_000.0f64 {
+        fail .UnsupportedCodec
+    }
+    let sample_rate: u32 = audio.sample_rate.to_u32()
+    let channels: u16 = audio.channels.to_u16()
+    let bits_u16: u16 = bits.to_u16()
+    let block_align: u16 = channels * (bits_u16 / 8u16)
+    let b = std.bytes.Bytes.with_capacity(12u64)
+    b.push_byte(0u8)
+    b.push_byte(bits_u16.to_u8())
+    b.push_u16_le(channels)
+    b.push_u32_le(sample_rate)
+    b.push_u16_le(block_align)
+    b.push_u16_le(bits_u16)
+    (bits_u16, b.into_vec())
+}
+
+priv fn mkv_video_codec(codec_id: CodecId) -> VideoCodec {
+    match codec_id {
+        .H264 => .H264
+        .Hevc => .Hevc
+        .Vp9 => .Vp9
+        .Av1 => .Av1
+        .Mjpeg => .Mjpeg
+        .Ffv1 => .Ffv1
+        _ => .Unknown
+    }
+}
+
+priv fn mkv_audio_codec(codec_id: CodecId, pcm_bits: u16) -> AudioCodec {
+    match codec_id {
+        .Aac => .Aac
+        .Mp3 => .Mp3
+        .Vorbis => .Vorbis
+        .Opus => .Opus
+        .Flac => .Flac
+        .Pcm => .Pcm { bits_per_sample: pcm_bits, is_float: false }
+        _ => .Unknown
+    }
+}
+
+priv fn mkv_is_supported_video_codec(codec_id: CodecId) -> bool {
+    match codec_id {
+        .H264 | .Hevc | .Vp9 | .Av1 | .Ffv1 => true
+        _ => false
+    }
+}
+
+priv fn mkv_subtitle_codec(name: str) -> SubtitleCodec {
+    match name {
+        "S_TEXT/UTF8" => .Utf8
+        "S_TEXT/ASS" => .Ass
+        "S_TEXT/SSA" => .Ssa
+        "S_HDMV/PGS" => .Pgs
+        "S_VOBSUB" => .VobSub
+        _ => .Unsupported
+    }
+}
+
+priv fn mkv_is_supported_audio_codec(codec_id: CodecId) -> bool {
+    match codec_id {
+        .Aac | .Opus | .Vorbis | .Mp3 | .Flac | .Pcm => true
+        _ => false
+    }
+}

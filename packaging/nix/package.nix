@@ -14,6 +14,8 @@
   harfbuzz,
   fontconfig,
   alsa-lib,
+  dav1d,
+  libopus,
   vulkan-loader,
   mesa,
   git,
@@ -140,6 +142,10 @@ let
       pkg-config
       binutils
     ];
+    buildInputs = [
+      dav1d
+      libopus
+    ];
 
     enableParallelBuilding = true;
 
@@ -162,9 +168,11 @@ let
         --disable-swresample \
         --enable-avcodec \
         --enable-avutil \
-        --enable-decoder=h264,aac \
-        --enable-parser=h264,aac \
-        --enable-bsf=h264_mp4toannexb,aac_adtstoasc \
+        --enable-libdav1d \
+        --enable-libopus \
+        --enable-decoder=h264,hevc,vp9,libdav1d,mjpeg,aac,mp3,mp3float,vorbis,libopus \
+        --enable-parser=h264,hevc,vp9,av1,mjpeg,aac,mpegaudio,vorbis,opus \
+        --enable-bsf=h264_mp4toannexb,hevc_mp4toannexb,aac_adtstoasc \
         --enable-pic \
         --enable-stripping \
         --disable-gpl \
@@ -227,7 +235,64 @@ let
         fi
       done
 
-      allowed="libavutil libc libm libpthread libdl"
+      allowed="libavutil libdav1d libopus libc libm libpthread libdl"
+      allowed_ext="libc libm libpthread libdl libgcc_s ld-linux-x86-64"
+      audit_ext() {
+        local lib_path="$1"
+        local ext_needed="$2"
+        local fallback_dir="$3"
+        local ext_path=""
+        if command -v ldd >/dev/null 2>&1; then
+          while IFS= read -r line; do
+            if [[ "$line" =~ ^[[:space:]]*([^[:space:]]+)[[:space:]]*=\>[[:space:]]*([^[:space:]]+) ]]; then
+              if [ "''${BASH_REMATCH[1]}" = "$ext_needed" ]; then
+                ext_path="''${BASH_REMATCH[2]}"
+                break
+              fi
+            fi
+          done < <(ldd "$lib_path" 2>/dev/null || true)
+        fi
+        if [ -z "$ext_path" ] || [ "$ext_path" = "not" ] || [ ! -e "$ext_path" ]; then
+          ext_path="$fallback_dir/$ext_needed"
+        fi
+        if [ ! -e "$ext_path" ]; then
+          echo "error: could not resolve linked $ext_needed for audit" >&2
+          exit 1
+        fi
+        local ext_entries
+        ext_entries="$(readelf -d "$ext_path")"
+        local ext_count=0
+        while IFS= read -r line; do
+          [[ "$line" == *"(NEEDED)"* ]] || continue
+          if [[ "$line" =~ \(NEEDED\).*Shared[[:space:]]+library:[[:space:]]+\[(.+)\] ]]; then
+            needed="''${BASH_REMATCH[1]}"
+          else
+            echo "error: $ext_needed has an unparseable NEEDED entry: $line" >&2
+            exit 1
+          fi
+          if [ -z "$needed" ]; then
+            echo "error: $ext_needed has an empty NEEDED library name" >&2
+            exit 1
+          fi
+          ext_count=$((ext_count + 1))
+          base="''${needed%%.so*}"
+          if [ -z "$base" ] || [ "$base" = "$needed" ]; then
+            echo "error: $ext_needed links an unexpected library entry: $needed" >&2
+            exit 1
+          fi
+          case " $allowed_ext " in
+            *" $base "*) ;;
+            *)
+              echo "error: $ext_needed links a disallowed library: $needed" >&2
+              exit 1
+              ;;
+          esac
+        done <<< "$ext_entries"
+        if [ "$ext_count" -eq 0 ]; then
+          echo "error: $ext_needed has no parsed NEEDED entries" >&2
+          exit 1
+        fi
+      }
       for lib in libavcodec.so libavutil.so; do
         lib_path="$out/lib/$lib"
         if [ ! -e "$lib_path" ]; then
@@ -238,6 +303,8 @@ let
         needed_entries="$(readelf -d "$lib_path")"
         needed_count=0
         has_libavutil=0
+        dav1d_needed=""
+        opus_needed=""
         while IFS= read -r line; do
           [[ "$line" == *"(NEEDED)"* ]] || continue
           if [[ "$line" =~ \(NEEDED\).*Shared[[:space:]]+library:[[:space:]]+\[(.+)\] ]]; then
@@ -259,6 +326,11 @@ let
             echo "error: $lib links an unexpected library entry: $needed" >&2
             exit 1
           fi
+          if [ "$base" = "libdav1d" ]; then
+            dav1d_needed="$needed"
+          elif [ "$base" = "libopus" ]; then
+            opus_needed="$needed"
+          fi
           case " $allowed " in
             *" $base "*) ;;
             *)
@@ -275,6 +347,12 @@ let
         if [ "$lib" = "libavcodec.so" ] && [ "$has_libavutil" -ne 1 ]; then
           echo "error: $lib does not list libavutil.so* in its NEEDED entries" >&2
           exit 1
+        fi
+        if [ "$lib" = "libavcodec.so" ] && [ -n "$dav1d_needed" ]; then
+          audit_ext "$lib_path" "$dav1d_needed" "${lib.getLib dav1d}/lib"
+        fi
+        if [ "$lib" = "libavcodec.so" ] && [ -n "$opus_needed" ]; then
+          audit_ext "$lib_path" "$opus_needed" "${lib.getLib libopus}/lib"
         fi
       done
 
@@ -454,6 +532,8 @@ stdenv.mkDerivation {
       ../../packaging/linux/bobine.desktop
       ../../fixtures
       ../../third_party/ffmpeg/COPYING.LGPLv2.1
+      ../../third_party/dav1d/COPYING
+      ../../third_party/opus/COPYING
     ];
   };
 
@@ -563,6 +643,8 @@ stdenv.mkDerivation {
     install -Dm755 bobine "$out/bin/bobine"
     install -Dm644 LICENSE "$out/share/licenses/bobine/LICENSE"
     install -Dm644 third_party/ffmpeg/COPYING.LGPLv2.1 "$out/share/licenses/bobine/COPYING.LGPLv2.1"
+    install -Dm644 third_party/dav1d/COPYING "$out/share/licenses/bobine/dav1d/COPYING"
+    install -Dm644 third_party/opus/COPYING "$out/share/licenses/bobine/opus/COPYING"
     install -Dm644 packaging/linux/bobine.desktop "$out/share/applications/bobine.desktop"
     runHook postInstall
   '';

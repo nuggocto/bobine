@@ -367,15 +367,15 @@ test "MP4 opens with unsupported alternate audio codec" {
     let movie = Mp4TestMovie {}
     movie.tracks.push(mp4_test_video_track())
     movie.tracks.push(mp4_test_audio_track(2u64))
-    let mp3 = Mp4TestTrack {
+    let ac3 = Mp4TestTrack {
         track_id: 3u64
         handler: MP4T_SOUN
         timescale: 48_000u32
-        default_delta: 1152u32
+        default_delta: 1536u32
         sample_sizes: mp4_test_vec_u32([8u32, 8u32, 8u32])
-        esds_object_type: 0x6Bu8
+        esds_object_type: 0xA5u8
     }
-    movie.tracks.push(mp3)
+    movie.tracks.push(ac3)
     let data = mp4_test_build_movie(movie)
     provide { bobine.io.MediaReader.Memory(data) } {
         let d = Mp4Demuxer.open(DemuxLimits {})?
@@ -690,5 +690,61 @@ test "MKV select_audio_track validates and filters alternate audio" {
         assert primary_audio_track(d) == .Some(2u64)
         let p = next_packet(mut d)?
         assert p.is_some()
+    }
+}
+
+test "MP4 skips 5.1 Opus alternative audio track when playable AAC exists" {
+    let movie = Mp4TestMovie {}
+    movie.tracks.push(mp4_test_video_track())
+    movie.tracks.push(mp4_test_audio_track(2u64))
+    let opus51 = Mp4TestTrack {
+        track_id: 3u64
+        handler: MP4T_SOUN
+        entry_type: MP4_OPUS
+        timescale: 48_000u32
+        default_delta: 960u32
+        channels: 6u32
+        sample_rate: 48_000u32
+        sample_sizes: mp4_test_vec_u32([8u32, 8u32])
+    }
+    movie.tracks.push(opus51)
+    let data = mp4_test_build_movie(movie)
+    provide { bobine.io.MediaReader.Memory(data) } {
+        let d = Mp4Demuxer.open(DemuxLimits {})?
+        assert Mp4Demuxer.primary_video_track(d) == .Some(1u64)
+        assert Mp4Demuxer.primary_audio_track(d) == .Some(2u64)
+        let ts = Mp4Demuxer.tracks(d)
+        assert ts.len() == 3u64
+        assert ts[1u64].codec_id is .Aac
+        assert ts[2u64].codec_id is .Unsupported
+    }
+}
+
+test "MP4 opens, decodes packets, and seeks audio-only M4A container" {
+    let movie = Mp4TestMovie { major_brand: 0x4D344120u32 }
+    let audio = mp4_test_audio_track(1u64)
+    movie.tracks.push(audio)
+    let data = mp4_test_build_movie(movie)
+    provide { bobine.io.MediaReader.Memory(data) } {
+        let d = Mp4Demuxer.open(DemuxLimits {})?
+        assert Mp4Demuxer.info(d).doc_type == "M4A "
+        assert Mp4Demuxer.primary_video_track(d) is .None
+        assert Mp4Demuxer.primary_audio_track(d) == .Some(1u64)
+        assert mp4_video_cursor_at_eof(d)
+        assert !mp4_audio_cursor_at_eof(d)
+
+        let count: u64 = 0u64
+        while (Mp4Demuxer.next_packet(mut d)?) is .Some(pkt) {
+            assert pkt.track_number == 1u64
+            count += 1u64
+        }
+        assert count == 3u64
+        assert mp4_audio_cursor_at_eof(d)
+
+        let cue = Mp4Demuxer.seek_to(mut d, 25_000_000i64)?
+        assert cue.track_number == 1u64
+        assert cue.time_ns <= 25_000_000i64
+        assert !mp4_audio_cursor_at_eof(d)
+        assert (Mp4Demuxer.next_packet(mut d)?) is .Some(_)
     }
 }

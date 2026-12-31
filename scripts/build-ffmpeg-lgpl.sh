@@ -110,17 +110,69 @@ audit_config_mak() {
     done
 }
 
+audit_external_needed() {
+    local avcodec_path="$1"
+    local ext_soname="$2"
+    local allowed_ext="libc libm libpthread libdl libgcc_s ld-linux-x86-64"
+    local ext_path=""
+    local line
+    local needed
+    local base
+    local needed_entries
+    local needed_count=0
+
+    # Resolve the linked external shared object and confirm it has zero GPL deps.
+    if command -v ldd >/dev/null 2>&1; then
+        while IFS= read -r line; do
+            if [[ "$line" =~ ^[[:space:]]*([^[:space:]]+)[[:space:]]*=\>[[:space:]]*([^[:space:]]+) ]]; then
+                if [[ "${BASH_REMATCH[1]}" == "$ext_soname" ]]; then
+                    ext_path="${BASH_REMATCH[2]}"
+                    break
+                fi
+            fi
+        done < <(ldd "$avcodec_path" 2>/dev/null || true)
+    fi
+
+    if [[ -z "$ext_path" || "$ext_path" == "not" || ! -e "$ext_path" ]]; then
+        die "could not resolve linked $ext_soname from $avcodec_path for audit"
+    fi
+
+    needed_entries="$(readelf -d "$ext_path")" || die "readelf failed for $ext_path"
+    while IFS= read -r line; do
+        [[ "$line" == *"(NEEDED)"* ]] || continue
+        if [[ "$line" =~ \(NEEDED\).*Shared[[:space:]]+library:[[:space:]]+\[(.+)\] ]]; then
+            needed="${BASH_REMATCH[1]}"
+        else
+            die "$ext_soname has an unparseable NEEDED entry: $line"
+        fi
+        [[ -n "$needed" ]] || die "$ext_soname has an empty NEEDED library name"
+        needed_count=$((needed_count + 1))
+        base="${needed%%.so*}"
+        if [[ -z "$base" || "$base" == "$needed" ]]; then
+            die "$ext_soname links an unexpected library entry: $needed"
+        fi
+        case " $allowed_ext " in
+            *" $base "*) ;;
+            *) die "$ext_soname links a disallowed library: $needed" ;;
+        esac
+    done <<< "$needed_entries"
+
+    (( needed_count > 0 )) || die "$ext_soname has no parsed NEEDED entries"
+}
+
 audit_install() {
     local target_prefix="$1"
     local config_mak="$2"
     local libdir="$target_prefix/lib"
     local pc_dir="$libdir/pkgconfig"
-    local allowed="libavutil libc libm libpthread libdl"
+    local allowed="libavutil libdav1d libopus libc libm libpthread libdl"
     local lib
     local lib_path
     local needed_entries
     local needed_count
     local has_libavutil
+    local dav1d_needed
+    local opus_needed
     local line
     local needed
     local base
@@ -142,6 +194,8 @@ audit_install() {
         needed_entries="$(readelf -d "$lib_path")" || die "readelf failed for $lib_path"
         needed_count=0
         has_libavutil=0
+        dav1d_needed=""
+        opus_needed=""
         while IFS= read -r line; do
             [[ "$line" == *"(NEEDED)"* ]] || continue
             if [[ "$line" =~ \(NEEDED\).*Shared[[:space:]]+library:[[:space:]]+\[(.+)\] ]]; then
@@ -158,6 +212,11 @@ audit_install() {
             if [[ -z "$base" || "$base" == "$needed" ]]; then
                 die "$lib links an unexpected library entry: $needed"
             fi
+            if [[ "$base" == "libdav1d" ]]; then
+                dav1d_needed="$needed"
+            elif [[ "$base" == "libopus" ]]; then
+                opus_needed="$needed"
+            fi
             case " $allowed " in
                 *" $base "*) ;;
                 *) die "$lib links a disallowed library: $needed" ;;
@@ -167,6 +226,12 @@ audit_install() {
         (( needed_count > 0 )) || die "$lib has no parsed NEEDED entries"
         if [[ "$lib" == "libavcodec.so" && "$has_libavutil" -ne 1 ]]; then
             die "$lib does not list libavutil.so* in its NEEDED entries"
+        fi
+        if [[ "$lib" == "libavcodec.so" && -n "$dav1d_needed" ]]; then
+            audit_external_needed "$lib_path" "$dav1d_needed"
+        fi
+        if [[ "$lib" == "libavcodec.so" && -n "$opus_needed" ]]; then
+            audit_external_needed "$lib_path" "$opus_needed"
         fi
     done
 
@@ -320,9 +385,11 @@ configure_args=(
     --disable-swresample
     --enable-avcodec
     --enable-avutil
-    "--enable-decoder=h264,aac"
-    "--enable-parser=h264,aac"
-    "--enable-bsf=h264_mp4toannexb,aac_adtstoasc"
+    --enable-libdav1d
+    --enable-libopus
+    "--enable-decoder=h264,hevc,vp9,libdav1d,mjpeg,aac,mp3,mp3float,vorbis,libopus"
+    "--enable-parser=h264,hevc,vp9,av1,mjpeg,aac,mpegaudio,vorbis,opus"
+    "--enable-bsf=h264_mp4toannexb,hevc_mp4toannexb,aac_adtstoasc"
     --enable-pic
     --enable-stripping
     --disable-gpl

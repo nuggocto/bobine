@@ -1,0 +1,447 @@
+namespace bobine.demux
+
+test "AVI demuxer opens reference MJPEG+PCM fixture, seeks via idx1, and decodes both tracks" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, bobine.codec.FfmpegRaw } {
+        let raw = std.sys.Fs.read("fixtures/reference-mjpeg-pcm.avi")?
+        provide { bobine.io.MediaReader.Memory(raw) } {
+            assert detect_container_format()? is .Avi
+
+            let d = AviDemuxer.open(DemuxLimits {})?
+            let info = AviDemuxer.info(d)
+            let .Some(dur_ns) = info.duration_ns else { fail DemuxError.InvalidElement }
+            assert dur_ns >= 1_400_000_000u64 && dur_ns <= 1_600_000_000u64
+
+            let .Some(vtrack_num) = AviDemuxer.primary_video_track(d) else { fail DemuxError.MissingTracks }
+            let .Some(atrack_num) = AviDemuxer.primary_audio_track(d) else { fail DemuxError.MissingTracks }
+            let audio_priv: Vec<u8> = []
+            for t in AviDemuxer.tracks(d) {
+                if t.track_number == vtrack_num {
+                    assert t.video_codec is .Mjpeg
+                } else if t.track_number == atrack_num {
+                    assert t.audio_codec is .Pcm { bits_per_sample: 16u16, is_float: false }
+                    audio_priv = t.codec_private.clone()
+                }
+            }
+
+            let vpkts: Vec<std.bytes.Bytes> = []
+            let apkts: Vec<std.bytes.Bytes> = []
+            while (AviDemuxer.next_packet(mut d)?) is .Some(pkt) {
+                assert pkt.keyframe
+                if pkt.track_number == vtrack_num {
+                    vpkts.push(pkt.data)
+                } else if pkt.track_number == atrack_num {
+                    apkts.push(pkt.data)
+                }
+            }
+            assert vpkts.len() == 36u64
+            assert apkts.len() > 0u64
+
+            let cue = AviDemuxer.seek_to(mut d, 750_000_000i64)
+            assert cue.time_ns <= 750_000_000i64
+            assert (AviDemuxer.next_packet(mut d)?) is .Some(_)
+
+            provide { bobine.codec.AudioDecoder.Pcm } {
+                bobine.codec.AudioDecoder.open(bobine.codec.AudioDecoderConfig {
+                    codec: .Pcm { bits_per_sample: 16u16, is_float: false }
+                    extradata: audio_priv
+                    sample_rate: 48_000u32
+                    channels: 2u32
+                    timebase_num: 1i32
+                    timebase_den: 1_000_000_000i32
+                })?
+                let decoded_audio: u64 = 0u64
+                let pcm: Vec<f32> = Vec.filled(16_384u64, 0.0f32)
+                for p in apkts {
+                    let _ = bobine.codec.AudioDecoder.send(
+                        p.view_of(),
+                        bobine.codec.PacketMeta { keyframe: true },
+                    )?
+                    while (bobine.codec.AudioDecoder.receive(mut pcm)?) is .Frame { value: finfo } {
+                        decoded_audio += finfo.frames.to_u64()
+                    }
+                }
+                bobine.codec.AudioDecoder.close()
+                assert decoded_audio >= 70_000u64
+            }
+
+            if demux_test_has_ffmpeg() {
+                provide { bobine.codec.VideoDecoder.Ffmpeg } {
+                    bobine.codec.VideoDecoder.open(bobine.codec.VideoDecoderConfig {
+                        codec: .Mjpeg
+                        width: 320u32
+                        height: 180u32
+                        timebase_num: 1i32
+                        timebase_den: 1_000_000_000i32
+                    })?
+                    let decoded_video: u64 = 0u64
+                    let y: Vec<u8> = Vec.filled(320u64 * 180u64, 0u8)
+                    let u: Vec<u8> = Vec.filled(160u64 * 90u64, 0u8)
+                    let v: Vec<u8> = Vec.filled(160u64 * 90u64, 0u8)
+                    for p in vpkts {
+                        let _ = bobine.codec.VideoDecoder.send(
+                            p.view_of(),
+                            bobine.codec.PacketMeta { keyframe: true },
+                        )?
+                        while (bobine.codec.VideoDecoder.receive(mut y, mut u, mut v)?) is .Frame { value: vinfo } {
+                            assert vinfo.width == 320u32
+                            assert vinfo.height == 180u32
+                            decoded_video += 1u64
+                        }
+                    }
+                    bobine.codec.VideoDecoder.drain()?
+                    while (bobine.codec.VideoDecoder.receive(mut y, mut u, mut v)?) is .Frame { value: _ } {
+                        decoded_video += 1u64
+                    }
+                    bobine.codec.VideoDecoder.close()
+                    assert decoded_video == 36u64
+                }
+            }
+        }
+    }
+}
+
+test "AVI demuxer rejects WAV and truncated inputs cleanly" {
+    provide { std.sys.SystemFs } {
+        let wav = std.sys.Fs.read("fixtures/reference-pcm16-stereo.wav")?
+        provide { bobine.io.MediaReader.Memory(wav) } {
+            let res: Result<AviDemuxer, DemuxError> = try AviDemuxer.open(DemuxLimits {})
+            assert res is .Err(.UnsupportedDocType)
+        }
+    }
+    let tiny: Vec<u8> = [0x52u8, 0x49u8, 0x46u8, 0x46u8, 0x00u8]
+    provide { bobine.io.MediaReader.Memory(tiny) } {
+        let res: Result<AviDemuxer, DemuxError> = try AviDemuxer.open(DemuxLimits {})
+        assert res is .Err(.Truncated)
+    }
+}
+
+priv fn avi_test_build_synthetic(height_i32: i32, scale: u32, rate: u32, with_idx1: bool, bad_idx1: bool) -> Vec<u8> {
+    let strh = std.bytes.Bytes.new()
+    strh.push_str("vids")
+    strh.push_str("MJPG")
+    strh.push_u32_le(0u32)
+    strh.push_u16_le(0u16)
+    strh.push_u16_le(0u16)
+    strh.push_u32_le(0u32)
+    strh.push_u32_le(scale)
+    strh.push_u32_le(rate)
+    strh.push_u32_le(0u32)
+    strh.push_u32_le(2u32)
+    strh.push_u32_le(0u32)
+    strh.push_u32_le(0u32)
+    strh.push_u32_le(0u32)
+    strh.push_u64_le(0u64)
+
+    let strf = std.bytes.Bytes.new()
+    strf.push_u32_le(40u32)
+    strf.push_u32_le(320u32)
+    strf.push_u32_le(height_i32.to_u32())
+    strf.push_u16_le(1u16)
+    strf.push_u16_le(24u16)
+    strf.push_str("MJPG")
+    strf.push_u32_le(0u32)
+    strf.push_u32_le(0u32)
+    strf.push_u32_le(0u32)
+    strf.push_u32_le(0u32)
+    strf.push_u32_le(0u32)
+
+    let strl = std.bytes.Bytes.new()
+    strl.push_str("strl")
+    strl.push_str("strh")
+    strl.push_u32_le(strh.len().to_u32())
+    strl.push_bytes(strh.view_of())
+    strl.push_str("strf")
+    strl.push_u32_le(strf.len().to_u32())
+    strl.push_bytes(strf.view_of())
+
+    let hdrl = std.bytes.Bytes.new()
+    hdrl.push_str("hdrl")
+    hdrl.push_str("avih")
+    hdrl.push_u32_le(56u32)
+    for _i in 0u64..56u64 { hdrl.push_byte(0u8) }
+    hdrl.push_str("LIST")
+    hdrl.push_u32_le(strl.len().to_u32())
+    hdrl.push_bytes(strl.view_of())
+
+    let movi = std.bytes.Bytes.new()
+    movi.push_str("movi")
+    for _f in 0u64..4u64 {
+        movi.push_str("00dc")
+        movi.push_u32_le(4u32)
+        movi.push_u32_le(0x11223344u32)
+    }
+
+    let body = std.bytes.Bytes.new()
+    body.push_str("AVI ")
+    body.push_str("LIST")
+    body.push_u32_le(hdrl.len().to_u32())
+    body.push_bytes(hdrl.view_of())
+    body.push_str("LIST")
+    body.push_u32_le(movi.len().to_u32())
+    body.push_bytes(movi.view_of())
+
+    if with_idx1 {
+        let idx1 = std.bytes.Bytes.new()
+        idx1.push_str("00dc")
+        idx1.push_u32_le(0x10u32)
+        // Point past movi into idx1 itself when testing containment rejection.
+        let off: u32 = if bad_idx1 { movi.len().to_u32() + 8u32 } else { 4u32 }
+        idx1.push_u32_le(off)
+        idx1.push_u32_le(4u32)
+        body.push_str("idx1")
+        body.push_u32_le(idx1.len().to_u32())
+        body.push_bytes(idx1.view_of())
+    }
+
+    let out = std.bytes.Bytes.new()
+    out.push_str("RIFF")
+    out.push_u32_le(body.len().to_u32())
+    out.push_bytes(body.view_of())
+    out.into_vec()
+}
+
+test "AVI rejects biHeight i32 MIN, out-of-movi idx1, metadata limit, and fallback overflow" {
+    let min_h = avi_test_build_synthetic(std.i32.MIN, 1u32, 24u32, false, false)
+    provide { bobine.io.MediaReader.Memory(min_h) } {
+        let res: Result<AviDemuxer, DemuxError> = try AviDemuxer.open(DemuxLimits {})
+        assert res is .Err(.InvalidDimensions)
+    }
+
+    let bad_idx = avi_test_build_synthetic(180i32, 1u32, 24u32, true, true)
+    provide { bobine.io.MediaReader.Memory(bad_idx) } {
+        let res: Result<AviDemuxer, DemuxError> = try AviDemuxer.open(DemuxLimits {})
+        assert res is .Err(.OutOfBounds)
+    }
+
+    let overflow_avi = avi_test_build_synthetic(180i32, 3_500_000_000u32, 1u32, false, false)
+    provide { bobine.io.MediaReader.Memory(overflow_avi) } {
+        let d = AviDemuxer.open(DemuxLimits {})?
+        let _p0 = AviDemuxer.next_packet(mut d)?
+        let _p1 = AviDemuxer.next_packet(mut d)?
+        let _p2 = AviDemuxer.next_packet(mut d)?
+        let p3: Result<Option<DemuxPacket>, DemuxError> = try AviDemuxer.next_packet(mut d)
+        assert p3 is .Err(.TimestampOverflow)
+    }
+
+    provide { std.sys.SystemFs } {
+        let raw = std.sys.Fs.read("fixtures/reference-mjpeg-pcm.avi")?
+        provide { bobine.io.MediaReader.Memory(raw) } {
+            let res: Result<AviDemuxer, DemuxError> =
+                try AviDemuxer.open(DemuxLimits { max_metadata_bytes: 1u64 })
+            assert res is .Err(.MetadataLimitExceeded)
+        }
+    }
+}
+
+test "AVI multi-stream seek to 750ms preserves full remaining PCM samples" {
+    provide { std.sys.SystemFs } {
+        let raw = std.sys.Fs.read("fixtures/reference-mjpeg-pcm.avi")?
+        provide { bobine.io.MediaReader.Memory(raw) } {
+            let d = AviDemuxer.open(DemuxLimits {})?
+            let .Some(atrack_num) = AviDemuxer.primary_audio_track(d) else {
+                fail DemuxError.MissingTracks
+            }
+            let cue = AviDemuxer.seek_to(mut d, 750_000_000i64)
+            assert cue.time_ns <= 750_000_000i64
+
+            let first_audio_pts: Option<i64> = .None
+            let remaining_samples: u64 = 0u64
+            let target_sample: u64 = 36_000u64
+            while (AviDemuxer.next_packet(mut d)?) is .Some(pkt) {
+                if pkt.track_number == atrack_num {
+                    let .Some(pts_ns) = pkt.pts_ns else { fail DemuxError.InvalidElement }
+                    if first_audio_pts.is_none() {
+                        first_audio_pts = .Some(pts_ns)
+                    }
+                    let pkt_start_sample: u64 =
+                        bobine.codec.ns_to_samples_round(pts_ns.to_u64(), 48_000u32)
+                    let pkt_samples: u64 = pkt.data.len() / 4u64
+                    let pkt_end_sample: u64 = pkt_start_sample + pkt_samples
+                    if pkt_end_sample > target_sample {
+                        let skip: u64 = if pkt_start_sample < target_sample {
+                            target_sample - pkt_start_sample
+                        } else {
+                            0u64
+                        }
+                        remaining_samples += pkt_samples - skip
+                    }
+                }
+            }
+            let .Some(first_pts) = first_audio_pts else { fail DemuxError.Truncated }
+            assert first_pts <= 750_000_000i64
+            assert remaining_samples == 36_000u64
+        }
+    }
+}
+
+priv fn avi_test_build_nested_rec(depth: u64) -> Vec<u8> {
+    let strh = std.bytes.Bytes.new()
+    strh.push_str("vids")
+    strh.push_str("MJPG")
+    strh.push_u32_le(0u32)
+    strh.push_u16_le(0u16)
+    strh.push_u16_le(0u16)
+    strh.push_u32_le(0u32)
+    strh.push_u32_le(1u32)
+    strh.push_u32_le(24u32)
+    strh.push_u32_le(0u32)
+    strh.push_u32_le(1u32)
+    strh.push_u32_le(0u32)
+    strh.push_u32_le(0u32)
+    strh.push_u32_le(0u32)
+    strh.push_u64_le(0u64)
+
+    let strf = std.bytes.Bytes.new()
+    strf.push_u32_le(40u32)
+    strf.push_u32_le(320u32)
+    strf.push_u32_le(180u32)
+    strf.push_u16_le(1u16)
+    strf.push_u16_le(24u16)
+    strf.push_str("MJPG")
+    for _ in 0..20 { strf.push_byte(0u8) }
+
+    let strl = std.bytes.Bytes.new()
+    strl.push_str("strl")
+    strl.push_str("strh")
+    strl.push_u32_le(strh.len().to_u32())
+    strl.push_bytes(strh.view_of())
+    strl.push_str("strf")
+    strl.push_u32_le(strf.len().to_u32())
+    strl.push_bytes(strf.view_of())
+
+    let hdrl = std.bytes.Bytes.new()
+    hdrl.push_str("hdrl")
+    hdrl.push_str("avih")
+    hdrl.push_u32_le(56u32)
+    for _ in 0..56 { hdrl.push_byte(0u8) }
+    hdrl.push_str("LIST")
+    hdrl.push_u32_le(strl.len().to_u32())
+    hdrl.push_bytes(strl.view_of())
+
+    let inner = std.bytes.Bytes.new()
+    inner.push_str("00dc")
+    inner.push_u32_le(4u32)
+    inner.push_u32_le(0x11223344u32)
+    let cur: Vec<u8> = inner.into_vec()
+    for _ in 0u64..depth {
+        let wrap = std.bytes.Bytes.new()
+        wrap.push_str("LIST")
+        wrap.push_u32_le((4u64 + cur.len()).to_u32())
+        wrap.push_str("rec ")
+        wrap.push_bytes(cur.view_of())
+        cur = wrap.into_vec()
+    }
+
+    let movi = std.bytes.Bytes.new()
+    movi.push_str("movi")
+    movi.push_bytes(cur.view_of())
+
+    let body = std.bytes.Bytes.new()
+    body.push_str("AVI ")
+    body.push_str("LIST")
+    body.push_u32_le(hdrl.len().to_u32())
+    body.push_bytes(hdrl.view_of())
+    body.push_str("LIST")
+    body.push_u32_le(movi.len().to_u32())
+    body.push_bytes(movi.view_of())
+
+    let out = std.bytes.Bytes.new()
+    out.push_str("RIFF")
+    out.push_u32_le(body.len().to_u32())
+    out.push_bytes(body.view_of())
+    out.into_vec()
+}
+
+priv fn avi_test_build_many_idx1(entries: u64) -> Vec<u8> {
+    let strh = std.bytes.Bytes.new()
+    strh.push_str("vids")
+    strh.push_str("MJPG")
+    strh.push_u32_le(0u32)
+    strh.push_u16_le(0u16)
+    strh.push_u16_le(0u16)
+    strh.push_u32_le(0u32)
+    strh.push_u32_le(1u32)
+    strh.push_u32_le(24u32)
+    strh.push_u32_le(0u32)
+    strh.push_u32_le(1u32)
+    strh.push_u32_le(0u32)
+    strh.push_u32_le(0u32)
+    strh.push_u32_le(0u32)
+    strh.push_u64_le(0u64)
+
+    let strf = std.bytes.Bytes.new()
+    strf.push_u32_le(40u32)
+    strf.push_u32_le(320u32)
+    strf.push_u32_le(180u32)
+    strf.push_u16_le(1u16)
+    strf.push_u16_le(24u16)
+    strf.push_str("MJPG")
+    for _ in 0..20 { strf.push_byte(0u8) }
+
+    let strl = std.bytes.Bytes.new()
+    strl.push_str("strl")
+    strl.push_str("strh")
+    strl.push_u32_le(strh.len().to_u32())
+    strl.push_bytes(strh.view_of())
+    strl.push_str("strf")
+    strl.push_u32_le(strf.len().to_u32())
+    strl.push_bytes(strf.view_of())
+
+    let hdrl = std.bytes.Bytes.new()
+    hdrl.push_str("hdrl")
+    hdrl.push_str("avih")
+    hdrl.push_u32_le(56u32)
+    for _ in 0..56 { hdrl.push_byte(0u8) }
+    hdrl.push_str("LIST")
+    hdrl.push_u32_le(strl.len().to_u32())
+    hdrl.push_bytes(strl.view_of())
+
+    let movi = std.bytes.Bytes.new()
+    movi.push_str("movi")
+    movi.push_str("00dc")
+    movi.push_u32_le(4u32)
+    movi.push_u32_le(0x11223344u32)
+
+    let idx1 = std.bytes.Bytes.new()
+    for _ in 0u64..entries {
+        idx1.push_str("00dc")
+        idx1.push_u32_le(0x10u32)
+        idx1.push_u32_le(4u32)
+        idx1.push_u32_le(4u32)
+    }
+
+    let body = std.bytes.Bytes.new()
+    body.push_str("AVI ")
+    body.push_str("LIST")
+    body.push_u32_le(hdrl.len().to_u32())
+    body.push_bytes(hdrl.view_of())
+    body.push_str("LIST")
+    body.push_u32_le(movi.len().to_u32())
+    body.push_bytes(movi.view_of())
+    body.push_str("idx1")
+    body.push_u32_le(idx1.len().to_u32())
+    body.push_bytes(idx1.view_of())
+
+    let out = std.bytes.Bytes.new()
+    out.push_str("RIFF")
+    out.push_u32_le(body.len().to_u32())
+    out.push_bytes(body.view_of())
+    out.into_vec()
+}
+
+test "AVI enforces nesting limit on movi LIST/rec and retained idx1 byte budget" {
+    let nested = avi_test_build_nested_rec(40u64)
+    provide { bobine.io.MediaReader.Memory(nested) } {
+        let d = AviDemuxer.open(DemuxLimits { max_nesting: 2u64 })?
+        let res: Result<Option<DemuxPacket>, DemuxError> = try AviDemuxer.next_packet(mut d)
+        assert res is .Err(.NestingLimitExceeded)
+    }
+
+    // Raw idx1 is 1284 * 16 = 20544 B (< 32000), retained AviIndexEntry vec is 1284 * 32 = 41088 B.
+    let big_idx = avi_test_build_many_idx1(1_284u64)
+    provide { bobine.io.MediaReader.Memory(big_idx) } {
+        let res: Result<AviDemuxer, DemuxError> =
+            try AviDemuxer.open(DemuxLimits { max_metadata_bytes: 32_000u64 })
+        assert res is .Err(.MetadataLimitExceeded)
+    }
+}

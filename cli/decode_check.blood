@@ -459,20 +459,22 @@ priv fn decode_check_drain_audio(
 
 priv fn decode_check_find_configs(
     tracks: [bobine.demux.TrackInfo],
-    video_track_number: u64,
+    video_track_number: Option<u64>,
     audio_track_number: Option<u64>,
     ffmpeg_lib_dir: str,
-) -> Option<(bobine.codec.VideoDecoderConfig, Option<(u64, bobine.codec.AudioDecoderConfig, u64)>, Option<i64>, Option<i64>)> {
+) -> (Option<bobine.codec.VideoDecoderConfig>, Option<(u64, bobine.codec.AudioDecoderConfig, u64)>, Option<i64>, Option<i64>) {
     let video_cfg: Option<bobine.codec.VideoDecoderConfig> = .None
     let audio_entry: Option<(u64, bobine.codec.AudioDecoderConfig, u64)> = .None
     let video_edit_start_ns: Option<i64> = .None
     let video_edit_end_ns: Option<i64> = .None
     for track in tracks {
-        if track.track_number == video_track_number && track.kind is .Video && track.codec_id is .H264 {
-            if track.video is .Some(info) {
+        if video_track_number is .Some(vnum) && track.track_number == vnum && track.kind is .Video {
+            let vcodec = decode_check_video_codec(track)
+            if !(vcodec is .Unknown) && track.video is .Some(info) {
                 video_edit_start_ns = info.edit_start_ns
                 video_edit_end_ns = info.edit_end_ns
                 video_cfg = .Some(bobine.codec.VideoDecoderConfig {
+                    codec: vcodec
                     width: info.pixel_width
                     height: info.pixel_height
                     timebase_num: 1i32
@@ -490,25 +492,207 @@ priv fn decode_check_find_configs(
                 })
             }
         }
-        if audio_track_number is .Some(number) {
-            if track.track_number == number && track.kind is .Audio && track.codec_id is .Aac {
-                if track.audio is .Some(info) {
-                    audio_entry = .Some((number, bobine.codec.AudioDecoderConfig {
-                        sample_rate: info.sample_rate.to_u32()
-                        channels: info.channels
-                        timebase_num: 1i32
-                        timebase_den: 1_000_000_000i32
-                        extradata: track.codec_private.clone()
-                        lib_dir: ffmpeg_lib_dir.clone()
-                    }, track.codec_delay_ns))
+        if audio_track_number is .Some(number) && track.track_number == number && track.kind is .Audio {
+            let acodec = decode_check_audio_codec(track)
+            if !(acodec is .Unknown) && track.audio is .Some(info) {
+                audio_entry = .Some((number, bobine.codec.AudioDecoderConfig {
+                    codec: acodec
+                    sample_rate: info.sample_rate.to_u32()
+                    channels: info.channels
+                    timebase_num: 1i32
+                    timebase_den: 1_000_000_000i32
+                    extradata: track.codec_private.clone()
+                    lib_dir: ffmpeg_lib_dir.clone()
+                }, track.codec_delay_ns))
+            }
+        }
+    }
+    (video_cfg, audio_entry, video_edit_start_ns, video_edit_end_ns)
+}
+
+priv fn decode_check_exec(
+    mut demuxer: bobine.demux.MediaDemuxer,
+    display_path: str,
+    runtime: Option<bobine.codec.FfmpegRuntimeInfo>,
+    video_track_number: u64,
+    video_cfg: Option<bobine.codec.VideoDecoderConfig>,
+    audio_entry: Option<(u64, bobine.codec.AudioDecoderConfig, u64)>,
+    video_edit_start_ns: Option<i64>,
+    video_edit_end_ns: Option<i64>,
+) -> u8 needs {
+    std.sys.Stdio,
+    bobine.codec.VideoDecoder,
+    bobine.codec.AudioDecoder,
+    bobine.io.MediaReader,
+} {
+    let has_video: bool = video_cfg is .Some(_)
+    if video_cfg is .Some(vcfg) {
+        let video_open: Result<(), bobine.codec.DecoderError> =
+            try bobine.codec.VideoDecoder.open(vcfg)
+        if video_open is .Err(err) {
+            std.sys.Stdio.eprintln("bobine --decode-check: video decoder: ${bobine.codec.decoder_error_message(err)}")
+            return 1u8
+        }
+    }
+    let audio_track_number: u64 = 0u64
+    let audio_trim: bobine.codec.AudioTrimCounter = bobine.codec.audio_trim_counter_new()
+    let audio_open: Result<(), bobine.codec.DecoderError> =
+        if audio_entry is .Some(entry) {
+            audio_track_number = entry.0
+            // libopus strips OpusHead.pre_skip internally on the first packet.
+            if !(entry.1.codec is .Opus) {
+                audio_trim = bobine.codec.audio_trim_add_codec_delay(audio_trim, entry.2)
+            }
+            try bobine.codec.AudioDecoder.open(entry.1)
+        } else {
+            .Ok(())
+        }
+    if audio_open is .Err(err) {
+        if has_video { bobine.codec.VideoDecoder.close() }
+        std.sys.Stdio.eprintln("bobine --decode-check: audio decoder: ${bobine.codec.decoder_error_message(err)}")
+        return 1u8
+    }
+    defer {
+        if has_video { bobine.codec.VideoDecoder.close() }
+        if audio_track_number != 0u64 { bobine.codec.AudioDecoder.close() }
+    }
+
+    let has_audio: bool = audio_track_number != 0u64
+    let y: Vec<u8> = []
+    let u: Vec<u8> = []
+    let v: Vec<u8> = []
+    let pcm: Vec<f32> = []
+    let video_stats = DecodeCheckVideoStats {
+        edit_start_ns: video_edit_start_ns
+        edit_end_ns: video_edit_end_ns
+    }
+    let audio_stats = DecodeCheckAudioStats {}
+
+    let running: bool = true
+    let demux_failure: Option<bobine.demux.DemuxError> = .None
+    let decoder_failure: Option<bobine.codec.DecoderError> = .None
+    while running {
+        let packet_result: Result<Option<bobine.demux.DemuxPacket>, bobine.demux.DemuxError> =
+            try bobine.demux.media_next_packet(mut demuxer)
+        match packet_result {
+            .Err(err) => {
+                demux_failure = .Some(err)
+                running = false
+            }
+            .Ok(.None) => {
+                running = false
+            }
+            .Ok(.Some(packet)) => {
+                let meta = bobine.codec.PacketMeta {
+                    pts_ns: packet.pts_ns
+                    dts_ns: .None
+                    keyframe: packet.keyframe
+                }
+                if has_video && packet.track_number == video_track_number {
+                    decode_check_record_video_duration(
+                        mut video_stats,
+                        packet.pts_ns,
+                        packet.duration_ns,
+                    )
+                    let step: Result<(), bobine.codec.DecoderError> =
+                        decode_check_send_video(
+                            packet.data.view_of(), meta, mut y, mut u, mut v, mut video_stats,
+                        )
+                    if step is .Err(err) {
+                        decoder_failure = .Some(err)
+                        running = false
+                    }
+                } else if has_audio && packet.track_number == audio_track_number {
+                    if packet.discard_padding_ns != 0i64 {
+                        audio_trim = bobine.codec.audio_trim_add_discard_padding(
+                            audio_trim, packet.discard_padding_ns, audio_stats.sample_rate,
+                        )
+                    }
+                    let step: Result<(), bobine.codec.DecoderError> =
+                        decode_check_send_audio(
+                            packet.data.view_of(), meta, mut pcm, mut audio_trim, mut audio_stats,
+                        )
+                    if step is .Err(err) {
+                        decoder_failure = .Some(err)
+                        running = false
+                    }
                 }
             }
         }
     }
-    match video_cfg {
-        .Some(cfg) => .Some((cfg, audio_entry, video_edit_start_ns, video_edit_end_ns))
-        .None => .None,
+
+    if demux_failure is .Some(err) {
+        std.sys.Stdio.eprintln("bobine --decode-check: ${bobine.demux.demux_error_message(err)}")
+        return 1u8
     }
+    if decoder_failure is .Some(err) {
+        std.sys.Stdio.eprintln("bobine --decode-check: ${bobine.codec.decoder_error_message(err)}")
+        return 1u8
+    }
+
+    if has_video {
+        let video_drain: Result<(), bobine.codec.DecoderError> =
+            decode_check_drain_video(mut y, mut u, mut v, mut video_stats)
+        if video_drain is .Err(err) {
+            std.sys.Stdio.eprintln("bobine --decode-check: video drain: ${bobine.codec.decoder_error_message(err)}")
+            return 1u8
+        }
+    }
+    if has_audio {
+        let audio_drain: Result<(), bobine.codec.DecoderError> =
+            decode_check_drain_audio(mut pcm, mut audio_trim, mut audio_stats)
+        if audio_drain is .Err(err) {
+            std.sys.Stdio.eprintln("bobine --decode-check: audio drain: ${bobine.codec.decoder_error_message(err)}")
+            return 1u8
+        }
+    }
+    if has_video {
+        if video_stats.frames == 0u64 {
+            std.sys.Stdio.eprintln("bobine --decode-check: no video frames decoded")
+            return 1u8
+        }
+        if !video_stats.monotonic {
+            std.sys.Stdio.eprintln("bobine --decode-check: video PTS was not strictly increasing")
+            return 1u8
+        }
+        if !video_stats.saw_eof {
+            std.sys.Stdio.eprintln("bobine --decode-check: video decoder did not reach EOF after drain")
+            return 1u8
+        }
+    }
+    let audio_frames: u64 = if has_audio {
+        if audio_stats.frames == 0u64 {
+            std.sys.Stdio.eprintln("bobine --decode-check: no audio frames decoded")
+            return 1u8
+        }
+        if audio_stats.sample_rate == 0u32 || !audio_stats.rate_consistent {
+            std.sys.Stdio.eprintln("bobine --decode-check: audio sample rate was missing or inconsistent")
+            return 1u8
+        }
+        if !audio_stats.saw_eof {
+            std.sys.Stdio.eprintln("bobine --decode-check: audio decoder did not reach EOF after drain")
+            return 1u8
+        }
+        let kept: u64 =
+            bobine.codec.audio_trim_kept_frames(audio_trim, audio_stats.sample_rate)
+        if kept == 0u64 {
+            std.sys.Stdio.eprintln("bobine --decode-check: audio tracks trimmed to zero frames")
+            return 1u8
+        }
+        kept
+    } else {
+        0u64
+    }
+
+    let summary: str = match runtime {
+        .Some(rt) => "decode-check ok: path=$display_path avcodec_version=${rt.avcodec_major}.${rt.avcodec_minor}.${rt.avcodec_micro} avutil_version=${rt.avutil_major}.${rt.avutil_minor}.${rt.avutil_micro} avcodec_path=${rt.avcodec_path} avutil_path=${rt.avutil_path} avcodec_license=\"${rt.avcodec_license}\" video_frames=${video_stats.frames} audio_frames=$audio_frames sample_rate=${audio_stats.sample_rate}"
+        .None => "decode-check ok: path=$display_path decoder=pure-blood video_frames=${video_stats.frames} audio_frames=$audio_frames sample_rate=${audio_stats.sample_rate}"
+    }
+    if !write_stdout(summary) {
+        std.sys.Stdio.eprintln("bobine --decode-check: failed to write the report")
+        return 1u8
+    }
+    0u8
 }
 
 priv fn run_decode_check(path: std.path.OsPath, ffmpeg_lib_dir: str) -> u8 needs {
@@ -516,16 +700,6 @@ priv fn run_decode_check(path: std.path.OsPath, ffmpeg_lib_dir: str) -> u8 needs
     std.sys.Stdio,
     bobine.codec.FfmpegRaw,
 } {
-    let runtime_result: Result<bobine.codec.FfmpegRuntimeInfo, bobine.codec.DecoderError> =
-        try bobine.codec.probe_ffmpeg_runtime(ffmpeg_lib_dir)
-    let runtime = match runtime_result {
-        .Ok(value) => value
-        .Err(err) => {
-            std.sys.Stdio.eprintln("bobine --decode-check: ${bobine.codec.decoder_error_message(err)}")
-            return 1u8
-        }
-    }
-
     let open_result: Result<bobine.io.MediaFile, bobine.io.MediaIoError> =
         try bobine.io.MediaFile.open(path)
     let file = match open_result {
@@ -551,193 +725,37 @@ priv fn run_decode_check(path: std.path.OsPath, ffmpeg_lib_dir: str) -> u8 needs
         let primary_video = bobine.demux.media_primary_video_track(demuxer)
         let primary_audio = bobine.demux.media_primary_audio_track(demuxer)
         let configs = bobine.demux.media_tracks(demuxer)
-        let selected: Option<(bobine.codec.VideoDecoderConfig, Option<(u64, bobine.codec.AudioDecoderConfig, u64)>, Option<i64>, Option<i64>)> =
-            if primary_video is .Some(video_number) {
-                decode_check_find_configs(configs, video_number, primary_audio, ffmpeg_lib_dir)
-            } else {
-                .None
-            }
-        let (video_cfg, audio_entry, video_edit_start_ns, video_edit_end_ns) = match selected {
-            .Some(value) => value
-            .None => {
-                std.sys.Stdio.eprintln("bobine --decode-check: no H.264 video track found")
-                return 1u8
-            }
+        let (video_cfg, audio_entry, video_edit_start_ns, video_edit_end_ns) =
+            decode_check_find_configs(configs, primary_video, primary_audio, ffmpeg_lib_dir)
+        if video_cfg is .None && audio_entry is .None {
+            std.sys.Stdio.eprintln("bobine --decode-check: no supported video or audio track found")
+            return 1u8
         }
-
-        provide { bobine.codec.VideoDecoder.Ffmpeg } {
-            let video_open: Result<(), bobine.codec.DecoderError> =
-                try bobine.codec.VideoDecoder.open(video_cfg)
-            if video_open is .Err(err) {
-                std.sys.Stdio.eprintln("bobine --decode-check: video decoder: ${bobine.codec.decoder_error_message(err)}")
-                return 1u8
-            }
-
-            provide { bobine.codec.AudioDecoder.Ffmpeg } {
-                let audio_track_number: u64 = 0u64
-                let audio_trim: bobine.codec.AudioTrimCounter = bobine.codec.audio_trim_counter_new()
-                let audio_open: Result<(), bobine.codec.DecoderError> =
-                    if audio_entry is .Some(entry) {
-                        audio_track_number = entry.0
-                        audio_trim = bobine.codec.audio_trim_add_codec_delay(audio_trim, entry.2)
-                        try bobine.codec.AudioDecoder.open(entry.1)
-                    } else {
-                        .Ok(())
-                    }
-                if audio_open is .Err(err) {
-                    bobine.codec.VideoDecoder.close()
-                    std.sys.Stdio.eprintln("bobine --decode-check: audio decoder: ${bobine.codec.decoder_error_message(err)}")
-                    return 1u8
-                }
-                defer bobine.codec.VideoDecoder.close()
-                defer bobine.codec.AudioDecoder.close()
-
-                let has_audio: bool = audio_track_number != 0u64
-                let y: Vec<u8> = []
-                let u: Vec<u8> = []
-                let v: Vec<u8> = []
-                let pcm: Vec<f32> = []
-                let video_stats = DecodeCheckVideoStats {
-                    edit_start_ns: video_edit_start_ns
-                    edit_end_ns: video_edit_end_ns
-                }
-                let audio_stats = DecodeCheckAudioStats {}
-                let video_track_number: u64 = match primary_video {
-                    .Some(value) => value
-                    .None => 0u64,
-                }
-
-                let running: bool = true
-                let demux_failure: Option<bobine.demux.DemuxError> = .None
-                let decoder_failure: Option<bobine.codec.DecoderError> = .None
-                while running {
-                    let packet_result: Result<Option<bobine.demux.DemuxPacket>, bobine.demux.DemuxError> =
-                        try bobine.demux.media_next_packet(mut demuxer)
-                    match packet_result {
-                        .Err(err) => {
-                            demux_failure = .Some(err)
-                            running = false
-                        }
-                        .Ok(.None) => {
-                            running = false
-                        }
-                        .Ok(.Some(packet)) => {
-                            let meta = bobine.codec.PacketMeta {
-                                pts_ns: packet.pts_ns
-                                dts_ns: .None
-                                keyframe: packet.keyframe
-                            }
-                            if packet.track_number == video_track_number {
-                                decode_check_record_video_duration(
-                                    mut video_stats,
-                                    packet.pts_ns,
-                                    packet.duration_ns,
-                                )
-                                let step: Result<(), bobine.codec.DecoderError> =
-                                    decode_check_send_video(
-                                        packet.data.view_of(),
-                                        meta,
-                                        mut y,
-                                        mut u,
-                                        mut v,
-                                        mut video_stats,
-                                    )
-                                if step is .Err(err) {
-                                    decoder_failure = .Some(err)
-                                    running = false
-                                }
-                            } else if has_audio && packet.track_number == audio_track_number {
-                                if packet.discard_padding_ns != 0i64 {
-                                    audio_trim = bobine.codec.audio_trim_add_discard_padding(
-                                        audio_trim,
-                                        packet.discard_padding_ns,
-                                        audio_stats.sample_rate,
-                                    )
-                                }
-                                let step: Result<(), bobine.codec.DecoderError> =
-                                    decode_check_send_audio(
-                                        packet.data.view_of(),
-                                        meta,
-                                        mut pcm,
-                                        mut audio_trim,
-                                        mut audio_stats,
-                                    )
-                                if step is .Err(err) {
-                                    decoder_failure = .Some(err)
-                                    running = false
-                                }
-                            }
-                        }
-                    }
-                }
-
-                if demux_failure is .Some(err) {
-                    std.sys.Stdio.eprintln("bobine --decode-check: ${bobine.demux.demux_error_message(err)}")
-                    return 1u8
-                }
-                if decoder_failure is .Some(err) {
+        let needs_ffmpeg: bool = (video_cfg is .Some(v) && !(v.codec is .Ffv1))
+            || (audio_entry is .Some(a) && decode_check_audio_uses_ffmpeg(a.1.codec))
+        let runtime: Option<bobine.codec.FfmpegRuntimeInfo> = if needs_ffmpeg {
+            let runtime_result: Result<bobine.codec.FfmpegRuntimeInfo, bobine.codec.DecoderError> =
+                try bobine.codec.probe_ffmpeg_runtime(ffmpeg_lib_dir)
+            match runtime_result {
+                .Ok(value) => .Some(value)
+                .Err(err) => {
                     std.sys.Stdio.eprintln("bobine --decode-check: ${bobine.codec.decoder_error_message(err)}")
                     return 1u8
                 }
-
-                let video_drain: Result<(), bobine.codec.DecoderError> =
-                    decode_check_drain_video(mut y, mut u, mut v, mut video_stats)
-                if video_drain is .Err(err) {
-                    std.sys.Stdio.eprintln("bobine --decode-check: video drain: ${bobine.codec.decoder_error_message(err)}")
-                    return 1u8
-                }
-                if has_audio {
-                    let audio_drain: Result<(), bobine.codec.DecoderError> =
-                        decode_check_drain_audio(mut pcm, mut audio_trim, mut audio_stats)
-                    if audio_drain is .Err(err) {
-                        std.sys.Stdio.eprintln("bobine --decode-check: audio drain: ${bobine.codec.decoder_error_message(err)}")
-                        return 1u8
-                    }
-                }
-
-                if video_stats.frames == 0u64 {
-                    std.sys.Stdio.eprintln("bobine --decode-check: no video frames decoded")
-                    return 1u8
-                }
-                if !video_stats.monotonic {
-                    std.sys.Stdio.eprintln("bobine --decode-check: video PTS was not strictly increasing")
-                    return 1u8
-                }
-                if !video_stats.saw_eof {
-                    std.sys.Stdio.eprintln("bobine --decode-check: video decoder did not reach EOF after drain")
-                    return 1u8
-                }
-                let audio_frames: u64 = if has_audio {
-                    if audio_stats.frames == 0u64 {
-                        std.sys.Stdio.eprintln("bobine --decode-check: no audio frames decoded")
-                        return 1u8
-                    }
-                    if audio_stats.sample_rate == 0u32 || !audio_stats.rate_consistent {
-                        std.sys.Stdio.eprintln("bobine --decode-check: audio sample rate was missing or inconsistent")
-                        return 1u8
-                    }
-                    if !audio_stats.saw_eof {
-                        std.sys.Stdio.eprintln("bobine --decode-check: audio decoder did not reach EOF after drain")
-                        return 1u8
-                    }
-                    let kept: u64 =
-                        bobine.codec.audio_trim_kept_frames(audio_trim, audio_stats.sample_rate)
-                    if kept == 0u64 {
-                        std.sys.Stdio.eprintln("bobine --decode-check: audio tracks trimmed to zero frames")
-                        return 1u8
-                    }
-                    kept
-                } else {
-                    0u64
-                }
-
-                let summary = "decode-check ok: path=$display_path avcodec_version=${runtime.avcodec_major}.${runtime.avcodec_minor}.${runtime.avcodec_micro} avutil_version=${runtime.avutil_major}.${runtime.avutil_minor}.${runtime.avutil_micro} avcodec_path=${runtime.avcodec_path} avutil_path=${runtime.avutil_path} avcodec_license=\"${runtime.avcodec_license}\" video_frames=${video_stats.frames} audio_frames=$audio_frames sample_rate=${audio_stats.sample_rate}"
-                if !write_stdout(summary) {
-                    std.sys.Stdio.eprintln("bobine --decode-check: failed to write the report")
-                    return 1u8
-                }
-                0u8
             }
+        } else {
+            .None
         }
+        let video_track_number: u64 = primary_video ?? 0u64
+        decode_check_dispatch(
+            mut demuxer,
+            display_path,
+            runtime,
+            video_track_number,
+            video_cfg,
+            audio_entry,
+            video_edit_start_ns,
+            video_edit_end_ns,
+        )
     }
 }

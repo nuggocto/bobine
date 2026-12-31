@@ -1,5 +1,160 @@
 namespace bobine.demux
 
+priv fn mp4_video_codec(codec_id: CodecId) -> VideoCodec {
+    match codec_id {
+        .H264 => .H264
+        .Hevc => .Hevc
+        .Vp9 => .Vp9
+        .Av1 => .Av1
+        _ => .Unknown
+    }
+}
+
+priv fn mp4_audio_codec(codec_id: CodecId) -> AudioCodec {
+    match codec_id {
+        .Aac => .Aac
+        .Mp3 => .Mp3
+        .Opus => .Opus
+        _ => .Unknown
+    }
+}
+
+priv fn mp4_is_supported_video_codec(codec_id: CodecId) -> bool {
+    match codec_id {
+        .H264 | .Hevc | .Vp9 | .Av1 => true
+        _ => false
+    }
+}
+
+priv fn mp4_is_supported_audio_codec(codec_id: CodecId) -> bool {
+    match codec_id {
+        .Aac | .Mp3 | .Opus => true
+        _ => false
+    }
+}
+
+priv fn mp4_dops_to_opus_head(dops: [u8]) -> (Vec<u8>, u64) fails { DemuxError } {
+    if dops.len() < 11u64 || dops[0u64] != 0u8 {
+        fail .InvalidBox
+    }
+    let channels: u8 = dops[1u64]
+    if channels == 0u8 || channels > 2u8 {
+        fail .UnsupportedCodec
+    }
+    let pre_skip: u16 = std.bytes.load_u16_be(dops, 2u64)
+    let input_rate: u32 = std.bytes.load_u32_be(dops, 4u64)
+    let output_gain: i16 = std.bytes.load_i16_be(dops, 8u64)
+    let mapping_family: u8 = dops[10u64]
+    if mapping_family != 0u8 {
+        fail .UnsupportedCodec
+    }
+    let head = std.bytes.Bytes.with_capacity(19u64)
+    head.push_str("OpusHead")
+    head.push_byte(1u8)
+    head.push_byte(channels)
+    head.push_u16_le(pre_skip)
+    head.push_u32_le(input_rate)
+    head.push_u16_le(output_gain.to_u16())
+    head.push_byte(0u8)
+    let delay_ns: u64 = (pre_skip.to_u64() * 1_000_000_000u64) / 48_000u64
+    (head.into_vec(), delay_ns)
+}
+
+priv fn mp4_parse_opus_entry(
+    mut d: Mp4Demuxer,
+    raw: [u8],
+    entry: Mp4BoxHeader,
+    depth: u64,
+    mut out: Mp4ParsedSampleEntry,
+) -> () fails { DemuxError } {
+    let pos: u64 = mp4_parse_audio_header(raw, entry, mut out)?
+    mp4_charge(mut d, 4u64)?
+    out.codec_id = .Opus
+    out.codec_id_str = "Opus"
+    let found_dops: bool = false
+    while pos < entry.end {
+        let child = mp4_slice_header(raw, pos, entry.end)?
+        let child_depth: u64 = depth + 1u64
+        mp4_check_depth(d, child_depth)?
+        if child.box_type == MP4_DOPS {
+            if found_dops {
+                fail .InvalidBox
+            }
+            let dops_res: Result<(Vec<u8>, u64), DemuxError> = try mp4_dops_to_opus_head(
+                raw[child.payload_offset..child.payload_offset + child.payload_len],
+            )
+            match dops_res {
+                .Ok((head, delay_ns)) => {
+                    mp4_charge(mut d, head.len())?
+                    out.audio_channels = head[9u64].to_u32()
+                    out.audio_sample_rate = 48_000.0f64
+                    out.codec_private = head
+                    out.codec_delay_ns = delay_ns
+                    out.seek_preroll_ns = 80_000_000u64
+                }
+                .Err(.UnsupportedCodec) => {
+                    out.codec_id = .Unsupported
+                    out.codec_private = []
+                    if out.audio_sample_rate == 0.0f64 {
+                        out.audio_sample_rate = 48_000.0f64
+                    }
+                }
+                .Err(err) => fail err
+            }
+            found_dops = true
+        } else {
+            mp4_skip_box_or_container(mut d, raw, child, child_depth)?
+        }
+        pos = child.end
+    }
+    if !found_dops {
+        fail .InvalidBox
+    }
+}
+
+priv fn mp4_parse_video_codec_entry(
+    mut d: Mp4Demuxer,
+    raw: [u8],
+    entry: Mp4BoxHeader,
+    depth: u64,
+    codec_id: CodecId,
+    config_box: u32,
+    require_config: bool,
+    mut out: Mp4ParsedSampleEntry,
+) -> () fails { DemuxError } {
+    mp4_parse_video_header(raw, entry, mut out, d.limits)?
+    out.codec_id = codec_id
+    mp4_charge(mut d, 4u64)?
+    out.codec_id_str = mp4_fourcc_str(entry.box_type)
+    let pos: u64 = entry.payload_offset + 78u64
+    while pos < entry.end {
+        let child = mp4_slice_header(raw, pos, entry.end)?
+        let child_depth: u64 = depth + 1u64
+        mp4_check_depth(d, child_depth)?
+        if child.box_type == config_box {
+            if child.payload_len == 0u64 || out.codec_private.len() != 0u64 {
+                fail .InvalidBox
+            }
+            mp4_charge(mut d, child.payload_len)?
+            let priv_bytes: Vec<u8> = []
+            priv_bytes.push_bytes(
+                raw[child.payload_offset..child.payload_offset + child.payload_len],
+            )
+            out.codec_private = priv_bytes
+        } else if child.box_type == MP4_PASP {
+            mp4_parse_pasp(raw, child, mut out)?
+        } else if child.box_type == MP4_COLR {
+            mp4_parse_colr(raw, child, mut out)?
+        } else {
+            mp4_skip_box_or_container(mut d, raw, child, child_depth)?
+        }
+        pos = child.end
+    }
+    if require_config && out.codec_private.len() == 0u64 {
+        fail .InvalidBox
+    }
+}
+
 priv fn mp4_gcd_u64(a: u64, b: u64) -> u64 {
     let x: u64 = a
     let y: u64 = b

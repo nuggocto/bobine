@@ -27,6 +27,13 @@ typedef enum bobine_ffmpeg_status : int32_t {
 enum bobine_ffmpeg_codec_kind : uint32_t {
     BOBINE_FFMPEG_CODEC_H264 = 0,
     BOBINE_FFMPEG_CODEC_AAC = 1,
+    BOBINE_FFMPEG_CODEC_HEVC = 2,
+    BOBINE_FFMPEG_CODEC_VP9 = 3,
+    BOBINE_FFMPEG_CODEC_AV1 = 4,
+    BOBINE_FFMPEG_CODEC_MJPEG = 5,
+    BOBINE_FFMPEG_CODEC_MP3 = 6,
+    BOBINE_FFMPEG_CODEC_VORBIS = 7,
+    BOBINE_FFMPEG_CODEC_OPUS = 8,
 };
 
 typedef struct bobine_ffmpeg_video_info {

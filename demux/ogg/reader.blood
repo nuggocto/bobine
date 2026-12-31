@@ -1,0 +1,776 @@
+namespace bobine.demux
+
+priv struct OggPendingPacket {
+    data: std.bytes.Bytes
+    page_granule: u64
+    has_granule: bool
+}
+
+pub struct OggDemuxer {
+    priv limits: DemuxLimits
+    priv file_len: u64
+    priv codec: OggCodecKind
+    priv serial: u32
+    priv sample_rate: u32
+    priv pre_skip: u16
+    priv total_granule: u64
+    priv data_offset: u64
+    priv first_data_page_seq: u32
+    priv info: ContainerInfo
+    priv track: TrackInfo
+    priv vorbis_modes: Option<VorbisModeTable>
+    priv prev_blocksize: u32
+    priv next_page_offset: u64
+    priv page_buf: std.bytes.Bytes
+    priv partial_pkt: std.bytes.Bytes
+    priv in_partial: bool
+    priv skip_continued: bool
+    priv need_resync: bool
+    priv saw_eos: bool
+    priv expected_page_seq: Option<u32>
+    priv queue: Vec<OggPendingPacket>
+    priv queue_pos: u64
+    priv current_granule: u64
+    priv eof: bool
+}
+
+priv fn ogg_charge_metadata(
+    mut charged: u64,
+    bytes: u64,
+    limits: DemuxLimits,
+) -> () fails { DemuxError } {
+    let next = std.u64.checked_add(charged, bytes) catch {
+        std.Overflow { .. } => fail .MetadataLimitExceeded,
+    }
+    if next > limits.max_metadata_bytes {
+        fail .MetadataLimitExceeded
+    }
+    charged = next
+}
+
+priv fn ogg_append_page_packets(
+    hdr: OggPageHeader,
+    raw: [u8],
+    max_packet_bytes: u64,
+    mut partial: std.bytes.Bytes,
+    mut in_partial: bool,
+    mut skip_continued: bool,
+    mut out: Vec<OggPendingPacket>,
+) -> () fails { DemuxError } {
+    let continued_flag: bool = (hdr.header_type & 0x01u8) != 0u8
+    let body_pos: u64 = hdr.header_len
+    let drop_first: bool = false
+    if skip_continued {
+        if continued_flag {
+            drop_first = true
+        }
+        skip_continued = false
+        in_partial = false
+        partial.clear()
+    } else if continued_flag && !in_partial {
+        drop_first = true
+    } else if !continued_flag && in_partial {
+        in_partial = false
+        partial.clear()
+    }
+
+    let first_pkt_idx: u64 = out.len()
+    for i in 0u64..hdr.segments.len() {
+        let seg_len: u64 = hdr.segments[i].to_u64()
+        if body_pos + seg_len > raw.len() {
+            fail .Truncated
+        }
+        if !drop_first {
+            if partial.len() + seg_len > max_packet_bytes {
+                fail .PacketTooLarge
+            }
+            if seg_len > 0u64 {
+                partial.push_bytes(raw[body_pos..body_pos + seg_len])
+            }
+            in_partial = true
+        }
+        body_pos += seg_len
+        if seg_len < 255u64 {
+            if drop_first {
+                drop_first = false
+            } else {
+                let pkt = std.bytes.Bytes.with_capacity(partial.len())
+                if partial.len() > 0u64 {
+                    pkt.push_bytes(partial.view_of())
+                }
+                partial.clear()
+                in_partial = false
+                out.push(OggPendingPacket {
+                    data: pkt
+                    page_granule: hdr.granule_pos
+                    has_granule: false
+                })
+            }
+        }
+    }
+    if out.len() > first_pkt_idx && hdr.granule_pos != std.u64.MAX {
+        out[out.len() - 1u64].has_granule = true
+    }
+}
+
+priv fn ogg_read_header_packets(
+    file_len: u64,
+    limits: DemuxLimits,
+    mut metadata_charged: u64,
+    need_count: u64,
+    serial: u32,
+    start_offset: u64,
+    mut expected_page_seq: Option<u32>,
+    mut page_buf: std.bytes.Bytes,
+) -> (Vec<OggPendingPacket>, u64) needs { bobine.io.MediaReader } fails { DemuxError } {
+    let page_offset: u64 = start_offset
+    let pkts: Vec<OggPendingPacket> = []
+    let partial = std.bytes.Bytes.new()
+    let in_partial: bool = false
+    let skip_continued: bool = false
+    let pages_read: u64 = 0u64
+    while pkts.len() < need_count && pages_read < 64u64 {
+        let .Some((hdr, next_off)) = ogg_read_page_at(page_offset, file_len, mut page_buf)? else {
+            fail .Truncated
+        }
+        ogg_charge_metadata(mut metadata_charged, hdr.page_len, limits)?
+        pages_read += 1u64
+        page_offset = next_off
+        if hdr.serial != serial {
+            continue
+        }
+        if expected_page_seq is .Some(expected) && hdr.seq != expected {
+            fail .InvalidElement
+        }
+        expected_page_seq = .Some(std.u32.wrapping_add(hdr.seq, 1u32))
+        ogg_append_page_packets(
+            hdr,
+            page_buf.view_of(),
+            limits.max_packet_bytes,
+            mut partial,
+            mut in_partial,
+            mut skip_continued,
+            mut pkts,
+        )?
+    }
+    if pkts.len() < need_count {
+        fail .Truncated
+    }
+    (pkts, page_offset)
+}
+
+pub fn OggDemuxer.open(
+    limits: DemuxLimits,
+) -> OggDemuxer needs { bobine.io.MediaReader } fails { DemuxError } {
+    let file_len: u64 = bobine.io.MediaReader.file_len()
+    let page_buf = std.bytes.Bytes.with_capacity(8_192u64)
+    let .Some((bos_hdr, after_bos)) = ogg_read_page_at(0u64, file_len, mut page_buf)? else {
+        fail .UnsupportedDocType
+    }
+    if (bos_hdr.header_type & 0x02u8) == 0u8 {
+        fail .InvalidElement
+    }
+    let metadata_charged: u64 = 0u64
+    ogg_charge_metadata(mut metadata_charged, bos_hdr.page_len, limits)?
+
+    let serial: u32 = bos_hdr.serial
+    let expected_page_seq: Option<u32> = .Some(std.u32.wrapping_add(bos_hdr.seq, 1u32))
+    let bos_pkts: Vec<OggPendingPacket> = []
+    let partial = std.bytes.Bytes.new()
+    let in_partial: bool = false
+    let skip_continued: bool = false
+    ogg_append_page_packets(
+        bos_hdr,
+        page_buf.view_of(),
+        limits.max_packet_bytes,
+        mut partial,
+        mut in_partial,
+        mut skip_continued,
+        mut bos_pkts,
+    )?
+    if bos_pkts.len() == 0u64 {
+        fail .InvalidElement
+    }
+    let id_pkt: [u8] = bos_pkts[0u64].data.view_of()
+    let is_opus: bool = id_pkt.len() >= 8u64
+        && id_pkt[0u64] == 0x4Fu8 && id_pkt[1u64] == 0x70u8 && id_pkt[2u64] == 0x75u8
+        && id_pkt[3u64] == 0x73u8 && id_pkt[4u64] == 0x48u8
+    let is_vorbis: bool = id_pkt.len() >= 7u64
+        && id_pkt[0u64] == 0x01u8 && id_pkt[1u64] == 0x76u8 && id_pkt[2u64] == 0x6Fu8
+        && id_pkt[3u64] == 0x72u8 && id_pkt[4u64] == 0x62u8
+    if !is_opus && !is_vorbis {
+        fail .UnsupportedCodec
+    }
+
+    let info = ContainerInfo { timestamp_scale_ns: 1u64, doc_type: "ogg" }
+    let codec: OggCodecKind = if is_opus { .Opus } else { .Vorbis }
+    let sample_rate: u32 = OGG_OPUS_SAMPLE_RATE
+    let channels: u16 = 2u16
+    let pre_skip: u16 = 0u16
+    let codec_private: Vec<u8> = []
+    let codec_delay_ns: u64 = 0u64
+    let seek_preroll_ns: u64 = 0u64
+    let data_offset: u64 = after_bos
+    let vorbis_modes: Option<VorbisModeTable> = .None
+
+    if is_opus {
+        let (ch, skip, _in_rate, raw_head) = ogg_parse_opus_head(id_pkt)?
+        channels = ch
+        pre_skip = skip
+        codec_private = raw_head
+        sample_rate = OGG_OPUS_SAMPLE_RATE
+        codec_delay_ns = samples_to_ns_checked(pre_skip.to_u64(), OGG_OPUS_SAMPLE_RATE)?
+        seek_preroll_ns = OGG_OPUS_SEEK_PREROLL_NS
+        let (hdr_pkts, next_off) = ogg_read_header_packets(
+            file_len, limits, mut metadata_charged, 1u64, serial, after_bos,
+            mut expected_page_seq, mut page_buf,
+        )?
+        data_offset = next_off
+        let tags: [u8] = hdr_pkts[0u64].data.view_of()
+        if tags.len() >= 8u64 && tags[0u64] == 0x4Fu8 && tags[4u64] == 0x54u8 {
+            ogg_parse_vorbis_comments(tags[8u64..tags.len()], mut info)
+        }
+    } else {
+        let (ch, sr) = ogg_parse_vorbis_id(id_pkt)?
+        channels = ch
+        sample_rate = sr
+        let (hdr_pkts, next_off) = ogg_read_header_packets(
+            file_len, limits, mut metadata_charged, 2u64, serial, after_bos,
+            mut expected_page_seq, mut page_buf,
+        )?
+        data_offset = next_off
+        let comment_pkt: [u8] = hdr_pkts[0u64].data.view_of()
+        let setup_pkt: [u8] = hdr_pkts[1u64].data.view_of()
+        if comment_pkt.len() < 7u64 || comment_pkt[0u64] != 0x03u8 {
+            fail .InvalidElement
+        }
+        if setup_pkt.len() < 7u64 || setup_pkt[0u64] != 0x05u8 {
+            fail .InvalidElement
+        }
+        vorbis_modes = .Some(ogg_parse_vorbis_modes(id_pkt, setup_pkt)?)
+        ogg_parse_vorbis_comments(comment_pkt[7u64..comment_pkt.len()], mut info)
+        codec_private = ogg_pack_vorbis_extradata(id_pkt, comment_pkt, setup_pkt)
+    }
+
+    let total_granule: u64 = ogg_find_last_granule(file_len, data_offset, serial)?
+    let playable_samples: u64 = if total_granule > pre_skip.to_u64() {
+        total_granule - pre_skip.to_u64()
+    } else {
+        0u64
+    }
+    if playable_samples > 0u64 {
+        info.duration_ns = .Some(samples_to_ns_checked(playable_samples, sample_rate)?)
+    }
+    let track = TrackInfo {
+        track_number: 1u64
+        kind: .Audio
+        codec_id: if is_opus { .Opus } else { .Vorbis }
+        codec_id_str: if is_opus { "opus" } else { "vorbis" }
+        audio_codec: if is_opus { .Opus } else { .Vorbis }
+        codec_private: codec_private
+        codec_delay_ns: codec_delay_ns
+        seek_preroll_ns: seek_preroll_ns
+        audio: .Some(AudioTrackInfo {
+            sample_rate: sample_rate.to_f64()
+            channels: channels.to_u32()
+            timestamp_scale_ns: .Some(1u64)
+        })
+    }
+    OggDemuxer {
+        limits: limits
+        file_len: file_len
+        codec: codec
+        serial: serial
+        sample_rate: sample_rate
+        pre_skip: pre_skip
+        total_granule: total_granule
+        data_offset: data_offset
+        first_data_page_seq: expected_page_seq ?? 0u32
+        info: info
+        track: track
+        vorbis_modes: vorbis_modes
+        prev_blocksize: 0u32
+        next_page_offset: data_offset
+        page_buf: page_buf
+        partial_pkt: std.bytes.Bytes.new()
+        in_partial: false
+        skip_continued: false
+        need_resync: false
+        saw_eos: false
+        expected_page_seq: expected_page_seq
+        queue: []
+        queue_pos: 0u64
+        current_granule: 0u64
+        eof: data_offset >= file_len
+    }
+}
+
+pub fn OggDemuxer.info(d: OggDemuxer) -> ContainerInfo {
+    d.info.clone()
+}
+
+pub fn OggDemuxer.track(d: OggDemuxer) -> TrackInfo {
+    d.track.clone()
+}
+
+pub fn OggDemuxer.eof(d: OggDemuxer) -> bool {
+    d.eof
+}
+
+pub fn OggDemuxer.next_packet_bytes(d: OggDemuxer) -> Option<u64> {
+    if d.eof { .None } else { .None }
+}
+
+priv fn ogg_granule_to_pts_ns(granule: u64, pre_skip: u16, sample_rate: u32) -> i64 fails { DemuxError } {
+    let skip: u64 = pre_skip.to_u64()
+    if granule >= skip {
+        let ns: u64 = samples_to_ns_checked(granule - skip, sample_rate)?
+        if ns > std.i64.MAX.to_u64() {
+            fail .TimestampOverflow
+        }
+        ns.to_i64()
+    } else {
+        let ns: u64 = samples_to_ns_checked(skip - granule, sample_rate)?
+        if ns > std.i64.MAX.to_u64() {
+            fail .TimestampOverflow
+        }
+        -ns.to_i64()
+    }
+}
+
+priv fn ogg_refill_queue(mut d: OggDemuxer) -> () needs { bobine.io.MediaReader } fails { DemuxError } {
+    d.queue.clear()
+    d.queue_pos = 0u64
+    let pages: u64 = 0u64
+    while d.queue.len() == 0u64 && pages < 64u64 {
+        if d.next_page_offset >= d.file_len {
+            if !d.saw_eos {
+                fail .Truncated
+            }
+            d.eof = true
+            return
+        }
+        let .Some((hdr, next_off)) = ogg_read_page_at(
+            d.next_page_offset, d.file_len, mut d.page_buf,
+        )? else {
+            if !d.saw_eos {
+                fail .Truncated
+            }
+            d.eof = true
+            return
+        }
+        pages += 1u64
+        d.next_page_offset = next_off
+        if hdr.serial != d.serial {
+            continue
+        }
+        if d.expected_page_seq is .Some(expected) && hdr.seq != expected {
+            fail .InvalidElement
+        }
+        d.expected_page_seq = .Some(std.u32.wrapping_add(hdr.seq, 1u32))
+        if (hdr.header_type & 0x04u8) != 0u8 {
+            d.saw_eos = true
+        }
+        let before: u64 = d.queue.len()
+        ogg_append_page_packets(
+            hdr,
+            d.page_buf.view_of(),
+            d.limits.max_packet_bytes,
+            mut d.partial_pkt,
+            mut d.in_partial,
+            mut d.skip_continued,
+            mut d.queue,
+        )?
+        // Always resync granule after skipping a page-spanning continued packet on seek.
+        if !d.skip_continued && before == 0u64 && d.queue.len() > 0u64
+            && d.need_resync && hdr.granule_pos != std.u64.MAX {
+            let sum: u64 = 0u64
+            if d.codec is .Opus {
+                for idx in 0u64..d.queue.len() {
+                    sum += ogg_opus_packet_samples(d.queue[idx].data.view_of())
+                }
+            } else if d.vorbis_modes is .Some(modes) {
+                let bs: u32 = d.prev_blocksize
+                for idx in 0u64..d.queue.len() {
+                    let next_bs: u32 = vorbis_packet_blocksize(modes, d.queue[idx].data.view_of())
+                    sum += vorbis_packet_samples(bs, next_bs)
+                    bs = next_bs
+                }
+            }
+            if hdr.granule_pos >= sum && sum > 0u64 {
+                d.current_granule = hdr.granule_pos - sum
+            }
+            d.need_resync = false
+        }
+    }
+    if d.queue.len() == 0u64 && d.next_page_offset >= d.file_len {
+        if !d.saw_eos {
+            fail .Truncated
+        }
+        d.eof = true
+    }
+}
+
+pub fn OggDemuxer.next_packet(
+    mut d: OggDemuxer,
+) -> Option<DemuxPacket> needs { bobine.io.MediaReader } fails { DemuxError } {
+    if d.eof {
+        return .None
+    }
+    if d.queue_pos >= d.queue.len() {
+        ogg_refill_queue(mut d)?
+        if d.queue_pos >= d.queue.len() {
+            d.eof = true
+            return .None
+        }
+    }
+    let idx: u64 = d.queue_pos
+    d.queue_pos += 1u64
+    let raw_pkt: [u8] = d.queue[idx].data.view_of()
+    let data = std.bytes.Bytes.with_capacity(raw_pkt.len())
+    if raw_pkt.len() > 0u64 {
+        data.push_bytes(raw_pkt)
+    }
+    let pts_ns: i64 = ogg_granule_to_pts_ns(d.current_granule, d.pre_skip, d.sample_rate)?
+    let pkt_samples: u64 = if d.codec is .Opus {
+        ogg_opus_packet_samples(raw_pkt)
+    } else if d.vorbis_modes is .Some(modes) {
+        let curr_bs: u32 = vorbis_packet_blocksize(modes, raw_pkt)
+        let s: u64 = vorbis_packet_samples(d.prev_blocksize, curr_bs)
+        d.prev_blocksize = curr_bs
+        s
+    } else {
+        0u64
+    }
+
+    let dur_ns: Option<u64> = .Some(samples_to_ns_checked(pkt_samples, d.sample_rate)?)
+    let discard_padding_ns: i64 = 0i64
+    if d.queue[idx].has_granule {
+        if d.queue[idx].page_granule > d.current_granule {
+            let spanned: u64 = d.queue[idx].page_granule - d.current_granule
+            if spanned < pkt_samples {
+                discard_padding_ns =
+                    samples_to_ns_checked(pkt_samples - spanned, d.sample_rate)?.to_i64()
+            }
+            d.current_granule = d.queue[idx].page_granule
+        } else if pkt_samples > 0u64 {
+            discard_padding_ns = samples_to_ns_checked(pkt_samples, d.sample_rate)?.to_i64()
+        }
+    } else {
+        d.current_granule += pkt_samples
+    }
+
+    .Some(DemuxPacket {
+        track_number: 1u64
+        pts_ns: .Some(pts_ns)
+        dts_ns: .Some(pts_ns)
+        duration_ns: dur_ns
+        discard_padding_ns: discard_padding_ns
+        keyframe: true
+        discardable: false
+        invisible: false
+        data: data
+    })
+}
+
+// Seeds the queue with the final complete packet of a Vorbis page for MDCT priming.
+priv fn ogg_prime_vorbis_last_packet(
+    mut d: OggDemuxer,
+    page_off: u64,
+) -> bool needs { bobine.io.MediaReader } fails { DemuxError } {
+    let .Some((hdr, _next)) = ogg_read_page_at(page_off, d.file_len, mut d.page_buf)? else {
+        return false
+    }
+    if hdr.segments.len() == 0u64 || hdr.segments[hdr.segments.len() - 1u64] == 255u8 {
+        return false
+    }
+    let pkts: Vec<OggPendingPacket> = []
+    let partial = std.bytes.Bytes.new()
+    let in_partial: bool = false
+    let skip_continued: bool = false
+    ogg_append_page_packets(
+        hdr,
+        d.page_buf.view_of(),
+        d.limits.max_packet_bytes,
+        mut partial,
+        mut in_partial,
+        mut skip_continued,
+        mut pkts,
+    )?
+    if pkts.len() == 0u64 {
+        return false
+    }
+    let last_pkt = pkts.pop() catch {
+        std.NotFound { .. } => return false,
+    }
+    let primed = OggPendingPacket {
+        data: last_pkt.data
+        page_granule: hdr.granule_pos
+        has_granule: false
+    }
+    d.queue.clear()
+    d.queue.push(primed)
+    d.queue_pos = 0u64
+    true
+}
+
+// Checks whether a clean page holds at least one complete non-continued packet.
+priv fn ogg_page_has_complete_packet(hdr: OggPageHeader) -> bool {
+    if (hdr.header_type & 0x01u8) == 0u8 {
+        return true
+    }
+    let terminators: u64 = 0u64
+    for i in 0u64..hdr.segments.len() {
+        if hdr.segments[i] < 255u8 {
+            terminators += 1u64
+            if terminators >= 2u64 {
+                return true
+            }
+        }
+    }
+    false
+}
+
+// Walks backward to the nearest page ending on a complete packet boundary.
+priv fn ogg_find_prev_clean_page(
+    data_offset: u64,
+    before_off: u64,
+    serial: u32,
+    need_complete_packet: bool,
+) -> Option<(u64, OggPageHeader)> needs { bobine.io.MediaReader } fails { DemuxError } {
+    let scan_win: u64 = 131_072u64
+    let scan = std.bytes.Bytes.with_capacity(scan_win)
+    let win_end: u64 = before_off
+    while win_end > data_offset {
+        let win_start: u64 = if win_end > data_offset + scan_win {
+            win_end - scan_win
+        } else {
+            data_offset
+        }
+        let want: u64 = win_end - win_start
+        scan.clear()
+        bobine.io.read_exact(win_start, want, mut scan) catch {
+            err => fail .Io { err: err },
+        }
+        let raw: [u8] = scan.view_of()
+        let best: Option<(u64, OggPageHeader)> = .None
+        let pos: u64 = 0u64
+        while pos + 27u64 <= raw.len() {
+            if raw[pos] == 0x4Fu8 && raw[pos + 1u64] == 0x67u8
+                && raw[pos + 2u64] == 0x67u8 && raw[pos + 3u64] == 0x53u8 {
+                if ogg_parse_page_header(raw, pos) is .Some(hdr) {
+                    if pos + hdr.page_len <= raw.len()
+                        && hdr.serial == serial
+                        && ogg_page_crc32(raw[pos..pos + hdr.page_len]) == hdr.crc {
+                        let page_len: u64 = hdr.page_len
+                        let is_clean: bool = hdr.granule_pos != std.u64.MAX
+                            && hdr.segments.len() > 0u64
+                            && hdr.segments[hdr.segments.len() - 1u64] < 255u8
+                        if is_clean && (!need_complete_packet || ogg_page_has_complete_packet(hdr)) {
+                            best = .Some((win_start + pos, hdr))
+                        }
+                        pos += page_len
+                        continue
+                    }
+                }
+            }
+            pos += 1u64
+        }
+        if best is .Some(_) {
+            return best
+        }
+        if win_start == data_offset {
+            return .None
+        }
+        // Overlap by one max Ogg page so pages straddling win_start are not skipped.
+        let next_end: u64 = win_start + OGG_MAX_PAGE_BYTES
+        win_end = if next_end >= win_end { win_start } else { next_end }
+    }
+    .None
+}
+
+priv fn ogg_seek_back_to_clean(
+    data_offset: u64,
+    before_off: u64,
+    serial: u32,
+    need_complete_packet: bool,
+    mut land_page_off: Option<u64>,
+    mut land_off: u64,
+    mut land_granule: u64,
+    mut land_page_seq: Option<u32>,
+    mut land_is_eos: bool,
+) -> () needs { bobine.io.MediaReader } fails { DemuxError } {
+    match ogg_find_prev_clean_page(data_offset, before_off, serial, need_complete_packet)? {
+        .Some((clean_off, clean_hdr)) => {
+            land_page_off = .Some(clean_off)
+            land_off = clean_off + clean_hdr.page_len
+            land_granule = clean_hdr.granule_pos
+            land_page_seq = .Some(clean_hdr.seq)
+            land_is_eos = (clean_hdr.header_type & 0x04u8) != 0u8
+        }
+        .None => {
+            land_page_off = .None
+            land_off = data_offset
+            land_granule = 0u64
+            land_page_seq = .None
+            land_is_eos = false
+        }
+    }
+}
+
+pub fn OggDemuxer.seek_to(
+    mut d: OggDemuxer,
+    target_ns: i64,
+) -> CueEntry needs { bobine.io.MediaReader } fails { DemuxError } {
+    let clamped_ns: u64 = if target_ns <= 0i64 { 0u64 } else { target_ns.to_u64() }
+    let target_sample: u64 = ns_to_samples_checked(clamped_ns, d.sample_rate)?
+    let raw_target: u64 = target_sample + d.pre_skip.to_u64()
+    let preroll: u64 = if d.codec is .Opus {
+        OGG_OPUS_SEEK_PREROLL_SAMPLES
+    } else {
+        (d.sample_rate / 10u32).to_u64()
+    }
+    let seek_granule: u64 = if raw_target > preroll { raw_target - preroll } else { 0u64 }
+
+    let land_page_off: Option<u64> = .None
+    let land_page_seq: Option<u32> = .None
+    let land_off: u64 = d.data_offset
+    let land_granule: u64 = 0u64
+    let land_ends_partial: bool = false
+    let land_is_eos: bool = false
+    if seek_granule > 0u64 && d.file_len > d.data_offset {
+        let lo: u64 = d.data_offset
+        let hi: u64 = d.file_len
+        if ogg_find_page_from(lo, d.file_len, d.serial)? is .Some((first_off, first_hdr)) {
+            if first_hdr.granule_pos == std.u64.MAX || first_hdr.granule_pos <= seek_granule {
+                let next_lo: u64 = first_off + first_hdr.page_len
+                if first_hdr.granule_pos != std.u64.MAX {
+                    land_page_off = .Some(first_off)
+                    land_page_seq = .Some(first_hdr.seq)
+                    land_off = next_lo
+                    land_granule = first_hdr.granule_pos
+                    land_ends_partial = first_hdr.segments.len() > 0u64
+                        && first_hdr.segments[first_hdr.segments.len() - 1u64] == 255u8
+                    land_is_eos = (first_hdr.header_type & 0x04u8) != 0u8
+                }
+                lo = next_lo
+            } else {
+                hi = first_off
+            }
+        }
+        let steps: u64 = 0u64
+        while lo + 1_024u64 < hi && steps < 32u64 {
+            steps += 1u64
+            let mid: u64 = lo + (hi - lo) / 2u64
+            match ogg_find_page_from(mid, d.file_len, d.serial)? {
+                .Some((page_off, hdr)) => {
+                    if page_off >= hi || page_off < lo {
+                        hi = mid
+                        continue
+                    }
+                    if hdr.granule_pos == std.u64.MAX || hdr.granule_pos <= seek_granule {
+                        let next_lo: u64 = page_off + hdr.page_len
+                        if hdr.granule_pos != std.u64.MAX {
+                            land_page_off = .Some(page_off)
+                            land_page_seq = .Some(hdr.seq)
+                            land_off = next_lo
+                            land_granule = hdr.granule_pos
+                            land_ends_partial = hdr.segments.len() > 0u64
+                                && hdr.segments[hdr.segments.len() - 1u64] == 255u8
+                            land_is_eos = (hdr.header_type & 0x04u8) != 0u8
+                        }
+                        if next_lo <= lo {
+                            break
+                        }
+                        lo = next_lo
+                    } else {
+                        hi = page_off
+                    }
+                }
+                .None => hi = mid
+            }
+        }
+        // Scan the entire remaining [lo, hi) gap so short or wide trailing pages reach EOS.
+        let tail_steps: u64 = 0u64
+        while lo < hi && tail_steps < 256u64 {
+            tail_steps += 1u64
+            let .Some((tail_off, tail_hdr)) = ogg_find_page_from(lo, d.file_len, d.serial)? else {
+                break
+            }
+            if tail_off >= hi {
+                break
+            }
+            if tail_hdr.granule_pos == std.u64.MAX || tail_hdr.granule_pos <= seek_granule {
+                let next_lo: u64 = tail_off + tail_hdr.page_len
+                if tail_hdr.granule_pos != std.u64.MAX {
+                    land_page_off = .Some(tail_off)
+                    land_page_seq = .Some(tail_hdr.seq)
+                    land_off = next_lo
+                    land_granule = tail_hdr.granule_pos
+                    land_ends_partial = tail_hdr.segments.len() > 0u64
+                        && tail_hdr.segments[tail_hdr.segments.len() - 1u64] == 255u8
+                    land_is_eos = (tail_hdr.header_type & 0x04u8) != 0u8
+                }
+                if next_lo <= lo {
+                    break
+                }
+                lo = next_lo
+            } else {
+                break
+            }
+        }
+    }
+
+    // Never derive granule position from a split packet whose tail may be a trimmed EOS page.
+    if land_ends_partial {
+        if land_page_off is .Some(poff) {
+            ogg_seek_back_to_clean(
+                d.data_offset, poff, d.serial, d.codec is .Vorbis,
+                mut land_page_off, mut land_off, mut land_granule, mut land_page_seq,
+                mut land_is_eos,
+            )?
+        }
+    }
+
+    let at_eos: bool = land_is_eos || land_off >= d.file_len
+    d.queue.clear()
+    d.queue_pos = 0u64
+    if d.codec is .Vorbis && !at_eos {
+        // Walk past clean pages holding only a continued packet tail until priming succeeds.
+        while land_page_off is .Some(poff) {
+            if ogg_prime_vorbis_last_packet(mut d, poff)? {
+                break
+            }
+            ogg_seek_back_to_clean(
+                d.data_offset, poff, d.serial, true,
+                mut land_page_off, mut land_off, mut land_granule, mut land_page_seq,
+                mut land_is_eos,
+            )?
+        }
+    }
+
+    d.next_page_offset = land_off
+    d.partial_pkt.clear()
+    d.in_partial = false
+    d.skip_continued = false
+    d.need_resync = false
+    d.saw_eos = land_is_eos
+    d.expected_page_seq = if land_off == d.data_offset {
+        .Some(d.first_data_page_seq)
+    } else if land_page_seq is .Some(seq) {
+        .Some(std.u32.wrapping_add(seq, 1u32))
+    } else {
+        .Some(d.first_data_page_seq)
+    }
+    d.prev_blocksize = 0u32
+    d.current_granule = land_granule
+
+    d.eof = land_is_eos && d.queue.len() == 0u64
+    let landed_ns: i64 = ogg_granule_to_pts_ns(land_granule, d.pre_skip, d.sample_rate)?
+    CueEntry {
+        time_ticks: land_granule
+        time_ns: landed_ns
+        track_number: 1u64
+        cluster_pos: land_off
+    }
+}

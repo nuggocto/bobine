@@ -1,0 +1,176 @@
+namespace bobine.codec
+
+priv fn make_ffv1_test_frame(width: u64, height: u64, seed: u8) -> Vec<u8> {
+    let y_bytes: u64 = width * height
+    let cw: u64 = width / 2u64
+    let ch: u64 = height / 2u64
+    let c_bytes: u64 = cw * ch
+    let buf: Vec<u8> = Vec.filled(y_bytes + 2u64 * c_bytes, 0u8)
+    for row in 0u64..height {
+        for col in 0u64..width {
+            buf[row * width + col] = ((row * 3u64 + col * 5u64 + seed.to_u64()) % 256u64).to_u8()
+        }
+    }
+    for i in 0u64..c_bytes {
+        buf[y_bytes + i] = ((i * 7u64 + seed.to_u64() + 40u64) % 256u64).to_u8()
+        buf[y_bytes + c_bytes + i] = ((i * 11u64 + seed.to_u64() + 120u64) % 256u64).to_u8()
+    }
+    buf
+}
+
+test "VideoDecoder.Ffv1 round-trips encoded frames and preserves colour metadata" {
+    let width: u64 = 64u64
+    let height: u64 = 48u64
+    let y_bytes: u64 = width * height
+    let c_bytes: u64 = (width / 2u64) * (height / 2u64)
+    let size = ffv1.Size { width, height }
+    let opts = ffv1.EncoderOptions { format: .Yuv420p, cols: 2u64, rows: 2u64, crc: true, gop: 1u64 }
+    let enc = ffv1.Encoder.new(size, opts)?
+    let extradata = ffv1.Encoder.configuration(enc)
+
+    let frame0 = make_ffv1_test_frame(width, height, 1u8)
+    let frame1 = make_ffv1_test_frame(width, height, 99u8)
+    let pkt0 = ffv1.Encoder.encode(mut enc, frame0.view_of())?
+    let pkt1 = ffv1.Encoder.encode(mut enc, frame1.view_of())?
+
+    provide { VideoDecoder.Ffv1 } {
+        let cfg = VideoDecoderConfig {
+            codec: .Ffv1
+            width: width.to_u32()
+            height: height.to_u32()
+            timebase_num: 1i32
+            timebase_den: 1_000_000_000i32
+            extradata: extradata
+            container_colour: bobine.demux.ColourInfo {
+                matrix_coefficients: .Some(1u64)
+                range: .Some(2u64)
+                chroma_siting_horz: .Some(2u64)
+                chroma_siting_vert: .Some(2u64)
+            }
+        }
+        VideoDecoder.open(cfg)?
+
+        // Start with undersized output planes to exercise automatic resize-and-copy.
+        let y: Vec<u8> = Vec.filled(4u64, 0u8)
+        let u: Vec<u8> = []
+        let v: Vec<u8> = Vec.filled(1u64, 0u8)
+
+        let s0 = VideoDecoder.send(pkt0.view_of(), PacketMeta { pts_ns: .Some(33_333_333i64), keyframe: true })?
+        assert s0 is .Accepted
+
+        let blocked = VideoDecoder.send(pkt1.view_of(), PacketMeta { pts_ns: .Some(66_666_666i64), keyframe: true })?
+        assert blocked is .NeedOutput
+
+        let r0 = VideoDecoder.receive(mut y, mut u, mut v)?
+        match r0 {
+            .Frame { value: info } => {
+                assert info.width == 64u32
+                assert info.height == 48u32
+                assert info.pts_ns == .Some(33_333_333i64)
+                assert info.matrix is .Bt709
+                assert info.range is .Full
+                assert info.chroma is .Center
+            }
+            _ => assert false
+        }
+        assert y.len() == y_bytes
+        assert u.len() == c_bytes
+        assert v.len() == c_bytes
+        for i in 0u64..y_bytes {
+            assert y[i] == frame0[i]
+        }
+        for i in 0u64..c_bytes {
+            assert u[i] == frame0[y_bytes + i]
+            assert v[i] == frame0[y_bytes + c_bytes + i]
+        }
+
+        // Second frame reuses already-sized planes.
+        let s1 = VideoDecoder.send(pkt1.view_of(), PacketMeta { pts_ns: .Some(66_666_666i64), keyframe: true })?
+        assert s1 is .Accepted
+        match VideoDecoder.receive(mut y, mut u, mut v)? {
+            .Frame { value: info } => assert info.pts_ns == .Some(66_666_666i64)
+            _ => assert false
+        }
+        for i in 0u64..y_bytes {
+            assert y[i] == frame1[i]
+        }
+
+        assert VideoDecoder.receive(mut y, mut u, mut v)? is .NeedInput
+
+        // Drain yields EOF once no pending frame remains.
+        VideoDecoder.drain()?
+        assert VideoDecoder.send(pkt0.view_of(), PacketMeta { keyframe: true })? is .Eof
+        assert VideoDecoder.receive(mut y, mut u, mut v)? is .Eof
+
+        // Discard clears drain state and any pending frame.
+        VideoDecoder.discard()?
+        assert VideoDecoder.send(pkt0.view_of(), PacketMeta { pts_ns: .Some(100i64), keyframe: true })? is .Accepted
+        VideoDecoder.discard()?
+        assert VideoDecoder.receive(mut y, mut u, mut v)? is .NeedInput
+
+        VideoDecoder.close()
+        let after_close: Result<SendOutcome, DecoderError> =
+            try VideoDecoder.send(pkt0.view_of(), PacketMeta { keyframe: true })
+        assert match after_close {
+            .Err(.Closed) => true
+            _ => false
+        }
+    }
+}
+
+test "VideoDecoder.Ffv1 rejects wrong codec, invalid dimensions, and corrupt packets" {
+    let valid_record = ffv1.configuration()
+    provide { VideoDecoder.Ffv1 } {
+        let wrong_codec: Result<(), DecoderError> = try VideoDecoder.open(VideoDecoderConfig {
+            codec: .H264
+            width: 32u32
+            height: 32u32
+            extradata: valid_record.clone()
+        })
+        assert match wrong_codec {
+            .Err(.UnsupportedFormat) => true
+            _ => false
+        }
+
+        let bad_dims_small: Result<(), DecoderError> = try VideoDecoder.open(VideoDecoderConfig {
+            codec: .Ffv1
+            width: 12u32
+            height: 32u32
+            extradata: valid_record.clone()
+        })
+        assert match bad_dims_small {
+            .Err(.InvalidConfig) => true
+            _ => false
+        }
+
+        let bad_dims_odd: Result<(), DecoderError> = try VideoDecoder.open(VideoDecoderConfig {
+            codec: .Ffv1
+            width: 34u32
+            height: 32u32
+            extradata: valid_record.clone()
+        })
+        assert match bad_dims_odd {
+            .Err(.InvalidConfig) => true
+            _ => false
+        }
+
+        VideoDecoder.open(VideoDecoderConfig {
+            codec: .Ffv1
+            width: 32u32
+            height: 32u32
+            extradata: valid_record
+        })?
+        let garbage: Vec<u8> = [0xDEu8, 0xADu8, 0xBEu8, 0xEFu8, 0x01u8, 0x02u8]
+        assert VideoDecoder.send(garbage.view_of(), PacketMeta { keyframe: true })? is .Accepted
+        let y: Vec<u8> = []
+        let u: Vec<u8> = []
+        let v: Vec<u8> = []
+        let corrupt: Result<ReceiveOutcome<VideoFrameInfo>, DecoderError> =
+            try VideoDecoder.receive(mut y, mut u, mut v)
+        assert match corrupt {
+            .Err(.CorruptPacket) => true
+            _ => false
+        }
+        VideoDecoder.close()
+    }
+}

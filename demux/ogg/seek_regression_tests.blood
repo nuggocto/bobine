@@ -1,0 +1,673 @@
+namespace bobine.demux
+
+priv fn ogg_test_vorbis_continued_alone_before_split_eos(
+    raw: [u8],
+) -> Vec<u8> needs { bobine.io.MediaReader } fails { DemuxError } {
+    let d = OggDemuxer.open(DemuxLimits {})?
+    let data_off: u64 = d.data_offset
+    let modes = match d.vorbis_modes {
+        .Some(m) => m
+        .None => fail DemuxError.InvalidElement
+    }
+    let pages = ogg_test_parse_pages(raw)
+    assert pages.len() >= 4u64
+
+    let header_end: u64 = 0u64
+    let byte_off: u64 = 0u64
+    while header_end < pages.len() && byte_off < data_off {
+        byte_off += pages[header_end].0.page_len
+        header_end += 1u64
+    }
+    assert byte_off == data_off
+
+    // Reassemble all audio packets with their exact Vorbis granule positions.
+    let pkts: Vec<Vec<u8>> = []
+    let granules: Vec<u64> = []
+    let partial = std.bytes.Bytes.new()
+    let prev_bs: u32 = 0u32
+    let cur_g: u64 = 0u64
+    for pi in header_end..pages.len() {
+        let h = pages[pi].0.clone()
+        let b: [u8] = pages[pi].1.view_of()
+        let bpos: u64 = 0u64
+        for si in 0u64..h.segments.len() {
+            let slen: u64 = h.segments[si].to_u64()
+            if slen > 0u64 {
+                partial.push_bytes(b[bpos..bpos + slen])
+            }
+            bpos += slen
+            if slen < 255u64 {
+                let pdata: Vec<u8> = Vec.with_capacity(partial.len())
+                if partial.len() > 0u64 {
+                    pdata.push_bytes(partial.view_of())
+                }
+                partial.clear()
+                let bs: u32 = vorbis_packet_blocksize(modes, pdata.view_of())
+                cur_g += vorbis_packet_samples(prev_bs, bs)
+                prev_bs = bs
+                pkts.push(pdata)
+                granules.push(cur_g)
+            }
+        }
+    }
+    let total_granule: u64 = pages[pages.len() - 1u64].0.granule_pos
+    let serial: u32 = pages[0u64].0.serial
+    let seek_g: u64 = 63_600u64
+
+    // Choose a >255-byte packet ending at or before seek_g so its tail sits alone on a clean page.
+    let target_idx: Option<u64> = .None
+    for i in 1u64..(pkts.len() - 2u64) {
+        if granules[i] <= seek_g && pkts[i].len() > 255u64 && pkts[i].len() % 255u64 != 0u64 {
+            target_idx = .Some(i)
+        }
+    }
+    let .Some(mid_idx) = target_idx else { fail DemuxError.InvalidElement }
+
+    // Choose a >255-byte packet after mid_idx to split across the penultimate page and EOS.
+    let eos_split_idx: Option<u64> = .None
+    for i in (mid_idx + 1u64)..pkts.len() {
+        if pkts[i].len() > 255u64 {
+            eos_split_idx = .Some(i)
+        }
+    }
+    let .Some(split_idx) = eos_split_idx else { fail DemuxError.InvalidElement }
+
+    let out = std.bytes.Bytes.new()
+    let seq: u32 = 0u32
+    for pi in 0u64..header_end {
+        let h = pages[pi].0.clone()
+        let b: [u8] = pages[pi].1.view_of()
+        out.push_bytes(
+            ogg_test_make_page(h.header_type, h.granule_pos, serial, seq, h.segments.view_of(), b).view_of(),
+        )
+        seq += 1u32
+    }
+
+    // Page A: packets 0..mid_idx plus the leading 255-byte chunk of pkts[mid_idx].
+    let a_segs: Vec<u8> = []
+    let a_body = std.bytes.Bytes.new()
+    for i in 0u64..mid_idx {
+        let p: [u8] = pkts[i].view_of()
+        let rem: u64 = p.len()
+        while rem >= 255u64 {
+            a_segs.push(255u8)
+            rem -= 255u64
+        }
+        a_segs.push(rem.to_u8())
+        a_body.push_bytes(p)
+    }
+    let mid_p: [u8] = pkts[mid_idx].view_of()
+    a_segs.push(255u8)
+    a_body.push_bytes(mid_p[0u64..255u64])
+    out.push_bytes(
+        ogg_test_make_page(0x00u8, granules[mid_idx - 1u64], serial, seq, a_segs.view_of(), a_body.view_of()).view_of(),
+    )
+    seq += 1u32
+
+    // Clean page holding ONLY the continued tail of pkts[mid_idx] (cannot prime Vorbis MDCT).
+    let alone_segs: Vec<u8> = []
+    let alone_rem: u64 = mid_p.len() - 255u64
+    while alone_rem >= 255u64 {
+        alone_segs.push(255u8)
+        alone_rem -= 255u64
+    }
+    alone_segs.push(alone_rem.to_u8())
+    assert alone_segs[alone_segs.len() - 1u64] < 255u8
+    out.push_bytes(
+        ogg_test_make_page(0x01u8, granules[mid_idx], serial, seq, alone_segs.view_of(), mid_p[255u64..mid_p.len()]).view_of(),
+    )
+    seq += 1u32
+
+    // Penultimate page ending in 255 right before a split-EOS page.
+    let s1_segs: Vec<u8> = []
+    let s1_body = std.bytes.Bytes.new()
+    for i in (mid_idx + 1u64)..split_idx {
+        let p: [u8] = pkts[i].view_of()
+        let rem: u64 = p.len()
+        while rem >= 255u64 {
+            s1_segs.push(255u8)
+            rem -= 255u64
+        }
+        s1_segs.push(rem.to_u8())
+        s1_body.push_bytes(p)
+    }
+    let sp: [u8] = pkts[split_idx].view_of()
+    s1_segs.push(255u8)
+    s1_body.push_bytes(sp[0u64..255u64])
+    let s1_g: u64 = if split_idx > mid_idx + 1u64 { granules[split_idx - 1u64] } else { std.u64.MAX }
+    out.push_bytes(
+        ogg_test_make_page(0x00u8, s1_g, serial, seq, s1_segs.view_of(), s1_body.view_of()).view_of(),
+    )
+    seq += 1u32
+
+    // Final EOS page continuing pkts[split_idx] plus any trailing packets.
+    let e_segs: Vec<u8> = []
+    let e_body = std.bytes.Bytes.new()
+    let e_rem: u64 = sp.len() - 255u64
+    while e_rem >= 255u64 {
+        e_segs.push(255u8)
+        e_rem -= 255u64
+    }
+    e_segs.push(e_rem.to_u8())
+    e_body.push_bytes(sp[255u64..sp.len()])
+    for i in (split_idx + 1u64)..pkts.len() {
+        let p: [u8] = pkts[i].view_of()
+        let rem: u64 = p.len()
+        while rem >= 255u64 {
+            e_segs.push(255u8)
+            rem -= 255u64
+        }
+        e_segs.push(rem.to_u8())
+        e_body.push_bytes(p)
+    }
+    out.push_bytes(
+        ogg_test_make_page(0x05u8, total_granule, serial, seq, e_segs.view_of(), e_body.view_of()).view_of(),
+    )
+    out.into_vec()
+}
+
+test "Ogg Vorbis walks past continued-only clean page before split-EOS to prime exact 3600 PCM frames" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, bobine.codec.FfmpegRaw } {
+        if demux_test_has_ffmpeg() {
+            let temp = std.test.TempDir.with_prefix("bobine-ogg-cont-prime")?
+            defer std.test.TempDir.close_quiet(move temp)
+            let vorbis_path = std.path.OsPath.from_str(temp.path()).join_str("q9.ogg")
+            let vorbis_str: str = "${temp.path()}/q9.ogg"
+            let cmd = std.sys.argv_command([
+                "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+                "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=1.5",
+                "-f", "lavfi", "-i", "sine=frequency=660:sample_rate=48000:duration=1.5",
+                "-filter_complex", "[0:a][1:a]amerge=inputs=2[a]", "-map", "[a]",
+                "-fflags", "+bitexact", "-flags:a", "+bitexact",
+                "-c:a", "libvorbis", "-q:a", "9", "-ar", "48000", "-ac", "2",
+                vorbis_str,
+            ])
+            let _ = std.sys.Process.run(cmd)?
+            let vorbis_raw = std.sys.Fs.read_os(vorbis_path)?
+            let repag: Vec<u8> = []
+            provide { bobine.io.MediaReader.Memory(vorbis_raw.clone()) } {
+                repag = ogg_test_vorbis_continued_alone_before_split_eos(vorbis_raw.view_of())?
+            }
+            ogg_test_assert_seek_1425ms_exact_pcm(repag, .Vorbis)?
+        } else {
+            assert !demux_test_has_ffmpeg()
+        }
+    }
+}
+
+priv fn ogg_test_drop_first_audio_page(raw: [u8]) -> Vec<u8> fails { DemuxError } {
+    let data_off: u64 = 0u64
+    provide { bobine.io.MediaReader.Memory(raw.to_vec()) } {
+        let d = OggDemuxer.open(DemuxLimits {})?
+        data_off = d.data_offset
+    }
+    let pages = ogg_test_parse_pages(raw)
+    let out = std.bytes.Bytes.new()
+    let byte_off: u64 = 0u64
+    let dropped: bool = false
+    for i in 0u64..pages.len() {
+        let h = pages[i].0.clone()
+        let b: [u8] = pages[i].1.view_of()
+        let page_len: u64 = h.page_len
+        if !dropped && byte_off == data_off {
+            dropped = true
+        } else {
+            out.push_bytes(
+                ogg_test_make_page(h.header_type, h.granule_pos, h.serial, h.seq, h.segments.view_of(), b).view_of(),
+            )
+        }
+        byte_off += page_len
+    }
+    assert dropped
+    out.into_vec()
+}
+
+test "Ogg rejects missing first audio page on both direct read and seek_to(0)" {
+    provide { std.sys.SystemFs } {
+        for path in ["fixtures/reference-stereo.ogg", "fixtures/reference-stereo.opus"] {
+            let raw = std.sys.Fs.read(path)?
+            let broken = ogg_test_drop_first_audio_page(raw.view_of())?
+            provide { bobine.io.MediaReader.Memory(broken.clone()) } {
+                let d = OggDemuxer.open(DemuxLimits {})?
+                let direct: Result<Option<DemuxPacket>, DemuxError> =
+                    try OggDemuxer.next_packet(mut d)
+                assert direct is .Err(.InvalidElement)
+            }
+            provide { bobine.io.MediaReader.Memory(broken) } {
+                let d = OggDemuxer.open(DemuxLimits {})?
+                let _cue = OggDemuxer.seek_to(mut d, 0i64)?
+                let after_seek: Result<Option<DemuxPacket>, DemuxError> =
+                    try OggDemuxer.next_packet(mut d)
+                assert after_seek is .Err(.InvalidElement)
+            }
+        }
+    }
+}
+
+@derive(Copy)
+priv struct OggReadStats {
+    reads: u64 = 0u64
+    bytes: u64 = 0u64
+}
+
+priv layer bobine.io.MediaReader.CountingMemory(
+    data: Vec<u8>,
+    stats: std.sync.Shared<std.sync.Mutex<OggReadStats>>,
+): bobine.io.MediaReader {
+    fn file_len() -> u64 {
+        data.len()
+    }
+
+    fn read_at(at: u64, want: u64, mut dst: std.bytes.Bytes) -> u64 fails { bobine.io.MediaIoError } {
+        dst.clear()
+        let len: u64 = data.len()
+        if at > len {
+            fail .OutOfBounds
+        }
+        let available: u64 = len - at
+        let target: u64 = if want > available { available } else { want }
+        if target > 0u64 {
+            dst.push_bytes(data.view_of()[at..at + target])
+        }
+        let _ = std.sync.Shared.with_mutex<OggReadStats, ()>(
+            stats,
+            |mut s: OggReadStats| -> () {
+                s.reads += 1u64
+                s.bytes += target
+            },
+        )
+        target
+    }
+}
+
+priv fn ogg_test_push_pkt_lacing(mut segs: Vec<u8>, size: u64) {
+    let rem: u64 = size
+    while rem >= 255u64 {
+        segs.push(255u8)
+        rem -= 255u64
+    }
+    segs.push(rem.to_u8())
+}
+
+// Rewrites a Vorbis stream with either 1 audio EOS page or 3+ audio pages.
+priv fn ogg_test_repaginate_audio_pages(raw: [u8], single_page: bool) -> Vec<u8> fails { DemuxError } {
+    let data_off: u64 = 0u64
+    provide { bobine.io.MediaReader.Memory(raw.to_vec()) } {
+        let d = OggDemuxer.open(DemuxLimits {})?
+        data_off = d.data_offset
+    }
+    let pages = ogg_test_parse_pages(raw)
+    let serial: u32 = pages[0u64].0.serial
+    let total_granule: u64 = pages[pages.len() - 1u64].0.granule_pos
+    let out = std.bytes.Bytes.new()
+    let header_end: u64 = 0u64
+    let byte_off: u64 = 0u64
+    while header_end < pages.len() && byte_off < data_off {
+        let h = pages[header_end].0.clone()
+        let b: [u8] = pages[header_end].1.view_of()
+        out.push_bytes(
+            ogg_test_make_page(h.header_type, h.granule_pos, serial, header_end.to_u32(), h.segments.view_of(), b).view_of(),
+        )
+        byte_off += h.page_len
+        header_end += 1u64
+    }
+    let seq: u32 = header_end.to_u32()
+    if single_page {
+        let segs: Vec<u8> = []
+        let body = std.bytes.Bytes.new()
+        for pi in header_end..pages.len() {
+            for s in pages[pi].0.segments.view_of() {
+                segs.push(s)
+            }
+            body.push_bytes(pages[pi].1.view_of())
+        }
+        assert segs.len() <= 255u64
+        out.push_bytes(
+            ogg_test_make_page(0x04u8, total_granule, serial, seq, segs.view_of(), body.view_of()).view_of(),
+        )
+        return out.into_vec()
+    }
+    // Split audio pages so the stream has at least 3 audio pages ending on EOS.
+    let audio_pages: u64 = 0u64
+    for pi in header_end..pages.len() {
+        let h = pages[pi].0.clone()
+        let b: [u8] = pages[pi].1.view_of()
+        if pi == header_end && h.segments.len() >= 2u64 {
+            let cut_seg: u64 = 0u64
+            let cut_byte: u64 = 0u64
+            for si in 0u64..(h.segments.len() - 1u64) {
+                cut_byte += h.segments[si].to_u64()
+                if h.segments[si] < 255u8 {
+                    cut_seg = si + 1u64
+                    break
+                }
+            }
+            assert cut_seg > 0u64 && cut_seg < h.segments.len()
+            let s1: Vec<u8> = h.segments.slice(0u64, cut_seg)
+            let s2: Vec<u8> = h.segments.slice(cut_seg, h.segments.len())
+            out.push_bytes(
+                ogg_test_make_page(0x00u8, std.u64.MAX, serial, seq, s1.view_of(), b[0u64..cut_byte]).view_of(),
+            )
+            seq += 1u32
+            out.push_bytes(
+                ogg_test_make_page(h.header_type, h.granule_pos, serial, seq, s2.view_of(), b[cut_byte..b.len()]).view_of(),
+            )
+            seq += 1u32
+            audio_pages += 2u64
+        } else {
+            out.push_bytes(
+                ogg_test_make_page(h.header_type, h.granule_pos, serial, seq, h.segments.view_of(), b).view_of(),
+            )
+            seq += 1u32
+            audio_pages += 1u64
+        }
+    }
+    assert audio_pages >= 3u64
+    out.into_vec()
+}
+
+priv fn ogg_test_assert_past_eof_seek_drains(raw: Vec<u8>) fails { DemuxError } {
+    provide { bobine.io.MediaReader.Memory(raw) } {
+        let d = OggDemuxer.open(DemuxLimits {})?
+        let .Some(dur_ns) = OggDemuxer.info(d).duration_ns else { fail DemuxError.InvalidElement }
+        let target_ns: i64 = dur_ns.to_i64() + 500_000_000i64
+        let _cue = OggDemuxer.seek_to(mut d, target_ns)?
+        assert (OggDemuxer.next_packet(mut d)?) is .None
+    }
+}
+
+test "Ogg past-EOF seek drains cleanly on 1-page Vorbis, 3+-page Vorbis, and chained Opus" {
+    provide { std.sys.SystemFs } {
+        let vorbis_raw = std.sys.Fs.read("fixtures/reference-stereo.ogg")?
+        let one_page = ogg_test_repaginate_audio_pages(vorbis_raw.view_of(), true)?
+        let three_plus = ogg_test_repaginate_audio_pages(vorbis_raw.view_of(), false)?
+        ogg_test_assert_past_eof_seek_drains(one_page)?
+        ogg_test_assert_past_eof_seek_drains(three_plus)?
+
+        let opus_raw = std.sys.Fs.read("fixtures/reference-stereo.opus")?
+        let opus_pages = ogg_test_parse_pages(opus_raw.view_of())
+        let other_serial: u32 = opus_pages[0u64].0.serial + 1u32
+        let chained = std.bytes.Bytes.new()
+        chained.push_bytes(opus_raw.view_of())
+        let filler: Vec<u8> = Vec.filled(16u64, 0u8)
+        chained.push_bytes(
+            ogg_test_make_page(0x02u8, 0u64, other_serial, 0u32, [16u8], filler.view_of()).view_of(),
+        )
+        ogg_test_assert_past_eof_seek_drains(chained.into_vec())?
+    }
+}
+
+priv fn ogg_test_vorbis_many_continued_pages(
+    raw: [u8],
+) -> Vec<u8> needs { bobine.io.MediaReader } fails { DemuxError } {
+    let d = OggDemuxer.open(DemuxLimits {})?
+    let data_off: u64 = d.data_offset
+    let .Some(modes) = d.vorbis_modes else { fail DemuxError.InvalidElement }
+    let pages = ogg_test_parse_pages(raw)
+    let serial: u32 = pages[0u64].0.serial
+    let total_granule: u64 = pages[pages.len() - 1u64].0.granule_pos
+
+    let header_end: u64 = 0u64
+    let byte_off: u64 = 0u64
+    while header_end < pages.len() && byte_off < data_off {
+        byte_off += pages[header_end].0.page_len
+        header_end += 1u64
+    }
+    let pkts: Vec<Vec<u8>> = []
+    let granules: Vec<u64> = []
+    let partial = std.bytes.Bytes.new()
+    let prev_bs: u32 = 0u32
+    let cur_g: u64 = 0u64
+    for pi in header_end..pages.len() {
+        let h = pages[pi].0.clone()
+        let b: [u8] = pages[pi].1.view_of()
+        let bpos: u64 = 0u64
+        for si in 0u64..h.segments.len() {
+            let slen: u64 = h.segments[si].to_u64()
+            if slen > 0u64 {
+                partial.push_bytes(b[bpos..bpos + slen])
+            }
+            bpos += slen
+            if slen < 255u64 {
+                let pdata: Vec<u8> = Vec.with_capacity(partial.len())
+                if partial.len() > 0u64 {
+                    pdata.push_bytes(partial.view_of())
+                }
+                partial.clear()
+                let bs: u32 = vorbis_packet_blocksize(modes, pdata.view_of())
+                cur_g += vorbis_packet_samples(prev_bs, bs)
+                prev_bs = bs
+                pkts.push(pdata)
+                granules.push(cur_g)
+            }
+        }
+    }
+
+    let seek_g: u64 = 63_600u64
+    let out = std.bytes.Bytes.new()
+    let seq: u32 = 0u32
+    for pi in 0u64..header_end {
+        let h = pages[pi].0.clone()
+        let b: [u8] = pages[pi].1.view_of()
+        out.push_bytes(
+            ogg_test_make_page(h.header_type, h.granule_pos, serial, seq, h.segments.view_of(), b).view_of(),
+        )
+        seq += 1u32
+    }
+
+    // Place packet 0 on its own complete page, then split each >255 B packet before seek_g.
+    let p0: [u8] = pkts[0u64].view_of()
+    let p0_segs: Vec<u8> = []
+    ogg_test_push_pkt_lacing(mut p0_segs, p0.len())
+    out.push_bytes(
+        ogg_test_make_page(0x00u8, granules[0u64], serial, seq, p0_segs.view_of(), p0).view_of(),
+    )
+    seq += 1u32
+
+    let cont_pages: u64 = 0u64
+    let next_idx: u64 = 1u64
+    while next_idx < pkts.len() - 2u64 && granules[next_idx] <= seek_g {
+        let p: [u8] = pkts[next_idx].view_of()
+        if p.len() > 255u64 && p.len() % 255u64 != 0u64 {
+            out.push_bytes(
+                ogg_test_make_page(0x00u8, std.u64.MAX, serial, seq, [255u8], p[0u64..255u64]).view_of(),
+            )
+            seq += 1u32
+            let tail_segs: Vec<u8> = []
+            ogg_test_push_pkt_lacing(mut tail_segs, p.len() - 255u64)
+            out.push_bytes(
+                ogg_test_make_page(0x01u8, granules[next_idx], serial, seq, tail_segs.view_of(), p[255u64..p.len()]).view_of(),
+            )
+            seq += 1u32
+            cont_pages += 1u64
+        } else {
+            let segs: Vec<u8> = []
+            ogg_test_push_pkt_lacing(mut segs, p.len())
+            out.push_bytes(
+                ogg_test_make_page(0x00u8, granules[next_idx], serial, seq, segs.view_of(), p).view_of(),
+            )
+            seq += 1u32
+        }
+        next_idx += 1u64
+    }
+    assert cont_pages >= 20u64
+
+    // Remaining packets end with a split-EOS pair.
+    let split_idx: Option<u64> = .None
+    for i in next_idx..pkts.len() {
+        if pkts[i].len() > 255u64 {
+            split_idx = .Some(i)
+        }
+    }
+    let .Some(sidx) = split_idx else { fail DemuxError.InvalidElement }
+    let s1_segs: Vec<u8> = []
+    let s1_body = std.bytes.Bytes.new()
+    for i in next_idx..sidx {
+        let p: [u8] = pkts[i].view_of()
+        ogg_test_push_pkt_lacing(mut s1_segs, p.len())
+        s1_body.push_bytes(p)
+    }
+    let sp: [u8] = pkts[sidx].view_of()
+    s1_segs.push(255u8)
+    s1_body.push_bytes(sp[0u64..255u64])
+    let s1_g: u64 = if sidx > next_idx { granules[sidx - 1u64] } else { std.u64.MAX }
+    out.push_bytes(
+        ogg_test_make_page(0x00u8, s1_g, serial, seq, s1_segs.view_of(), s1_body.view_of()).view_of(),
+    )
+    seq += 1u32
+
+    let e_segs: Vec<u8> = []
+    let e_body = std.bytes.Bytes.new()
+    ogg_test_push_pkt_lacing(mut e_segs, sp.len() - 255u64)
+    e_body.push_bytes(sp[255u64..sp.len()])
+    for i in (sidx + 1u64)..pkts.len() {
+        let p: [u8] = pkts[i].view_of()
+        ogg_test_push_pkt_lacing(mut e_segs, p.len())
+        e_body.push_bytes(p)
+    }
+    out.push_bytes(
+        ogg_test_make_page(0x05u8, total_granule, serial, seq, e_segs.view_of(), e_body.view_of()).view_of(),
+    )
+    out.into_vec()
+}
+
+test "Ogg Vorbis skips many continued-only pages in one backward scan and yields exact 3600 PCM frames" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, bobine.codec.FfmpegRaw } {
+        if !demux_test_has_ffmpeg() {
+            assert !demux_test_has_ffmpeg()
+            return
+        }
+        let temp = std.test.TempDir.with_prefix("bobine-ogg-many-cont")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let vorbis_path = std.path.OsPath.from_str(temp.path()).join_str("q9.ogg")
+        let vorbis_str: str = "${temp.path()}/q9.ogg"
+        let cmd = std.sys.argv_command([
+            "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+            "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=1.5",
+            "-f", "lavfi", "-i", "sine=frequency=660:sample_rate=48000:duration=1.5",
+            "-filter_complex", "[0:a][1:a]amerge=inputs=2[a]", "-map", "[a]",
+            "-fflags", "+bitexact", "-flags:a", "+bitexact",
+            "-c:a", "libvorbis", "-q:a", "9", "-ar", "48000", "-ac", "2",
+            vorbis_str,
+        ])
+        let _ = std.sys.Process.run(cmd)?
+        let vorbis_raw = std.sys.Fs.read_os(vorbis_path)?
+        let repag: Vec<u8> = []
+        provide { bobine.io.MediaReader.Memory(vorbis_raw.clone()) } {
+            repag = ogg_test_vorbis_many_continued_pages(vorbis_raw.view_of())?
+        }
+
+        let stats = std.sync.Shared.new_mutex<OggReadStats>(OggReadStats {})
+        defer std.sync.Shared.release_mutex<OggReadStats>(move stats)
+        let repag_len: u64 = repag.len()
+        provide { bobine.io.MediaReader.CountingMemory(repag.clone(), stats) } {
+            let d = OggDemuxer.open(DemuxLimits {})?
+            let _ = std.sync.Shared.with_mutex<OggReadStats, ()>(
+                stats,
+                |mut s: OggReadStats| -> () {
+                    s.reads = 0u64
+                    s.bytes = 0u64
+                },
+            )
+            let _cue = OggDemuxer.seek_to(mut d, 1_425_000_000i64)?
+        }
+        let after = std.sync.Shared.with_mutex<OggReadStats, OggReadStats>(
+            stats,
+            |mut s: OggReadStats| -> OggReadStats {
+                OggReadStats { reads: s.reads, bytes: s.bytes }
+            },
+        )
+        // One backward scan skips all 20+ continued-only pages instead of restarting per page.
+        assert after.reads <= 24u64
+        assert after.bytes <= repag_len * 8u64
+
+        ogg_test_assert_seek_1425ms_exact_pcm(repag, .Vorbis)?
+    }
+}
+
+test "OggDemuxer past-EOF seeks handle large pages and many short pages cleanly" {
+    provide { std.sys.SystemFs } {
+        // 1) Synthetic Opus with >36 KiB audio pages (~160 KiB total) sought past EOF.
+        let opus_raw = std.sys.Fs.read("fixtures/reference-stereo.opus")?
+        let opus_pages = ogg_test_parse_pages(opus_raw.view_of())
+        assert opus_pages.len() >= 3u64
+        let serial: u32 = opus_pages[0u64].0.serial
+        let big_out = std.bytes.Bytes.new()
+        for idx in 0u64..2u64 {
+            let h = opus_pages[idx].0.clone()
+            let b: [u8] = opus_pages[idx].1.view_of()
+            big_out.push_bytes(
+                ogg_test_make_page(h.header_type, h.granule_pos, serial, h.seq, h.segments.view_of(), b).view_of(),
+            )
+        }
+        // Append four 64 KiB valid CRC-32 Opus pages (> 64 KiB scan window at binary-search mid, last marked EOS).
+        let big_pkt: Vec<u8> = Vec.filled(64_000u64, 0u8)
+        big_pkt[0u64] = 0xFCu8
+        let big_segs: Vec<u8> = []
+        ogg_test_push_pkt_lacing(mut big_segs, big_pkt.len())
+        let gran: u64 = 312u64
+        for i in 0u64..4u64 {
+            gran += 960u64
+            let flags: u8 = if i == 3u64 { 0x04u8 } else { 0u8 }
+            big_out.push_bytes(
+                ogg_test_make_page(flags, gran, serial, (2u64 + i).to_u32(), big_segs.view_of(), big_pkt.view_of()).view_of(),
+            )
+        }
+        provide { bobine.io.MediaReader.Memory(big_out.into_vec()) } {
+            let d = OggDemuxer.open(DemuxLimits {})?
+            let _ = OggDemuxer.seek_to(mut d, 5_000_000_000i64)?
+            let pkt = OggDemuxer.next_packet(mut d)?
+            assert pkt is .None
+        }
+
+        // 2) 21 short ~31-byte Opus pages (fitting inside 1 KiB trailing gap) sought past EOF.
+        let short_out = std.bytes.Bytes.new()
+        for idx in 0u64..2u64 {
+            let h = opus_pages[idx].0.clone()
+            let b: [u8] = opus_pages[idx].1.view_of()
+            short_out.push_bytes(
+                ogg_test_make_page(h.header_type, h.granule_pos, serial, h.seq, h.segments.view_of(), b).view_of(),
+            )
+        }
+        let tiny_pkt: Vec<u8> = [0xFCu8, 0xFFu8, 0xFEu8]
+        let tiny_segs: Vec<u8> = [3u8]
+        let sgran: u64 = 312u64
+        for i in 0u64..21u64 {
+            sgran += 960u64
+            let flags: u8 = if i == 20u64 { 0x04u8 } else { 0u8 }
+            short_out.push_bytes(
+                ogg_test_make_page(flags, sgran, serial, (2u64 + i).to_u32(), tiny_segs.view_of(), tiny_pkt.view_of()).view_of(),
+            )
+        }
+        provide { bobine.io.MediaReader.Memory(short_out.into_vec()) } {
+            let d = OggDemuxer.open(DemuxLimits {})?
+            let _ = OggDemuxer.seek_to(mut d, 5_000_000_000i64)?
+            let pkt = OggDemuxer.next_packet(mut d)?
+            assert pkt is .None
+        }
+    }
+}
+
+test "OggDemuxer seeking past physical EOF still reports Truncated when EOS page is missing" {
+    provide { std.sys.SystemFs } {
+        for path_str in ["fixtures/reference-stereo.ogg", "fixtures/reference-stereo.opus"] {
+            let raw = std.sys.Fs.read(path_str)?
+            let pages = ogg_test_parse_pages(raw.view_of())
+            assert pages.len() >= 4u64
+            let trunc = std.bytes.Bytes.new()
+            for idx in 0u64..(pages.len() - 1u64) {
+                let h = pages[idx].0.clone()
+                let b: [u8] = pages[idx].1.view_of()
+                trunc.push_bytes(
+                    ogg_test_make_page(h.header_type, h.granule_pos, h.serial, h.seq, h.segments.view_of(), b).view_of(),
+                )
+            }
+            provide { bobine.io.MediaReader.Memory(trunc.into_vec()) } {
+                let d = OggDemuxer.open(DemuxLimits {})?
+                let _ = OggDemuxer.seek_to(mut d, 5_000_000_000i64)?
+                let got = try OggDemuxer.next_packet(mut d)
+                assert got is .Err(.Truncated)
+            }
+        }
+    }
+}

@@ -1,0 +1,166 @@
+namespace bobine.codec
+
+priv fn open_video_codec_for_test(
+    codec: bobine.demux.VideoCodec,
+) needs { VideoDecoder } fails { DecoderError } {
+    let cfg = VideoDecoderConfig {
+        codec: codec
+        width: 64u32
+        height: 48u32
+        timebase_num: 1i32
+        timebase_den: 1_000_000_000i32
+    }
+    VideoDecoder.open(cfg)?
+    let garbage: Vec<u8> = [0xFFu8, 0x00u8, 0x13u8, 0x37u8, 0xAAu8]
+    let send_res: Result<SendOutcome, DecoderError> =
+        try VideoDecoder.send(garbage.view_of(), PacketMeta { keyframe: true })
+    assert match send_res {
+        .Ok(_) | .Err(.CorruptPacket) => true
+        _ => false
+    }
+    VideoDecoder.close()
+}
+
+priv fn open_audio_codec_for_test(
+    codec: bobine.demux.AudioCodec,
+) needs { AudioDecoder } fails { DecoderError } {
+    let cfg = AudioDecoderConfig {
+        codec: codec
+        sample_rate: 48_000u32
+        channels: 2u32
+        timebase_num: 1i32
+        timebase_den: 1_000_000_000i32
+    }
+    AudioDecoder.open(cfg)?
+    let garbage: Vec<u8> = [0xFFu8, 0x00u8, 0x13u8, 0x37u8, 0xAAu8]
+    let send_res: Result<SendOutcome, DecoderError> =
+        try AudioDecoder.send(garbage.view_of(), PacketMeta { keyframe: true })
+    assert match send_res {
+        .Ok(_) | .Err(.CorruptPacket) => true
+        _ => false
+    }
+    AudioDecoder.close()
+}
+
+test "FFmpeg rejects pure-Blood and unknown codecs before opening" {
+    provide { FfmpegRaw } {
+        provide { VideoDecoder.Ffmpeg } {
+            let ffv1_res: Result<(), DecoderError> = try VideoDecoder.open(VideoDecoderConfig {
+                codec: .Ffv1
+                width: 64u32
+                height: 48u32
+            })
+            assert match ffv1_res {
+                .Err(.UnsupportedFormat) => true
+                _ => false
+            }
+            let unk_v: Result<(), DecoderError> = try VideoDecoder.open(VideoDecoderConfig {
+                codec: .Unknown
+                width: 64u32
+                height: 48u32
+            })
+            assert match unk_v {
+                .Err(.UnsupportedFormat) => true
+                _ => false
+            }
+        }
+        provide { AudioDecoder.Ffmpeg } {
+            let flac_res: Result<(), DecoderError> = try AudioDecoder.open(AudioDecoderConfig {
+                codec: .Flac
+                sample_rate: 48_000u32
+                channels: 2u32
+            })
+            assert match flac_res {
+                .Err(.UnsupportedFormat) => true
+                _ => false
+            }
+            let pcm_res: Result<(), DecoderError> = try AudioDecoder.open(AudioDecoderConfig {
+                codec: .Pcm { bits_per_sample: 16u16, is_float: false }
+                sample_rate: 48_000u32
+                channels: 2u32
+            })
+            assert match pcm_res {
+                .Err(.UnsupportedFormat) => true
+                _ => false
+            }
+        }
+    }
+}
+
+test "LGPL FFmpeg opens HEVC, VP9, AV1 (libdav1d), MJPEG, MP3, and Vorbis decoders" {
+    provide { std.sys.SystemEnv, FfmpegRaw } {
+        let probe = check_runtime_for_test()
+        if probe is .Some(_) {
+            provide { VideoDecoder.Ffmpeg } {
+                open_video_codec_for_test(.Hevc)?
+            }
+            provide { VideoDecoder.Ffmpeg } {
+                open_video_codec_for_test(.Vp9)?
+            }
+            provide { VideoDecoder.Ffmpeg } {
+                open_video_codec_for_test(.Av1)?
+            }
+            provide { VideoDecoder.Ffmpeg } {
+                open_video_codec_for_test(.Mjpeg)?
+            }
+            provide { AudioDecoder.Ffmpeg } {
+                open_audio_codec_for_test(.Mp3)?
+            }
+
+            // Vorbis requires extradata in avcodec_open2, so empty extradata fails cleanly.
+            provide { AudioDecoder.Ffmpeg } {
+                let vorbis_no_ext: Result<(), DecoderError> = try AudioDecoder.open(AudioDecoderConfig {
+                    codec: .Vorbis
+                    sample_rate: 48_000u32
+                    channels: 2u32
+                })
+                assert match vorbis_no_ext {
+                    .Err(.InvalidConfig) | .Err(.UnsupportedFormat) => true
+                    _ => false
+                }
+            }
+
+            // libopus requires a valid OpusHead extradata header and decodes RFC 6716 packets.
+            provide { AudioDecoder.Ffmpeg } {
+                let opus_head: Vec<u8> = [
+                    0x4Fu8, 0x70u8, 0x75u8, 0x73u8, 0x48u8, 0x65u8, 0x61u8, 0x64u8,
+                    0x01u8, 0x02u8, 0x00u8, 0x00u8,
+                    0x80u8, 0xBBu8, 0x00u8, 0x00u8,
+                    0x00u8, 0x00u8, 0x00u8,
+                ]
+                AudioDecoder.open(AudioDecoderConfig {
+                    codec: .Opus
+                    extradata: opus_head
+                    sample_rate: 48_000u32
+                    channels: 2u32
+                    timebase_num: 1i32
+                    timebase_den: 1_000_000_000i32
+                })?
+                // TOC 0xFC = CELT FB 20 ms stereo; 0xFF 0xFE = silence frame.
+                let pkt: Vec<u8> = [0xFCu8, 0xFFu8, 0xFEu8]
+                let send_res = AudioDecoder.send(pkt.view_of(), PacketMeta { keyframe: true })?
+                assert match send_res {
+                    .Accepted => true
+                    _ => false
+                }
+                let pcm: Vec<f32> = Vec.filled(4_096u64, 0.0f32)
+                let frame = AudioDecoder.receive(mut pcm)?
+                match frame {
+                    .Frame { value: info } => {
+                        assert info.sample_rate == 48_000u32
+                        assert info.frames == 960u32
+                    }
+                    .NeedInput => {
+                        AudioDecoder.drain()?
+                        let drained = AudioDecoder.receive(mut pcm)?
+                        let .Frame { value: info } = drained else { fail DecoderError.InvalidConfig }
+                        assert info.sample_rate == 48_000u32
+                        assert info.frames == 960u32
+                    }
+                    .Eof => fail DecoderError.InvalidConfig
+                }
+                AudioDecoder.close()
+            }
+        }
+    }
+}
