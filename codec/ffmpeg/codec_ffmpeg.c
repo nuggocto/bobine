@@ -97,6 +97,7 @@ typedef struct bobine_ffmpeg_libs {
     unsigned (*avcodec_version)(void);
     const char *(*avcodec_license)(void);
     const AVCodec *(*avcodec_find_decoder)(enum AVCodecID);
+    const AVCodec *(*avcodec_find_decoder_by_name)(const char *);
     AVCodecContext *(*avcodec_alloc_context3)(const AVCodec *);
     int (*avcodec_open2)(AVCodecContext *, const AVCodec *, AVDictionary **);
     void (*avcodec_free_context)(AVCodecContext **);
@@ -261,6 +262,7 @@ static bool resolve_symbols(bobine_ffmpeg_libs_t *libs) {
         && resolve_symbol(codec, "avcodec_version", &libs->avcodec_version, sizeof libs->avcodec_version)
         && resolve_symbol(codec, "avcodec_license", &libs->avcodec_license, sizeof libs->avcodec_license)
         && resolve_symbol(codec, "avcodec_find_decoder", &libs->avcodec_find_decoder, sizeof libs->avcodec_find_decoder)
+        && resolve_symbol(codec, "avcodec_find_decoder_by_name", &libs->avcodec_find_decoder_by_name, sizeof libs->avcodec_find_decoder_by_name)
         && resolve_symbol(codec, "avcodec_alloc_context3", &libs->avcodec_alloc_context3, sizeof libs->avcodec_alloc_context3)
         && resolve_symbol(codec, "avcodec_open2", &libs->avcodec_open2, sizeof libs->avcodec_open2)
         && resolve_symbol(codec, "avcodec_free_context", &libs->avcodec_free_context, sizeof libs->avcodec_free_context)
@@ -380,6 +382,52 @@ static bool global_symbol_matches_path(const char *name, const char *expected_pa
     return symbol_resolves_to_path(symbol, expected_path);
 }
 
+static bool is_forbidden_gpl_soname(const char *name) {
+    static const char *const forbidden[] = {
+        "libx264.so",
+        "libx265.so",
+        "libfdk-aac.so",
+        "libxvidcore.so",
+        "libpostproc.so",
+    };
+    for (size_t i = 0u; i < sizeof forbidden / sizeof forbidden[0]; i += 1u) {
+        if (starts_with(name, forbidden[i])) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static int audit_loaded_object_cb(struct dl_phdr_info *info, size_t size, void *data) {
+    (void) size;
+    bool *ok = (bool *) data;
+    if (info == nullptr || info->dlpi_name == nullptr || info->dlpi_name[0] == '\0') {
+        return 0;
+    }
+    const char *path = info->dlpi_name;
+    const char *slash = strrchr(path, '/');
+    const char *base = slash != nullptr ? slash + 1 : path;
+    if (is_forbidden_gpl_soname(base)) {
+        *ok = false;
+        return 1;
+    }
+    if (starts_with(base, "libdav1d.so") || starts_with(base, "libopus.so")) {
+        char resolved[BOBINE_FFMPEG_PATH_MAX];
+        if (realpath(path, resolved) == nullptr || access(resolved, R_OK) != 0) {
+            *ok = false;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+// Confirm no forbidden GPL codec libraries are loaded and external decoders resolve to readable paths.
+static bool loaded_deps_audit_ok(void) {
+    bool ok = true;
+    (void) dl_iterate_phdr(audit_loaded_object_cb, &ok);
+    return ok;
+}
+
 static bool load_libs_from_dir(
     const char *dir,
     bobine_ffmpeg_libs_t *out,
@@ -458,12 +506,13 @@ static bool load_libs_from_dir(
         return false;
     }
 
-    // Verify libavcodec actually bound libavutil symbols to our resolved libavutil
-    // and that no global-scope FFmpeg symbols shadow the local dlopen handles.
+    // Verify libavcodec actually bound libavutil symbols to our resolved libavutil,
+    // no global-scope FFmpeg symbols shadow local handles, and loaded deps pass audit.
     if (!codec_binds_expected_avutil(codec_handle, resolved_avutil)
         || !global_symbol_matches_path("avutil_version", resolved_avutil)
         || !global_symbol_matches_path("av_malloc", resolved_avutil)
-        || !global_symbol_matches_path("avcodec_version", resolved_avcodec)) {
+        || !global_symbol_matches_path("avcodec_version", resolved_avcodec)
+        || !loaded_deps_audit_ok()) {
         libs_close(&libs);
         *out_status = BOBINE_FFMPEG_ERR_LICENSE;
         return false;
@@ -711,6 +760,52 @@ static int32_t map_send_result(int rc) {
     return BOBINE_FFMPEG_ERR_INTERNAL;
 }
 
+static bool is_video_codec(uint32_t kind) {
+    return kind == BOBINE_FFMPEG_CODEC_H264
+        || kind == BOBINE_FFMPEG_CODEC_HEVC
+        || kind == BOBINE_FFMPEG_CODEC_VP9
+        || kind == BOBINE_FFMPEG_CODEC_AV1
+        || kind == BOBINE_FFMPEG_CODEC_MJPEG;
+}
+
+static bool is_audio_codec(uint32_t kind) {
+    return kind == BOBINE_FFMPEG_CODEC_AAC
+        || kind == BOBINE_FFMPEG_CODEC_MP3
+        || kind == BOBINE_FFMPEG_CODEC_VORBIS
+        || kind == BOBINE_FFMPEG_CODEC_OPUS;
+}
+
+static const AVCodec *find_decoder_for_kind(const bobine_ffmpeg_libs_t *libs, uint32_t kind) {
+    switch (kind) {
+        case BOBINE_FFMPEG_CODEC_H264:
+            return libs->avcodec_find_decoder(AV_CODEC_ID_H264);
+        case BOBINE_FFMPEG_CODEC_HEVC:
+            return libs->avcodec_find_decoder(AV_CODEC_ID_HEVC);
+        case BOBINE_FFMPEG_CODEC_VP9:
+            return libs->avcodec_find_decoder(AV_CODEC_ID_VP9);
+        case BOBINE_FFMPEG_CODEC_AV1: {
+            const AVCodec *dec = libs->avcodec_find_decoder_by_name("libdav1d");
+            return dec != nullptr ? dec : libs->avcodec_find_decoder(AV_CODEC_ID_AV1);
+        }
+        case BOBINE_FFMPEG_CODEC_MJPEG:
+            return libs->avcodec_find_decoder(AV_CODEC_ID_MJPEG);
+        case BOBINE_FFMPEG_CODEC_AAC:
+            return libs->avcodec_find_decoder(AV_CODEC_ID_AAC);
+        case BOBINE_FFMPEG_CODEC_MP3: {
+            const AVCodec *dec = libs->avcodec_find_decoder_by_name("mp3float");
+            return dec != nullptr ? dec : libs->avcodec_find_decoder(AV_CODEC_ID_MP3);
+        }
+        case BOBINE_FFMPEG_CODEC_VORBIS:
+            return libs->avcodec_find_decoder(AV_CODEC_ID_VORBIS);
+        case BOBINE_FFMPEG_CODEC_OPUS: {
+            const AVCodec *dec = libs->avcodec_find_decoder_by_name("libopus");
+            return dec != nullptr ? dec : libs->avcodec_find_decoder(AV_CODEC_ID_OPUS);
+        }
+        default:
+            return nullptr;
+    }
+}
+
 bobine_ffmpeg_t *bobine_ffmpeg_open(
     uint32_t codec_kind,
     const uint8_t *extradata,
@@ -729,7 +824,9 @@ bobine_ffmpeg_t *bobine_ffmpeg_open(
     }
     *out_status = BOBINE_FFMPEG_ERR_INVALID;
 
-    if (codec_kind != BOBINE_FFMPEG_CODEC_H264 && codec_kind != BOBINE_FFMPEG_CODEC_AAC) {
+    bool is_video = is_video_codec(codec_kind);
+    bool is_audio = is_audio_codec(codec_kind);
+    if (!is_video && !is_audio) {
         return nullptr;
     }
     if (extradata_len > BOBINE_FFMPEG_MAX_EXTRADATA) {
@@ -741,7 +838,7 @@ bobine_ffmpeg_t *bobine_ffmpeg_open(
     if (tb_num <= 0 || tb_den <= 0) {
         return nullptr;
     }
-    if (codec_kind == BOBINE_FFMPEG_CODEC_H264) {
+    if (is_video) {
         if (width == 0u || width > BOBINE_FFMPEG_MAX_DIM
             || height == 0u || height > BOBINE_FFMPEG_MAX_DIM) {
             return nullptr;
@@ -767,10 +864,7 @@ bobine_ffmpeg_t *bobine_ffmpeg_open(
     }
     h->libs = libs;
 
-    enum AVCodecID codec_id = codec_kind == BOBINE_FFMPEG_CODEC_H264
-        ? AV_CODEC_ID_H264
-        : AV_CODEC_ID_AAC;
-    const AVCodec *decoder = h->libs.avcodec_find_decoder(codec_id);
+    const AVCodec *decoder = find_decoder_for_kind(&h->libs, codec_kind);
     if (decoder == nullptr) {
         status = BOBINE_FFMPEG_ERR_UNSUPPORTED;
         goto fail;
@@ -785,7 +879,7 @@ bobine_ffmpeg_t *bobine_ffmpeg_open(
     h->ctx->thread_count = 1;
     h->ctx->time_base = (AVRational) { .num = tb_num, .den = tb_den };
     h->ctx->pkt_timebase = (AVRational) { .num = tb_num, .den = tb_den };
-    if (codec_kind == BOBINE_FFMPEG_CODEC_H264) {
+    if (is_video) {
         h->ctx->width = (int) width;
         h->ctx->height = (int) height;
     } else {
@@ -947,7 +1041,10 @@ static uint8_t video_matrix_code(const AVFrame *frame) {
 }
 
 static uint8_t video_range_code(const AVFrame *frame, int format) {
-    if (format == AV_PIX_FMT_YUVJ420P || frame->color_range == AVCOL_RANGE_JPEG) {
+    if (format == AV_PIX_FMT_YUVJ420P
+        || format == AV_PIX_FMT_YUVJ422P
+        || format == AV_PIX_FMT_YUVJ444P
+        || frame->color_range == AVCOL_RANGE_JPEG) {
         return 2u;
     }
     if (frame->color_range == AVCOL_RANGE_MPEG) {
@@ -966,6 +1063,59 @@ static uint8_t video_chroma_code(const AVFrame *frame) {
     return 0u;
 }
 
+static void copy_chroma_to_420(
+    uint8_t *dst,
+    const uint8_t *src,
+    int src_stride,
+    int format,
+    int width,
+    int height,
+    int chroma_w,
+    int chroma_h) {
+    bool is_420 = format == AV_PIX_FMT_YUV420P || format == AV_PIX_FMT_YUVJ420P;
+    bool is_422 = format == AV_PIX_FMT_YUV422P || format == AV_PIX_FMT_YUVJ422P;
+
+    if (is_420) {
+        for (int row = 0; row < chroma_h; row += 1) {
+            memcpy(
+                dst + (size_t) row * (size_t) chroma_w,
+                src + (size_t) row * (size_t) src_stride,
+                (size_t) chroma_w);
+        }
+        return;
+    }
+
+    if (is_422) {
+        for (int row = 0; row < chroma_h; row += 1) {
+            int y0 = row * 2;
+            int y1 = (y0 + 1 < height) ? (y0 + 1) : y0;
+            const uint8_t *r0 = src + (size_t) y0 * (size_t) src_stride;
+            const uint8_t *r1 = src + (size_t) y1 * (size_t) src_stride;
+            uint8_t *out = dst + (size_t) row * (size_t) chroma_w;
+            for (int col = 0; col < chroma_w; col += 1) {
+                uint32_t avg = ((uint32_t) r0[col] + (uint32_t) r1[col] + 1u) >> 1;
+                out[col] = (uint8_t) avg;
+            }
+        }
+        return;
+    }
+
+    for (int row = 0; row < chroma_h; row += 1) {
+        int y0 = row * 2;
+        int y1 = (y0 + 1 < height) ? (y0 + 1) : y0;
+        const uint8_t *r0 = src + (size_t) y0 * (size_t) src_stride;
+        const uint8_t *r1 = src + (size_t) y1 * (size_t) src_stride;
+        uint8_t *out = dst + (size_t) row * (size_t) chroma_w;
+        for (int col = 0; col < chroma_w; col += 1) {
+            int x0 = col * 2;
+            int x1 = (x0 + 1 < width) ? (x0 + 1) : x0;
+            uint32_t sum = (uint32_t) r0[x0] + (uint32_t) r0[x1]
+                + (uint32_t) r1[x0] + (uint32_t) r1[x1] + 2u;
+            out[col] = (uint8_t) (sum >> 2);
+        }
+    }
+}
+
 int32_t bobine_ffmpeg_receive_video(
     bobine_ffmpeg_t *handle,
     uint8_t *y_dst,
@@ -981,7 +1131,7 @@ int32_t bobine_ffmpeg_receive_video(
     if (handle == nullptr || handle->ctx == nullptr || handle->frame == nullptr || out_info == nullptr) {
         return BOBINE_FFMPEG_ERR_INVALID;
     }
-    if (handle->codec_kind != BOBINE_FFMPEG_CODEC_H264) {
+    if (!is_video_codec(handle->codec_kind)) {
         return BOBINE_FFMPEG_ERR_INVALID;
     }
 
@@ -992,7 +1142,10 @@ int32_t bobine_ffmpeg_receive_video(
 
     AVFrame *frame = handle->frame;
     int format = frame->format;
-    if (format != AV_PIX_FMT_YUV420P && format != AV_PIX_FMT_YUVJ420P) {
+    bool is_420 = format == AV_PIX_FMT_YUV420P || format == AV_PIX_FMT_YUVJ420P;
+    bool is_422 = format == AV_PIX_FMT_YUV422P || format == AV_PIX_FMT_YUVJ422P;
+    bool is_444 = format == AV_PIX_FMT_YUV444P || format == AV_PIX_FMT_YUVJ444P;
+    if (!is_420 && !is_422 && !is_444) {
         reset_pending_frame(handle);
         return BOBINE_FFMPEG_ERR_UNSUPPORTED;
     }
@@ -1006,10 +1159,11 @@ int32_t bobine_ffmpeg_receive_video(
     }
     int chroma_w = (width + 1) / 2;
     int chroma_h = (height + 1) / 2;
+    int min_chroma_stride = is_444 ? width : chroma_w;
     if (frame->data[0] == nullptr || frame->data[1] == nullptr || frame->data[2] == nullptr
         || frame->linesize[0] < width
-        || frame->linesize[1] < chroma_w
-        || frame->linesize[2] < chroma_w) {
+        || frame->linesize[1] < min_chroma_stride
+        || frame->linesize[2] < min_chroma_stride) {
         reset_pending_frame(handle);
         return BOBINE_FFMPEG_ERR_CORRUPT;
     }
@@ -1043,19 +1197,88 @@ int32_t bobine_ffmpeg_receive_video(
             frame->data[0] + (size_t) row * (size_t) frame->linesize[0],
             (size_t) width);
     }
-    for (int row = 0; row < chroma_h; row += 1) {
-        memcpy(
-            u_dst + (size_t) row * (size_t) chroma_w,
-            frame->data[1] + (size_t) row * (size_t) frame->linesize[1],
-            (size_t) chroma_w);
-        memcpy(
-            v_dst + (size_t) row * (size_t) chroma_w,
-            frame->data[2] + (size_t) row * (size_t) frame->linesize[2],
-            (size_t) chroma_w);
-    }
+    copy_chroma_to_420(u_dst, frame->data[1], frame->linesize[1], format, width, height, chroma_w, chroma_h);
+    copy_chroma_to_420(v_dst, frame->data[2], frame->linesize[2], format, width, height, chroma_w, chroma_h);
 
     reset_pending_frame(handle);
     return BOBINE_FFMPEG_OK;
+}
+
+static void convert_audio_to_stereo_f32(
+    float *dst,
+    const AVFrame *frame,
+    int format,
+    int channels,
+    size_t nb_samples) {
+    if (format == AV_SAMPLE_FMT_FLTP) {
+        const float *left = (const float *) (const void *) frame->data[0];
+        const float *right = channels == 2
+            ? (const float *) (const void *) frame->data[1]
+            : left;
+        for (size_t i = 0u; i < nb_samples; i += 1u) {
+            dst[i * 2u] = left[i];
+            dst[i * 2u + 1u] = right[i];
+        }
+    } else if (format == AV_SAMPLE_FMT_FLT) {
+        const float *src = (const float *) (const void *) frame->data[0];
+        if (channels == 2) {
+            memcpy(dst, src, nb_samples * 2u * sizeof(float));
+        } else {
+            for (size_t i = 0u; i < nb_samples; i += 1u) {
+                float sample = src[i];
+                dst[i * 2u] = sample;
+                dst[i * 2u + 1u] = sample;
+            }
+        }
+    } else if (format == AV_SAMPLE_FMT_S16) {
+        const int16_t *src = (const int16_t *) (const void *) frame->data[0];
+        const float scale = 1.0f / 32768.0f;
+        if (channels == 2) {
+            for (size_t i = 0u; i < nb_samples * 2u; i += 1u) {
+                dst[i] = (float) src[i] * scale;
+            }
+        } else {
+            for (size_t i = 0u; i < nb_samples; i += 1u) {
+                float sample = (float) src[i] * scale;
+                dst[i * 2u] = sample;
+                dst[i * 2u + 1u] = sample;
+            }
+        }
+    } else if (format == AV_SAMPLE_FMT_S16P) {
+        const int16_t *left = (const int16_t *) (const void *) frame->data[0];
+        const int16_t *right = channels == 2
+            ? (const int16_t *) (const void *) frame->data[1]
+            : left;
+        const float scale = 1.0f / 32768.0f;
+        for (size_t i = 0u; i < nb_samples; i += 1u) {
+            dst[i * 2u] = (float) left[i] * scale;
+            dst[i * 2u + 1u] = (float) right[i] * scale;
+        }
+    } else if (format == AV_SAMPLE_FMT_S32) {
+        const int32_t *src = (const int32_t *) (const void *) frame->data[0];
+        const float scale = 1.0f / 2147483648.0f;
+        if (channels == 2) {
+            for (size_t i = 0u; i < nb_samples * 2u; i += 1u) {
+                dst[i] = (float) src[i] * scale;
+            }
+        } else {
+            for (size_t i = 0u; i < nb_samples; i += 1u) {
+                float sample = (float) src[i] * scale;
+                dst[i * 2u] = sample;
+                dst[i * 2u + 1u] = sample;
+            }
+        }
+    } else {
+        const int32_t *left = (const int32_t *) (const void *) frame->data[0];
+        const int32_t *right = channels == 2
+            ? (const int32_t *) (const void *) frame->data[1]
+            : left;
+        const float scale = 1.0f / 2147483648.0f;
+        for (size_t i = 0u; i < nb_samples; i += 1u) {
+            dst[i * 2u] = (float) left[i] * scale;
+            dst[i * 2u + 1u] = (float) right[i] * scale;
+        }
+    }
 }
 
 int32_t bobine_ffmpeg_receive_audio_f32(
@@ -1069,7 +1292,7 @@ int32_t bobine_ffmpeg_receive_audio_f32(
     if (handle == nullptr || handle->ctx == nullptr || handle->frame == nullptr || out_info == nullptr) {
         return BOBINE_FFMPEG_ERR_INVALID;
     }
-    if (handle->codec_kind != BOBINE_FFMPEG_CODEC_AAC) {
+    if (!is_audio_codec(handle->codec_kind)) {
         return BOBINE_FFMPEG_ERR_INVALID;
     }
 
@@ -1090,17 +1313,20 @@ int32_t bobine_ffmpeg_receive_audio_f32(
         reset_pending_frame(handle);
         return BOBINE_FFMPEG_ERR_UNSUPPORTED;
     }
-    if (format != AV_SAMPLE_FMT_FLTP && format != AV_SAMPLE_FMT_FLT && format != AV_SAMPLE_FMT_S16) {
+    bool is_planar = format == AV_SAMPLE_FMT_FLTP
+        || format == AV_SAMPLE_FMT_S16P
+        || format == AV_SAMPLE_FMT_S32P;
+    bool is_interleaved = format == AV_SAMPLE_FMT_FLT
+        || format == AV_SAMPLE_FMT_S16
+        || format == AV_SAMPLE_FMT_S32;
+    if (!is_planar && !is_interleaved) {
         reset_pending_frame(handle);
         return BOBINE_FFMPEG_ERR_UNSUPPORTED;
     }
 
-    bool planes_ok = false;
-    if (format == AV_SAMPLE_FMT_FLTP) {
-        planes_ok = frame->data[0] != nullptr && (channels == 1 || frame->data[1] != nullptr);
-    } else {
-        planes_ok = frame->data[0] != nullptr;
-    }
+    bool planes_ok = is_planar
+        ? (frame->data[0] != nullptr && (channels == 1 || frame->data[1] != nullptr))
+        : (frame->data[0] != nullptr);
     if (!planes_ok) {
         reset_pending_frame(handle);
         return BOBINE_FFMPEG_ERR_CORRUPT;
@@ -1129,41 +1355,7 @@ int32_t bobine_ffmpeg_receive_audio_f32(
     }
 
     if (needed > 0u) {
-        if (format == AV_SAMPLE_FMT_FLTP) {
-            const float *left = (const float *) (const void *) frame->data[0];
-            const float *right = channels == 2
-                ? (const float *) (const void *) frame->data[1]
-                : left;
-            for (size_t i = 0u; i < (size_t) nb_samples; i += 1u) {
-                dst[i * 2u] = left[i];
-                dst[i * 2u + 1u] = right[i];
-            }
-        } else if (format == AV_SAMPLE_FMT_FLT) {
-            const float *src = (const float *) (const void *) frame->data[0];
-            if (channels == 2) {
-                memcpy(dst, src, needed * sizeof(float));
-            } else {
-                for (size_t i = 0u; i < (size_t) nb_samples; i += 1u) {
-                    float sample = src[i];
-                    dst[i * 2u] = sample;
-                    dst[i * 2u + 1u] = sample;
-                }
-            }
-        } else {
-            const int16_t *src = (const int16_t *) (const void *) frame->data[0];
-            const float scale = 1.0f / 32768.0f;
-            if (channels == 2) {
-                for (size_t i = 0u; i < needed; i += 1u) {
-                    dst[i] = (float) src[i] * scale;
-                }
-            } else {
-                for (size_t i = 0u; i < (size_t) nb_samples; i += 1u) {
-                    float sample = (float) src[i] * scale;
-                    dst[i * 2u] = sample;
-                    dst[i * 2u + 1u] = sample;
-                }
-            }
-        }
+        convert_audio_to_stereo_f32(dst, frame, format, channels, (size_t) nb_samples);
     }
 
     reset_pending_frame(handle);

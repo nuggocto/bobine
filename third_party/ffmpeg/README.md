@@ -1,6 +1,7 @@
 # FFmpeg LGPL build
 
-Bobine decodes H.264 and AAC with a pinned LGPL-2.1-or-later FFmpeg `8.0.1`
+Bobine decodes H.264, HEVC, VP9, AV1 (via BSD-2-Clause `libdav1d`), MJPEG,
+AAC, MP3, Vorbis, and Opus (via BSD-3-Clause `libopus`) with a pinned LGPL-2.1-or-later FFmpeg `8.0.1`
 build. It does not link `libavcodec` or `libavutil` into the executable.
 `codec/ffmpeg/codec_ffmpeg.c` compiles against the 29 unmodified headers
 vendored in [`include/`](include/) and loads `libavutil.so.60` and
@@ -18,6 +19,9 @@ different major version, so loading it fails closed.
 The full rationale lives in
 [`docs/decisions/0006-lgpl-ffmpeg-dlopen-adapter.md`](../../docs/decisions/0006-lgpl-ffmpeg-dlopen-adapter.md).
 The LGPL-2.1 text ships as [`COPYING.LGPLv2.1`](COPYING.LGPLv2.1).
+External decoder license notices are vendored offline as
+[`third_party/dav1d/COPYING`](../dav1d/COPYING) (BSD-2-Clause) and
+[`third_party/opus/COPYING`](../opus/COPYING) (BSD-3-Clause).
 
 ## Pinned source
 
@@ -34,9 +38,10 @@ Only `libavcodec` and `libavutil` are built, both as shared libraries. The
 configuration disables every other library, program, device, filter and
 network path. It enables:
 
-- decoders: `h264`, `aac`
-- parsers: `h264`, `aac`
-- bitstream filters: `h264_mp4toannexb`, `aac_adtstoasc`
+- decoders: `h264`, `hevc`, `vp9`, `libdav1d`, `mjpeg`, `aac`, `mp3`, `mp3float`, `vorbis`, `libopus`
+- parsers: `h264`, `hevc`, `vp9`, `av1`, `mjpeg`, `aac`, `mpegaudio`, `vorbis`, `opus`
+- bitstream filters: `h264_mp4toannexb`, `hevc_mp4toannexb`, `aac_adtstoasc`
+- external libraries: `libdav1d` (BSD-2-Clause) for AV1 decoding and `libopus` (BSD-3-Clause) for Opus decoding
 
 GPL, nonfree and version 3 options stay off, so the result is LGPL-2.1-or-later.
 The build disables x86 assembly when `nasm` and `yasm` are missing. FFmpeg 8
@@ -84,8 +89,11 @@ output does not depend on the host locale, and fails closed on:
   `FFMPEG_CONFIGURATION` without `--disable-gpl`, `--disable-nonfree` and
   `--disable-version3`
 - `libavcodec.so` or `libavutil.so` with no parsed `(NEEDED)` entries, an
-  unparseable `(NEEDED)` line, or a dependency outside `libavutil`, `libc`,
-  `libm`, `libpthread` and `libdl`
+  unparseable `(NEEDED)` line, or a dependency outside `libavutil`, `libdav1d`,
+  `libopus`, `libc`, `libm`, `libpthread` and `libdl`
+- a linked `libdav1d.so*` or `libopus.so*` that cannot be resolved or lists any
+  `(NEEDED)` entry outside `libc`, `libm`, `libpthread`, `libdl`, `libgcc_s` and
+  `ld-linux-x86-64`
 - `libavcodec.so` not listing `libavutil.so*` in its `NEEDED` entries
 - a `pkg-config` prefix that is `/usr` or does not match the requested prefix
 - a vendored header that is missing from `<prefix>/include` or differs from the

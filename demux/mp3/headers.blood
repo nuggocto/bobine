@@ -1,0 +1,493 @@
+namespace bobine.demux
+
+priv const MP3_MAX_ID3V2_BYTES: u64 = 16_777_216u64
+priv const MP3_MAX_TAG_TEXT_BYTES: u64 = 8_192u64
+priv const MP3_MIN_FRAME_BYTES: u64 = 24u64
+priv const MP3_MAX_FRAME_BYTES: u64 = 2_880u64
+
+@derive(Copy, Eq)
+priv struct Mp3FrameHeader {
+    mpeg_version: u8 = 0u8
+    bitrate_bps: u32 = 0u32
+    sample_rate: u32 = 0u32
+    channels: u16 = 0u16
+    samples_per_frame: u32 = 0u32
+    frame_len: u64 = 0u64
+    side_info_len: u64 = 0u64
+}
+
+@derive(Copy)
+priv struct Mp3VbrHeader {
+    present: bool = false
+    total_frames: u64 = 0u64
+    encoder_delay_samples: u32 = 0u32
+    encoder_padding_samples: u32 = 0u32
+}
+
+priv struct Mp3Id3v2Result {
+    audio_offset: u64 = 0u64
+    info: ContainerInfo = ContainerInfo { timestamp_scale_ns: 1u64 }
+}
+
+priv fn mp3_synchsafe_u32(raw: [u8], at: u64) -> Option<u64> {
+    if at + 4u64 > raw.len() {
+        return .None
+    }
+    let b0: u8 = raw[at]
+    let b1: u8 = raw[at + 1u64]
+    let b2: u8 = raw[at + 2u64]
+    let b3: u8 = raw[at + 3u64]
+    if b0 >= 0x80u8 || b1 >= 0x80u8 || b2 >= 0x80u8 || b3 >= 0x80u8 {
+        return .None
+    }
+    .Some((b0.to_u64() << 21u64) | (b1.to_u64() << 14u64) | (b2.to_u64() << 7u64) | b3.to_u64())
+}
+
+priv fn mp3_id3v2_header_end(head: [u8], file_len: u64) -> Option<(u8, u8, u64, u64)> {
+    if head.len() < 10u64 {
+        return .None
+    }
+    if head[0u64] != 0x49u8 || head[1u64] != 0x44u8 || head[2u64] != 0x33u8 {
+        return .None
+    }
+    let ver_major: u8 = head[3u64]
+    let ver_rev: u8 = head[4u64]
+    let flags: u8 = head[5u64]
+    if ver_major < 2u8 || ver_major > 4u8 || ver_rev == 0xFFu8 {
+        return .None
+    }
+    let .Some(tag_size) = mp3_synchsafe_u32(head, 6u64) else { return .None }
+    if tag_size > MP3_MAX_ID3V2_BYTES {
+        return .None
+    }
+    let footer: u64 = if (flags & 0x10u8) != 0u8 { 10u64 } else { 0u64 }
+    let body_end: u64 = 10u64 + tag_size
+    let total_end: u64 = body_end + footer
+    if total_end > file_len {
+        return .None
+    }
+    .Some((ver_major, flags, body_end, total_end))
+}
+
+priv fn mp3_push_utf8_scalar(mut out: std.bytes.Bytes, cp: u32) {
+    if cp == 0u32 {
+        return
+    }
+    if cp <= 0x7Fu32 {
+        out.push_byte(cp.to_u8())
+    } else if cp <= 0x7FFu32 {
+        out.push_byte((0xC0u32 | (cp >> 6u32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp <= 0xFFFFu32 {
+        out.push_byte((0xE0u32 | (cp >> 12u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp <= 0x10FFFFu32 {
+        out.push_byte((0xF0u32 | (cp >> 18u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    }
+}
+
+priv fn mp3_decode_latin1(raw: [u8]) -> str {
+    let limit: u64 = if raw.len() > MP3_MAX_TAG_TEXT_BYTES { MP3_MAX_TAG_TEXT_BYTES } else { raw.len() }
+    let out = std.bytes.Bytes.with_capacity(limit)
+    for i in 0u64..limit {
+        let b: u8 = raw[i]
+        if b == 0u8 {
+            break
+        }
+        mp3_push_utf8_scalar(mut out, b.to_u32())
+    }
+    let decoded: Result<str, std.Malformed> = try out.to_str()
+    match decoded {
+        .Ok(s) => s.trim()
+        .Err(_) => ""
+    }
+}
+
+priv fn mp3_decode_utf16(raw: [u8], force_be: bool) -> str {
+    if raw.len() < 2u64 {
+        return ""
+    }
+    let pos: u64 = 0u64
+    let is_be: bool = force_be
+    if !force_be {
+        if raw[0u64] == 0xFFu8 && raw[1u64] == 0xFEu8 {
+            is_be = false
+            pos = 2u64
+        } else if raw[0u64] == 0xFEu8 && raw[1u64] == 0xFFu8 {
+            is_be = true
+            pos = 2u64
+        }
+    }
+    let limit: u64 = if raw.len() > MP3_MAX_TAG_TEXT_BYTES { MP3_MAX_TAG_TEXT_BYTES } else { raw.len() }
+    let out = std.bytes.Bytes.with_capacity(limit)
+    while pos + 2u64 <= limit {
+        let unit: u32 = if is_be {
+            std.bytes.load_u16_be(raw, pos).to_u32()
+        } else {
+            std.bytes.load_u16_le(raw, pos).to_u32()
+        }
+        pos += 2u64
+        if unit == 0u32 {
+            break
+        }
+        if unit >= 0xD800u32 && unit <= 0xDBFFu32 {
+            if pos + 2u64 <= limit {
+                let low: u32 = if is_be {
+                    std.bytes.load_u16_be(raw, pos).to_u32()
+                } else {
+                    std.bytes.load_u16_le(raw, pos).to_u32()
+                }
+                if low >= 0xDC00u32 && low <= 0xDFFFu32 {
+                    pos += 2u64
+                    let cp: u32 = 0x10000u32 + ((unit - 0xD800u32) << 10u32) + (low - 0xDC00u32)
+                    mp3_push_utf8_scalar(mut out, cp)
+                }
+            }
+        } else if unit < 0xDC00u32 || unit > 0xDFFFu32 {
+            mp3_push_utf8_scalar(mut out, unit)
+        }
+    }
+    let decoded: Result<str, std.Malformed> = try out.to_str()
+    match decoded {
+        .Ok(s) => s.trim()
+        .Err(_) => ""
+    }
+}
+
+priv fn mp3_decode_id3_text(raw: [u8]) -> str {
+    if raw.len() == 0u64 {
+        return ""
+    }
+    let enc: u8 = raw[0u64]
+    let body: [u8] = raw[1u64..raw.len()]
+    if enc == 0u8 {
+        mp3_decode_latin1(body)
+    } else if enc == 1u8 {
+        mp3_decode_utf16(body, false)
+    } else if enc == 2u8 {
+        mp3_decode_utf16(body, true)
+    } else if enc == 3u8 {
+        let end: u64 = body.len()
+        let take: u64 = if end > MP3_MAX_TAG_TEXT_BYTES { MP3_MAX_TAG_TEXT_BYTES } else { end }
+        let trim_end: u64 = 0u64
+        while trim_end < take && body[trim_end] != 0u8 {
+            trim_end += 1u64
+        }
+        let decoded: Result<str, std.Malformed> = try std.text.from_utf8_slice(body[0u64..trim_end])
+        match decoded {
+            .Ok(s) => s.trim()
+            .Err(_) => ""
+        }
+    } else {
+        ""
+    }
+}
+
+priv fn mp3_parse_apic(raw: [u8]) -> Option<(u8, CoverArt)> {
+    if raw.len() < 4u64 {
+        return .None
+    }
+    let enc: u8 = raw[0u64]
+    let pos: u64 = 1u64
+    let mime_start: u64 = pos
+    while pos < raw.len() && raw[pos] != 0u8 {
+        pos += 1u64
+    }
+    if pos >= raw.len() {
+        return .None
+    }
+    let mime_len: u64 = pos - mime_start
+    if mime_len > 256u64 {
+        return .None
+    }
+    let mime: str = mp3_decode_latin1(raw[mime_start..pos])
+    pos += 1u64
+    if pos >= raw.len() {
+        return .None
+    }
+    let pic_type: u8 = raw[pos]
+    pos += 1u64
+    if enc == 1u8 || enc == 2u8 {
+        let found: bool = false
+        while pos + 2u64 <= raw.len() {
+            if raw[pos] == 0u8 && raw[pos + 1u64] == 0u8 {
+                pos += 2u64
+                found = true
+                break
+            }
+            pos += 2u64
+        }
+        if !found {
+            return .None
+        }
+    } else {
+        while pos < raw.len() && raw[pos] != 0u8 {
+            pos += 1u64
+        }
+        if pos >= raw.len() {
+            return .None
+        }
+        pos += 1u64
+    }
+    if pos >= raw.len() {
+        return .None
+    }
+    let img_len: u64 = raw.len() - pos
+    if img_len == 0u64 || img_len > MAX_COVER_ART_BYTES {
+        return .None
+    }
+    let data: Vec<u8> = Vec.with_capacity(img_len)
+    data.push_bytes(raw[pos..raw.len()])
+    .Some((pic_type, CoverArt { mime: mime, data: data }))
+}
+
+priv fn mp3_charge_metadata(
+    mut charged: u64,
+    bytes: u64,
+    limits: DemuxLimits,
+) -> () fails { DemuxError } {
+    let next = std.u64.checked_add(charged, bytes) catch {
+        std.Overflow { .. } => fail .MetadataLimitExceeded,
+    }
+    if next > limits.max_metadata_bytes {
+        fail .MetadataLimitExceeded
+    }
+    charged = next
+}
+
+priv fn mp3_parse_id3v2(
+    file_len: u64,
+    limits: DemuxLimits,
+    mut metadata_charged: u64,
+) -> Mp3Id3v2Result needs { bobine.io.MediaReader } fails { DemuxError } {
+    let info = ContainerInfo { timestamp_scale_ns: 1u64, doc_type: "mp3" }
+    if file_len < 10u64 {
+        return Mp3Id3v2Result { audio_offset: 0u64, info: info }
+    }
+    let head = std.bytes.Bytes.with_capacity(10u64)
+    bobine.io.read_exact(0u64, 10u64, mut head) catch {
+        err => fail .Io { err: err },
+    }
+    let .Some((ver_major, flags, body_end, total_end)) = mp3_id3v2_header_end(head.view_of(), file_len) else {
+        return Mp3Id3v2Result { audio_offset: 0u64, info: info }
+    }
+    mp3_charge_metadata(mut metadata_charged, total_end, limits)?
+    let pos: u64 = 10u64
+    let tag_buf = std.bytes.Bytes.new()
+    if (flags & 0x40u8) != 0u8 && pos + 4u64 <= body_end {
+        let ext_res = try bobine.io.read_exact(pos, 4u64, mut tag_buf)
+        if ext_res is .Err(_) {
+            return Mp3Id3v2Result { audio_offset: total_end, info: info }
+        }
+        let ext_len: u64 = if ver_major == 4u8 {
+            mp3_synchsafe_u32(tag_buf.view_of(), 0u64) ?? 0u64
+        } else {
+            4u64 + std.bytes.load_u32_be(tag_buf.view_of(), 0u64).to_u64()
+        }
+        if ext_len <= body_end - pos {
+            pos += ext_len
+        } else {
+            return Mp3Id3v2Result { audio_offset: total_end, info: info }
+        }
+    }
+
+    // Skip frame parsing when whole-tag unsynchronization is set so offsets stay bounded.
+    if (flags & 0x80u8) != 0u8 || ver_major == 2u8 {
+        return Mp3Id3v2Result { audio_offset: total_end, info: info }
+    }
+
+    let has_front_cover: bool = false
+    let frames_seen: u64 = 0u64
+    while pos + 10u64 <= body_end && frames_seen < 4_096u64 {
+        frames_seen += 1u64
+        let hdr_res = try bobine.io.read_exact(pos, 10u64, mut tag_buf)
+        if hdr_res is .Err(_) {
+            break
+        }
+        let hraw: [u8] = tag_buf.view_of()
+        if hraw[0u64] == 0u8 {
+            break
+        }
+        let id: u32 = std.bytes.load_u32_be(hraw, 0u64)
+        let fsize: u64 = if ver_major == 4u8 {
+            match mp3_synchsafe_u32(hraw, 4u64) {
+                .Some(v) => v
+                .None => break
+            }
+        } else {
+            std.bytes.load_u32_be(hraw, 4u64).to_u64()
+        }
+        let frame_start: u64 = pos + 10u64
+        if fsize > body_end - frame_start {
+            break
+        }
+        let next_pos: u64 = frame_start + fsize
+        if id == 0x54495432u32 && info.title.is_empty() && fsize <= MP3_MAX_TAG_TEXT_BYTES {
+            if (try bobine.io.read_exact(frame_start, fsize, mut tag_buf)) is .Ok(_) {
+                info.title = mp3_decode_id3_text(tag_buf.view_of())
+            }
+        } else if id == 0x54504531u32 && info.artist.is_empty() && fsize <= MP3_MAX_TAG_TEXT_BYTES {
+            if (try bobine.io.read_exact(frame_start, fsize, mut tag_buf)) is .Ok(_) {
+                info.artist = mp3_decode_id3_text(tag_buf.view_of())
+            }
+        } else if id == 0x54414C42u32 && info.album.is_empty() && fsize <= MP3_MAX_TAG_TEXT_BYTES {
+            if (try bobine.io.read_exact(frame_start, fsize, mut tag_buf)) is .Ok(_) {
+                info.album = mp3_decode_id3_text(tag_buf.view_of())
+            }
+        } else if id == 0x41504943u32 && !has_front_cover && fsize <= MAX_COVER_ART_BYTES + 1024u64 {
+            if (try bobine.io.read_exact(frame_start, fsize, mut tag_buf)) is .Ok(_) {
+                if mp3_parse_apic(tag_buf.view_of()) is .Some((pic_type, art)) {
+                    if pic_type == 3u8 {
+                        has_front_cover = true
+                        info.cover_art = .Some(art)
+                    } else if info.cover_art.is_none() {
+                        info.cover_art = .Some(art)
+                    }
+                }
+            }
+        }
+        pos = next_pos
+    }
+    Mp3Id3v2Result { audio_offset: total_end, info: info }
+}
+
+priv fn mp3_bitrate_kbps(mpeg_version: u8, idx: u8) -> u32 {
+    if mpeg_version == 1u8 {
+        match idx {
+            1u8 => 32u32, 2u8 => 40u32, 3u8 => 48u32, 4u8 => 56u32,
+            5u8 => 64u32, 6u8 => 80u32, 7u8 => 96u32, 8u8 => 112u32,
+            9u8 => 128u32, 10u8 => 160u32, 11u8 => 192u32, 12u8 => 224u32,
+            13u8 => 256u32, 14u8 => 320u32,
+            _ => 0u32
+        }
+    } else {
+        match idx {
+            1u8 => 8u32, 2u8 => 16u32, 3u8 => 24u32, 4u8 => 32u32,
+            5u8 => 40u32, 6u8 => 48u32, 7u8 => 56u32, 8u8 => 64u32,
+            9u8 => 80u32, 10u8 => 96u32, 11u8 => 112u32, 12u8 => 128u32,
+            13u8 => 144u32, 14u8 => 160u32,
+            _ => 0u32
+        }
+    }
+}
+
+priv fn mp3_sample_rate_hz(mpeg_version: u8, idx: u8) -> u32 {
+    if mpeg_version == 1u8 {
+        match idx { 0u8 => 44_100u32, 1u8 => 48_000u32, 2u8 => 32_000u32, _ => 0u32 }
+    } else if mpeg_version == 2u8 {
+        match idx { 0u8 => 22_050u32, 1u8 => 24_000u32, 2u8 => 16_000u32, _ => 0u32 }
+    } else {
+        match idx { 0u8 => 11_025u32, 1u8 => 12_000u32, 2u8 => 8_000u32, _ => 0u32 }
+    }
+}
+
+pub fn mp3_parse_frame_header(raw: [u8], at: u64) -> Option<Mp3FrameHeader> {
+    if at + 4u64 > raw.len() {
+        return .None
+    }
+    let b0: u8 = raw[at]
+    let b1: u8 = raw[at + 1u64]
+    let b2: u8 = raw[at + 2u64]
+    let b3: u8 = raw[at + 3u64]
+    if b0 != 0xFFu8 || (b1 & 0xE0u8) != 0xE0u8 {
+        return .None
+    }
+    let ver_bits: u8 = (b1 >> 3u8) & 0x03u8
+    let mpeg_version: u8 = match ver_bits {
+        3u8 => 1u8
+        2u8 => 2u8
+        0u8 => 3u8
+        _ => return .None
+    }
+    let layer_bits: u8 = (b1 >> 1u8) & 0x03u8
+    if layer_bits != 1u8 {
+        return .None
+    }
+    let br_idx: u8 = (b2 >> 4u8) & 0x0Fu8
+    let sr_idx: u8 = (b2 >> 2u8) & 0x03u8
+    let padding: u64 = ((b2 >> 1u8) & 0x01u8).to_u64()
+    let kbps: u32 = mp3_bitrate_kbps(mpeg_version, br_idx)
+    let sr: u32 = mp3_sample_rate_hz(mpeg_version, sr_idx)
+    if kbps == 0u32 || sr == 0u32 {
+        return .None
+    }
+    let bitrate_bps: u32 = kbps * 1_000u32
+    let channels: u16 = if ((b3 >> 6u8) & 0x03u8) == 3u8 { 1u16 } else { 2u16 }
+    let samples_per_frame: u32 = if mpeg_version == 1u8 { 1_152u32 } else { 576u32 }
+    let coeff: u64 = if mpeg_version == 1u8 { 144u64 } else { 72u64 }
+    let frame_len: u64 = (coeff * bitrate_bps.to_u64()) / sr.to_u64() + padding
+    if frame_len < MP3_MIN_FRAME_BYTES || frame_len > MP3_MAX_FRAME_BYTES {
+        return .None
+    }
+    let side_info_len: u64 = if mpeg_version == 1u8 {
+        if channels == 1u16 { 17u64 } else { 32u64 }
+    } else {
+        if channels == 1u16 { 9u64 } else { 17u64 }
+    }
+    .Some(Mp3FrameHeader {
+        mpeg_version: mpeg_version
+        bitrate_bps: bitrate_bps
+        sample_rate: sr
+        channels: channels
+        samples_per_frame: samples_per_frame
+        frame_len: frame_len
+        side_info_len: side_info_len
+    })
+}
+
+priv fn mp3_parse_vbr_header(frame: [u8], hdr: Mp3FrameHeader) -> Mp3VbrHeader {
+    let out = Mp3VbrHeader {}
+    let xing_off: u64 = 4u64 + hdr.side_info_len
+    if xing_off + 8u64 <= frame.len() {
+        let tag: u32 = std.bytes.load_u32_be(frame, xing_off)
+        if tag == 0x58696E67u32 || tag == 0x496E666Fu32 {
+            let flags: u32 = std.bytes.load_u32_be(frame, xing_off + 4u64)
+            let pos: u64 = xing_off + 8u64
+            out.present = true
+            if (flags & 0x01u32) != 0u32 && pos + 4u64 <= frame.len() {
+                out.total_frames = std.bytes.load_u32_be(frame, pos).to_u64()
+                pos += 4u64
+            }
+            if (flags & 0x02u32) != 0u32 && pos + 4u64 <= frame.len() {
+                pos += 4u64
+            }
+            if (flags & 0x04u32) != 0u32 && pos + 100u64 <= frame.len() {
+                pos += 100u64
+            }
+            if (flags & 0x08u32) != 0u32 && pos + 4u64 <= frame.len() {
+                pos += 4u64
+            }
+            // Parse LAME/Lavf/Lavc encoder delay and padding when present.
+            if pos + 24u64 <= frame.len() {
+                let b0: u8 = frame[pos]
+                let b1: u8 = frame[pos + 1u64]
+                let b2: u8 = frame[pos + 2u64]
+                let b3: u8 = frame[pos + 3u64]
+                let is_lame: bool = (b0 == 0x4Cu8 && b1 == 0x41u8 && b2 == 0x4Du8 && b3 == 0x45u8)
+                    || (b0 == 0x4Cu8 && b1 == 0x61u8 && b2 == 0x76u8 && (b3 == 0x66u8 || b3 == 0x63u8))
+                if is_lame {
+                    let d0: u32 = frame[pos + 21u64].to_u32()
+                    let d1: u32 = frame[pos + 22u64].to_u32()
+                    let d2: u32 = frame[pos + 23u64].to_u32()
+                    let delay: u32 = (d0 << 4u32) | (d1 >> 4u32)
+                    let padding: u32 = ((d1 & 0x0Fu32) << 8u32) | d2
+                    if delay <= 4_096u32 && padding <= 8_192u32 {
+                        out.encoder_delay_samples = delay
+                        out.encoder_padding_samples = padding
+                    }
+                }
+            }
+            return out
+        }
+    }
+    let vbri_off: u64 = 36u64
+    if vbri_off + 18u64 <= frame.len() && std.bytes.load_u32_be(frame, vbri_off) == 0x56425249u32 {
+        out.present = true
+        out.total_frames = std.bytes.load_u32_be(frame, vbri_off + 14u64).to_u64()
+    }
+    out
+}

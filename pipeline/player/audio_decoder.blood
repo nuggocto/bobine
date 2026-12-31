@@ -17,6 +17,7 @@ priv fn player_audio_worker(
     cmd_ch: std.sync.Channel<PlayerAudioCmd>,
     reply_ch: std.sync.Channel<PlayerAudioReply>,
     move shared: std.sync.Shared<std.sync.Mutex<PlayerShared>>,
+    audio_codec_delay_ns: u64 = 0u64,
 ) needs {
     bobine.audio.AudioOutput,
     bobine.codec.FfmpegRaw,
@@ -25,35 +26,47 @@ priv fn player_audio_worker(
     match audio_codec {
         .Pcm { .. } => provide { bobine.codec.AudioDecoder.Pcm } {
             player_audio_worker_inner(
-                move audio_pkt_q, device, generation, target_ns, start_paused,
+                move audio_pkt_q, device, generation, target_ns, start_paused, audio_codec,
                 channels, audio_origin_sample, audio_frame_samples, edit_start_ns,
                 timestamp_scale_ns, move extradata, move lib_dir, cmd_ch, reply_ch, move shared,
+                audio_codec_delay_ns,
             )
         }
         .Flac => provide { bobine.codec.AudioDecoder.Flac } {
             player_audio_worker_inner(
-                move audio_pkt_q, device, generation, target_ns, start_paused,
+                move audio_pkt_q, device, generation, target_ns, start_paused, audio_codec,
                 channels, audio_origin_sample, audio_frame_samples, edit_start_ns,
                 timestamp_scale_ns, move extradata, move lib_dir, cmd_ch, reply_ch, move shared,
+                audio_codec_delay_ns,
             )
         }
-        _ => provide { bobine.codec.AudioDecoder.Ffmpeg } {
+        .Aac | .Mp3 | .Vorbis | .Opus => provide { bobine.codec.AudioDecoder.Ffmpeg } {
             player_audio_worker_inner(
-                move audio_pkt_q, device, generation, target_ns, start_paused,
+                move audio_pkt_q, device, generation, target_ns, start_paused, audio_codec,
                 channels, audio_origin_sample, audio_frame_samples, edit_start_ns,
                 timestamp_scale_ns, move extradata, move lib_dir, cmd_ch, reply_ch, move shared,
+                audio_codec_delay_ns,
             )
+        }
+        .Unknown => {
+            player_bridge_fatal(shared, .Decoder { err: .UnsupportedFormat })
+            let _ = reply_ch.try_send(.DecoderFailed { err: .UnsupportedFormat })
+            player_bridge_note_audio_done(shared, false)
+            player_release_optional_queue(move audio_pkt_q)
+            std.sync.Shared.release_mutex<PlayerShared>(move shared)
         }
     }
 }
 
 priv fn player_audio_decoder_open(
+    audio_codec: bobine.demux.AudioCodec,
     sample_rate: u32,
     channels: u32,
     extradata: Vec<u8>,
     lib_dir: str,
 ) -> Result<(), bobine.codec.DecoderError> needs { bobine.codec.AudioDecoder } {
     let cfg = bobine.codec.AudioDecoderConfig {
+        codec: audio_codec
         sample_rate: sample_rate
         channels: channels
         timebase_num: 1i32

@@ -1,6 +1,6 @@
 # Bobine
 
-Bobine is an offline desktop media player written in Blood `0.0.28`. It opens local Matroska and MP4 files (H.264/AAC via explicit-path LGPL FFmpeg) as well as lossless WAV/RF64 and FLAC audio files (decoded in pure Blood with no FFmpeg requirement), and draws its interface with `pkg/ui`. It does not use the network.
+Bobine is an offline desktop media player written in Blood `0.0.28`. It opens local Matroska, WebM, MP4, AVI, WAV/RF64, FLAC, MP3, Ogg Vorbis, and Ogg Opus files, decoding WAV, FLAC, and FFV1+PCM in pure Blood without FFmpeg and other codecs (H.264, HEVC, VP9, AV1 via `libdav1d`, MJPEG, AAC, MP3, Vorbis, Opus via `libopus`) through explicit-path LGPL FFmpeg. It draws its interface with `pkg/ui` and does not use the network.
 
 Requirements are Blood `0.0.28` with its `std-store`, Clang 19+, `wgpu-native` v29, and the Linux Wayland/X11, Vulkan, text shaping, and ALSA development libraries listed in [docs/book.md](docs/book.md). FFmpeg is loaded dynamically from a pinned LGPL 8.0.1 build; do not link system GPL FFmpeg.
 

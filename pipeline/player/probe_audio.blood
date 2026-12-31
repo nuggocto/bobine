@@ -88,6 +88,182 @@ priv fn player_probe_check_send_audio(
     }
 }
 
+priv fn player_effective_video_codec(track: bobine.demux.TrackInfo) -> bobine.demux.VideoCodec {
+    match track.video_codec {
+        .Unknown => match track.codec_id {
+            .H264 => .H264
+            .Hevc => .Hevc
+            .Vp9 => .Vp9
+            .Av1 => .Av1
+            .Mjpeg => .Mjpeg
+            .Ffv1 => .Ffv1
+            _ => .Unknown
+        }
+        other => other
+    }
+}
+
+priv fn player_effective_audio_codec(track: bobine.demux.TrackInfo) -> bobine.demux.AudioCodec {
+    match track.audio_codec {
+        .Unknown => match track.codec_id {
+            .Aac => .Aac
+            .Mp3 => .Mp3
+            .Vorbis => .Vorbis
+            .Opus => .Opus
+            .Flac => .Flac
+            .Pcm => .Pcm { bits_per_sample: 16u16, is_float: false }
+            _ => .Unknown
+        }
+        other => other
+    }
+}
+
+priv fn player_audio_uses_ffmpeg(codec: bobine.demux.AudioCodec) -> bool {
+    match codec {
+        .Aac | .Mp3 | .Vorbis | .Opus => true
+        .Pcm { .. } | .Flac | .Unknown => false
+    }
+}
+
+priv fn player_opus_pre_skip_samples(extradata: [u8]) -> u64 {
+    if extradata.len() >= 12u64
+        && extradata[0u64] == 0x4Fu8 && extradata[1u64] == 0x70u8
+        && extradata[2u64] == 0x75u8 && extradata[3u64] == 0x73u8
+        && extradata[4u64] == 0x48u8 && extradata[5u64] == 0x65u8
+        && extradata[6u64] == 0x61u8 && extradata[7u64] == 0x64u8 {
+        std.bytes.load_u16_le(extradata, 10u64).to_u64()
+    } else {
+        0u64
+    }
+}
+
+priv fn player_opus_lead_skip_samples(extradata: [u8], frame_samples: u64) -> u64 {
+    let pre_skip: u64 = player_opus_pre_skip_samples(extradata)
+    if frame_samples > 0u64 { pre_skip % frame_samples } else { pre_skip }
+}
+
+// Keep fixed-frame snapping on 1 ms quantized MKV/WebM tracks so seeks stay sample-accurate.
+priv fn player_audio_grid_samples(
+    codec: bobine.demux.AudioCodec,
+    first_frames: u32,
+    format: bobine.demux.ContainerFormat,
+    timestamp_scale_ns: u64,
+    extradata: [u8],
+    first_pkt_samples: u64 = 0u64,
+) -> u64 {
+    let quantized: bool = (format is .Mkv || format is .Webm) && timestamp_scale_ns > 1u64
+    match codec {
+        .Aac => first_frames.to_u64()
+        .Pcm { .. } => if quantized { first_frames.to_u64() } else { 0u64 }
+        .Opus => {
+            if !quantized {
+                return 0u64
+            }
+            if first_pkt_samples > 0u64 {
+                return first_pkt_samples
+            }
+            // Fallback when packet TOC length is unavailable: recover full block from stripped packet 0.
+            first_frames.to_u64() + player_opus_pre_skip_samples(extradata)
+        }
+        .Flac | .Mp3 | .Vorbis | .Unknown => 0u64
+    }
+}
+
+priv fn player_probe_dispatch_audio_for_video(
+    mut demuxer: bobine.demux.MediaDemuxer,
+    video_track_number: u64,
+    video_codec: bobine.demux.VideoCodec,
+    audio_track_number: u64,
+    audio_codec: bobine.demux.AudioCodec,
+    has_audio: bool,
+    width: u64,
+    height: u64,
+    video_extradata: Vec<u8>,
+    video_colour: bobine.demux.ColourInfo,
+    audio_sample_rate: u32,
+    audio_channels: u32,
+    audio_extradata: Vec<u8>,
+    ffmpeg_lib_dir: str,
+    rotated: bool,
+) -> Result<PlayerProbeDecoded, PlayerError> needs {
+    bobine.codec.VideoDecoder,
+    bobine.codec.FfmpegRaw,
+    bobine.io.MediaReader,
+} {
+    if !has_audio {
+        return provide { bobine.codec.AudioDecoder.Pcm } {
+            player_probe_validate_decoded_frames(
+                mut demuxer, video_track_number, video_codec, audio_track_number,
+                audio_codec, false, width, height, video_extradata, video_colour,
+                audio_sample_rate, audio_channels, audio_extradata, ffmpeg_lib_dir, rotated,
+            )
+        }
+    }
+    match audio_codec {
+        .Pcm { .. } => provide { bobine.codec.AudioDecoder.Pcm } {
+            player_probe_validate_decoded_frames(
+                mut demuxer, video_track_number, video_codec, audio_track_number,
+                audio_codec, true, width, height, video_extradata, video_colour,
+                audio_sample_rate, audio_channels, audio_extradata, ffmpeg_lib_dir, rotated,
+            )
+        }
+        .Flac => provide { bobine.codec.AudioDecoder.Flac } {
+            player_probe_validate_decoded_frames(
+                mut demuxer, video_track_number, video_codec, audio_track_number,
+                audio_codec, true, width, height, video_extradata, video_colour,
+                audio_sample_rate, audio_channels, audio_extradata, ffmpeg_lib_dir, rotated,
+            )
+        }
+        .Aac | .Mp3 | .Vorbis | .Opus => provide { bobine.codec.AudioDecoder.Ffmpeg } {
+            player_probe_validate_decoded_frames(
+                mut demuxer, video_track_number, video_codec, audio_track_number,
+                audio_codec, true, width, height, video_extradata, video_colour,
+                audio_sample_rate, audio_channels, audio_extradata, ffmpeg_lib_dir, rotated,
+            )
+        }
+        .Unknown => .Err(.Decoder { err: .UnsupportedFormat })
+    }
+}
+
+priv fn player_probe_dispatch_av(
+    mut demuxer: bobine.demux.MediaDemuxer,
+    video_track_number: u64,
+    video_codec: bobine.demux.VideoCodec,
+    audio_track_number: u64,
+    audio_codec: bobine.demux.AudioCodec,
+    has_audio: bool,
+    width: u64,
+    height: u64,
+    video_extradata: Vec<u8>,
+    video_colour: bobine.demux.ColourInfo,
+    audio_sample_rate: u32,
+    audio_channels: u32,
+    audio_extradata: Vec<u8>,
+    ffmpeg_lib_dir: str,
+    rotated: bool,
+) -> Result<PlayerProbeDecoded, PlayerError> needs {
+    bobine.codec.FfmpegRaw,
+    bobine.io.MediaReader,
+} {
+    match video_codec {
+        .Ffv1 => provide { bobine.codec.VideoDecoder.Ffv1 } {
+            player_probe_dispatch_audio_for_video(
+                mut demuxer, video_track_number, video_codec, audio_track_number,
+                audio_codec, has_audio, width, height, video_extradata, video_colour,
+                audio_sample_rate, audio_channels, audio_extradata, ffmpeg_lib_dir, rotated,
+            )
+        }
+        .H264 | .Hevc | .Vp9 | .Av1 | .Mjpeg => provide { bobine.codec.VideoDecoder.Ffmpeg } {
+            player_probe_dispatch_audio_for_video(
+                mut demuxer, video_track_number, video_codec, audio_track_number,
+                audio_codec, has_audio, width, height, video_extradata, video_colour,
+                audio_sample_rate, audio_channels, audio_extradata, ffmpeg_lib_dir, rotated,
+            )
+        }
+        .Unknown => .Err(.Decoder { err: .UnsupportedFormat })
+    }
+}
+
 priv fn player_probe_validate_audio_with_codec(
     mut demuxer: bobine.demux.MediaDemuxer,
     track_number: u64,
@@ -105,6 +281,7 @@ priv fn player_probe_validate_audio_with_codec(
             player_probe_validate_audio_track(
                 mut demuxer,
                 track_number,
+                audio_codec,
                 sample_rate,
                 channels,
                 extradata,
@@ -115,38 +292,68 @@ priv fn player_probe_validate_audio_with_codec(
             player_probe_validate_audio_track(
                 mut demuxer,
                 track_number,
+                audio_codec,
                 sample_rate,
                 channels,
                 extradata,
                 ffmpeg_lib_dir,
             )
         }
-        _ => provide { bobine.codec.AudioDecoder.Ffmpeg } {
+        .Aac | .Mp3 | .Vorbis | .Opus => provide { bobine.codec.AudioDecoder.Ffmpeg } {
             player_probe_validate_audio_track(
                 mut demuxer,
                 track_number,
+                audio_codec,
                 sample_rate,
                 channels,
                 extradata,
                 ffmpeg_lib_dir,
             )
         }
+        .Unknown => .Err(.Decoder { err: .UnsupportedFormat })
     }
 }
 
-priv fn player_probe_audio_origin(decoded: PlayerProbeDecoded) -> Option<i64> {
+priv fn player_probe_audio_origin(
+    decoded: PlayerProbeDecoded,
+    codec: bobine.demux.AudioCodec,
+    format: bobine.demux.ContainerFormat,
+    timestamp_scale_ns: u64,
+    extradata: [u8],
+) -> Option<i64> {
     if decoded.audio_decoded_rate == 0u32 {
         return .None
     }
-    match decoded.audio_first_pts_ns {
-        .Some(pts) => .Some(player_signed_ns_to_samples_round(pts, decoded.audio_decoded_rate))
-        .None => .None
+    let raw_origin: i64 = match decoded.audio_first_pts_ns {
+        .Some(pts) => player_signed_ns_to_samples_round(pts, decoded.audio_decoded_rate)
+        .None => return .None
     }
+    let quantized: bool = (format is .Mkv || format is .Webm) && timestamp_scale_ns > 1u64
+    if quantized && codec is .Opus {
+        let pkt_samples: u64 = decoded.audio_first_pkt_samples
+        let pre_skip: u64 = player_opus_pre_skip_samples(extradata)
+        if pkt_samples > 0u64 && decoded.audio_first_pkt_pts_ns is .Some(pkt0_ns) {
+            // Anchor to packet 0 before skipping whole packets to avoid 1 ms mux rounding drift.
+            let pkt0_sample: i64 =
+                player_signed_ns_to_samples_round(pkt0_ns, decoded.audio_decoded_rate)
+            let skipped: u64 = (pre_skip / pkt_samples) * pkt_samples
+            if skipped <= std.i64.MAX.to_u64() {
+                return .Some(std.i64.saturating_add(pkt0_sample, skipped.to_i64()))
+            }
+        }
+        let lead_skip: u64 = player_opus_lead_skip_samples(extradata, pkt_samples)
+        if lead_skip > 0u64 && lead_skip <= std.i64.MAX.to_u64() {
+            // libopus strips pre_skip across leading packets and shifts the first output pts forward.
+            return .Some(std.i64.saturating_sub(raw_origin, lead_skip.to_i64()))
+        }
+    }
+    .Some(raw_origin)
 }
 
 priv fn player_probe_validate_audio_track(
     mut demuxer: bobine.demux.MediaDemuxer,
     track_number: u64,
+    audio_codec: bobine.demux.AudioCodec,
     sample_rate: u32,
     channels: u32,
     extradata: Vec<u8>,
@@ -163,6 +370,7 @@ priv fn player_probe_validate_audio_track(
         extradata,
         ffmpeg_lib_dir,
         PLAYER_PROBE_AUDIO_MAX_PACKETS,
+        audio_codec,
     )
     result
 }
@@ -175,13 +383,14 @@ priv fn player_probe_validate_audio_track_counted(
     extradata: Vec<u8>,
     ffmpeg_lib_dir: str,
     max_packets: u64,
+    audio_codec: bobine.demux.AudioCodec = .Aac,
 ) -> (Result<PlayerProbeDecoded, PlayerError>, u64) needs {
     bobine.codec.AudioDecoder,
     bobine.io.MediaReader,
 } {
     let inspected: u64 = 0u64
     let format = bobine.demux.media_format(demuxer)
-    if format is .Mp4 {
+    if format is .Mp4 || format is .Avi {
         let select_result: Result<(), bobine.demux.DemuxError> =
             try bobine.demux.media_select_audio_track(mut demuxer, track_number)
         match select_result {
@@ -197,6 +406,7 @@ priv fn player_probe_validate_audio_track_counted(
     }
 
     let audio_cfg = bobine.codec.AudioDecoderConfig {
+        codec: audio_codec
         sample_rate: sample_rate
         channels: channels
         timebase_num: 1i32
@@ -228,6 +438,11 @@ priv fn player_probe_validate_audio_track_counted(
             .Ok(.Some(packet)) => {
                 inspected += 1u64
                 if packet.track_number == track_number {
+                    if check.audio_first_pkt_samples == 0u64 && audio_codec is .Opus {
+                        check.audio_first_pkt_samples =
+                            bobine.demux.ogg_opus_packet_samples(packet.data.view_of())
+                        check.audio_first_pkt_pts_ns = packet.pts_ns
+                    }
                     let meta = bobine.codec.PacketMeta {
                         pts_ns: packet.pts_ns
                         dts_ns: .None
@@ -268,6 +483,8 @@ priv fn player_probe_validate_audio_track_counted(
         audio_first_pts_ns: check.audio_first_pts_ns
         audio_first_frames: check.audio_first_frames
         audio_decoded_rate: check.audio_decoded_rate
+        audio_first_pkt_samples: check.audio_first_pkt_samples
+        audio_first_pkt_pts_ns: check.audio_first_pkt_pts_ns
     }
     let outcome: Result<PlayerProbeDecoded, PlayerError> = match check.failure {
         .Some(err) => .Err(err)

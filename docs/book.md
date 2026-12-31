@@ -69,8 +69,8 @@ point.
   paths), CLI option validation, mode dispatch (tone, sync-demo, ffv1-demo,
   window-demo, pattern-check, probe-mkv, decode-check, and film playback),
   and bare startup directly into the file browser.
-- `packaging/linux/bobine.desktop`: Linux desktop entry with Matroska, MP4, WAV,
-  and FLAC MIME types and `NoDisplay=false`.
+- `packaging/linux/bobine.desktop`: Linux desktop entry with Matroska, WebM, MP4,
+  AVI, WAV, FLAC, MP3, Ogg, and Opus MIME types and `NoDisplay=false`.
 - `packaging/nix/package.nix`, `flake.nix`, and `flake.lock`: offline Nix
   sandbox build.
 
@@ -79,26 +79,30 @@ point.
 - `io/media_file.blood`: lossless `OsPath` validation (rejecting URIs and
   non-regular files), resumable file identity, positional reads, and the
   `MediaReader` `File` and `Memory` layers.
-- `demux/ebml.blood` and `demux/mkv/{types,reader,headers,index,packets,chapters}.blood`:
-  bounded streaming Matroska demuxer with graph-checked `SeekHead` scanning,
+- `demux/ebml.blood` and `demux/mkv/{types,reader,headers,index,packets,chapters,codecs}.blood`:
+  bounded streaming Matroska/WebM demuxer with graph-checked `SeekHead` scanning,
   `CodecDelay` and discard-padding handling, RFC 9559 lacing, binary-search
-  cue seeking, and chapter parsing; see decisions `0005` and `0017`.
-- `demux/container.blood` and `demux/mp4/{types,ftyp,boxes,sample_entry,tables,search,reader,chapters}.blood`:
+  cue seeking, chapter parsing, and extended video/audio codecs (HEVC, VP9, AV1,
+  FFV1, Opus, Vorbis, MP3, FLAC, PCM); see decisions `0005`, `0017`, and `0019`.
+- `demux/container.blood`, `demux/detect.blood`, and `demux/mp4/{types,ftyp,boxes,sample_entry,tables,search,reader,chapters}.blood`:
   magic-byte format dispatch (`MediaDemuxer`) and a bounded streaming MP4
   demuxer supporting `tkhd` display rotation, `pasp`/`colr`, `ctts`
   presentation-order durations, edit lists (`elst`), multi-audio track
   selection, Nero `chpl` chapters, and direct `mdat` offset reads while
-  rejecting encrypted or fragmented streams; see decisions `0008`, `0009`, and `0017`.
-- `demux/wav/reader.blood` and `demux/flac/{metadata,reader}.blood`:
-  bounded streaming WAV/RF64 and FLAC demuxers with RIFF `LIST/INFO`, Vorbis
-  comment, and `PICTURE` cover-art parsing, `SEEKTABLE` or binary-search FLAC
-  seeking, and sample-accurate WAV seeking; see decision `0018`.
-- `codec/{decoder,audio_trim,h264_chroma,fake_decoders,pcm,flac,flac_lpc,ffmpeg}.blood` and
+  rejecting encrypted or fragmented streams; see decisions `0008`, `0009`, `0017`, and `0019`.
+- `demux/wav/reader.blood`, `demux/flac/{metadata,reader}.blood`,
+  `demux/mp3/{headers,reader}.blood`, `demux/ogg/{headers,reader}.blood`, and
+  `demux/avi/reader.blood`:
+  bounded streaming WAV/RF64, FLAC, MP3, Ogg (Vorbis/Opus), and AVI (MJPEG/PCM)
+  demuxers with tag parsing, `SEEKTABLE`/`idx1`/Xing TOC or binary-search
+  seeking, and Opus `pre_skip` plus EOS end-trimming; see decisions `0018` and `0019`.
+- `codec/{decoder,audio_trim,h264_chroma,fake_decoders,pcm,flac,flac_lpc,ffv1_decoder,ffmpeg}.blood` and
   `codec/ffmpeg/codec_ffmpeg.{c,h}`: decoder error/outcome types, H.264
   AVCC chroma tracking, zero-allocation stereo audio trimming, deterministic
-  fake decoders for tests, pure-Blood PCM and FLAC `AudioDecoder` layers (with
-  CRC-8/CRC-16 checks and fixed/LPC/stereo decorrelation), and the
-  explicit-path LGPL FFmpeg `dlopen` adapter; see decisions `0006` and `0018`.
+  fake decoders for tests, pure-Blood PCM/FLAC `AudioDecoder` and FFV1
+  `VideoDecoder` layers, and the explicit-path LGPL FFmpeg `dlopen` adapter
+  supporting H.264, HEVC, VP9, AV1 (`libdav1d`), MJPEG, AAC, MP3, Vorbis, and
+  Opus (`libopus`); see decisions `0006`, `0018`, and `0019`.
 
 ### Video, audio, resampling, and synchronization
 
@@ -429,7 +433,9 @@ never runs a storage query during playback. See
   (`scripts/gen-media-fixtures.sh`), and
   `fixtures/{reference-pcm16-stereo,reference-pcm24-mono}.wav` plus
   `fixtures/{reference-16bit-mono,reference-16bit-stereo,reference-24bit-mono,reference-24bit-stereo}.flac`
-  (`scripts/gen-lossless-fixtures.sh`): deterministic CC0 test media.
+  (`scripts/gen-lossless-fixtures.sh`), and
+  `fixtures/{reference-hevc-aac.mkv,reference-vp9-opus.webm,reference-av1-opus.webm,reference-mjpeg-pcm.avi,reference-ffv1-pcm.mkv,reference-stereo.mp3,reference-stereo.ogg,reference-stereo.opus}`
+  (`scripts/gen-format-fixtures.sh`): deterministic CC0 test media.
 - `COMPATIBILITY.md`: compatibility ladder, fixture matrix, and measured
   verification records.
 - `*_tests.blood` across all modules: deterministic unit, demux, codec, WSOLA,
@@ -437,7 +443,7 @@ never runs a storage query during playback. See
 - `.github/workflows/ci.yml`: Linux x86_64 check, lint, build, pattern check,
   headless tests and playback checks, shellcheck, desktop entry validation, and
   offline `nix build` audit.
-- `docs/decisions/`: accepted architecture decision records (`0001`–`0018`).
+- `docs/decisions/`: accepted architecture decision records (`0001`–`0019`).
 
 ## Diagnostic commands
 
@@ -459,13 +465,13 @@ Run from the repository root after `blood build`:
   resampling, bounded queues, and corrupt-packet recovery.
 - `./bobine --probe-mkv <path>`: validates raw-byte file opening, Matroska
   headers, tracks, cues, and `seek_to(0)`.
-- `./bobine --decode-check <file.mkv|file.mp4> [--ffmpeg-lib-dir DIR]`: audits
-  the pinned LGPL FFmpeg libraries and decodes all video and audio frames to
-  EOF.
-- `./bobine [options] [--] [<file.mkv|file.mp4|file.wav|file.flac> ...]`: opens
-  one or more local media files into the play queue, or launches bare into the
-  file browser. WAV and FLAC files decode through pure-Blood `AudioDecoder.Pcm`
-  and `AudioDecoder.Flac` layers and do not require `BOBINE_FFMPEG_LIB_DIR`. Supports
+- `./bobine --decode-check <media-file> [--ffmpeg-lib-dir DIR]`: audits
+  the pinned LGPL FFmpeg libraries when needed and decodes all video and audio
+  frames to EOF (pure-Blood FFV1/PCM/FLAC/WAV files require no FFmpeg).
+- `./bobine [options] [--] [<media-file> ...]`: opens one or more local media
+  files (MKV, WebM, MP4, AVI, WAV, FLAC, MP3, Ogg Vorbis, Ogg Opus) into the
+  play queue, or launches bare into the file browser. Pure-Blood WAV, FLAC, and
+  Matroska FFV1+PCM files do not require `BOBINE_FFMPEG_LIB_DIR`. Supports
   `--playlist PATH` (versioned `.bobine-playlist`), `--no-resume`,
   `--auto-advance`, `--device`, `--ffmpeg-lib-dir`, `--volume`, `--mute`,
   `--theme dark|light|high-contrast`, `--theme-file PATH`, `--config-dir DIR`,

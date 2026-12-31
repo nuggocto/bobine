@@ -1,0 +1,308 @@
+namespace bobine.demux
+
+priv fn demux_test_has_ffmpeg() -> bool needs { bobine.codec.FfmpegRaw, std.sys.Env } {
+    let env_res: Result<str, std.NotFound> = try std.os.env("BOBINE_FFMPEG_LIB_DIR")
+    let configured: bool = match env_res {
+        .Ok(value) => value.len() > 0u64
+        .Err(_) => false
+    }
+    let result: Result<bobine.codec.FfmpegRuntimeInfo, bobine.codec.DecoderError> =
+        try bobine.codec.probe_ffmpeg_runtime("")
+    match result {
+        .Ok(_) => true
+        .Err(_) => {
+            assert !configured
+            false
+        }
+    }
+}
+
+priv fn test_mkv_ffmpeg_fixture(
+    path: str,
+    expected_fmt: ContainerFormat,
+    expected_vcodec: VideoCodec,
+    expected_acodec: AudioCodec,
+) needs { std.sys.Fs, std.sys.Env, bobine.codec.FfmpegRaw } fails { DemuxError, std.sys.IoError, bobine.codec.DecoderError } {
+    let raw = std.sys.Fs.read(path)?
+    provide { bobine.io.MediaReader.Memory(raw) } {
+        let fmt = detect_container_format()?
+        assert fmt == expected_fmt
+        let d = MediaDemuxer.open(DemuxLimits {})?
+        assert media_format(d) == expected_fmt
+
+        let .Some(vnum) = media_primary_video_track(d) else { fail .MissingTracks }
+        let .Some(anum) = media_primary_audio_track(d) else { fail .MissingTracks }
+        let vext: Vec<u8> = []
+        let aext: Vec<u8> = []
+        let width: u32 = 320u32
+        let height: u32 = 180u32
+        for t in media_tracks(d) {
+            if t.track_number == vnum {
+                assert t.video_codec == expected_vcodec
+                vext = t.codec_private.clone()
+                if t.video is .Some(v) {
+                    width = v.pixel_width
+                    height = v.pixel_height
+                }
+            } else if t.track_number == anum {
+                assert t.audio_codec == expected_acodec
+                aext = t.codec_private.clone()
+            }
+        }
+
+        let vpkts: Vec<std.bytes.Bytes> = []
+        let apkts: Vec<std.bytes.Bytes> = []
+        while (media_next_packet(mut d)?) is .Some(pkt) {
+            if pkt.track_number == vnum {
+                vpkts.push(pkt.data)
+            } else if pkt.track_number == anum {
+                apkts.push(pkt.data)
+            }
+        }
+        assert vpkts.len() > 20u64
+        assert apkts.len() > 20u64
+
+        if demux_test_has_ffmpeg() {
+            provide { bobine.codec.VideoDecoder.Ffmpeg } {
+                bobine.codec.VideoDecoder.open(bobine.codec.VideoDecoderConfig {
+                    codec: expected_vcodec
+                    extradata: vext
+                    width: width
+                    height: height
+                    timebase_num: 1i32
+                    timebase_den: 1_000_000_000i32
+                })?
+                let frames: u64 = 0u64
+                let y: Vec<u8> = Vec.filled((width * height).to_u64(), 0u8)
+                let u: Vec<u8> = Vec.filled(((width / 2u32) * (height / 2u32)).to_u64(), 0u8)
+                let v: Vec<u8> = Vec.filled(((width / 2u32) * (height / 2u32)).to_u64(), 0u8)
+                for p in vpkts {
+                    let _ = bobine.codec.VideoDecoder.send(
+                        p.view_of(),
+                        bobine.codec.PacketMeta { keyframe: true },
+                    )?
+                    while (bobine.codec.VideoDecoder.receive(mut y, mut u, mut v)?) is .Frame { value: _ } {
+                        frames += 1u64
+                    }
+                }
+                bobine.codec.VideoDecoder.drain()?
+                while (bobine.codec.VideoDecoder.receive(mut y, mut u, mut v)?) is .Frame { value: _ } {
+                    frames += 1u64
+                }
+                bobine.codec.VideoDecoder.close()
+                assert frames >= 30u64
+            }
+            provide { bobine.codec.AudioDecoder.Ffmpeg } {
+                bobine.codec.AudioDecoder.open(bobine.codec.AudioDecoderConfig {
+                    codec: expected_acodec
+                    extradata: aext
+                    sample_rate: 48_000u32
+                    channels: 2u32
+                    timebase_num: 1i32
+                    timebase_den: 1_000_000_000i32
+                })?
+                let samples: u64 = 0u64
+                let pcm: Vec<f32> = Vec.filled(8_192u64, 0.0f32)
+                for p in apkts {
+                    let _ = bobine.codec.AudioDecoder.send(
+                        p.view_of(),
+                        bobine.codec.PacketMeta { keyframe: true },
+                    )?
+                    while (bobine.codec.AudioDecoder.receive(mut pcm)?) is .Frame { value: finfo } {
+                        samples += finfo.frames.to_u64()
+                    }
+                }
+                bobine.codec.AudioDecoder.drain()?
+                while (bobine.codec.AudioDecoder.receive(mut pcm)?) is .Frame { value: finfo } {
+                    samples += finfo.frames.to_u64()
+                }
+                bobine.codec.AudioDecoder.close()
+                assert samples >= 60_000u64
+            }
+        }
+    }
+}
+
+test "MKV and WebM demux HEVC+AAC, VP9+Opus, and AV1+Opus fixtures and decode cleanly" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, bobine.codec.FfmpegRaw } {
+        test_mkv_ffmpeg_fixture("fixtures/reference-hevc-aac.mkv", .Mkv, .Hevc, .Aac)?
+        test_mkv_ffmpeg_fixture("fixtures/reference-vp9-opus.webm", .Webm, .Vp9, .Opus)?
+        test_mkv_ffmpeg_fixture("fixtures/reference-av1-opus.webm", .Webm, .Av1, .Opus)?
+    }
+}
+
+test "MKV FFV1+PCM fixture decodes every frame through pure-Blood VideoDecoder.Ffv1 and AudioDecoder.Pcm" {
+    provide { std.sys.SystemFs } {
+        let raw = std.sys.Fs.read("fixtures/reference-ffv1-pcm.mkv")?
+        provide { bobine.io.MediaReader.Memory(raw) } {
+            assert detect_container_format()? is .Mkv
+            let d = MkvDemuxer.open(DemuxLimits {})?
+            let .Some(vnum) = primary_video_track(d) else { fail DemuxError.MissingTracks }
+            let .Some(anum) = primary_audio_track(d) else { fail DemuxError.MissingTracks }
+            let vext: Vec<u8> = []
+            let aext: Vec<u8> = []
+            let width: u32 = 0u32
+            let height: u32 = 0u32
+            for t in tracks(d) {
+                if t.track_number == vnum {
+                    assert t.video_codec is .Ffv1
+                    vext = t.codec_private.clone()
+                    if t.video is .Some(v) {
+                        width = v.pixel_width
+                        height = v.pixel_height
+                    }
+                } else if t.track_number == anum {
+                    assert t.audio_codec is .Pcm { bits_per_sample: 16u16, is_float: false }
+                    aext = t.codec_private.clone()
+                }
+            }
+            let vpkts: Vec<std.bytes.Bytes> = []
+            let apkts: Vec<std.bytes.Bytes> = []
+            while (next_packet(mut d)?) is .Some(pkt) {
+                if pkt.track_number == vnum {
+                    vpkts.push(pkt.data)
+                } else if pkt.track_number == anum {
+                    apkts.push(pkt.data)
+                }
+            }
+            assert vpkts.len() == 36u64
+            assert apkts.len() > 0u64
+
+            provide { bobine.codec.VideoDecoder.Ffv1 } {
+                bobine.codec.VideoDecoder.open(bobine.codec.VideoDecoderConfig {
+                    codec: .Ffv1
+                    extradata: vext
+                    width: width
+                    height: height
+                    timebase_num: 1i32
+                    timebase_den: 1_000_000_000i32
+                })?
+                let y: Vec<u8> = Vec.filled((width * height).to_u64(), 0u8)
+                let u: Vec<u8> = Vec.filled(((width / 2u32) * (height / 2u32)).to_u64(), 0u8)
+                let v: Vec<u8> = Vec.filled(((width / 2u32) * (height / 2u32)).to_u64(), 0u8)
+                let decoded_video: u64 = 0u64
+                for p in vpkts {
+                    let s = bobine.codec.VideoDecoder.send(
+                        p.view_of(),
+                        bobine.codec.PacketMeta { keyframe: true },
+                    )?
+                    assert s is .Accepted
+                    while (bobine.codec.VideoDecoder.receive(mut y, mut u, mut v)?) is .Frame { value: vinfo } {
+                        assert vinfo.width == width
+                        assert vinfo.height == height
+                        decoded_video += 1u64
+                    }
+                }
+                bobine.codec.VideoDecoder.close()
+                assert decoded_video == 36u64
+            }
+
+            provide { bobine.codec.AudioDecoder.Pcm } {
+                bobine.codec.AudioDecoder.open(bobine.codec.AudioDecoderConfig {
+                    codec: .Pcm { bits_per_sample: 16u16, is_float: false }
+                    extradata: aext
+                    sample_rate: 48_000u32
+                    channels: 2u32
+                    timebase_num: 1i32
+                    timebase_den: 1_000_000_000i32
+                })?
+                let pcm: Vec<f32> = Vec.filled(16_384u64, 0.0f32)
+                let decoded_audio: u64 = 0u64
+                for p in apkts {
+                    let _ = bobine.codec.AudioDecoder.send(
+                        p.view_of(),
+                        bobine.codec.PacketMeta { keyframe: true },
+                    )?
+                    while (bobine.codec.AudioDecoder.receive(mut pcm)?) is .Frame { value: finfo } {
+                        decoded_audio += finfo.frames.to_u64()
+                    }
+                }
+                bobine.codec.AudioDecoder.close()
+                assert decoded_audio >= 70_000u64
+            }
+        }
+    }
+}
+
+test "MKV FLAC stripping, VFW FFV1 BITMAPINFOHEADER, and MP4 dOps conversion work" {
+    let wrapped = std.bytes.Bytes.new()
+    wrapped.push_str("fLaC")
+    wrapped.push_byte(0x80u8)
+    wrapped.push_u24_be(34u32)
+    for i in 0u64..34u64 {
+        wrapped.push_byte(i.to_u8())
+    }
+    let clean = mkv_normalize_flac_private(wrapped.view_of())?
+    assert clean.len() == 34u64
+    assert clean[0u64] == 0u8
+    assert clean[33u64] == 33u8
+
+    let bmp = std.bytes.Bytes.new()
+    bmp.push_u32_le(82u32)
+    bmp.push_u32_le(320u32)
+    bmp.push_u32_le(180u32)
+    bmp.push_u16_le(1u16)
+    bmp.push_u16_le(24u16)
+    bmp.push_str("FFV1")
+    for _i in 0u64..20u64 {
+        bmp.push_byte(0u8)
+    }
+    for i in 0u64..42u64 {
+        bmp.push_byte((0xA0u64 + i).to_u8())
+    }
+    assert mkv_is_vfw_ffv1(bmp.view_of())
+    let extra = mkv_strip_vfw_header(bmp.view_of())
+    assert extra.len() == 42u64
+    assert extra[0u64] == 0xA0u8
+    assert extra[41u64] == (0xA0u64 + 41u64).to_u8()
+
+    let dops = std.bytes.Bytes.new()
+    dops.push_byte(0u8)
+    dops.push_byte(2u8)
+    dops.push_u16_be(312u16)
+    dops.push_u32_be(48_000u32)
+    dops.push_u16_be(0u16)
+    dops.push_byte(0u8)
+    let (head, delay_ns) = mp4_dops_to_opus_head(dops.view_of())?
+    assert head.len() == 19u64
+    assert head[8u64] == 1u8
+    assert head[9u64] == 2u8
+    assert std.bytes.load_u16_le(head.view_of(), 10u64) == 312u16
+    assert std.bytes.load_u32_le(head.view_of(), 12u64) == 48_000u32
+    assert delay_ns == 6_500_000u64
+}
+
+test "MKV skips unsupported 5.1 PCM alternative audio track when playable AAC exists" {
+    let tracks_payload = std.bytes.Bytes.new()
+    append_default_tracks(mut tracks_payload)
+    let pcm51 = make_audio_track(
+        3u64,
+        48_000.0f64,
+        6u64,
+        true,
+        "A_PCM/INT/LIT",
+        false,
+        0u64,
+        0u64,
+        0u64,
+        .None,
+        .None,
+    )
+    tracks_payload.push_bytes(pcm51.view_of())
+    let tracks_elem = std.bytes.Bytes.new()
+    append_elem(mut tracks_elem, TID_TRACKS, tracks_payload.view_of())
+
+    let blk = make_simple_block(1u64, 0i64, 0x80u8, [0x11u8, 0x22u8])
+    let clusters: Vec<std.bytes.Bytes> = [make_cluster(0u64, blk.view_of())]
+    let cues: Vec<CueSpec> = [CueSpec { time_ticks: 0u64, track_number: 1u64, cluster_index: 0u64 }]
+    let data = build_fixture(make_default_ebml(), make_default_info(), tracks_elem, clusters, cues, true, true, false).into_vec()
+    provide { bobine.io.MediaReader.Memory(data) } {
+        let d = MkvDemuxer.open(DemuxLimits {})?
+        assert primary_video_track(d) == .Some(1u64)
+        assert primary_audio_track(d) == .Some(2u64)
+        let ts = tracks(d)
+        assert ts.len() == 3u64
+        assert ts[1u64].codec_id is .Aac
+        assert ts[2u64].codec_id is .Unsupported
+    }
+}

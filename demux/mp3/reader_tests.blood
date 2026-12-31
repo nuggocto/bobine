@@ -1,0 +1,465 @@
+namespace bobine.demux
+
+test "MP3 demuxer opens reference fixture, parses ID3v2 and Xing, seeks, and decodes" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, bobine.codec.FfmpegRaw } {
+        let raw = std.sys.Fs.read("fixtures/reference-stereo.mp3")?
+        provide { bobine.io.MediaReader.Memory(raw) } {
+            let fmt = detect_container_format()?
+            assert fmt is .Mp3
+
+            let d = Mp3Demuxer.open(DemuxLimits {})?
+            let info = Mp3Demuxer.info(d)
+            assert info.title == "Bobine Reference MP3"
+            assert info.artist == "Bobine CC0"
+            assert info.album == "Format Fixtures"
+            let .Some(dur_ns) = info.duration_ns else { fail DemuxError.InvalidElement }
+            assert dur_ns >= 1_400_000_000u64 && dur_ns <= 1_700_000_000u64
+
+            let track = Mp3Demuxer.track(d)
+            assert track.audio_codec is .Mp3
+            let .Some(audio) = track.audio else { fail DemuxError.InvalidElement }
+            assert audio.sample_rate == 48_000.0f64
+            assert audio.channels == 2u32
+
+            let count: u64 = 0u64
+            let last_pts: i64 = -1i64
+            let packets: Vec<std.bytes.Bytes> = []
+            while (Mp3Demuxer.next_packet(mut d)?) is .Some(pkt) {
+                let .Some(pts) = pkt.pts_ns else { fail DemuxError.InvalidElement }
+                assert pts > last_pts
+                assert pkt.keyframe
+                assert pkt.track_number == 1u64
+                last_pts = pts
+                packets.push(pkt.data)
+                count += 1u64
+            }
+            assert count > 50u64
+
+            let cue = Mp3Demuxer.seek_to(mut d, 750_000_000i64)?
+            assert cue.time_ns <= 750_000_000i64
+            let .Some(after_seek) = Mp3Demuxer.next_packet(mut d)? else { fail DemuxError.Truncated }
+            let .Some(seek_pts) = after_seek.pts_ns else { fail DemuxError.InvalidElement }
+            assert seek_pts <= 750_000_000i64
+
+            if demux_test_has_ffmpeg() {
+                provide { bobine.codec.AudioDecoder.Ffmpeg } {
+                    bobine.codec.AudioDecoder.open(bobine.codec.AudioDecoderConfig {
+                        codec: .Mp3
+                        sample_rate: 48_000u32
+                        channels: 2u32
+                        timebase_num: 1i32
+                        timebase_den: 1_000_000_000i32
+                    })?
+                    let decoded_frames: u64 = 0u64
+                    let pcm: Vec<f32> = Vec.filled(8_192u64, 0.0f32)
+                    for p in packets {
+                        let _ = bobine.codec.AudioDecoder.send(
+                            p.view_of(),
+                            bobine.codec.PacketMeta { keyframe: true },
+                        )?
+                        while (bobine.codec.AudioDecoder.receive(mut pcm)?) is .Frame { value: finfo } {
+                            assert finfo.sample_rate == 48_000u32
+                            decoded_frames += finfo.frames.to_u64()
+                        }
+                    }
+                    bobine.codec.AudioDecoder.drain()?
+                    while (bobine.codec.AudioDecoder.receive(mut pcm)?) is .Frame { value: finfo } {
+                        decoded_frames += finfo.frames.to_u64()
+                    }
+                    bobine.codec.AudioDecoder.close()
+                    assert decoded_frames >= 60_000u64
+                }
+            }
+        }
+    }
+}
+
+test "MP3 demuxer rejects truncated and non-MP3 inputs cleanly" {
+    let tiny: Vec<u8> = [0x49u8, 0x44u8, 0x33u8, 0x03u8]
+    provide { bobine.io.MediaReader.Memory(tiny) } {
+        let res: Result<Mp3Demuxer, DemuxError> = try Mp3Demuxer.open(DemuxLimits {})
+        assert res is .Err(.Truncated)
+    }
+    let garbage: Vec<u8> = Vec.filled(512u64, 0x42u8)
+    provide { bobine.io.MediaReader.Memory(garbage) } {
+        let res: Result<Mp3Demuxer, DemuxError> = try Mp3Demuxer.open(DemuxLimits {})
+        assert res is .Err(.UnsupportedDocType)
+    }
+}
+
+test "MP3 enforces metadata limit, truncated final frame, and Xing u32 MAX without trapping" {
+    provide { std.sys.SystemFs } {
+        let raw = std.sys.Fs.read("fixtures/reference-stereo.mp3")?
+
+        provide { bobine.io.MediaReader.Memory(raw.clone()) } {
+            let res: Result<Mp3Demuxer, DemuxError> =
+                try Mp3Demuxer.open(DemuxLimits { max_metadata_bytes: 1u64 })
+            assert res is .Err(.MetadataLimitExceeded)
+        }
+
+        let cut: Vec<u8> = raw.slice(0u64, raw.len() - 10u64)
+        provide { bobine.io.MediaReader.Memory(cut) } {
+            let d = Mp3Demuxer.open(DemuxLimits {})?
+            let got_err: Option<DemuxError> = .None
+            while got_err.is_none() {
+                match (try Mp3Demuxer.next_packet(mut d)) {
+                    .Ok(.Some(_)) => ()
+                    .Ok(.None) => break
+                    .Err(err) => got_err = .Some(err)
+                }
+            }
+            assert got_err == .Some(.Truncated)
+        }
+
+        // Overwrite Xing total_frames (offset 101 + 36 + 8) with u32::MAX.
+        let bomb: Vec<u8> = raw.clone()
+        bomb[145u64] = 0xFFu8
+        bomb[146u64] = 0xFFu8
+        bomb[147u64] = 0xFFu8
+        bomb[148u64] = 0xFFu8
+        provide { bobine.io.MediaReader.Memory(bomb) } {
+            let d = Mp3Demuxer.open(DemuxLimits {})?
+            let cue = Mp3Demuxer.seek_to(mut d, 750_000_000i64)?
+            assert cue.time_ns <= 750_000_000i64
+            assert (Mp3Demuxer.next_packet(mut d)?) is .Some(_)
+        }
+
+        // Overwrite Xing total_frames with 1, 8, 103 (one past 9,792 / 96 = 102), and 128.
+        for bogus in [1u8, 8u8, 103u8, 128u8] {
+            let bad: Vec<u8> = raw.clone()
+            bad[145u64] = 0u8
+            bad[146u64] = 0u8
+            bad[147u64] = 0u8
+            bad[148u64] = bogus
+            provide { bobine.io.MediaReader.Memory(bad) } {
+                let d = Mp3Demuxer.open(DemuxLimits {})?
+                let .Some(dur_ns) = Mp3Demuxer.info(d).duration_ns else { fail DemuxError.InvalidElement }
+                // First audio frame is 256 kbps, 9,792 B = 14,688 samples minus 1,728 trim = 270 ms.
+                assert dur_ns == 270_000_000u64
+            }
+        }
+    }
+}
+
+priv fn mp3_test_assert_seek_pcm_matches(raw: Vec<u8>, target_ns: i64) needs {
+    std.sys.Env, bobine.codec.FfmpegRaw,
+} fails { DemuxError, bobine.codec.DecoderError } {
+    if !demux_test_has_ffmpeg() {
+        return
+    }
+    provide { bobine.io.MediaReader.Memory(raw) } {
+        let d = Mp3Demuxer.open(DemuxLimits {})?
+        let track = Mp3Demuxer.track(d)
+        let .Some(audio) = track.audio else { fail DemuxError.InvalidElement }
+        let sr: u32 = audio.sample_rate.to_u32()
+        let seq_pkts: Vec<std.bytes.Bytes> = []
+        let seq_pads: Vec<i64> = []
+        while (Mp3Demuxer.next_packet(mut d)?) is .Some(pkt) {
+            seq_pkts.push(pkt.data)
+            seq_pads.push(pkt.discard_padding_ns)
+        }
+
+        let cue = Mp3Demuxer.seek_to(mut d, target_ns)?
+        let seek_pkts: Vec<std.bytes.Bytes> = []
+        let seek_pads: Vec<i64> = []
+        while (Mp3Demuxer.next_packet(mut d)?) is .Some(pkt) {
+            seek_pkts.push(pkt.data)
+            seek_pads.push(pkt.discard_padding_ns)
+        }
+
+        provide { bobine.codec.AudioDecoder.Ffmpeg } {
+            let pcm: Vec<f32> = Vec.filled(8_192u64, 0.0f32)
+            bobine.codec.AudioDecoder.open(bobine.codec.AudioDecoderConfig {
+                codec: .Mp3
+                sample_rate: sr
+                channels: 2u32
+                timebase_num: 1i32
+                timebase_den: 1_000_000_000i32
+            })?
+            let seq_all: Vec<f32> = []
+            let seq_back_ns: i64 = 0i64
+            for i in 0u64..seq_pkts.len() {
+                seq_back_ns += seq_pads[i]
+                let _ = bobine.codec.AudioDecoder.send(
+                    seq_pkts[i].view_of(),
+                    bobine.codec.PacketMeta { keyframe: true },
+                )?
+                while (bobine.codec.AudioDecoder.receive(mut pcm)?) is .Frame { value: finfo } {
+                    let take: u64 = finfo.frames.to_u64() * 2u64
+                    for k in 0u64..take { seq_all.push(pcm[k]) }
+                }
+            }
+            bobine.codec.AudioDecoder.drain()?
+            while (bobine.codec.AudioDecoder.receive(mut pcm)?) is .Frame { value: finfo } {
+                let take: u64 = finfo.frames.to_u64() * 2u64
+                for k in 0u64..take { seq_all.push(pcm[k]) }
+            }
+            bobine.codec.AudioDecoder.close()
+
+            bobine.codec.AudioDecoder.open(bobine.codec.AudioDecoderConfig {
+                codec: .Mp3
+                sample_rate: sr
+                channels: 2u32
+                timebase_num: 1i32
+                timebase_den: 1_000_000_000i32
+            })?
+            let seek_all: Vec<f32> = []
+            let seek_back_ns: i64 = 0i64
+            for i in 0u64..seek_pkts.len() {
+                seek_back_ns += seek_pads[i]
+                let _ = bobine.codec.AudioDecoder.send(
+                    seek_pkts[i].view_of(),
+                    bobine.codec.PacketMeta { keyframe: true },
+                )?
+                while (bobine.codec.AudioDecoder.receive(mut pcm)?) is .Frame { value: finfo } {
+                    let take: u64 = finfo.frames.to_u64() * 2u64
+                    for k in 0u64..take { seek_all.push(pcm[k]) }
+                }
+            }
+            bobine.codec.AudioDecoder.drain()?
+            while (bobine.codec.AudioDecoder.receive(mut pcm)?) is .Frame { value: finfo } {
+                let take: u64 = finfo.frames.to_u64() * 2u64
+                for k in 0u64..take { seek_all.push(pcm[k]) }
+            }
+            bobine.codec.AudioDecoder.close()
+
+            let delay_samples: u64 = bobine.codec.ns_to_samples_round(track.codec_delay_ns, sr)
+            let seq_back: u64 = bobine.codec.ns_to_samples_round(seq_back_ns.to_u64(), sr)
+            let seek_back: u64 = bobine.codec.ns_to_samples_round(seek_back_ns.to_u64(), sr)
+            let target_sample: u64 = bobine.codec.ns_to_samples_round(target_ns.to_u64(), sr)
+            let land_sample: u64 = bobine.codec.ns_to_samples_round(cue.time_ns.to_u64(), sr)
+
+            let seq_start: u64 = delay_samples + target_sample
+            let seq_end: u64 = seq_all.len() / 2u64 - seq_back
+            let seek_start: u64 = delay_samples + target_sample - land_sample
+            let seek_end: u64 = seek_all.len() / 2u64 - seek_back
+
+            assert seq_end > seq_start
+            assert seq_end - seq_start == seek_end - seek_start
+            let nonzero: u64 = 0u64
+            let frames: u64 = seq_end - seq_start
+            for f in 0u64..frames {
+                let sl: f32 = seq_all[(seq_start + f) * 2u64]
+                let sr_v: f32 = seq_all[(seq_start + f) * 2u64 + 1u64]
+                let kl: f32 = seek_all[(seek_start + f) * 2u64]
+                let kr: f32 = seek_all[(seek_start + f) * 2u64 + 1u64]
+                assert sl == kl
+                assert sr_v == kr
+                if sl != 0.0f32 || sr_v != 0.0f32 {
+                    nonzero += 1u64
+                }
+            }
+            assert nonzero > frames / 2u64
+        }
+    }
+}
+
+test "MP3 16-frame preroll produces byte-identical PCM on reference VBR and 32 kbps CBR" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, bobine.codec.FfmpegRaw } {
+        let ref_raw = std.sys.Fs.read("fixtures/reference-stereo.mp3")?
+        mp3_test_assert_seek_pcm_matches(ref_raw, 750_000_000i64)?
+
+        let cbr_raw = std.sys.Fs.read("fixtures/reference-cbr32.mp3")?
+        mp3_test_assert_seek_pcm_matches(cbr_raw, 750_000_000i64)?
+    }
+}
+
+test "MP3 anchor cache obeys max_metadata_bytes budget" {
+    provide { std.sys.SystemFs } {
+        let raw = std.sys.Fs.read("fixtures/reference-stereo.mp3")?
+        provide { bobine.io.MediaReader.Memory(raw.clone()) } {
+            let d = Mp3Demuxer.open(DemuxLimits { max_metadata_bytes: 512u64 })?
+            for i in 0u64..128u64 {
+                mp3_record_anchor(mut d, i, i * 100u64)
+            }
+            assert d.metadata_charged + d.anchors.cap() * 16u64 <= 512u64
+            assert d.anchors.len() > 0u64
+        }
+
+        // Tight cumulative metadata budget (ID3v2 + Xing header = 293 B) caps anchor cache at 0.
+        provide { bobine.io.MediaReader.Memory(raw) } {
+            let d_exact = Mp3Demuxer.open(DemuxLimits { max_metadata_bytes: 293u64 })?
+            let _ = Mp3Demuxer.seek_to(mut d_exact, 750_000_000i64)?
+            let _ = Mp3Demuxer.seek_to(mut d_exact, 1_400_000_000i64)?
+            let _ = Mp3Demuxer.seek_to(mut d_exact, 0i64)?
+            assert d_exact.anchors.cap() == 0u64
+            assert d_exact.metadata_charged + d_exact.anchors.cap() * 16u64 <= 293u64
+        }
+    }
+}
+
+priv fn mp3_test_check_backseek_zero(
+    raw: [u8],
+    cap: u64,
+) fails { DemuxError } {
+    let copy: Vec<u8> = raw.to_vec()
+    provide { bobine.io.MediaReader.Memory(copy) } {
+        let d = Mp3Demuxer.open(DemuxLimits { max_metadata_bytes: cap })?
+        let _ = Mp3Demuxer.seek_to(mut d, 1_200_000_000i64)?
+        let _ = Mp3Demuxer.seek_to(mut d, 1_425_000_000i64)?
+        let cue0 = Mp3Demuxer.seek_to(mut d, 0i64)?
+        assert cue0.time_ns == 0i64
+        let .Some(pkt0) = Mp3Demuxer.next_packet(mut d)? else { fail DemuxError.Truncated }
+        assert pkt0.pts_ns == .Some(0i64)
+        for i in 0u64..128u64 {
+            mp3_record_anchor(mut d, i, i * 96u64)
+        }
+        assert d.metadata_charged + d.anchors.cap() * 16u64 <= cap
+    }
+}
+
+test "MP3 untagged CBR obeys tight anchor backing budgets and seeks backward to frame 0" {
+    provide { std.sys.SystemFs } {
+        let cbr_raw = std.sys.Fs.read("fixtures/reference-cbr32-untagged.mp3")?
+        for cap in [0u64, 8u64, 15u64, 16u64, 32u64, 32_784u64] {
+            mp3_test_check_backseek_zero(cbr_raw.view_of(), cap)?
+        }
+    }
+}
+
+test "MP3 32 kbps CBR with 64 kbps Info frame falls back to audio bitrate and gapless trim" {
+    provide { std.sys.SystemFs } {
+        let base_raw = std.sys.Fs.read("fixtures/reference-cbr32.mp3")?
+
+        // Case 1: invalid total_frames (u32::MAX) at Info frame offset 20 + 36 + 8 = 64.
+        let bad_tf: Vec<u8> = base_raw.clone()
+        bad_tf[64u64] = 0xFFu8
+        bad_tf[65u64] = 0xFFu8
+        bad_tf[66u64] = 0xFFu8
+        bad_tf[67u64] = 0xFFu8
+
+        // Case 2: missing total_frames (clear Info flag bit 0x01 and shift remainder left 4 B).
+        let missing_tf: Vec<u8> = base_raw.clone()
+        missing_tf[63u64] = missing_tf[63u64] & 0xFEu8
+        for i in 64u64..208u64 {
+            missing_tf[i] = missing_tf[i + 4u64]
+        }
+        for i in 208u64..212u64 {
+            missing_tf[i] = 0u8
+        }
+
+        for variant in [bad_tf, missing_tf] {
+            provide { bobine.io.MediaReader.Memory(variant) } {
+                let d = Mp3Demuxer.open(DemuxLimits {})?
+                let .Some(dur_ns) = Mp3Demuxer.info(d).duration_ns else { fail DemuxError.InvalidElement }
+                // 6,144 B at 32 kbps = 73,728 samples minus 1,728 gapless trim = 1,500 ms (not 768 ms).
+                assert dur_ns >= 1_490_000_000u64 && dur_ns <= 1_510_000_000u64
+                let cue = Mp3Demuxer.seek_to(mut d, 1_425_000_000i64)?
+                assert cue.time_ns <= 1_425_000_000i64
+                assert (Mp3Demuxer.next_packet(mut d)?) is .Some(_)
+            }
+        }
+    }
+}
+
+test "MP3 gapless decode yields 72000 frames and exact 750ms seek yields 36000 frames" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, bobine.codec.FfmpegRaw } {
+        let raw = std.sys.Fs.read("fixtures/reference-stereo.mp3")?
+        provide { bobine.io.MediaReader.Memory(raw) } {
+            let d = Mp3Demuxer.open(DemuxLimits {})?
+            let track = Mp3Demuxer.track(d)
+            assert track.codec_delay_ns > 0u64
+
+            let seq_pkts: Vec<std.bytes.Bytes> = []
+            let seq_pts: Vec<i64> = []
+            let seq_pads: Vec<i64> = []
+            while (Mp3Demuxer.next_packet(mut d)?) is .Some(pkt) {
+                let .Some(pts) = pkt.pts_ns else { fail DemuxError.InvalidElement }
+                seq_pkts.push(pkt.data)
+                seq_pts.push(pts)
+                seq_pads.push(pkt.discard_padding_ns)
+            }
+
+            let cue = Mp3Demuxer.seek_to(mut d, 750_000_000i64)?
+            let .Some(first_after) = Mp3Demuxer.next_packet(mut d)? else { fail DemuxError.Truncated }
+            let .Some(seek_pts) = first_after.pts_ns else { fail DemuxError.InvalidElement }
+            assert cue.time_ns == seek_pts
+            assert seek_pts <= 750_000_000i64
+
+            let matched_idx: Option<u64> = .None
+            for i in 0u64..seq_pts.len() {
+                if seq_pts[i] == seek_pts {
+                    matched_idx = .Some(i)
+                    break
+                }
+            }
+            let .Some(mi) = matched_idx else { fail DemuxError.InvalidElement }
+            assert first_after.data.view_of() == seq_pkts[mi].view_of()
+
+            let tail_pkts: Vec<std.bytes.Bytes> = []
+            let tail_pads: Vec<i64> = []
+            tail_pkts.push(first_after.data)
+            tail_pads.push(first_after.discard_padding_ns)
+            while (Mp3Demuxer.next_packet(mut d)?) is .Some(pkt) {
+                tail_pkts.push(pkt.data)
+                tail_pads.push(pkt.discard_padding_ns)
+            }
+
+            if demux_test_has_ffmpeg() {
+                provide { bobine.codec.AudioDecoder.Ffmpeg } {
+                    bobine.codec.AudioDecoder.open(bobine.codec.AudioDecoderConfig {
+                        codec: .Mp3
+                        sample_rate: 48_000u32
+                        channels: 2u32
+                        timebase_num: 1i32
+                        timebase_den: 1_000_000_000i32
+                    })?
+                    let pcm: Vec<f32> = Vec.filled(8_192u64, 0.0f32)
+                    let trim = bobine.codec.audio_trim_add_codec_delay(
+                        bobine.codec.audio_trim_counter_new(),
+                        track.codec_delay_ns,
+                    )
+                    for i in 0u64..seq_pkts.len() {
+                        if seq_pads[i] != 0i64 {
+                            trim = bobine.codec.audio_trim_add_discard_padding(trim, seq_pads[i], 48_000u32)
+                        }
+                        let _ = bobine.codec.AudioDecoder.send(
+                            seq_pkts[i].view_of(),
+                            bobine.codec.PacketMeta { keyframe: true },
+                        )?
+                        while (bobine.codec.AudioDecoder.receive(mut pcm)?) is .Frame { value: finfo } {
+                            trim = bobine.codec.audio_trim_add_frames(trim, finfo.frames.to_u64())
+                        }
+                    }
+                    bobine.codec.AudioDecoder.drain()?
+                    while (bobine.codec.AudioDecoder.receive(mut pcm)?) is .Frame { value: finfo } {
+                        trim = bobine.codec.audio_trim_add_frames(trim, finfo.frames.to_u64())
+                    }
+                    bobine.codec.AudioDecoder.close()
+                    assert bobine.codec.audio_trim_kept_frames(trim, 48_000u32) == 72_000u64
+
+                    bobine.codec.AudioDecoder.open(bobine.codec.AudioDecoderConfig {
+                        codec: .Mp3
+                        sample_rate: 48_000u32
+                        channels: 2u32
+                        timebase_num: 1i32
+                        timebase_den: 1_000_000_000i32
+                    })?
+                    let seek_raw_frames: u64 = 0u64
+                    let seek_back_ns: i64 = 0i64
+                    for i in 0u64..tail_pkts.len() {
+                        seek_back_ns += tail_pads[i]
+                        let _ = bobine.codec.AudioDecoder.send(
+                            tail_pkts[i].view_of(),
+                            bobine.codec.PacketMeta { keyframe: true },
+                        )?
+                        while (bobine.codec.AudioDecoder.receive(mut pcm)?) is .Frame { value: finfo } {
+                            seek_raw_frames += finfo.frames.to_u64()
+                        }
+                    }
+                    bobine.codec.AudioDecoder.drain()?
+                    while (bobine.codec.AudioDecoder.receive(mut pcm)?) is .Frame { value: finfo } {
+                        seek_raw_frames += finfo.frames.to_u64()
+                    }
+                    bobine.codec.AudioDecoder.close()
+                    let back_trim: u64 = bobine.codec.ns_to_samples_round(seek_back_ns.to_u64(), 48_000u32)
+                    let delay_samples: u64 = bobine.codec.ns_to_samples_round(track.codec_delay_ns, 48_000u32)
+                    let start_raw: u64 = mi * 1_152u64
+                    let target_raw: u64 = 36_000u64 + delay_samples
+                    let front_trim: u64 = target_raw - start_raw
+                    assert seek_raw_frames - front_trim - back_trim == 36_000u64
+                }
+            }
+        }
+    }
+}

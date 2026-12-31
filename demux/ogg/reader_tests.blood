@@ -1,0 +1,623 @@
+namespace bobine.demux
+
+test "Ogg Vorbis demuxer opens reference fixture, verifies CRC, seeks, and decodes" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, bobine.codec.FfmpegRaw } {
+        let raw = std.sys.Fs.read("fixtures/reference-stereo.ogg")?
+        provide { bobine.io.MediaReader.Memory(raw) } {
+            let fmt = detect_container_format()?
+            assert fmt is .Ogg
+
+            let d = OggDemuxer.open(DemuxLimits {})?
+            let info = OggDemuxer.info(d)
+            assert info.title == "Bobine Reference Ogg Vorbis"
+            assert info.artist == "Bobine CC0"
+            assert info.album == "Format Fixtures"
+            let .Some(dur_ns) = info.duration_ns else { fail DemuxError.InvalidElement }
+            assert dur_ns >= 1_400_000_000u64 && dur_ns <= 1_600_000_000u64
+
+            let track = OggDemuxer.track(d)
+            assert track.audio_codec is .Vorbis
+            assert track.codec_private.len() > 100u64
+            assert track.codec_private[0u64] == 2u8
+
+            let packets: Vec<std.bytes.Bytes> = []
+            while (OggDemuxer.next_packet(mut d)?) is .Some(pkt) {
+                packets.push(pkt.data)
+            }
+            assert packets.len() > 20u64
+
+            let cue = OggDemuxer.seek_to(mut d, 750_000_000i64)?
+            assert cue.time_ns <= 750_000_000i64
+            assert (OggDemuxer.next_packet(mut d)?) is .Some(_)
+
+            if demux_test_has_ffmpeg() {
+                provide { bobine.codec.AudioDecoder.Ffmpeg } {
+                    bobine.codec.AudioDecoder.open(bobine.codec.AudioDecoderConfig {
+                        codec: .Vorbis
+                        extradata: track.codec_private
+                        sample_rate: 48_000u32
+                        channels: 2u32
+                        timebase_num: 1i32
+                        timebase_den: 1_000_000_000i32
+                    })?
+                    let decoded_frames: u64 = 0u64
+                    let pcm: Vec<f32> = Vec.filled(8_192u64, 0.0f32)
+                    for p in packets {
+                        let _ = bobine.codec.AudioDecoder.send(
+                            p.view_of(),
+                            bobine.codec.PacketMeta { keyframe: true },
+                        )?
+                        while (bobine.codec.AudioDecoder.receive(mut pcm)?) is .Frame { value: finfo } {
+                            assert finfo.sample_rate == 48_000u32
+                            decoded_frames += finfo.frames.to_u64()
+                        }
+                    }
+                    bobine.codec.AudioDecoder.drain()?
+                    while (bobine.codec.AudioDecoder.receive(mut pcm)?) is .Frame { value: finfo } {
+                        decoded_frames += finfo.frames.to_u64()
+                    }
+                    bobine.codec.AudioDecoder.close()
+                    assert decoded_frames >= 60_000u64
+                }
+            }
+        }
+    }
+}
+
+test "Ogg Opus demuxer opens reference fixture, preserves pre_skip, seeks, and decodes via libopus" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, bobine.codec.FfmpegRaw } {
+        let raw = std.sys.Fs.read("fixtures/reference-stereo.opus")?
+        provide { bobine.io.MediaReader.Memory(raw) } {
+            assert detect_container_format()? is .Ogg
+
+            let d = OggDemuxer.open(DemuxLimits {})?
+            let info = OggDemuxer.info(d)
+            assert info.title == "Bobine Reference Ogg Opus"
+            assert info.artist == "Bobine CC0"
+            assert info.album == "Format Fixtures"
+            let .Some(dur_ns) = info.duration_ns else { fail DemuxError.InvalidElement }
+            assert dur_ns >= 1_400_000_000u64 && dur_ns <= 1_600_000_000u64
+
+            let track = OggDemuxer.track(d)
+            assert track.audio_codec is .Opus
+            assert track.codec_delay_ns > 0u64
+            assert track.seek_preroll_ns == 80_000_000u64
+            assert track.codec_private.len() >= 19u64
+
+            let packets: Vec<std.bytes.Bytes> = []
+            let last_pts: i64 = -1_000_000_000i64
+            while (OggDemuxer.next_packet(mut d)?) is .Some(pkt) {
+                let .Some(pts) = pkt.pts_ns else { fail DemuxError.InvalidElement }
+                assert pts > last_pts
+                last_pts = pts
+                packets.push(pkt.data)
+            }
+            assert packets.len() > 50u64
+
+            let cue = OggDemuxer.seek_to(mut d, 750_000_000i64)?
+            assert cue.time_ns <= 750_000_000i64
+            assert (OggDemuxer.next_packet(mut d)?) is .Some(_)
+
+            if demux_test_has_ffmpeg() {
+                provide { bobine.codec.AudioDecoder.Ffmpeg } {
+                    bobine.codec.AudioDecoder.open(bobine.codec.AudioDecoderConfig {
+                        codec: .Opus
+                        extradata: track.codec_private
+                        sample_rate: 48_000u32
+                        channels: 2u32
+                        timebase_num: 1i32
+                        timebase_den: 1_000_000_000i32
+                    })?
+                    let decoded_frames: u64 = 0u64
+                    let pcm: Vec<f32> = Vec.filled(8_192u64, 0.0f32)
+                    for p in packets {
+                        let _ = bobine.codec.AudioDecoder.send(
+                            p.view_of(),
+                            bobine.codec.PacketMeta { keyframe: true },
+                        )?
+                        while (bobine.codec.AudioDecoder.receive(mut pcm)?) is .Frame { value: finfo } {
+                            assert finfo.sample_rate == 48_000u32
+                            decoded_frames += finfo.frames.to_u64()
+                        }
+                    }
+                    bobine.codec.AudioDecoder.drain()?
+                    while (bobine.codec.AudioDecoder.receive(mut pcm)?) is .Frame { value: finfo } {
+                        decoded_frames += finfo.frames.to_u64()
+                    }
+                    bobine.codec.AudioDecoder.close()
+                    assert decoded_frames >= 70_000u64
+                }
+            }
+        }
+    }
+}
+
+test "Ogg demuxer rejects corrupted CRC-32 cleanly" {
+    provide { std.sys.SystemFs } {
+        let raw = std.sys.Fs.read("fixtures/reference-stereo.opus")?
+        raw[30u64] = raw[30u64] ^ 0xFFu8
+        provide { bobine.io.MediaReader.Memory(raw) } {
+            let res: Result<OggDemuxer, DemuxError> = try OggDemuxer.open(DemuxLimits {})
+            assert res is .Err(.InvalidElement)
+        }
+    }
+}
+
+priv fn ogg_test_make_page(
+    header_type: u8,
+    granule: u64,
+    serial: u32,
+    seq: u32,
+    segments: [u8],
+    body: [u8],
+) -> Vec<u8> {
+    let page = std.bytes.Bytes.new()
+    page.push_str("OggS")
+    page.push_byte(0u8)
+    page.push_byte(header_type)
+    page.push_u64_le(granule)
+    page.push_u32_le(serial)
+    page.push_u32_le(seq)
+    page.push_u32_le(0u32)
+    page.push_byte(segments.len().to_u8())
+    page.push_bytes(segments)
+    page.push_bytes(body)
+    let crc: u32 = ogg_page_crc32(page.view_of())
+    let raw = page.into_vec()
+    raw[22u64] = (crc & 0xFFu32).to_u8()
+    raw[23u64] = ((crc >> 8u32) & 0xFFu32).to_u8()
+    raw[24u64] = ((crc >> 16u32) & 0xFFu32).to_u8()
+    raw[25u64] = ((crc >> 24u32) & 0xFFu32).to_u8()
+    raw
+}
+
+test "Ogg Vorbis decodes exact 72000 frames and seek to 1425ms yields 3600 frames" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, bobine.codec.FfmpegRaw } {
+        let raw = std.sys.Fs.read("fixtures/reference-stereo.ogg")?
+        provide { bobine.io.MediaReader.Memory(raw) } {
+            let d = OggDemuxer.open(DemuxLimits {})?
+            let track = OggDemuxer.track(d)
+            let seq_pkts: Vec<std.bytes.Bytes> = []
+            let seq_pads: Vec<i64> = []
+            while (OggDemuxer.next_packet(mut d)?) is .Some(pkt) {
+                assert pkt.pts_ns.is_some()
+                seq_pkts.push(pkt.data)
+                seq_pads.push(pkt.discard_padding_ns)
+            }
+
+            let cue = OggDemuxer.seek_to(mut d, 1_425_000_000i64)?
+            assert cue.time_ns <= 1_425_000_000i64
+            let tail_pkts: Vec<std.bytes.Bytes> = []
+            let tail_pads: Vec<i64> = []
+            while (OggDemuxer.next_packet(mut d)?) is .Some(pkt) {
+                assert pkt.pts_ns.is_some()
+                tail_pkts.push(pkt.data)
+                tail_pads.push(pkt.discard_padding_ns)
+            }
+
+            if demux_test_has_ffmpeg() {
+                provide { bobine.codec.AudioDecoder.Ffmpeg } {
+                    let pcm: Vec<f32> = Vec.filled(8_192u64, 0.0f32)
+                    bobine.codec.AudioDecoder.open(bobine.codec.AudioDecoderConfig {
+                        codec: .Vorbis
+                        extradata: track.codec_private.clone()
+                        sample_rate: 48_000u32
+                        channels: 2u32
+                        timebase_num: 1i32
+                        timebase_den: 1_000_000_000i32
+                    })?
+                    let decoded: u64 = 0u64
+                    let pad_ns: i64 = 0i64
+                    for i in 0u64..seq_pkts.len() {
+                        pad_ns += seq_pads[i]
+                        let _ = bobine.codec.AudioDecoder.send(
+                            seq_pkts[i].view_of(),
+                            bobine.codec.PacketMeta { keyframe: true },
+                        )?
+                        while (bobine.codec.AudioDecoder.receive(mut pcm)?) is .Frame { value: finfo } {
+                            decoded += finfo.frames.to_u64()
+                        }
+                    }
+                    bobine.codec.AudioDecoder.drain()?
+                    while (bobine.codec.AudioDecoder.receive(mut pcm)?) is .Frame { value: finfo } {
+                        decoded += finfo.frames.to_u64()
+                    }
+                    bobine.codec.AudioDecoder.close()
+                    let back_trim: u64 = bobine.codec.ns_to_samples_round(pad_ns.to_u64(), 48_000u32)
+                    assert decoded - back_trim == 72_000u64
+
+                    bobine.codec.AudioDecoder.open(bobine.codec.AudioDecoderConfig {
+                        codec: .Vorbis
+                        extradata: track.codec_private
+                        sample_rate: 48_000u32
+                        channels: 2u32
+                        timebase_num: 1i32
+                        timebase_den: 1_000_000_000i32
+                    })?
+                    let tail_decoded: u64 = 0u64
+                    let tail_pad_ns: i64 = 0i64
+                    for i in 0u64..tail_pkts.len() {
+                        tail_pad_ns += tail_pads[i]
+                        let _ = bobine.codec.AudioDecoder.send(
+                            tail_pkts[i].view_of(),
+                            bobine.codec.PacketMeta { keyframe: true },
+                        )?
+                        while (bobine.codec.AudioDecoder.receive(mut pcm)?) is .Frame { value: finfo } {
+                            tail_decoded += finfo.frames.to_u64()
+                        }
+                    }
+                    bobine.codec.AudioDecoder.drain()?
+                    while (bobine.codec.AudioDecoder.receive(mut pcm)?) is .Frame { value: finfo } {
+                        tail_decoded += finfo.frames.to_u64()
+                    }
+                    bobine.codec.AudioDecoder.close()
+                    let tail_back_trim: u64 =
+                        bobine.codec.ns_to_samples_round(tail_pad_ns.to_u64(), 48_000u32)
+                    let land_sample: u64 =
+                        bobine.codec.ns_to_samples_round(cue.time_ns.to_u64(), 48_000u32)
+                    let front_trim: u64 = 68_400u64 - land_sample
+                    assert tail_decoded - tail_back_trim - front_trim == 3_600u64
+                }
+            }
+        }
+    }
+}
+
+test "Ogg rejects metadata limit, truncated final Opus page, and resyncs page-spanning seeks" {
+    provide { std.sys.SystemFs } {
+        let raw = std.sys.Fs.read("fixtures/reference-stereo.opus")?
+        provide { bobine.io.MediaReader.Memory(raw.clone()) } {
+            let res: Result<OggDemuxer, DemuxError> =
+                try OggDemuxer.open(DemuxLimits { max_metadata_bytes: 1u64 })
+            assert res is .Err(.MetadataLimitExceeded)
+        }
+
+        // Truncate inside the final page.
+        let cut: Vec<u8> = raw.slice(0u64, raw.len() - 20u64)
+        provide { bobine.io.MediaReader.Memory(cut) } {
+            let d = OggDemuxer.open(DemuxLimits {})?
+            let got_err: Option<DemuxError> = .None
+            while got_err.is_none() {
+                match (try OggDemuxer.next_packet(mut d)) {
+                    .Ok(.Some(_)) => ()
+                    .Ok(.None) => break
+                    .Err(err) => got_err = .Some(err)
+                }
+            }
+            assert got_err is .Some(.Truncated)
+        }
+
+        // Drop the final EOS page completely.
+        let no_eos: Vec<u8> = raw.slice(0u64, 10_341u64)
+        provide { bobine.io.MediaReader.Memory(no_eos) } {
+            let d = OggDemuxer.open(DemuxLimits {})?
+            let got_err: Option<DemuxError> = .None
+            while got_err.is_none() {
+                match (try OggDemuxer.next_packet(mut d)) {
+                    .Ok(.Some(_)) => ()
+                    .Ok(.None) => break
+                    .Err(err) => got_err = .Some(err)
+                }
+            }
+            assert got_err is .Some(.Truncated)
+        }
+    }
+
+    // Synthetic Opus stream with a packet spanning page 2 -> page 3 to verify seek resync.
+    let head = std.bytes.Bytes.new()
+    head.push_str("OpusHead")
+    head.push_byte(1u8)
+    head.push_byte(2u8)
+    head.push_u16_le(0u16)
+    head.push_u32_le(48_000u32)
+    head.push_u16_le(0u16)
+    head.push_byte(0u8)
+
+    let tags = std.bytes.Bytes.new()
+    tags.push_str("OpusTags")
+    tags.push_u32_le(0u32)
+    tags.push_u32_le(0u32)
+
+    let pkt20ms: Vec<u8> = [0xF8u8, 0x00u8, 0x00u8]
+    let span_a: Vec<u8> = Vec.filled(255u64, 0xF8u8)
+    let span_b: Vec<u8> = Vec.filled(10u64, 0x00u8)
+    let p2_body = std.bytes.Bytes.new()
+    p2_body.push_bytes(pkt20ms.view_of())
+    p2_body.push_bytes(span_a.view_of())
+    let p3_body = std.bytes.Bytes.new()
+    p3_body.push_bytes(span_b.view_of())
+    p3_body.push_bytes(pkt20ms.view_of())
+    p3_body.push_bytes(pkt20ms.view_of())
+
+    let stream = std.bytes.Bytes.new()
+    stream.push_bytes(ogg_test_make_page(0x02u8, 0u64, 7u32, 0u32, [head.len().to_u8()], head.view_of()).view_of())
+    stream.push_bytes(ogg_test_make_page(0x00u8, 0u64, 7u32, 1u32, [tags.len().to_u8()], tags.view_of()).view_of())
+    stream.push_bytes(ogg_test_make_page(0x00u8, 960u64, 7u32, 2u32, [3u8, 255u8], p2_body.view_of()).view_of())
+    stream.push_bytes(ogg_test_make_page(0x05u8, 3_840u64, 7u32, 3u32, [10u8, 3u8, 3u8], p3_body.view_of()).view_of())
+
+    provide { bobine.io.MediaReader.Memory(stream.into_vec()) } {
+        let d = OggDemuxer.open(DemuxLimits {})?
+        // Force page-spanning seek state matching a page ending in lace 255.
+        d.next_page_offset = d.data_offset + 27u64 + 2u64 + p2_body.len()
+        d.skip_continued = true
+        d.need_resync = true
+        d.expected_page_seq = .None
+        d.current_granule = 960u64
+        d.queue.clear()
+        d.queue_pos = 0u64
+        let .Some(pkt) = OggDemuxer.next_packet(mut d)? else { fail DemuxError.Truncated }
+        // Page 3 has granule 3840 and two kept 960-sample packets -> resyncs to 3840 - 1920 = 1920.
+        assert pkt.pts_ns == .Some(samples_to_ns_checked(1_920u64, 48_000u32)?.to_i64())
+    }
+}
+
+priv fn ogg_test_parse_pages(raw: [u8]) -> Vec<(OggPageHeader, Vec<u8>)> {
+    let out: Vec<(OggPageHeader, Vec<u8>)> = []
+    let pos: u64 = 0u64
+    while pos + 27u64 <= raw.len() {
+        let .Some(hdr) = ogg_parse_page_header(raw, pos) else { break }
+        if pos + hdr.page_len > raw.len() {
+            break
+        }
+        let body: Vec<u8> = Vec.with_capacity(hdr.body_len)
+        body.push_bytes(raw[pos + hdr.header_len..pos + hdr.page_len])
+        let page_len: u64 = hdr.page_len
+        out.push((hdr, body))
+        pos += page_len
+    }
+    out
+}
+
+priv fn ogg_test_push_page_slice(
+    mut out: std.bytes.Bytes,
+    pages: [(OggPageHeader, Vec<u8>)],
+    idx: u64,
+) {
+    let h = pages[idx].0.clone()
+    let b: [u8] = pages[idx].1.view_of()
+    out.push_bytes(
+        ogg_test_make_page(h.header_type, h.granule_pos, h.serial, h.seq, h.segments.view_of(), b).view_of(),
+    )
+}
+
+// Repaginates the final two pages so a packet splits across prev (ending in 255) and EOS.
+priv fn ogg_test_repaginate_split_eos(raw: [u8], is_opus: bool) -> Vec<u8> {
+    let pages = ogg_test_parse_pages(raw)
+    assert pages.len() >= 4u64
+    let last_idx: u64 = pages.len() - 1u64
+    let prev_idx: u64 = pages.len() - 2u64
+    let out = std.bytes.Bytes.new()
+    for i in 0u64..prev_idx {
+        ogg_test_push_page_slice(mut out, pages.view_of(), i)
+    }
+
+    let ph = pages[prev_idx].0.clone()
+    let pb: [u8] = pages[prev_idx].1.view_of()
+    let lh = pages[last_idx].0.clone()
+    let lb: [u8] = pages[last_idx].1.view_of()
+
+    // Merge prev and EOS lacing/body, then cut right after the first 255-byte segment.
+    let all_segs: Vec<u8> = ph.segments.clone()
+    for s in lh.segments.view_of() {
+        all_segs.push(s)
+    }
+    let all_body = std.bytes.Bytes.new()
+    all_body.push_bytes(pb)
+    all_body.push_bytes(lb)
+
+    // Prefer splitting inside the EOS page so prev keeps its exact granule_pos for completed packets.
+    let split_at_seg: u64 = 0u64
+    let split_at_byte: u64 = 0u64
+    let found: bool = false
+    for si in 0u64..all_segs.len() {
+        split_at_byte += all_segs[si].to_u64()
+        if si >= ph.segments.len() && all_segs[si] == 255u8 && si + 1u64 < all_segs.len() {
+            split_at_seg = si + 1u64
+            found = true
+            break
+        }
+    }
+    if !found {
+        split_at_byte = 0u64
+        for si in 0u64..all_segs.len() {
+            split_at_byte += all_segs[si].to_u64()
+            if all_segs[si] == 255u8 && si + 1u64 < all_segs.len() {
+                split_at_seg = si + 1u64
+                found = true
+                break
+            }
+        }
+    }
+    assert found
+    let raw_all = all_body.into_vec()
+    let prev_granule: u64 = if split_at_seg >= ph.segments.len() {
+        let moved_granule: u64 = 0u64
+        let pkt_start: u64 = pb.len()
+        let pkt_end: u64 = pb.len()
+        let ok_opus: bool = true
+        for si in ph.segments.len()..split_at_seg {
+            let slen: u64 = all_segs[si].to_u64()
+            pkt_end += slen
+            if slen < 255u64 {
+                if pkt_end > pkt_start {
+                    let s: u64 = ogg_opus_packet_samples(raw_all.view_of()[pkt_start..pkt_end])
+                    if s == 0u64 {
+                        ok_opus = false
+                    }
+                    moved_granule += s
+                }
+                pkt_start = pkt_end
+            }
+        }
+        if is_opus && ok_opus {
+            ph.granule_pos + moved_granule
+        } else if split_at_seg == ph.segments.len() {
+            ph.granule_pos
+        } else {
+            std.u64.MAX
+        }
+    } else {
+        std.u64.MAX
+    }
+    let s1: Vec<u8> = all_segs.slice(0u64, split_at_seg)
+    let s2: Vec<u8> = all_segs.slice(split_at_seg, all_segs.len())
+    assert s1[s1.len() - 1u64] == 255u8
+    let b1: [u8] = raw_all.view_of()[0u64..split_at_byte]
+    let b2: [u8] = raw_all.view_of()[split_at_byte..raw_all.len()]
+    out.push_bytes(ogg_test_make_page(ph.header_type, prev_granule, ph.serial, ph.seq, s1.view_of(), b1).view_of())
+    out.push_bytes(ogg_test_make_page(lh.header_type | 0x01u8, lh.granule_pos, lh.serial, lh.seq, s2.view_of(), b2).view_of())
+    out.into_vec()
+}
+
+priv fn ogg_test_assert_seek_1425ms_exact_pcm(
+    raw: Vec<u8>,
+    codec: AudioCodec,
+) needs { std.sys.Env, bobine.codec.FfmpegRaw } fails { DemuxError, bobine.codec.DecoderError } {
+    if !demux_test_has_ffmpeg() {
+        return
+    }
+    provide { bobine.io.MediaReader.Memory(raw) } {
+        let d = OggDemuxer.open(DemuxLimits {})?
+        let track = OggDemuxer.track(d)
+        let seq_pkts: Vec<std.bytes.Bytes> = []
+        let seq_pads: Vec<i64> = []
+        while (OggDemuxer.next_packet(mut d)?) is .Some(pkt) {
+            seq_pkts.push(pkt.data)
+            seq_pads.push(pkt.discard_padding_ns)
+        }
+
+        let cue = OggDemuxer.seek_to(mut d, 1_425_000_000i64)?
+        let seek_pkts: Vec<std.bytes.Bytes> = []
+        let seek_pads: Vec<i64> = []
+        while (OggDemuxer.next_packet(mut d)?) is .Some(pkt) {
+            seek_pkts.push(pkt.data)
+            seek_pads.push(pkt.discard_padding_ns)
+        }
+
+        provide { bobine.codec.AudioDecoder.Ffmpeg } {
+            let pcm: Vec<f32> = Vec.filled(8_192u64, 0.0f32)
+            bobine.codec.AudioDecoder.open(bobine.codec.AudioDecoderConfig {
+                codec: codec
+                extradata: track.codec_private.clone()
+                sample_rate: 48_000u32
+                channels: 2u32
+                timebase_num: 1i32
+                timebase_den: 1_000_000_000i32
+            })?
+            let seq_all: Vec<f32> = []
+            let seq_pad_ns: i64 = 0i64
+            for i in 0u64..seq_pkts.len() {
+                seq_pad_ns += seq_pads[i]
+                let _ = bobine.codec.AudioDecoder.send(
+                    seq_pkts[i].view_of(),
+                    bobine.codec.PacketMeta { keyframe: true },
+                )?
+                while (bobine.codec.AudioDecoder.receive(mut pcm)?) is .Frame { value: finfo } {
+                    let take: u64 = finfo.frames.to_u64() * 2u64
+                    for k in 0u64..take { seq_all.push(pcm[k]) }
+                }
+            }
+            bobine.codec.AudioDecoder.drain()?
+            while (bobine.codec.AudioDecoder.receive(mut pcm)?) is .Frame { value: finfo } {
+                let take: u64 = finfo.frames.to_u64() * 2u64
+                for k in 0u64..take { seq_all.push(pcm[k]) }
+            }
+            bobine.codec.AudioDecoder.close()
+
+            bobine.codec.AudioDecoder.open(bobine.codec.AudioDecoderConfig {
+                codec: codec
+                extradata: track.codec_private
+                sample_rate: 48_000u32
+                channels: 2u32
+                timebase_num: 1i32
+                timebase_den: 1_000_000_000i32
+            })?
+            let seek_all: Vec<f32> = []
+            let seek_pad_ns: i64 = 0i64
+            for i in 0u64..seek_pkts.len() {
+                seek_pad_ns += seek_pads[i]
+                let _ = bobine.codec.AudioDecoder.send(
+                    seek_pkts[i].view_of(),
+                    bobine.codec.PacketMeta { keyframe: true },
+                )?
+                while (bobine.codec.AudioDecoder.receive(mut pcm)?) is .Frame { value: finfo } {
+                    let take: u64 = finfo.frames.to_u64() * 2u64
+                    for k in 0u64..take { seek_all.push(pcm[k]) }
+                }
+            }
+            bobine.codec.AudioDecoder.drain()?
+            while (bobine.codec.AudioDecoder.receive(mut pcm)?) is .Frame { value: finfo } {
+                let take: u64 = finfo.frames.to_u64() * 2u64
+                for k in 0u64..take { seek_all.push(pcm[k]) }
+            }
+            bobine.codec.AudioDecoder.close()
+
+            let seq_back: u64 = bobine.codec.ns_to_samples_round(seq_pad_ns.to_u64(), 48_000u32)
+            let seek_back: u64 = bobine.codec.ns_to_samples_round(seek_pad_ns.to_u64(), 48_000u32)
+            let land_sample: u64 = if cue.time_ns <= 0i64 {
+                0u64
+            } else {
+                bobine.codec.ns_to_samples_round(cue.time_ns.to_u64(), 48_000u32)
+            }
+            let front_trim: u64 = 68_400u64 - land_sample
+            let seq_kept: u64 = seq_all.len() / 2u64 - seq_back
+            let seek_kept: u64 = seek_all.len() / 2u64 - seek_back - front_trim
+            assert seq_kept == 72_000u64
+            assert seek_kept == 3_600u64
+            for f in 0u64..3_600u64 {
+                assert seq_all[(68_400u64 + f) * 2u64] == seek_all[(front_trim + f) * 2u64]
+                assert seq_all[(68_400u64 + f) * 2u64 + 1u64] == seek_all[(front_trim + f) * 2u64 + 1u64]
+            }
+        }
+    }
+}
+
+test "Ogg repaginated split-EOS Vorbis and Opus seek to 1425ms yields exact 3600 PCM frames" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, bobine.codec.FfmpegRaw } {
+        let vorbis_raw = std.sys.Fs.read("fixtures/reference-vorbis-q9.ogg")?
+        let vorbis_repag = ogg_test_repaginate_split_eos(vorbis_raw.view_of(), false)
+        ogg_test_assert_seek_1425ms_exact_pcm(vorbis_repag, .Vorbis)?
+
+        let opus_raw = std.sys.Fs.read("fixtures/reference-stereo.opus")?
+        let opus_repag = ogg_test_repaginate_split_eos(opus_raw.view_of(), true)
+        ogg_test_assert_seek_1425ms_exact_pcm(opus_repag, .Opus)?
+    }
+}
+
+test "Ogg rejects missing interior page for Vorbis and Opus with InvalidElement" {
+    provide { std.sys.SystemFs } {
+        for path in ["fixtures/reference-stereo.ogg", "fixtures/reference-stereo.opus"] {
+            let raw = std.sys.Fs.read(path)?
+            let pages = ogg_test_parse_pages(raw.view_of())
+            assert pages.len() >= 4u64
+            let drop_idx: u64 = pages.len() - 2u64
+            let out = std.bytes.Bytes.new()
+            for i in 0u64..pages.len() {
+                if i == drop_idx {
+                    continue
+                }
+                let h = pages[i].0.clone()
+                let b: [u8] = pages[i].1.view_of()
+                out.push_bytes(ogg_test_make_page(h.header_type, h.granule_pos, h.serial, h.seq, h.segments.view_of(), b).view_of())
+            }
+            provide { bobine.io.MediaReader.Memory(out.into_vec()) } {
+                let got_err: Option<DemuxError> = .None
+                let open_res: Result<OggDemuxer, DemuxError> = try OggDemuxer.open(DemuxLimits {})
+                match open_res {
+                    .Err(err) => got_err = .Some(err)
+                    .Ok(opened) => {
+                        let d = opened
+                        while got_err.is_none() {
+                            match (try OggDemuxer.next_packet(mut d)) {
+                                .Ok(.Some(_)) => ()
+                                .Ok(.None) => break
+                                .Err(err) => got_err = .Some(err)
+                            }
+                        }
+                    }
+                }
+                assert got_err == .Some(.InvalidElement)
+            }
+        }
+    }
+}

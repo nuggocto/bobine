@@ -26,7 +26,10 @@ priv fn parse_ebml_header(mut d: MkvDemuxer) -> () needs { bobine.io.MediaReader
             ebml_read_version = read_uint_body(mut d, child, end)?
         } else if child.id == ID_DOC_TYPE {
             let value = read_text_body(mut d, child, end, MAX_SHORT_TEXT_BYTES)?
-            doc_type_ok = value == "matroska" || value == "webm"
+            if value == "matroska" || value == "webm" {
+                d.doc_type = value
+                doc_type_ok = true
+            }
         } else if child.id == ID_DOC_TYPE_READ_VERSION {
             read_version = read_uint_body(mut d, child, end)?
         } else {
@@ -335,27 +338,6 @@ priv fn parse_audio(
     }
 }
 
-priv fn codec_from_str(name: str) -> CodecId {
-    if name == "V_MPEG4/ISO/AVC" {
-        .H264
-    } else if name == "A_AAC" {
-        .Aac
-    } else {
-        .Unsupported
-    }
-}
-
-priv fn subtitle_codec(name: str) -> SubtitleCodec {
-    match name {
-        "S_TEXT/UTF8" => .Utf8
-        "S_TEXT/ASS" => .Ass
-        "S_TEXT/SSA" => .Ssa
-        "S_HDMV/PGS" => .Pgs
-        "S_VOBSUB" => .VobSub
-        _ => .Unsupported
-    }
-}
-
 priv fn parse_track_entry(
     mut d: MkvDemuxer,
     hdr: ElementHeader,
@@ -415,7 +397,7 @@ priv fn parse_track_entry(
         } else if child.id == ID_CODEC_ID {
             let value = read_text_body(mut d, child, end, MAX_SHORT_TEXT_BYTES)?
             codec_id_str = value
-            codec_id = codec_from_str(codec_id_str)
+            codec_id = mkv_codec_from_str(codec_id_str)
         } else if child.id == ID_CODEC_PRIVATE {
             let private_size = require_known_size(child)?
             charge_metadata(mut d, private_size)?
@@ -451,11 +433,40 @@ priv fn parse_track_entry(
     if track_number == 0u64 {
         fail .InvalidElement
     }
-    if codec_id is .H264 && codec_private.len() == 0u64 {
+    if codec_id_str == "V_MS/VFW/FOURCC" && mkv_is_vfw_ffv1(codec_private.view_of()) {
+        codec_id = .Ffv1
+        codec_private = mkv_strip_vfw_header(codec_private.view_of())
+    }
+    if (codec_id is .H264 || codec_id is .Hevc) && codec_private.len() == 0u64 {
         fail .InvalidElement
     }
-    if codec_id is .Aac && (audio is .None || codec_private.len() == 0u64) {
+    if (codec_id is .Aac || codec_id is .Vorbis || codec_id is .Opus)
+        && (audio is .None || codec_private.len() == 0u64) {
         fail .InvalidElement
+    }
+    if codec_id is .Opus && seek_preroll_ns == 0u64 {
+        seek_preroll_ns = MKV_OPUS_SEEK_PREROLL_NS
+    }
+    if codec_id is .Flac {
+        if audio is .None {
+            fail .InvalidElement
+        }
+        codec_private = mkv_normalize_flac_private(codec_private.view_of())?
+    }
+    let pcm_bits: u16 = 0u16
+    if codec_id is .Pcm {
+        let .Some(ref_audio) = audio else { fail .InvalidElement }
+        let pcm_res: Result<(u16, Vec<u8>), DemuxError> = try mkv_build_pcm_private(ref_audio)
+        match pcm_res {
+            .Ok((bits, desc)) => {
+                pcm_bits = bits
+                codec_private = desc
+            }
+            .Err(.UnsupportedCodec) => {
+                codec_id = .Unsupported
+            }
+            .Err(err) => fail err
+        }
     }
     if kind is .Video && video is .None {
         fail .InvalidDimensions
@@ -468,14 +479,15 @@ priv fn parse_track_entry(
     }
     if !bcp47.is_empty() { language = bcp47 }
     charge_metadata(mut d, std.mem.size_of<TrackInfo>() + codec_id_str.len() + language.len() + track_name.len())?
-    let subtitle: SubtitleCodec = if kind == .Subtitle { subtitle_codec(codec_id_str) } else { .Unsupported }
+    let subtitle: SubtitleCodec = if kind == .Subtitle { mkv_subtitle_codec(codec_id_str) } else { .Unsupported }
 
     TrackInfo {
         track_number: track_number
         kind: kind
         codec_id: codec_id
         codec_id_str: codec_id_str
-        audio_codec: if codec_id is .Aac { .Aac } else { .Unknown }
+        video_codec: mkv_video_codec(codec_id)
+        audio_codec: mkv_audio_codec(codec_id, pcm_bits)
         track_name: track_name
         subtitle_codec: subtitle
         language: if language.is_empty() { "und" } else { language }

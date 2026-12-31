@@ -55,20 +55,31 @@ priv fn player_audio_snap_pts_sample(
 ) -> i64 {
     if st.audio_frame_samples == 0u64
         || st.audio_frame_samples > std.i64.MAX.to_u64()
-        || frame_frames != st.audio_frame_samples
         || frame_rate == 0u32 {
+        return raw_sample
+    }
+    // libopus strips pre_skip from the first frame after open/seek and shifts its pts forward.
+    let lead_skip: u64 = if frame_frames < st.audio_frame_samples
+        && st.audio_frame_samples - frame_frames == st.audio_lead_skip_samples {
+        st.audio_lead_skip_samples
+    } else {
+        0u64
+    }
+    if frame_frames + lead_skip != st.audio_frame_samples {
         return raw_sample
     }
     let origin: i64 = match st.audio_origin_sample {
         .Some(value) => value
         .None => return raw_sample
     }
-    let delta: i64 = std.i64.saturating_sub(raw_sample, origin)
+    let skip_i64: i64 = lead_skip.to_i64()
+    let base_sample: i64 = std.i64.saturating_sub(raw_sample, skip_i64)
+    let delta: i64 = std.i64.saturating_sub(base_sample, origin)
     let steps: i64 = player_signed_div_round_nearest(delta, st.audio_frame_samples)
     let step_samples: i64 = st.audio_frame_samples.to_i64()
     let snapped_delta: i64 = std.i64.saturating_mul(steps, step_samples)
-    let snapped: i64 = std.i64.saturating_add(origin, snapped_delta)
-    let error: u64 = std.i64.unsigned_abs(std.i64.saturating_sub(snapped, raw_sample))
+    let snapped_base: i64 = std.i64.saturating_add(origin, snapped_delta)
+    let error: u64 = std.i64.unsigned_abs(std.i64.saturating_sub(snapped_base, base_sample))
     let clamped_scale_ns: u64 = std.num.min(st.timestamp_scale_ns, 10_000_000u64)
     let max_quant_samples: u64 =
         std.u64.saturating_add(
@@ -76,7 +87,7 @@ priv fn player_audio_snap_pts_sample(
             1u64,
         )
     if error <= max_quant_samples {
-        snapped
+        std.i64.saturating_add(snapped_base, skip_i64)
     } else {
         raw_sample
     }

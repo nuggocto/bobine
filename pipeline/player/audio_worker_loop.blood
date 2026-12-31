@@ -6,6 +6,7 @@ priv fn player_audio_worker_inner(
     generation: u64,
     target_ns: i64,
     start_paused: bool,
+    audio_codec: bobine.demux.AudioCodec,
     channels: u32,
     audio_origin_sample: Option<i64>,
     audio_frame_samples: u64,
@@ -16,6 +17,7 @@ priv fn player_audio_worker_inner(
     cmd_ch: std.sync.Channel<PlayerAudioCmd>,
     reply_ch: std.sync.Channel<PlayerAudioReply>,
     move shared: std.sync.Shared<std.sync.Mutex<PlayerShared>>,
+    audio_codec_delay_ns: u64 = 0u64,
 ) needs {
     bobine.audio.AudioOutput,
     bobine.codec.AudioDecoder,
@@ -70,6 +72,11 @@ priv fn player_audio_worker_inner(
     let (initial_speed, initial_speed_seq, initial_applied_seq) =
         player_bridge_speed_request(shared)
     let ramper = bobine.audio.GainRamper.new(initial_gain)
+    let audio_lead_skip_samples: u64 = if audio_codec is .Opus && timestamp_scale_ns > 1u64 {
+        player_opus_lead_skip_samples(extradata.view_of(), audio_frame_samples)
+    } else {
+        0u64
+    }
     let st = PlayerAudioState {
         generation: generation
         out_rate: out_rate
@@ -85,8 +92,10 @@ priv fn player_audio_worker_inner(
         target_ns: target_ns
         audio_origin_sample: audio_origin_sample
         audio_frame_samples: audio_frame_samples
+        audio_lead_skip_samples: audio_lead_skip_samples
         edit_start_ns: edit_start_ns
         timestamp_scale_ns: timestamp_scale_ns
+        codec_delay_ns: audio_codec_delay_ns
         last_volume: initial_volume
         speed_milli: initial_speed
         applied_speed_seq: initial_speed_seq
@@ -104,7 +113,7 @@ priv fn player_audio_worker_inner(
         )
     }
     let decoder_open: Result<(), bobine.codec.DecoderError> =
-        player_audio_decoder_open(0u32, channels, extradata, lib_dir)
+        player_audio_decoder_open(audio_codec, 0u32, channels, extradata, lib_dir)
     match decoder_open {
         .Ok(_) => ()
         .Err(err) => {

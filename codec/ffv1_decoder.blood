@@ -1,0 +1,272 @@
+namespace bobine.codec
+
+priv const FFV1_MAX_PACKET_BYTES: u64 = 32u64 * 1024u64 * 1024u64
+
+priv struct Ffv1DecoderState {
+    priv decoder: Option<ffv1.Decoder> = .None
+    priv width: u32 = 0u32
+    priv height: u32 = 0u32
+    priv y_bytes: u64 = 0u64
+    priv c_bytes: u64 = 0u64
+    priv frame_bytes: u64 = 0u64
+    priv pending_packet: Vec<u8> = []
+    priv scratch_yuv: Vec<u8> = []
+    priv has_pending: bool = false
+    priv pending_pts_ns: Option<i64> = .None
+    priv draining: bool = false
+    priv closed: bool = false
+    priv container_colour: bobine.demux.ColourInfo = bobine.demux.ColourInfo {}
+}
+
+priv fn ffv1_state_new() -> std.sync.Shared<std.sync.Mutex<Ffv1DecoderState>> {
+    std.sync.Shared.new_mutex<Ffv1DecoderState>(Ffv1DecoderState {})
+}
+
+priv fn release_ffv1_state(move state: std.sync.Shared<std.sync.Mutex<Ffv1DecoderState>>) {
+    std.sync.Shared.release_mutex<Ffv1DecoderState>(move state)
+}
+
+priv fn map_ffv1_decoder_error(err: ffv1.Error) -> DecoderError {
+    match err {
+        .InvalidSize | .InvalidBuffer => .InvalidConfig
+        .Unsupported => .UnsupportedFormat
+        .Truncated | .Malformed | .ChecksumMismatch => .CorruptPacket
+    }
+}
+
+priv fn copy_plane_u8(src: [u8], src_offset: u64, mut dst: Vec<u8>, count: u64) {
+    if dst.len() < count {
+        dst.resize_u8(count, 0u8)
+    }
+    for i in 0u64..count {
+        dst[i] = src[src_offset + i]
+    }
+}
+
+pub layer VideoDecoder.Ffv1: VideoDecoder {
+    let state: std.sync.Shared<std.sync.Mutex<Ffv1DecoderState>> = ffv1_state_new()
+    defer release_ffv1_state(move state)
+
+    fn open(cfg: VideoDecoderConfig) fails { DecoderError } {
+        if !(cfg.codec is .Ffv1) {
+            fail .UnsupportedFormat
+        }
+        let width_u64: u64 = cfg.width.to_u64()
+        let height_u64: u64 = cfg.height.to_u64()
+        let size = bobine.video.validate_ffv1_size(width_u64, height_u64) catch {
+            _ => fail .InvalidConfig
+        }
+        let inner = ffv1.Decoder.new(size, cfg.extradata.view_of()) catch {
+            err => fail map_ffv1_decoder_error(err)
+        }
+        if !(ffv1.Decoder.format(inner) is .Yuv420p) {
+            fail .UnsupportedFormat
+        }
+
+        let y_bytes: u64 = width_u64 * height_u64
+        let c_bytes: u64 = (width_u64 / 2u64) * (height_u64 / 2u64)
+        let frame_bytes: u64 = ffv1.Decoder.frame_bytes(inner)
+        if frame_bytes != y_bytes + 2u64 * c_bytes {
+            fail .InvalidConfig
+        }
+
+        let colour = bobine.demux.ColourInfo {
+            matrix_coefficients: cfg.container_colour.matrix_coefficients
+            transfer_characteristics: cfg.container_colour.transfer_characteristics
+            primaries: cfg.container_colour.primaries
+            range: cfg.container_colour.range
+            chroma_siting_horz: cfg.container_colour.chroma_siting_horz
+            chroma_siting_vert: cfg.container_colour.chroma_siting_vert
+        }
+
+        let err_out: Option<DecoderError> = .None
+        std.sync.Shared.with_mutex<Ffv1DecoderState, ()>(state, |mut st: Ffv1DecoderState| {
+            if st.decoder.is_some() {
+                err_out = .Some(.InvalidConfig)
+                return
+            }
+            st.decoder = .Some(move inner)
+            st.width = cfg.width
+            st.height = cfg.height
+            st.y_bytes = y_bytes
+            st.c_bytes = c_bytes
+            st.frame_bytes = frame_bytes
+            st.pending_packet.clear()
+            st.scratch_yuv.clear()
+            st.has_pending = false
+            st.pending_pts_ns = .None
+            st.draining = false
+            st.closed = false
+            st.container_colour = move colour
+        })
+        if err_out is .Some(err) {
+            fail err
+        }
+    }
+
+    fn send(data: [u8], meta: PacketMeta) -> SendOutcome fails { DecoderError } {
+        let err_out: Option<DecoderError> = .None
+        let outcome: SendOutcome = .Accepted
+        std.sync.Shared.with_mutex<Ffv1DecoderState, ()>(state, |mut st: Ffv1DecoderState| {
+            if st.closed {
+                err_out = .Some(.Closed)
+                return
+            }
+            if st.decoder.is_none() {
+                err_out = .Some(.InvalidConfig)
+                return
+            }
+            if st.has_pending {
+                outcome = .NeedOutput
+                return
+            }
+            if st.draining {
+                outcome = .Eof
+                return
+            }
+            if data.len() > FFV1_MAX_PACKET_BYTES {
+                err_out = .Some(.InvalidConfig)
+                return
+            }
+            st.pending_packet.clear()
+            st.pending_packet.push_bytes(data)
+            st.has_pending = true
+            st.pending_pts_ns = meta.pts_ns
+            outcome = .Accepted
+        })
+        if err_out is .Some(err) {
+            fail err
+        }
+        outcome
+    }
+
+    fn receive(
+        mut y: Vec<u8>,
+        mut u: Vec<u8>,
+        mut v: Vec<u8>,
+    ) -> ReceiveOutcome<VideoFrameInfo> fails { DecoderError } {
+        let err_out: Option<DecoderError> = .None
+        let outcome: ReceiveOutcome<VideoFrameInfo> = .NeedInput
+        std.sync.Shared.with_mutex<Ffv1DecoderState, ()>(state, |mut st: Ffv1DecoderState| {
+            if st.closed {
+                err_out = .Some(.Closed)
+                return
+            }
+            if st.decoder.is_none() {
+                err_out = .Some(.InvalidConfig)
+                return
+            }
+            if !st.has_pending {
+                outcome = if st.draining { .Eof } else { .NeedInput }
+                return
+            }
+
+            let dec_opt = std.mem.replace(mut st.decoder, .None)
+            let .Some(dec) = dec_opt else {
+                err_out = .Some(.InvalidConfig)
+                return
+            }
+            let frame_bytes: u64 = st.frame_bytes
+            if st.scratch_yuv.len() != frame_bytes {
+                st.scratch_yuv = Vec.filled(frame_bytes, 0u8)
+            }
+            let dec_res: Result<(), ffv1.Error> = try ffv1.Decoder.decode_into(
+                mut dec,
+                st.pending_packet.view_of(),
+                mut st.scratch_yuv.slice_mut(0u64, frame_bytes),
+            )
+            st.decoder = .Some(move dec)
+            let pts_ns = st.pending_pts_ns
+            st.pending_packet.clear()
+            st.has_pending = false
+            st.pending_pts_ns = .None
+            if dec_res is .Err(err) {
+                err_out = .Some(map_ffv1_decoder_error(err))
+                return
+            }
+
+            let y_bytes: u64 = st.y_bytes
+            let c_bytes: u64 = st.c_bytes
+            let src: [u8] = st.scratch_yuv.view_of()
+            copy_plane_u8(src, 0u64, mut y, y_bytes)
+            copy_plane_u8(src, y_bytes, mut u, c_bytes)
+            copy_plane_u8(src, y_bytes + c_bytes, mut v, c_bytes)
+
+            let colour = bobine.demux.ColourInfo {
+                matrix_coefficients: st.container_colour.matrix_coefficients
+                transfer_characteristics: st.container_colour.transfer_characteristics
+                primaries: st.container_colour.primaries
+                range: st.container_colour.range
+                chroma_siting_horz: st.container_colour.chroma_siting_horz
+                chroma_siting_vert: st.container_colour.chroma_siting_vert
+            }
+            let (matrix, range, chroma) = resolve_video_color(.None, .None, .None, colour, st.height)
+            let info = VideoFrameInfo {
+                pts_ns: pts_ns
+                width: st.width
+                height: st.height
+                matrix
+                range
+                chroma
+            }
+            outcome = .Frame { value: info }
+        })
+        if err_out is .Some(err) {
+            fail err
+        }
+        outcome
+    }
+
+    fn drain() fails { DecoderError } {
+        let err_out: Option<DecoderError> = .None
+        std.sync.Shared.with_mutex<Ffv1DecoderState, ()>(state, |mut st: Ffv1DecoderState| {
+            if st.closed {
+                err_out = .Some(.Closed)
+                return
+            }
+            if st.decoder.is_none() {
+                err_out = .Some(.InvalidConfig)
+                return
+            }
+            st.draining = true
+        })
+        if err_out is .Some(err) {
+            fail err
+        }
+    }
+
+    fn discard() fails { DecoderError } {
+        let err_out: Option<DecoderError> = .None
+        std.sync.Shared.with_mutex<Ffv1DecoderState, ()>(state, |mut st: Ffv1DecoderState| {
+            if st.closed {
+                err_out = .Some(.Closed)
+                return
+            }
+            let dec_opt = std.mem.replace(mut st.decoder, .None)
+            if dec_opt is .Some(dec) {
+                ffv1.Decoder.reset(mut dec)
+                st.decoder = .Some(move dec)
+            }
+            st.pending_packet.clear()
+            st.scratch_yuv.clear()
+            st.has_pending = false
+            st.pending_pts_ns = .None
+            st.draining = false
+        })
+        if err_out is .Some(err) {
+            fail err
+        }
+    }
+
+    fn close() {
+        std.sync.Shared.with_mutex<Ffv1DecoderState, ()>(state, |mut st: Ffv1DecoderState| {
+            st.decoder = .None
+            st.pending_packet.clear()
+            st.scratch_yuv.clear()
+            st.has_pending = false
+            st.pending_pts_ns = .None
+            st.draining = false
+            st.closed = true
+        })
+    }
+}

@@ -1,0 +1,136 @@
+namespace bobine.demux
+
+priv const MAGIC_MKV: u32 = 0x1A45DFA3u32
+priv const MAGIC_RIFF: u32 = 0x52494646u32
+priv const MAGIC_RF64: u32 = 0x52463634u32
+priv const MAGIC_WAVE: u32 = 0x57415645u32
+priv const MAGIC_AVI: u32 = 0x41564920u32
+priv const MAGIC_FLAC: u32 = 0x664C6143u32
+priv const MAGIC_OGG: u32 = 0x4F676753u32
+
+priv fn parse_id3v2_payload_offset(head: [u8], file_len: u64) -> Option<u64> {
+    let .Some((_ver, _flags, _body_end, total_end)) = mp3_id3v2_header_end(head, file_len) else {
+        return .None
+    }
+    if total_end + 4u64 > file_len {
+        return .None
+    }
+    .Some(total_end)
+}
+
+priv fn peek_ebml_doc_type(file_len: u64) -> str needs { bobine.io.MediaReader } fails { DemuxError } {
+    let want: u64 = if file_len < 128u64 { file_len } else { 128u64 }
+    let buf = std.bytes.Bytes.with_capacity(want)
+    let got: u64 = bobine.io.MediaReader.read_at(0u64, want, mut buf) catch {
+        err => fail .Io { err: err },
+    }
+    let raw: [u8] = buf.view_of()[0u64..got]
+    // EBML DocType element ID is 0x42 0x82 followed by a 1-byte VINT size.
+    let i: u64 = 0u64
+    while i + 3u64 < raw.len() {
+        if raw[i] == 0x42u8 && raw[i + 1u64] == 0x82u8 {
+            let sz_byte: u8 = raw[i + 2u64]
+            if (sz_byte & 0x80u8) != 0u8 {
+                let len: u64 = (sz_byte & 0x7Fu8).to_u64()
+                if len >= 4u64 && i + 3u64 + len <= raw.len() {
+                    let s: Result<str, std.Malformed> =
+                        try std.text.from_utf8_slice(raw[i + 3u64..i + 3u64 + len])
+                    if s is .Ok(doc) {
+                        if doc == "webm" {
+                            return "webm"
+                        }
+                        return "matroska"
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+    "matroska"
+}
+
+priv fn probe_raw_mp3_at(offset: u64, file_len: u64) -> bool needs { bobine.io.MediaReader } fails { DemuxError } {
+    if offset + 8u64 > file_len {
+        return false
+    }
+    let avail: u64 = file_len - offset
+    let want: u64 = if avail < 8_192u64 { avail } else { 8_192u64 }
+    let buf = std.bytes.Bytes.with_capacity(want)
+    let got: u64 = bobine.io.MediaReader.read_at(offset, want, mut buf) catch {
+        err => fail .Io { err: err },
+    }
+    let raw: [u8] = buf.view_of()[0u64..got]
+    let pos: u64 = 0u64
+    while pos + 4u64 <= raw.len() {
+        if raw[pos] == 0xFFu8 && (raw[pos + 1u64] & 0xE0u8) == 0xE0u8 {
+            if mp3_parse_frame_header(raw, pos) is .Some(h0) {
+                let next_off: u64 = pos + h0.frame_len
+                if next_off + 4u64 <= raw.len() {
+                    if mp3_parse_frame_header(raw, next_off) is .Some(h1) {
+                        if h1.sample_rate == h0.sample_rate && h1.mpeg_version == h0.mpeg_version {
+                            return true
+                        }
+                    }
+                }
+            }
+        }
+        pos += 1u64
+    }
+    false
+}
+
+pub fn detect_container_format() -> ContainerFormat needs { bobine.io.MediaReader } fails { DemuxError } {
+    let file_len: u64 = bobine.io.MediaReader.file_len()
+    let want: u64 = if file_len < 12u64 { file_len } else { 12u64 }
+    let head = std.bytes.Bytes.with_capacity(want)
+    let got: u64 = bobine.io.MediaReader.read_at(0u64, want, mut head) catch {
+        err => fail .Io { err: err },
+    }
+    if got < 4u64 {
+        fail .Truncated
+    }
+    let raw: [u8] = head.view_of()
+    let first_four: u32 = std.bytes.load_u32_be(raw, 0u64)
+    if first_four == MAGIC_MKV {
+        if peek_ebml_doc_type(file_len)? == "webm" {
+            return .Webm
+        }
+        return .Mkv
+    }
+    if first_four == MAGIC_FLAC {
+        return .Flac
+    }
+    if first_four == MAGIC_OGG {
+        return .Ogg
+    }
+    if got >= 8u64 && std.bytes.load_u32_be(raw, 4u64) == MP4_FTYP {
+        return .Mp4
+    }
+    if got >= 12u64 && (first_four == MAGIC_RIFF || first_four == MAGIC_RF64) {
+        let form: u32 = std.bytes.load_u32_be(raw, 8u64)
+        if form == MAGIC_WAVE {
+            return .Wav
+        }
+        if first_four == MAGIC_RIFF && form == MAGIC_AVI {
+            return .Avi
+        }
+    }
+    if got >= 10u64 {
+        if parse_id3v2_payload_offset(raw, file_len) is .Some(after_id3) {
+            let probe = std.bytes.Bytes.with_capacity(4u64)
+            let pgot: u64 = bobine.io.MediaReader.read_at(after_id3, 4u64, mut probe) catch {
+                err => fail .Io { err: err },
+            }
+            if pgot == 4u64 && std.bytes.load_u32_be(probe.view_of(), 0u64) == MAGIC_FLAC {
+                return .Flac
+            }
+            if probe_raw_mp3_at(after_id3, file_len)? {
+                return .Mp3
+            }
+        }
+    }
+    if probe_raw_mp3_at(0u64, file_len)? {
+        return .Mp3
+    }
+    fail .UnsupportedDocType
+}

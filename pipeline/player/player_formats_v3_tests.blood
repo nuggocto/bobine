@@ -1,0 +1,683 @@
+namespace bobine.pipeline
+
+priv fn fmt_v3_make_aac_trak(
+    track_id: u32,
+    sample_rate: u32,
+    mp4a_channels: u16,
+    asc: [u8],
+    packets: [Vec<u8>],
+    chunk_off: u32,
+) -> std.bytes.Bytes {
+    let count: u32 = packets.len().to_u32()
+    let total_samples: u32 = count * 1_024u32
+    let identity: [u32; 9] = [0x00010000u32, 0u32, 0u32, 0u32, 0x00010000u32, 0u32, 0u32, 0u32, 0x40000000u32]
+
+    let tkhd = std.bytes.Bytes.new()
+    tkhd.push_u32_be(3u32)
+    tkhd.push_u32_be(0u32)
+    tkhd.push_u32_be(0u32)
+    tkhd.push_u32_be(track_id)
+    tkhd.push_u32_be(0u32)
+    tkhd.push_u32_be(total_samples)
+    for _ in 0..12 { tkhd.push_byte(0u8) }
+    tkhd.push_u16_be(0x0100u16)
+    tkhd.push_u16_be(0u16)
+    for m in identity { tkhd.push_u32_be(m) }
+    tkhd.push_u32_be(0u32)
+    tkhd.push_u32_be(0u32)
+
+    let mdhd = std.bytes.Bytes.new()
+    mdhd.push_u32_be(0u32)
+    mdhd.push_u32_be(0u32)
+    mdhd.push_u32_be(0u32)
+    mdhd.push_u32_be(sample_rate)
+    mdhd.push_u32_be(total_samples)
+    mdhd.push_u16_be(0x55C4u16)
+    mdhd.push_u16_be(0u16)
+
+    let hdlr = std.bytes.Bytes.new()
+    hdlr.push_u32_be(0u32)
+    hdlr.push_u32_be(0u32)
+    hdlr.push_str("soun")
+    for _ in 0..12 { hdlr.push_byte(0u8) }
+    hdlr.push_byte(0u8)
+
+    let smhd = std.bytes.Bytes.new()
+    for _ in 0..8 { smhd.push_byte(0u8) }
+
+    let url = std.bytes.Bytes.new()
+    fmt_v2_mp4_box(mut url, "url ", [0u8, 0u8, 0u8, 1u8])
+    let dref_body = std.bytes.Bytes.new()
+    dref_body.push_u32_be(0u32)
+    dref_body.push_u32_be(1u32)
+    dref_body.push_bytes(url.view_of())
+    let dref = std.bytes.Bytes.new()
+    fmt_v2_mp4_box(mut dref, "dref", dref_body.view_of())
+    let dinf = std.bytes.Bytes.new()
+    fmt_v2_mp4_box(mut dinf, "dinf", dref.view_of())
+
+    let dsi = std.bytes.Bytes.new()
+    fmt_v2_mp4_desc(mut dsi, 0x05u8, asc)
+    let dcd_body = std.bytes.Bytes.new()
+    dcd_body.push_byte(0x40u8)
+    dcd_body.push_byte(0x15u8)
+    dcd_body.push_byte(0u8)
+    dcd_body.push_byte(0u8)
+    dcd_body.push_byte(0u8)
+    dcd_body.push_u32_be(0u32)
+    dcd_body.push_u32_be(0u32)
+    dcd_body.push_bytes(dsi.view_of())
+    let dcd = std.bytes.Bytes.new()
+    fmt_v2_mp4_desc(mut dcd, 0x04u8, dcd_body.view_of())
+    let es_body = std.bytes.Bytes.new()
+    es_body.push_u16_be(track_id.to_u16())
+    es_body.push_byte(0u8)
+    es_body.push_bytes(dcd.view_of())
+    let es = std.bytes.Bytes.new()
+    fmt_v2_mp4_desc(mut es, 0x03u8, es_body.view_of())
+    let esds_body = std.bytes.Bytes.new()
+    esds_body.push_u32_be(0u32)
+    esds_body.push_bytes(es.view_of())
+    let esds = std.bytes.Bytes.new()
+    fmt_v2_mp4_box(mut esds, "esds", esds_body.view_of())
+
+    let mp4a_body = std.bytes.Bytes.new()
+    for _ in 0..6 { mp4a_body.push_byte(0u8) }
+    mp4a_body.push_u16_be(1u16)
+    mp4a_body.push_u32_be(0u32)
+    mp4a_body.push_u32_be(0u32)
+    mp4a_body.push_u16_be(mp4a_channels)
+    mp4a_body.push_u16_be(16u16)
+    mp4a_body.push_u32_be(0u32)
+    mp4a_body.push_u32_be(sample_rate << 16u32)
+    mp4a_body.push_bytes(esds.view_of())
+    let mp4a = std.bytes.Bytes.new()
+    fmt_v2_mp4_box(mut mp4a, "mp4a", mp4a_body.view_of())
+    let stsd_body = std.bytes.Bytes.new()
+    stsd_body.push_u32_be(0u32)
+    stsd_body.push_u32_be(1u32)
+    stsd_body.push_bytes(mp4a.view_of())
+    let stsd = std.bytes.Bytes.new()
+    fmt_v2_mp4_box(mut stsd, "stsd", stsd_body.view_of())
+
+    let stts_body = std.bytes.Bytes.new()
+    stts_body.push_u32_be(0u32)
+    stts_body.push_u32_be(1u32)
+    stts_body.push_u32_be(count)
+    stts_body.push_u32_be(1_024u32)
+    let stts = std.bytes.Bytes.new()
+    fmt_v2_mp4_box(mut stts, "stts", stts_body.view_of())
+
+    let stsc_body = std.bytes.Bytes.new()
+    stsc_body.push_u32_be(0u32)
+    stsc_body.push_u32_be(1u32)
+    stsc_body.push_u32_be(1u32)
+    stsc_body.push_u32_be(count)
+    stsc_body.push_u32_be(1u32)
+    let stsc = std.bytes.Bytes.new()
+    fmt_v2_mp4_box(mut stsc, "stsc", stsc_body.view_of())
+
+    let stsz_body = std.bytes.Bytes.new()
+    stsz_body.push_u32_be(0u32)
+    stsz_body.push_u32_be(0u32)
+    stsz_body.push_u32_be(count)
+    for p in packets { stsz_body.push_u32_be(p.len().to_u32()) }
+    let stsz = std.bytes.Bytes.new()
+    fmt_v2_mp4_box(mut stsz, "stsz", stsz_body.view_of())
+
+    let stco_body = std.bytes.Bytes.new()
+    stco_body.push_u32_be(0u32)
+    stco_body.push_u32_be(1u32)
+    stco_body.push_u32_be(chunk_off)
+    let stco = std.bytes.Bytes.new()
+    fmt_v2_mp4_box(mut stco, "stco", stco_body.view_of())
+
+    let stbl_body = std.bytes.Bytes.new()
+    stbl_body.push_bytes(stsd.view_of())
+    stbl_body.push_bytes(stts.view_of())
+    stbl_body.push_bytes(stsc.view_of())
+    stbl_body.push_bytes(stsz.view_of())
+    stbl_body.push_bytes(stco.view_of())
+    let stbl = std.bytes.Bytes.new()
+    fmt_v2_mp4_box(mut stbl, "stbl", stbl_body.view_of())
+
+    let smhd_box = std.bytes.Bytes.new()
+    fmt_v2_mp4_box(mut smhd_box, "smhd", smhd.view_of())
+    let minf_body = std.bytes.Bytes.new()
+    minf_body.push_bytes(smhd_box.view_of())
+    minf_body.push_bytes(dinf.view_of())
+    minf_body.push_bytes(stbl.view_of())
+    let minf = std.bytes.Bytes.new()
+    fmt_v2_mp4_box(mut minf, "minf", minf_body.view_of())
+
+    let mdhd_box = std.bytes.Bytes.new()
+    fmt_v2_mp4_box(mut mdhd_box, "mdhd", mdhd.view_of())
+    let hdlr_box = std.bytes.Bytes.new()
+    fmt_v2_mp4_box(mut hdlr_box, "hdlr", hdlr.view_of())
+    let mdia_body = std.bytes.Bytes.new()
+    mdia_body.push_bytes(mdhd_box.view_of())
+    mdia_body.push_bytes(hdlr_box.view_of())
+    mdia_body.push_bytes(minf.view_of())
+    let mdia = std.bytes.Bytes.new()
+    fmt_v2_mp4_box(mut mdia, "mdia", mdia_body.view_of())
+
+    let tkhd_box = std.bytes.Bytes.new()
+    fmt_v2_mp4_box(mut tkhd_box, "tkhd", tkhd.view_of())
+    let trak_body = std.bytes.Bytes.new()
+    trak_body.push_bytes(tkhd_box.view_of())
+    trak_body.push_bytes(mdia.view_of())
+    let trak = std.bytes.Bytes.new()
+    fmt_v2_mp4_box(mut trak, "trak", trak_body.view_of())
+    trak
+}
+
+priv fn fmt_v3_build_mp4_asc6_fallback(src_mp4: str) -> Vec<u8> needs { std.sys.Fs } fails {
+    std.sys.IoError, bobine.demux.DemuxError,
+} {
+    let raw = std.sys.Fs.read(src_mp4)?
+    let audio_priv: Vec<u8> = []
+    let packets: Vec<Vec<u8>> = []
+    let sample_rate: u32 = 48_000u32
+    provide { bobine.io.MediaReader.Memory(raw) } {
+        let d = bobine.demux.Mp4Demuxer.open(bobine.demux.DemuxLimits {})?
+        let .Some(anum) = bobine.demux.Mp4Demuxer.primary_audio_track(d) else {
+            fail bobine.demux.DemuxError.MissingTracks
+        }
+        for t in bobine.demux.Mp4Demuxer.tracks(d) {
+            if t.track_number == anum {
+                audio_priv = t.codec_private.clone()
+                if t.audio is .Some(a) {
+                    sample_rate = a.sample_rate.to_u32()
+                }
+            }
+        }
+        while packets.len() < 20u64 {
+            match bobine.demux.Mp4Demuxer.next_packet(mut d)? {
+                .None => break
+                .Some(pkt) => {
+                    if pkt.track_number == anum {
+                        packets.push(pkt.data.into_vec())
+                    }
+                }
+            }
+        }
+    }
+
+    let ftyp_body = std.bytes.Bytes.new()
+    ftyp_body.push_str("M4A ")
+    ftyp_body.push_u32_be(0u32)
+    ftyp_body.push_str("M4A ")
+    ftyp_body.push_str("isom")
+    let ftyp = std.bytes.Bytes.new()
+    fmt_v2_mp4_box(mut ftyp, "ftyp", ftyp_body.view_of())
+
+    let mdat_body = std.bytes.Bytes.new()
+    for p in packets { mdat_body.push_bytes(p.view_of()) }
+
+    let total_samples: u32 = packets.len().to_u32() * 1_024u32
+    let identity: [u32; 9] = [0x00010000u32, 0u32, 0u32, 0u32, 0x00010000u32, 0u32, 0u32, 0u32, 0x40000000u32]
+    let mvhd = std.bytes.Bytes.new()
+    mvhd.push_u32_be(0u32)
+    mvhd.push_u32_be(0u32)
+    mvhd.push_u32_be(0u32)
+    mvhd.push_u32_be(sample_rate)
+    mvhd.push_u32_be(total_samples)
+    mvhd.push_u32_be(0x00010000u32)
+    mvhd.push_u16_be(0x0100u16)
+    for _ in 0..10 { mvhd.push_byte(0u8) }
+    for m in identity { mvhd.push_u32_be(m) }
+    for _ in 0..24 { mvhd.push_byte(0u8) }
+    mvhd.push_u32_be(3u32)
+    let mvhd_box = std.bytes.Bytes.new()
+    fmt_v2_mp4_box(mut mvhd_box, "mvhd", mvhd.view_of())
+
+    // AAC-LC (2), 48 kHz (idx 3), channelConfiguration 6 (5.1) -> 0b00010_0011_0110_000 = 0x11B0.
+    let asc6: [u8; 2] = [0x11u8, 0xB0u8]
+    let draft_t1 = fmt_v3_make_aac_trak(1u32, sample_rate, 2u16, asc6[0u64..2u64], packets.view_of(), 0u32)
+    let draft_t2 = fmt_v3_make_aac_trak(2u32, sample_rate, 2u16, audio_priv.view_of(), packets.view_of(), 0u32)
+    let draft_moov_body = std.bytes.Bytes.new()
+    draft_moov_body.push_bytes(mvhd_box.view_of())
+    draft_moov_body.push_bytes(draft_t1.view_of())
+    draft_moov_body.push_bytes(draft_t2.view_of())
+    let draft_moov = std.bytes.Bytes.new()
+    fmt_v2_mp4_box(mut draft_moov, "moov", draft_moov_body.view_of())
+    let mdat_data_off: u32 = (ftyp.len() + draft_moov.len() + 8u64).to_u32()
+
+    let t1 = fmt_v3_make_aac_trak(1u32, sample_rate, 2u16, asc6[0u64..2u64], packets.view_of(), mdat_data_off)
+    let t2 = fmt_v3_make_aac_trak(2u32, sample_rate, 2u16, audio_priv.view_of(), packets.view_of(), mdat_data_off)
+    let moov_body = std.bytes.Bytes.new()
+    moov_body.push_bytes(mvhd_box.view_of())
+    moov_body.push_bytes(t1.view_of())
+    moov_body.push_bytes(t2.view_of())
+    let moov = std.bytes.Bytes.new()
+    fmt_v2_mp4_box(mut moov, "moov", moov_body.view_of())
+
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(ftyp.view_of())
+    out.push_bytes(moov.view_of())
+    fmt_v2_mp4_box(mut out, "mdat", mdat_body.view_of())
+    out.into_vec()
+}
+
+priv fn fmt_v3_push_trimmed_frame(
+    mut st: PlayerAudioState,
+    mut running: i64,
+    mut have_running: bool,
+    target_sample: i64,
+    mut pending_pads: Vec<i64>,
+    pcm: [f32],
+    info: bobine.codec.AudioFrameInfo,
+    mut out_pcm: Vec<f32>,
+) {
+    let frames: u64 = info.frames.to_u64()
+    let pad_ns: i64 = if pending_pads.len() > 0u64 {
+        pending_pads.remove(0u64) catch { std.NotFound { .. } => 0i64 }
+    } else {
+        0i64
+    }
+    let raw_pts_ns: i64 = info.pts_ns ?? 0i64
+    let raw_sample: i64 = player_signed_ns_to_samples_round(raw_pts_ns, info.sample_rate)
+    let start: i64 = if have_running {
+        running
+    } else {
+        player_audio_snap_pts_sample(st, raw_sample, frames, info.sample_rate)
+    }
+    running = start + frames.to_i64()
+    have_running = true
+    let back: u64 = if pad_ns > 0i64 {
+        bobine.codec.ns_to_samples_round(pad_ns.to_u64(), info.sample_rate)
+    } else {
+        0u64
+    }
+    let drop_front: u64 = if target_sample > start {
+        std.num.min(frames, (target_sample - start).to_u64())
+    } else {
+        0u64
+    }
+    let rem: u64 = frames - drop_front
+    let drop_back: u64 = std.num.min(back, rem)
+    let kept: u64 = rem - drop_back
+    for f in 0u64..kept {
+        let idx: u64 = (drop_front + f) * 2u64
+        out_pcm.push(pcm[idx])
+        out_pcm.push(pcm[idx + 1u64])
+    }
+}
+
+priv fn fmt_v3_decode_snapped_inner(
+    mut d: bobine.demux.MediaDemuxer,
+    film: PlayerFilm,
+    lib_dir: str,
+    target_ns: i64,
+    mut out_pcm: Vec<f32>,
+) needs {
+    bobine.codec.AudioDecoder, bobine.io.MediaReader,
+} fails { bobine.demux.DemuxError, bobine.codec.DecoderError } {
+    let audio_lead_skip_samples: u64 = if film.audio_codec is .Opus && film.timestamp_scale_ns > 1u64 {
+        player_opus_lead_skip_samples(film.audio_extradata.view_of(), film.audio_frame_samples)
+    } else {
+        0u64
+    }
+    let st = PlayerAudioState {
+        generation: 1u64
+        out_rate: 48_000u32
+        period_frames: 960u64
+        device_buffer_frames: 3_840u64
+        can_pause: true
+        max_queued_frames: 48_000u64
+        target_ns: target_ns
+        audio_origin_sample: film.audio_origin_sample
+        audio_frame_samples: film.audio_frame_samples
+        audio_lead_skip_samples: audio_lead_skip_samples
+        timestamp_scale_ns: film.timestamp_scale_ns
+        ring: player_replay_ring_new(1u64)
+    }
+    let target_sample: i64 = player_signed_ns_to_samples_round(target_ns, 48_000u32)
+    let running: i64 = 0i64
+    let have_running: bool = false
+    let _ = film.audio_origin_sample
+    bobine.codec.AudioDecoder.open(bobine.codec.AudioDecoderConfig {
+        codec: film.audio_codec
+        sample_rate: film.audio_sample_rate
+        channels: film.audio_channels
+        timebase_num: 1i32
+        timebase_den: 1_000_000_000i32
+        extradata: film.audio_extradata.clone()
+        lib_dir: lib_dir.clone()
+    })?
+    let pcm: Vec<f32> = Vec.filled(16_384u64, 0.0f32)
+    let pending_pads: Vec<i64> = []
+    while (bobine.demux.media_next_packet_with_preference(mut d, .PreferAudio)?) is .Some(pkt) {
+        if pkt.track_number != film.audio_track {
+            continue
+        }
+        if pkt.discard_padding_ns != 0i64 {
+            pending_pads.push(pkt.discard_padding_ns)
+        }
+        let _ = bobine.codec.AudioDecoder.send(
+            pkt.data.view_of(),
+            bobine.codec.PacketMeta { pts_ns: pkt.pts_ns, keyframe: pkt.keyframe },
+        )?
+        while (bobine.codec.AudioDecoder.receive(mut pcm)?) is .Frame { value: info } {
+            fmt_v3_push_trimmed_frame(
+                mut st, mut running, mut have_running, target_sample,
+                mut pending_pads, pcm.view_of(), info, mut out_pcm,
+            )
+        }
+    }
+    bobine.codec.AudioDecoder.drain()?
+    while (bobine.codec.AudioDecoder.receive(mut pcm)?) is .Frame { value: info } {
+        fmt_v3_push_trimmed_frame(
+            mut st, mut running, mut have_running, target_sample,
+            mut pending_pads, pcm.view_of(), info, mut out_pcm,
+        )
+    }
+    bobine.codec.AudioDecoder.close()
+}
+
+priv fn fmt_v3_decode_snapped_pcm(
+    film: PlayerFilm,
+    lib_dir: str,
+    target_ns: i64,
+    is_seek: bool,
+) -> Vec<f32> needs { std.sys.Fs, bobine.codec.FfmpegRaw } fails {
+    bobine.demux.DemuxError, bobine.codec.DecoderError, bobine.io.MediaIoError,
+} {
+    let file = bobine.io.MediaFile.open(film.path)?
+    let out_pcm: Vec<f32> = []
+    provide { bobine.io.MediaReader.File(move file) } {
+        let d = bobine.demux.MediaDemuxer.open(bobine.demux.DemuxLimits {})?
+        if is_seek {
+            let _ = bobine.demux.media_seek_to(mut d, target_ns)?
+        }
+        match film.audio_codec {
+            .Pcm { .. } => provide { bobine.codec.AudioDecoder.Pcm } {
+                fmt_v3_decode_snapped_inner(mut d, film, lib_dir, target_ns, mut out_pcm)?
+            }
+            .Flac => provide { bobine.codec.AudioDecoder.Flac } {
+                fmt_v3_decode_snapped_inner(mut d, film, lib_dir, target_ns, mut out_pcm)?
+            }
+            _ => provide { bobine.codec.AudioDecoder.Ffmpeg } {
+                fmt_v3_decode_snapped_inner(mut d, film, lib_dir, target_ns, mut out_pcm)?
+            }
+        }
+    }
+    out_pcm
+}
+
+@timeout(ms: 25000)
+test "MP4 overrides mp4a channelcount with 6-channel AudioSpecificConfig and selects stereo track 2" {
+    provide {
+        std.os.Libc, std.sys.Stdio.Null, std.sys.SystemFs,
+        std.sys.SystemEnv, std.sys.Clock.Live,
+        ui.WindowHost, std.tasks.PoolTasks,
+        std.sys.HostTelemetry.Live, bobine.codec.FfmpegRaw,
+    } {
+        let env_dir: str = player_test_env_lib_dir()
+        if env_dir.len() == 0u64 {
+            assert env_dir.len() == 0u64
+        } else {
+            let temp = std.test.TempDir.with_prefix("bobine-mp4-asc6")?
+            defer std.test.TempDir.close_quiet(move temp)
+            let path = std.path.OsPath.from_str(temp.path()).join_str("asc6.m4a")
+            let mp4_bytes = fmt_v3_build_mp4_asc6_fallback("fixtures/reference-h264-aac.mp4")?
+            provide { bobine.io.MediaReader.Memory(mp4_bytes.clone()) } {
+                let d = bobine.demux.Mp4Demuxer.open(bobine.demux.DemuxLimits {})?
+                assert bobine.demux.Mp4Demuxer.primary_audio_track(d) == .Some(2u64)
+                let ts = bobine.demux.Mp4Demuxer.tracks(d)
+                assert ts.len() == 2u64
+                assert ts[0u64].codec_id is .Unsupported
+                assert ts[0u64].audio is .Some(a) && a.channels == 6u32
+                assert ts[1u64].codec_id is .Aac
+            }
+            std.sys.Fs.write_atomic_os(path, mp4_bytes)?
+            let report = run_player_fake_headless(PlayerConfig {
+                path: path
+                ffmpeg_lib_dir: env_dir
+                private_mode: true
+                headless: true
+                play_to_end: true
+            })?
+            assert report.has_audio
+            assert report.active_audio_track == .Some(2u64)
+            assert report.reached_ended
+            assert report.audio_frames_played > 10_000u64
+        }
+    }
+}
+
+priv fn fmt_v3_assert_zero_sample_lag(seq: [f32], seek: [f32], max_sample_diff: f32) {
+    assert seq.len() == seek.len()
+    assert seq.len() >= 8u64
+    let frames: u64 = seq.len() / 2u64
+    let err0: f64 = 0.0
+    let err_m1: f64 = 0.0
+    let err_p1: f64 = 0.0
+    for f in 1u64..(frames - 1u64) {
+        let sl: f32 = seq[f * 2u64]
+        let sr: f32 = seq[f * 2u64 + 1u64]
+        let kl: f32 = seek[f * 2u64]
+        let kr: f32 = seek[f * 2u64 + 1u64]
+        let dl: f32 = if sl > kl { sl - kl } else { kl - sl }
+        let dr: f32 = if sr > kr { sr - kr } else { kr - sr }
+        assert dl <= max_sample_diff
+        assert dr <= max_sample_diff
+        err0 += dl.to_f64() + dr.to_f64()
+        let ml: f32 = seek[(f - 1u64) * 2u64]
+        let pl: f32 = seek[(f + 1u64) * 2u64]
+        err_m1 += (if sl > ml { sl - ml } else { ml - sl }).to_f64()
+        err_p1 += (if sl > pl { sl - pl } else { pl - sl }).to_f64()
+    }
+    assert err0 * 10.0 < err_m1
+    assert err0 * 10.0 < err_p1
+}
+
+@timeout(ms: 25000)
+test "live MKV PCM and WebM Opus seeks snap onto exact 48 kHz sample grid with zero PCM offset" {
+    provide {
+        std.os.Libc, std.sys.Stdio.Null, std.sys.SystemFs,
+        std.sys.SystemEnv, std.sys.Random.Fixed, std.sys.Clock.Live,
+        ui.WindowHost, std.tasks.PoolTasks,
+        std.sys.HostTelemetry.Live, bobine.codec.FfmpegRaw,
+    } {
+        let (mkv_pos, mkv_rem) = fmt_v2_seek_remaining_frames(FMT_FFV1_PCM_MKV, "", 750_000_000i64)?
+        assert mkv_pos == 72_000u64
+        assert mkv_rem == 36_000u64
+
+        let mkv_film = player_probe_film(std.path.OsPath.from_str(FMT_FFV1_PCM_MKV), "")?
+        assert mkv_film.audio_frame_samples == 1_024u64
+        let mkv_seq = fmt_v3_decode_snapped_pcm(mkv_film, "", 750_000_000i64, false)?
+        let mkv_seek = fmt_v3_decode_snapped_pcm(mkv_film, "", 750_000_000i64, true)?
+        assert mkv_seq.len() == 36_000u64 * 2u64
+        assert mkv_seek.len() == mkv_seq.len()
+        for i in 0u64..mkv_seq.len() { assert mkv_seq[i] == mkv_seek[i] }
+
+        let env_dir: str = player_test_env_lib_dir()
+        if env_dir.len() > 0u64 {
+            let vp9_film = player_probe_film(std.path.OsPath.from_str(FMT_VP9_OPUS_WEBM), env_dir)?
+            assert vp9_film.audio_frame_samples == 960u64
+            let orig: i64 = vp9_film.audio_origin_sample ?? -999_999i64
+            assert orig == -312i64
+            assert vp9_film.timestamp_scale_ns == 1_000_000u64
+            let vp9_seq = fmt_v3_decode_snapped_pcm(vp9_film, env_dir, 1_425_000_000i64, false)?
+            let vp9_seek = fmt_v3_decode_snapped_pcm(vp9_film, env_dir, 1_425_000_000i64, true)?
+            assert vp9_seq.len() == 3_600u64 * 2u64
+            // Lossy Opus converges within ~1 LSB of s16 after preroll; verify exact 0-sample lag.
+            fmt_v3_assert_zero_sample_lag(vp9_seq.view_of(), vp9_seek.view_of(), 0.001f32)
+
+            let (vp9_pos, vp9_rem) = fmt_v2_seek_remaining_frames(FMT_VP9_OPUS_WEBM, env_dir, 1_425_000_000i64)?
+            assert vp9_pos == 72_000u64
+            assert vp9_rem == 3_600u64
+
+            let (av1_pos, av1_rem) = fmt_v2_seek_remaining_frames(FMT_AV1_OPUS_WEBM, env_dir, 1_425_000_000i64)?
+            assert av1_pos == 72_000u64
+            assert av1_rem == 3_600u64
+
+            let av1_film = player_probe_film(std.path.OsPath.from_str(FMT_AV1_OPUS_WEBM), env_dir)?
+            assert av1_film.audio_frame_samples == 960u64
+            let av1_seq = fmt_v3_decode_snapped_pcm(av1_film, env_dir, 1_425_000_000i64, false)?
+            let av1_seek = fmt_v3_decode_snapped_pcm(av1_film, env_dir, 1_425_000_000i64, true)?
+            assert av1_seq.len() == 3_600u64 * 2u64
+            fmt_v3_assert_zero_sample_lag(av1_seq.view_of(), av1_seek.view_of(), 0.001f32)
+
+            // Standalone sample-accurate containers remain exact.
+            let wav_target_ns: i64 = (4_097i64 * 1_000_000_000i64 + 24_000i64) / 48_000i64
+            let (wav_pos, wav_rem) = fmt_v2_seek_remaining_frames(
+                "fixtures/reference-pcm16-stereo.wav",
+                "",
+                wav_target_ns,
+            )?
+            assert wav_rem == 72_000u64 - 4_097u64
+            assert wav_pos == 71_999u64
+
+            let (flac_pos, flac_rem) = fmt_v2_seek_remaining_frames(
+                "fixtures/reference-16bit-stereo.flac",
+                "",
+                750_000_000i64,
+            )?
+            assert flac_pos == 72_000u64
+            assert flac_rem == 36_000u64
+
+            let (opus_pos, opus_rem) = fmt_v2_seek_remaining_frames(FMT_STEREO_OPUS, env_dir, 1_425_000_000i64)?
+            assert opus_pos == 72_000u64
+            assert opus_rem == 3_600u64
+
+            let (ogg_pos, ogg_rem) = fmt_v2_seek_remaining_frames(FMT_STEREO_OGG, env_dir, 1_425_000_000i64)?
+            assert ogg_pos == 72_000u64
+            assert ogg_rem == 3_600u64
+
+            let (mp3_pos, mp3_rem) = fmt_v2_seek_remaining_frames(FMT_STEREO_MP3, env_dir, 750_000_000i64)?
+            assert mp3_pos == 72_000u64
+            assert mp3_rem == 36_000u64
+        }
+    }
+}
+
+@timeout(ms: 25000)
+test "WebM 2.5ms Opus snaps onto exact 120-sample grid and handles pre_skip larger than packet" {
+    // Unit-check pre_skip=312 > pkt_samples=120 -> lead_skip=72, origin=-72, trimmed 48-sample frame.
+    let head = std.bytes.Bytes.new()
+    head.push_str("OpusHead")
+    head.push_byte(1u8)
+    head.push_byte(2u8)
+    head.push_u16_le(312u16)
+    head.push_u32_le(48_000u32)
+    head.push_u16_le(0u16)
+    head.push_byte(0u8)
+    let head_vec = head.into_vec()
+    let grid: u64 = player_audio_grid_samples(.Opus, 48u32, .Webm, 1_000_000u64, head_vec.view_of(), 120u64)
+    assert grid == 120u64
+    assert player_opus_lead_skip_samples(head_vec.view_of(), grid) == 72u64
+    let origin = player_probe_audio_origin(
+        PlayerProbeDecoded {
+            audio_first_pts_ns: .Some(0i64)
+            audio_first_frames: 48u32
+            audio_decoded_rate: 48_000u32
+            audio_first_pkt_samples: 120u64
+        },
+        .Opus,
+        .Webm,
+        1_000_000u64,
+        head_vec.view_of(),
+    )
+    assert origin == .Some(-72i64)
+    let origin_pkt0 = player_probe_audio_origin(
+        PlayerProbeDecoded {
+            audio_first_pts_ns: .Some(500_000i64)
+            audio_first_frames: 48u32
+            audio_decoded_rate: 48_000u32
+            audio_first_pkt_samples: 120u64
+            audio_first_pkt_pts_ns: .Some(-6_500_000i64)
+        },
+        .Opus,
+        .Webm,
+        1_000_000u64,
+        head_vec.view_of(),
+    )
+    assert origin_pkt0 == .Some(-72i64)
+    let snap_st = PlayerAudioState {
+        generation: 1u64
+        out_rate: 48_000u32
+        period_frames: 960u64
+        device_buffer_frames: 3_840u64
+        can_pause: true
+        max_queued_frames: 48_000u64
+        audio_origin_sample: origin
+        audio_frame_samples: 120u64
+        audio_lead_skip_samples: 72u64
+        timestamp_scale_ns: 1_000_000u64
+        ring: player_replay_ring_new(1u64)
+    }
+    assert player_audio_snap_pts_sample(snap_st, 24i64, 48u64, 48_000u32) == 0i64
+    assert player_audio_snap_pts_sample(snap_st, 170i64, 120u64, 48_000u32) == 168i64
+
+    provide {
+        std.os.Libc, std.sys.Stdio.Null, std.sys.SystemFs,
+        std.sys.SystemEnv, std.sys.Random.Fixed, std.sys.Clock.Live,
+        ui.WindowHost, std.tasks.PoolTasks,
+        std.sys.HostTelemetry.Live, bobine.codec.FfmpegRaw,
+    } {
+        let env_dir: str = player_test_env_lib_dir()
+        if env_dir.len() > 0u64 {
+            let opus25_str: str = "fixtures/reference-vp9-opus25.webm"
+            let opus25_path = std.path.OsPath.from_str(opus25_str)
+            let film = player_probe_film(opus25_path, env_dir)?
+            assert film.audio_frame_samples == 120u64
+            let seq = fmt_v3_decode_snapped_pcm(film, env_dir, 1_425_000_000i64, false)?
+            let seek = fmt_v3_decode_snapped_pcm(film, env_dir, 1_425_000_000i64, true)?
+            assert seq.len() == 3_600u64 * 2u64
+            fmt_v3_assert_zero_sample_lag(seq.view_of(), seek.view_of(), 0.001f32)
+            let (pos, rem) = fmt_v2_seek_remaining_frames(opus25_str, env_dir, 1_425_000_000i64)?
+            assert pos == 72_000u64
+            assert rem == 3_600u64
+        }
+    }
+}
+
+@timeout(ms: 25000)
+test "player probe rejects Ogg Vorbis and Opus files missing first audio page" {
+    provide {
+        std.os.Libc, std.sys.Stdio.Null, std.sys.SystemFs,
+        std.sys.SystemEnv, std.sys.Random.Fixed, std.sys.Clock.Live,
+        ui.WindowHost, std.tasks.PoolTasks,
+        std.sys.HostTelemetry.Live, bobine.codec.FfmpegRaw,
+    } {
+        let env_dir: str = player_test_env_lib_dir()
+        if env_dir.len() > 0u64 {
+            let temp = std.test.TempDir.with_prefix("bobine-ogg-missing-first")?
+            defer std.test.TempDir.close_quiet(move temp)
+            for name in ["ogg", "opus"] {
+                let src: str = if name == "ogg" { FMT_STEREO_OGG } else { FMT_STEREO_OPUS }
+                let raw = std.sys.Fs.read(src)?
+                let data_off: u64 = 0u64
+                provide { bobine.io.MediaReader.Memory(raw.clone()) } {
+                    let d = bobine.demux.OggDemuxer.open(bobine.demux.DemuxLimits {})?
+                    data_off = d.data_offset
+                }
+                let pos: u64 = 0u64
+                let first_len: u64 = 0u64
+                let out = std.bytes.Bytes.new()
+                while pos + 27u64 <= raw.len() {
+                    let segs: u64 = raw[pos + 26u64].to_u64()
+                    let hdr_len: u64 = 27u64 + segs
+                    let body_len: u64 = 0u64
+                    for s in 0u64..segs { body_len += raw[pos + 27u64 + s].to_u64() }
+                    let plen: u64 = hdr_len + body_len
+                    if pos == data_off && first_len == 0u64 {
+                        first_len = plen
+                    } else {
+                        out.push_bytes(raw.view_of()[pos..pos + plen])
+                    }
+                    pos += plen
+                }
+                assert first_len > 0u64
+                let p = std.path.OsPath.from_str(temp.path()).join_str("broken.$name")
+                std.sys.Fs.write_atomic_os(p, out.into_vec())?
+                let res = player_probe_film(p, env_dir)
+                assert res is .Err(.Demux { err: .InvalidElement })
+            }
+        } else {
+            assert env_dir.len() == 0u64
+        }
+    }
+}

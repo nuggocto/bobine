@@ -160,20 +160,19 @@ pub fn Mp4Demuxer.open(
     while i < d.tracks.len() {
         let kind: TrackKind = d.tracks[i].kind
         let codec: CodecId = d.tracks[i].codec_id
-        if kind is .Video && codec is .H264 && primary_video_idx is .None {
+        if kind is .Video && mp4_is_supported_video_codec(codec) && primary_video_idx is .None {
             primary_video_idx = .Some(i)
         }
         if kind is .Audio {
             audio_count += 1u64
-            if codec is .Aac && primary_audio_idx is .None {
+            if mp4_is_supported_audio_codec(codec) && primary_audio_idx is .None {
                 primary_audio_idx = .Some(i)
             }
         }
         i += 1u64
     }
-    let vid_idx = match primary_video_idx {
-        .Some(value) => value
-        .None => fail .UnsupportedCodec,
+    if primary_video_idx is .None && primary_audio_idx is .None {
+        fail .UnsupportedCodec
     }
     if audio_count > 0u64 && primary_audio_idx is .None {
         fail .UnsupportedCodec
@@ -181,16 +180,11 @@ pub fn Mp4Demuxer.open(
     if state.saw_moof || state.saw_mvex {
         fail .FragmentedNotSupported
     }
-    if d.tables[vid_idx].sample_count == 0u64 {
+    if primary_video_idx is .Some(vid_idx) && d.tables[vid_idx].sample_count == 0u64 {
         fail .MissingTracks
     }
-    match primary_audio_idx {
-        .Some(audio_idx) => {
-            if d.tables[audio_idx].sample_count == 0u64 {
-                fail .MissingTracks
-            }
-        }
-        .None => ()
+    if primary_audio_idx is .Some(audio_idx) && d.tables[audio_idx].sample_count == 0u64 {
+        fail .MissingTracks
     }
 
     let movie_timescale: u64 = state.movie_timescale.to_u64()
@@ -205,8 +199,16 @@ pub fn Mp4Demuxer.open(
     d.info.timestamp_scale_ns = scale_ns
     d.info.duration_ns = .Some(duration_ns)
 
-    d.primary_video = .Some(d.tracks[vid_idx].track_number)
-    d.video_cursor = .Some(Mp4Cursor { track_index: vid_idx, sample_index: 0u64 })
+    match primary_video_idx {
+        .Some(vid_idx) => {
+            d.primary_video = .Some(d.tracks[vid_idx].track_number)
+            d.video_cursor = .Some(Mp4Cursor { track_index: vid_idx, sample_index: 0u64 })
+        }
+        .None => {
+            d.primary_video = .None
+            d.video_cursor = .None
+        }
+    }
     match primary_audio_idx {
         .Some(audio_idx) => {
             d.primary_audio = .Some(d.tracks[audio_idx].track_number)
@@ -251,7 +253,7 @@ pub fn Mp4Demuxer.select_audio_track(
     let i: u64 = 0u64
     while i < d.tracks.len() {
         if d.tracks[i].track_number == track_number {
-            if d.tracks[i].kind is .Audio && d.tracks[i].codec_id is .Aac {
+            if d.tracks[i].kind is .Audio && mp4_is_supported_audio_codec(d.tracks[i].codec_id) {
                 new_index_opt = .Some(i)
             } else {
                 fail .InvalidTrackSelection
@@ -301,9 +303,35 @@ priv fn mp4_plan_seek(
     d: Mp4Demuxer,
     target_ns: i64,
 ) -> Mp4SeekPlan fails { DemuxError } {
-    let video_track = match d.primary_video {
-        .Some(value) => value
-        .None => fail .MissingTracks,
+    let active_audio: Option<u64> = match d.selected_audio {
+        .Some(track_number) => .Some(track_number)
+        .None => d.primary_audio,
+    }
+    let .Some(video_track) = d.primary_video else {
+        let .Some(audio_track) = active_audio else { fail .MissingTracks }
+        let .Some(audio_index) = mp4_track_index(d, audio_track) else {
+            fail .InvalidTrackSelection
+        }
+        if d.tables[audio_index].sample_count == 0u64 {
+            return Mp4SeekPlan {
+                video_cursor: .None
+                audio_cursor: .None
+                landed_ns: 0i64
+                track_number: audio_track
+            }
+        }
+        let preroll_target = std.i64.saturating_sub(target_ns, MP4_AUDIO_PREROLL_NS)
+        let audio_sample: u64 = mp4_find_sample_at_or_before(
+            d.tables[audio_index],
+            preroll_target,
+        )?
+        let landed_ns: i64 = mp4_sample_pts_ns(d.tables[audio_index], audio_sample)?
+        return Mp4SeekPlan {
+            video_cursor: .None
+            audio_cursor: .Some(Mp4Cursor { track_index: audio_index, sample_index: audio_sample })
+            landed_ns: landed_ns
+            track_number: audio_track
+        }
     }
     let video_index = match mp4_track_index(d, video_track) {
         .Some(value) => value
@@ -323,10 +351,6 @@ priv fn mp4_plan_seek(
         .None => 0i64
     }
 
-    let active_audio: Option<u64> = match d.selected_audio {
-        .Some(track_number) => .Some(track_number)
-        .None => d.primary_audio,
-    }
     let new_audio_cursor: Option<Mp4Cursor> = .None
     match active_audio {
         .Some(audio_track) => {
@@ -350,7 +374,7 @@ priv fn mp4_plan_seek(
         .None => ()
     }
     Mp4SeekPlan {
-        video_cursor: Mp4Cursor { track_index: video_index, sample_index: sync_sample }
+        video_cursor: .Some(Mp4Cursor { track_index: video_index, sample_index: sync_sample })
         audio_cursor: new_audio_cursor
         landed_ns: landed_ns
         track_number: video_track
@@ -362,7 +386,7 @@ pub fn Mp4Demuxer.seek_to(
     target_ns: i64,
 ) -> CueEntry fails { DemuxError } {
     let plan = mp4_plan_seek(d, target_ns)?
-    d.video_cursor = .Some(plan.video_cursor)
+    d.video_cursor = plan.video_cursor
     d.audio_cursor = plan.audio_cursor
     CueEntry {
         time_ticks: 0u64

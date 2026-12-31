@@ -1,0 +1,425 @@
+namespace bobine.demux
+
+pub struct AviDemuxer {
+    priv limits: DemuxLimits
+    priv info: ContainerInfo
+    priv tracks: Vec<TrackInfo>
+    priv streams: Vec<AviStreamMeta>
+    priv primary_video: Option<u64>
+    priv primary_audio: Option<u64>
+    priv selected_audio: Option<u64>
+    priv video_stream_idx: Option<u64>
+    priv audio_stream_idx: Option<u64>
+    priv movi_data_start: u64
+    priv movi_end: u64
+    priv index: Vec<AviIndexEntry>
+    priv index_pos: u64
+    priv seek_min_video_idx: u64
+    priv seek_min_audio_idx: u64
+    priv has_index: bool
+    priv scan_pos: u64
+    priv scan_list_ends: Vec<u64>
+    priv scan_video_frames: u64
+    priv scan_audio_bytes: u64
+    priv eof_video: bool
+    priv eof_audio: bool
+}
+
+pub fn AviDemuxer.open(
+    limits: DemuxLimits,
+) -> AviDemuxer needs { bobine.io.MediaReader } fails { DemuxError } {
+    let file_len: u64 = bobine.io.MediaReader.file_len()
+    if file_len < 12u64 {
+        fail .Truncated
+    }
+    let head = std.bytes.Bytes.with_capacity(12u64)
+    avi_read_exact(0u64, 12u64, mut head)?
+    let hraw: [u8] = head.view_of()
+    if std.bytes.load_u32_be(hraw, 0u64) != AVI_FOURCC_RIFF
+        || std.bytes.load_u32_be(hraw, 8u64) != AVI_FOURCC_AVI {
+        fail .UnsupportedDocType
+    }
+    let riff_size: u64 = std.bytes.load_u32_le(hraw, 4u64).to_u64()
+    let container_end: u64 = avi_checked_add(8u64, riff_size)?
+    if container_end > file_len {
+        fail .Truncated
+    }
+
+    let info = ContainerInfo { timestamp_scale_ns: 1u64, doc_type: "avi" }
+    let streams: Vec<AviStreamMeta> = []
+    let tracks: Vec<TrackInfo> = []
+    let movi_list_offset: u64 = 0u64
+    let movi_data_start: u64 = 0u64
+    let movi_end: u64 = 0u64
+    let idx1_offset: u64 = 0u64
+    let idx1_size: u64 = 0u64
+    let has_hdrl: bool = false
+    let has_movi: bool = false
+    let avih_dur_ns: Option<u64> = .None
+    let metadata_charged: u64 = 0u64
+
+    let chdr = std.bytes.Bytes.with_capacity(8u64)
+    let scratch = std.bytes.Bytes.new()
+    let pos: u64 = 12u64
+    let chunks: u64 = 0u64
+
+    while pos + 8u64 <= container_end && chunks < AVI_MAX_CHUNKS {
+        chunks += 1u64
+        avi_read_exact(pos, 8u64, mut chdr)?
+        let craw: [u8] = chdr.view_of()
+        let id: u32 = std.bytes.load_u32_be(craw, 0u64)
+        let size: u64 = std.bytes.load_u32_le(craw, 4u64).to_u64()
+        let payload_off: u64 = avi_checked_add(pos, 8u64)?
+        if size > container_end - payload_off {
+            fail .Truncated
+        }
+        if id == AVI_FOURCC_LIST && size >= 4u64 {
+            avi_check_depth(1u64, limits)?
+            avi_read_exact(payload_off, 4u64, mut scratch)?
+            let list_type: u32 = std.bytes.load_u32_be(scratch.view_of(), 0u64)
+            if list_type == AVI_FOURCC_HDRL && !has_hdrl {
+                if size > AVI_MAX_HEADER_BYTES {
+                    fail .MetadataLimitExceeded
+                }
+                avi_charge_metadata(mut metadata_charged, size, limits)?
+                avi_read_exact(payload_off + 4u64, size - 4u64, mut scratch)?
+                let (s, t, dur) = avi_parse_hdrl(scratch.view_of(), limits, 1u64)?
+                streams = s
+                tracks = t
+                avih_dur_ns = dur
+                has_hdrl = true
+            } else if list_type == AVI_FOURCC_MOVI && !has_movi {
+                movi_list_offset = payload_off
+                movi_data_start = payload_off + 4u64
+                movi_end = payload_off + size
+                has_movi = true
+            } else if list_type == AVI_FOURCC_INFO && size <= WAV_MAX_INFO_BYTES {
+                avi_charge_metadata(mut metadata_charged, size, limits)?
+                avi_read_exact(payload_off, size, mut scratch)?
+                wav_parse_info_list(scratch.view_of(), mut info)
+            }
+        } else if id == AVI_FOURCC_IDX1 && idx1_size == 0u64 {
+            if size > AVI_MAX_IDX1_BYTES {
+                fail .MetadataLimitExceeded
+            }
+            avi_charge_metadata(mut metadata_charged, size, limits)?
+            idx1_offset = payload_off
+            idx1_size = size
+        }
+        let step: u64 = size + (size & 1u64)
+        if step > container_end - payload_off {
+            break
+        }
+        pos = payload_off + step
+    }
+
+    if !has_hdrl || !has_movi || tracks.len() == 0u64 {
+        fail .MissingTracks
+    }
+
+    let primary_video: Option<u64> = .None
+    let primary_audio: Option<u64> = .None
+    let video_stream_idx: Option<u64> = .None
+    let audio_stream_idx: Option<u64> = .None
+    for i in 0u64..streams.len() {
+        if streams[i].supported {
+            if streams[i].kind is .Video && primary_video.is_none() {
+                primary_video = .Some(streams[i].track_number)
+                video_stream_idx = .Some(i)
+            } else if streams[i].kind is .Audio && primary_audio.is_none() {
+                primary_audio = .Some(streams[i].track_number)
+                audio_stream_idx = .Some(i)
+            }
+        }
+    }
+    if primary_video.is_none() && primary_audio.is_none() {
+        fail .UnsupportedCodec
+    }
+
+    let index: Vec<AviIndexEntry> = []
+    let has_index: bool = false
+    if idx1_size >= 16u64 {
+        avi_read_exact(idx1_offset, idx1_size, mut scratch)?
+        index = avi_parse_idx1(
+            scratch.view_of(),
+            movi_list_offset,
+            movi_data_start,
+            movi_end,
+            streams.view_of(),
+            limits,
+            mut metadata_charged,
+        )?
+        has_index = index.len() > 0u64
+    }
+
+    let dur_ns: Option<u64> = avih_dur_ns
+    if has_index {
+        let max_end: u64 = 0u64
+        for entry in index {
+            let end_ns: u64 = entry.pts_ns.to_u64() + entry.duration_ns
+            if end_ns > max_end {
+                max_end = end_ns
+            }
+        }
+        if max_end > 0u64 {
+            dur_ns = .Some(max_end)
+        }
+    }
+    info.duration_ns = dur_ns
+
+    AviDemuxer {
+        limits: limits
+        info: info
+        tracks: tracks
+        streams: streams
+        primary_video: primary_video
+        primary_audio: primary_audio
+        selected_audio: .None
+        video_stream_idx: video_stream_idx
+        audio_stream_idx: audio_stream_idx
+        movi_data_start: movi_data_start
+        movi_end: movi_end
+        index: index
+        index_pos: 0u64
+        seek_min_video_idx: 0u64
+        seek_min_audio_idx: 0u64
+        has_index: has_index
+        scan_pos: movi_data_start
+        scan_list_ends: []
+        scan_video_frames: 0u64
+        scan_audio_bytes: 0u64
+        eof_video: primary_video.is_none()
+        eof_audio: primary_audio.is_none()
+    }
+}
+
+pub fn AviDemuxer.info(d: AviDemuxer) -> ContainerInfo {
+    d.info.clone()
+}
+
+pub fn AviDemuxer.tracks(d: AviDemuxer) -> [TrackInfo] {
+    d.tracks.view_of()
+}
+
+pub fn AviDemuxer.primary_video_track(d: AviDemuxer) -> Option<u64> {
+    d.primary_video
+}
+
+pub fn AviDemuxer.primary_audio_track(d: AviDemuxer) -> Option<u64> {
+    match d.selected_audio {
+        .Some(t) => .Some(t)
+        .None => d.primary_audio
+    }
+}
+
+pub fn AviDemuxer.select_audio_track(mut d: AviDemuxer, track_number: u64) -> () fails { DemuxError } {
+    for i in 0u64..d.streams.len() {
+        if d.streams[i].track_number == track_number && d.streams[i].supported && d.streams[i].kind is .Audio {
+            d.selected_audio = .Some(track_number)
+            d.audio_stream_idx = .Some(i)
+            return
+        }
+    }
+    fail .InvalidTrackSelection
+}
+
+pub fn AviDemuxer.video_eof(d: AviDemuxer) -> bool {
+    d.eof_video
+}
+
+pub fn AviDemuxer.audio_eof(d: AviDemuxer) -> bool {
+    d.eof_audio
+}
+
+priv fn avi_stream_selected(d: AviDemuxer, sidx: u64) -> bool {
+    if d.video_stream_idx is .Some(v) && sidx == v {
+        return true
+    }
+    if d.audio_stream_idx is .Some(a) && sidx == a {
+        return true
+    }
+    false
+}
+
+pub fn AviDemuxer.next_packet(
+    mut d: AviDemuxer,
+) -> Option<DemuxPacket> needs { bobine.io.MediaReader } fails { DemuxError } {
+    if d.has_index {
+        while d.index_pos < d.index.len() {
+            let cur_idx: u64 = d.index_pos
+            let entry = d.index[cur_idx]
+            d.index_pos += 1u64
+            let sidx: u64 = entry.stream_idx.to_u64()
+            if !avi_stream_selected(d, sidx) {
+                continue
+            }
+            if d.video_stream_idx is .Some(v) && sidx == v && cur_idx < d.seek_min_video_idx {
+                continue
+            }
+            if d.audio_stream_idx is .Some(a) && sidx == a && cur_idx < d.seek_min_audio_idx {
+                continue
+            }
+            let data = std.bytes.Bytes.with_capacity(entry.size.to_u64())
+            if entry.size > 0u32 {
+                avi_read_exact(entry.offset, entry.size.to_u64(), mut data)?
+            }
+            if d.index_pos >= d.index.len() {
+                d.eof_video = true
+                d.eof_audio = true
+            }
+            return .Some(DemuxPacket {
+                track_number: d.streams[sidx].track_number
+                pts_ns: .Some(entry.pts_ns)
+                dts_ns: .Some(entry.pts_ns)
+                duration_ns: .Some(entry.duration_ns)
+                discard_padding_ns: 0i64
+                keyframe: entry.keyframe
+                discardable: false
+                invisible: false
+                data: data
+            })
+        }
+        d.eof_video = true
+        d.eof_audio = true
+        return .None
+    }
+
+    // Sequential fallback when idx1 is absent.
+    let chdr = std.bytes.Bytes.with_capacity(8u64)
+    while d.scan_pos + 8u64 <= d.movi_end {
+        while d.scan_list_ends.len() > 0u64
+            && d.scan_pos >= d.scan_list_ends[d.scan_list_ends.len() - 1u64] {
+            let _ = d.scan_list_ends.pop() catch { std.NotFound { .. } => 0u64 }
+        }
+        avi_read_exact(d.scan_pos, 8u64, mut chdr)?
+        let craw: [u8] = chdr.view_of()
+        let id: u32 = std.bytes.load_u32_be(craw, 0u64)
+        let size: u64 = std.bytes.load_u32_le(craw, 4u64).to_u64()
+        let payload_off: u64 = avi_checked_add(d.scan_pos, 8u64)?
+        if size > d.movi_end - payload_off {
+            fail .Truncated
+        }
+        let step: u64 = size + (size & 1u64)
+        d.scan_pos = payload_off + step
+        if id == AVI_FOURCC_LIST && size >= 4u64 {
+            let next_depth: u64 = 2u64 + d.scan_list_ends.len()
+            avi_check_depth(next_depth, d.limits)?
+            let list_end: u64 = avi_checked_add(payload_off, step)?
+            d.scan_list_ends.push(list_end)
+            d.scan_pos = payload_off + 4u64
+            continue
+        }
+        let .Some(sidx_u8) = avi_parse_stream_chunk_id(id) else { continue }
+        let sidx: u64 = sidx_u8.to_u64()
+        if sidx >= d.streams.len() || !d.streams[sidx].supported || !avi_stream_selected(d, sidx) {
+            continue
+        }
+        if size > d.limits.max_packet_bytes {
+            fail .PacketTooLarge
+        }
+        let data = std.bytes.Bytes.with_capacity(size)
+        if size > 0u64 {
+            avi_read_exact(payload_off, size, mut data)?
+        }
+        let st = d.streams[sidx]
+        let pts_ns: u64 = 0u64
+        let dur_ns: u64 = 0u64
+        if st.kind is .Video {
+            pts_ns = avi_ticks_to_ns(d.scan_video_frames, st.scale, st.rate)?
+            dur_ns = avi_ticks_to_ns(1u64, st.scale, st.rate)?
+            d.scan_video_frames += 1u64
+        } else {
+            let align: u64 = st.block_align.to_u64()
+            let samples_before: u64 = if align > 0u64 { d.scan_audio_bytes / align } else { 0u64 }
+            let samples_len: u64 = if align > 0u64 { size / align } else { 0u64 }
+            pts_ns = samples_to_ns_checked(samples_before, st.sample_rate)?
+            dur_ns = samples_to_ns_checked(samples_len, st.sample_rate)?
+            d.scan_audio_bytes += size
+        }
+        let pts_i64: i64 = avi_checked_pts_i64(pts_ns)?
+        return .Some(DemuxPacket {
+            track_number: st.track_number
+            pts_ns: .Some(pts_i64)
+            dts_ns: .Some(pts_i64)
+            duration_ns: .Some(dur_ns)
+            discard_padding_ns: 0i64
+            keyframe: true
+            discardable: false
+            invisible: false
+            data: data
+        })
+    }
+    d.eof_video = true
+    d.eof_audio = true
+    .None
+}
+
+pub fn AviDemuxer.seek_to(mut d: AviDemuxer, target_ns: i64) -> CueEntry {
+    let clamped: i64 = if target_ns <= 0i64 { 0i64 } else { target_ns }
+    if !d.has_index {
+        d.scan_pos = d.movi_data_start
+        d.scan_list_ends.clear()
+        d.scan_video_frames = 0u64
+        d.scan_audio_bytes = 0u64
+        d.seek_min_video_idx = 0u64
+        d.seek_min_audio_idx = 0u64
+        d.eof_video = d.primary_video.is_none()
+        d.eof_audio = d.primary_audio.is_none()
+        return CueEntry { time_ticks: 0u64, time_ns: 0i64, track_number: 1u64, cluster_pos: d.movi_data_start }
+    }
+
+    // Scan once to locate the latest video keyframe and audio chunk at or before target.
+    let vid_idx: Option<u64> = .None
+    let aud_idx: Option<u64> = .None
+    let first_vid: Option<u64> = .None
+    let first_aud: Option<u64> = .None
+    for i in 0u64..d.index.len() {
+        let entry = d.index[i]
+        let sidx: u64 = entry.stream_idx.to_u64()
+        if d.video_stream_idx is .Some(v) && sidx == v && entry.keyframe {
+            if first_vid.is_none() {
+                first_vid = .Some(i)
+            }
+            if entry.pts_ns <= clamped {
+                vid_idx = .Some(i)
+            }
+        }
+        if d.audio_stream_idx is .Some(a) && sidx == a {
+            if first_aud.is_none() {
+                first_aud = .Some(i)
+            }
+            if entry.pts_ns <= clamped {
+                aud_idx = .Some(i)
+            }
+        }
+    }
+
+    let min_vid: u64 = match vid_idx {
+        .Some(i) => i
+        .None => first_vid ?? 0u64
+    }
+    let min_aud: u64 = match aud_idx {
+        .Some(i) => i
+        .None => first_aud ?? 0u64
+    }
+    let start_idx: u64 = if d.video_stream_idx.is_some() && d.audio_stream_idx.is_some() {
+        std.num.min(min_vid, min_aud)
+    } else if d.video_stream_idx.is_some() {
+        min_vid
+    } else {
+        min_aud
+    }
+
+    d.index_pos = start_idx
+    d.seek_min_video_idx = min_vid
+    d.seek_min_audio_idx = min_aud
+    d.eof_video = d.primary_video.is_none() || start_idx >= d.index.len()
+    d.eof_audio = d.primary_audio.is_none() || start_idx >= d.index.len()
+    let landed = d.index[start_idx]
+    CueEntry {
+        time_ticks: 0u64
+        time_ns: landed.pts_ns
+        track_number: d.streams[landed.stream_idx.to_u64()].track_number
+        cluster_pos: landed.offset
+    }
+}

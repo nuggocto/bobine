@@ -1,19 +1,17 @@
 namespace bobine.demux
 
 pub const MAX_COVER_ART_BYTES: u64 = 8_388_608u64
-priv const MAX_ID3V2_SKIP_BYTES: u64 = 1_048_576u64
-priv const MAGIC_MKV: u32 = 0x1A45DFA3u32
-priv const MAGIC_RIFF: u32 = 0x52494646u32
-priv const MAGIC_RF64: u32 = 0x52463634u32
-priv const MAGIC_WAVE: u32 = 0x57415645u32
-priv const MAGIC_FLAC: u32 = 0x664C6143u32
 
 @derive(Copy, Eq, Show)
 pub enum ContainerFormat {
     Mkv
+    Webm
     Mp4
     Wav
     Flac
+    Mp3
+    Ogg
+    Avi
 }
 
 pub enum MediaDemuxer {
@@ -21,6 +19,9 @@ pub enum MediaDemuxer {
     Mp4 { inner: Mp4Demuxer }
     Wav { inner: WavDemuxer }
     Flac { inner: FlacDemuxer }
+    Mp3 { inner: Mp3Demuxer }
+    Ogg { inner: OggDemuxer }
+    Avi { inner: AviDemuxer }
 }
 
 @derive(Eq, Show)
@@ -57,115 +58,29 @@ pub struct ContainerInfo {
     pub doc_type: str = ""
 }
 
-priv fn parse_id3v2_flac_offset(head: [u8], file_len: u64) -> Option<u64> {
-    if head.len() < 10u64 {
-        return .None
-    }
-    if head[0u64] != 0x49u8 || head[1u64] != 0x44u8 || head[2u64] != 0x33u8 {
-        return .None
-    }
-    let ver_major: u8 = head[3u64]
-    let ver_rev: u8 = head[4u64]
-    let flags: u8 = head[5u64]
-    if ver_major == 0xFFu8 || ver_rev == 0xFFu8 {
-        return .None
-    }
-    let s0: u8 = head[6u64]
-    let s1: u8 = head[7u64]
-    let s2: u8 = head[8u64]
-    let s3: u8 = head[9u64]
-    if s0 >= 0x80u8 || s1 >= 0x80u8 || s2 >= 0x80u8 || s3 >= 0x80u8 {
-        return .None
-    }
-    let tag_size: u64 = (s0.to_u64() << 21u64)
-        | (s1.to_u64() << 14u64)
-        | (s2.to_u64() << 7u64)
-        | s3.to_u64()
-    if tag_size > MAX_ID3V2_SKIP_BYTES {
-        return .None
-    }
-    let footer: u64 = if (flags & 0x10u8) != 0u8 { 10u64 } else { 0u64 }
-    let offset: u64 = 10u64 + tag_size + footer
-    if offset + 4u64 > file_len {
-        return .None
-    }
-    .Some(offset)
-}
-
-pub fn detect_container_format() -> ContainerFormat needs { bobine.io.MediaReader } fails { DemuxError } {
-    let file_len: u64 = bobine.io.MediaReader.file_len()
-    let want: u64 = if file_len < 12u64 { file_len } else { 12u64 }
-    let head = std.bytes.Bytes.with_capacity(want)
-    let got: u64 = bobine.io.MediaReader.read_at(0u64, want, mut head) catch {
-        err => fail .Io { err: err },
-    }
-    if got < 4u64 {
-        fail .Truncated
-    }
-    let raw: [u8] = head.view_of()
-    let first_four: u32 = std.bytes.load_u32_be(raw, 0u64)
-    if first_four == MAGIC_MKV {
-        return .Mkv
-    }
-    if first_four == MAGIC_FLAC {
-        return .Flac
-    }
-    if got >= 10u64 {
-        if parse_id3v2_flac_offset(raw, file_len) is .Some(flac_off) {
-            let probe = std.bytes.Bytes.with_capacity(4u64)
-            let pgot: u64 = bobine.io.MediaReader.read_at(flac_off, 4u64, mut probe) catch {
-                err => fail .Io { err: err },
-            }
-            if pgot == 4u64 && std.bytes.load_u32_be(probe.view_of(), 0u64) == MAGIC_FLAC {
-                return .Flac
-            }
-        }
-    }
-    if got < 8u64 {
-        fail .Truncated
-    }
-    let box_type: u32 = std.bytes.load_u32_be(raw, 4u64)
-    if box_type == MP4_FTYP {
-        return .Mp4
-    }
-    if got >= 12u64
-        && (first_four == MAGIC_RIFF || first_four == MAGIC_RF64)
-        && std.bytes.load_u32_be(raw, 8u64) == MAGIC_WAVE {
-        return .Wav
-    }
-    fail .UnsupportedDocType
-}
-
 pub fn MediaDemuxer.open(
     limits: DemuxLimits,
 ) -> MediaDemuxer needs { bobine.io.MediaReader } fails { DemuxError } {
-    let format = detect_container_format()?
-    match format {
-        .Mkv => {
-            let inner = MkvDemuxer.open(limits)?
-            .Mkv { inner: inner }
-        }
-        .Mp4 => {
-            let inner = Mp4Demuxer.open(limits)?
-            .Mp4 { inner: inner }
-        }
-        .Wav => {
-            let inner = WavDemuxer.open(limits)?
-            .Wav { inner: inner }
-        }
-        .Flac => {
-            let inner = FlacDemuxer.open(limits)?
-            .Flac { inner: inner }
-        }
+    match detect_container_format()? {
+        .Mkv | .Webm => .Mkv { inner: MkvDemuxer.open(limits)? }
+        .Mp4 => .Mp4 { inner: Mp4Demuxer.open(limits)? }
+        .Wav => .Wav { inner: WavDemuxer.open(limits)? }
+        .Flac => .Flac { inner: FlacDemuxer.open(limits)? }
+        .Mp3 => .Mp3 { inner: Mp3Demuxer.open(limits)? }
+        .Ogg => .Ogg { inner: OggDemuxer.open(limits)? }
+        .Avi => .Avi { inner: AviDemuxer.open(limits)? }
     }
 }
 
 pub fn media_format(d: MediaDemuxer) -> ContainerFormat {
     match d {
-        .Mkv { .. } => .Mkv
+        .Mkv { inner } => if mkv_doc_type(inner) == "webm" { .Webm } else { .Mkv }
         .Mp4 { .. } => .Mp4
         .Wav { .. } => .Wav
         .Flac { .. } => .Flac
+        .Mp3 { .. } => .Mp3
+        .Ogg { .. } => .Ogg
+        .Avi { .. } => .Avi
     }
 }
 
@@ -176,13 +91,16 @@ pub fn media_info(d: MediaDemuxer) -> ContainerInfo {
             ContainerInfo {
                 timestamp_scale_ns: info_value.timestamp_scale_ns
                 duration_ns: info_value.duration_ns
-                doc_type: "matroska"
+                doc_type: mkv_doc_type(inner)
                 chapters: inner.chapters.clone()
             }
         }
         .Mp4 { inner } => Mp4Demuxer.info(inner)
         .Wav { inner } => WavDemuxer.info(inner)
         .Flac { inner } => FlacDemuxer.info(inner)
+        .Mp3 { inner } => Mp3Demuxer.info(inner)
+        .Ogg { inner } => OggDemuxer.info(inner)
+        .Avi { inner } => AviDemuxer.info(inner)
     }
 }
 
@@ -190,12 +108,7 @@ pub fn media_tracks(d: MediaDemuxer) -> Vec<TrackInfo> {
     let out: Vec<TrackInfo> = []
     match d {
         .Mkv { inner } => {
-            let source = tracks(inner)
-            let i: u64 = 0u64
-            while i < source.len() {
-                out.push(source[i].clone())
-                i += 1u64
-            }
+            for t in tracks(inner) { out.push(t.clone()) }
         }
         .Mp4 { inner } => {
             let source = Mp4Demuxer.tracks(inner)
@@ -208,6 +121,11 @@ pub fn media_tracks(d: MediaDemuxer) -> Vec<TrackInfo> {
         }
         .Wav { inner } => out.push(WavDemuxer.track(inner).clone())
         .Flac { inner } => out.push(FlacDemuxer.track(inner).clone())
+        .Mp3 { inner } => out.push(Mp3Demuxer.track(inner).clone())
+        .Ogg { inner } => out.push(OggDemuxer.track(inner).clone())
+        .Avi { inner } => {
+            for t in AviDemuxer.tracks(inner) { out.push(t.clone()) }
+        }
     }
     out
 }
@@ -216,8 +134,8 @@ pub fn media_primary_video_track(d: MediaDemuxer) -> Option<u64> {
     match d {
         .Mkv { inner } => primary_video_track(inner)
         .Mp4 { inner } => Mp4Demuxer.primary_video_track(inner)
-        .Wav { .. } => .None
-        .Flac { .. } => .None
+        .Avi { inner } => AviDemuxer.primary_video_track(inner)
+        .Wav { .. } | .Flac { .. } | .Mp3 { .. } | .Ogg { .. } => .None
     }
 }
 
@@ -225,8 +143,8 @@ pub fn media_primary_audio_track(d: MediaDemuxer) -> Option<u64> {
     match d {
         .Mkv { inner } => primary_audio_track(inner)
         .Mp4 { inner } => Mp4Demuxer.primary_audio_track(inner)
-        .Wav { .. } => .Some(1u64)
-        .Flac { .. } => .Some(1u64)
+        .Avi { inner } => AviDemuxer.primary_audio_track(inner)
+        .Wav { .. } | .Flac { .. } | .Mp3 { .. } | .Ogg { .. } => .Some(1u64)
     }
 }
 
@@ -239,16 +157,8 @@ pub fn media_extract_subtitle_tracks(
             d = .Mkv { inner: inner }
             result
         }
-        .Mp4 { inner } => {
-            d = .Mp4 { inner: inner }
-            .Ok([])
-        }
-        .Wav { inner } => {
-            d = .Wav { inner: inner }
-            .Ok([])
-        }
-        .Flac { inner } => {
-            d = .Flac { inner: inner }
+        other => {
+            d = other
             .Ok([])
         }
     }
@@ -260,35 +170,22 @@ pub fn media_select_audio_track(
 ) -> () fails { DemuxError } {
     match move d {
         .Mkv { inner } => {
-            let result: Result<(), DemuxError> = try MkvDemuxer.select_audio_track(
-                mut inner,
-                track_number,
-            )
+            let result: Result<(), DemuxError> = try MkvDemuxer.select_audio_track(mut inner, track_number)
             d = .Mkv { inner: inner }
-            match result {
-                .Ok(_) => ()
-                .Err(err) => fail err
-            }
+            result?
         }
         .Mp4 { inner } => {
-            let result: Result<(), DemuxError> = try Mp4Demuxer.select_audio_track(
-                mut inner,
-                track_number,
-            )
+            let result: Result<(), DemuxError> = try Mp4Demuxer.select_audio_track(mut inner, track_number)
             d = .Mp4 { inner: inner }
-            match result {
-                .Ok(_) => ()
-                .Err(err) => fail err
-            }
+            result?
         }
-        .Wav { inner } => {
-            d = .Wav { inner: inner }
-            if track_number != 1u64 {
-                fail .InvalidTrackSelection
-            }
+        .Avi { inner } => {
+            let result: Result<(), DemuxError> = try AviDemuxer.select_audio_track(mut inner, track_number)
+            d = .Avi { inner: inner }
+            result?
         }
-        .Flac { inner } => {
-            d = .Flac { inner: inner }
+        other => {
+            d = other
             if track_number != 1u64 {
                 fail .InvalidTrackSelection
             }
@@ -304,43 +201,37 @@ pub fn media_seek_to(
         .Mkv { inner } => {
             let result: Result<CueEntry, DemuxError> = try seek_to(mut inner, target_ns)
             d = .Mkv { inner: inner }
-            match result {
-                .Ok(entry) => entry
-                .Err(err) => fail err
-            }
+            result?
         }
         .Mp4 { inner } => {
-            let result: Result<CueEntry, DemuxError> = try Mp4Demuxer.seek_to(
-                mut inner,
-                target_ns,
-            )
+            let result: Result<CueEntry, DemuxError> = try Mp4Demuxer.seek_to(mut inner, target_ns)
             d = .Mp4 { inner: inner }
-            match result {
-                .Ok(entry) => entry
-                .Err(err) => fail err
-            }
+            result?
         }
         .Wav { inner } => {
-            let result: Result<CueEntry, DemuxError> = try WavDemuxer.seek_to(
-                mut inner,
-                target_ns,
-            )
+            let result: Result<CueEntry, DemuxError> = try WavDemuxer.seek_to(mut inner, target_ns)
             d = .Wav { inner: inner }
-            match result {
-                .Ok(entry) => entry
-                .Err(err) => fail err
-            }
+            result?
         }
         .Flac { inner } => {
-            let result: Result<CueEntry, DemuxError> = try FlacDemuxer.seek_to(
-                mut inner,
-                target_ns,
-            )
+            let result: Result<CueEntry, DemuxError> = try FlacDemuxer.seek_to(mut inner, target_ns)
             d = .Flac { inner: inner }
-            match result {
-                .Ok(entry) => entry
-                .Err(err) => fail err
-            }
+            result?
+        }
+        .Mp3 { inner } => {
+            let result: Result<CueEntry, DemuxError> = try Mp3Demuxer.seek_to(mut inner, target_ns)
+            d = .Mp3 { inner: inner }
+            result?
+        }
+        .Ogg { inner } => {
+            let result: Result<CueEntry, DemuxError> = try OggDemuxer.seek_to(mut inner, target_ns)
+            d = .Ogg { inner: inner }
+            result?
+        }
+        .Avi { inner } => {
+            let entry = AviDemuxer.seek_to(mut inner, target_ns)
+            d = .Avi { inner: inner }
+            entry
         }
     }
 }
@@ -350,8 +241,8 @@ pub fn media_video_eof(d: MediaDemuxer) -> bool {
     match d {
         .Mkv { .. } => false,
         .Mp4 { inner } => mp4_video_cursor_at_eof(inner),
-        .Wav { .. } => true,
-        .Flac { .. } => true,
+        .Avi { inner } => AviDemuxer.video_eof(inner),
+        .Wav { .. } | .Flac { .. } | .Mp3 { .. } | .Ogg { .. } => true,
     }
 }
 
@@ -365,26 +256,29 @@ pub fn media_audio_eof(d: MediaDemuxer) -> bool {
         },
         .Wav { inner } => WavDemuxer.eof(inner),
         .Flac { inner } => FlacDemuxer.eof(inner),
+        .Mp3 { inner } => Mp3Demuxer.eof(inner),
+        .Ogg { inner } => OggDemuxer.eof(inner),
+        .Avi { inner } => AviDemuxer.audio_eof(inner),
     }
 }
 
 /// Reports the next pending video packet byte size when known ahead of reading.
 pub fn media_next_video_packet_bytes(d: MediaDemuxer) -> Option<u64> {
     match d {
-        .Mkv { .. } => .None,
         .Mp4 { inner } => mp4_next_video_packet_bytes(inner),
-        .Wav { .. } => .None,
-        .Flac { .. } => .None,
+        _ => .None,
     }
 }
 
 /// Reports the next pending audio packet byte size when known ahead of reading.
 pub fn media_next_audio_packet_bytes(d: MediaDemuxer) -> Option<u64> {
     match d {
-        .Mkv { .. } => .None,
         .Mp4 { inner } => mp4_next_audio_packet_bytes(inner),
         .Wav { inner } => WavDemuxer.next_packet_bytes(inner),
         .Flac { inner } => FlacDemuxer.next_packet_bytes(inner),
+        .Mp3 { inner } => Mp3Demuxer.next_packet_bytes(inner),
+        .Ogg { inner } => OggDemuxer.next_packet_bytes(inner),
+        _ => .None,
     }
 }
 
@@ -410,10 +304,7 @@ pub fn media_next_packet_with_preference(
         .Mkv { inner } => {
             let result: Result<Option<DemuxPacket>, DemuxError> = try next_packet(mut inner)
             d = .Mkv { inner: inner }
-            match result {
-                .Ok(packet) => packet
-                .Err(err) => fail err
-            }
+            result?
         }
         .Mp4 { inner } => {
             let result: Result<Option<DemuxPacket>, DemuxError> = match preference {
@@ -422,26 +313,32 @@ pub fn media_next_packet_with_preference(
                 .PreferAudio => try mp4_next_packet_mode(mut inner, .PreferAudio)
             }
             d = .Mp4 { inner: inner }
-            match result {
-                .Ok(packet) => packet
-                .Err(err) => fail err
-            }
+            result?
         }
         .Wav { inner } => {
             let result: Result<Option<DemuxPacket>, DemuxError> = try WavDemuxer.next_packet(mut inner)
             d = .Wav { inner: inner }
-            match result {
-                .Ok(packet) => packet
-                .Err(err) => fail err
-            }
+            result?
         }
         .Flac { inner } => {
             let result: Result<Option<DemuxPacket>, DemuxError> = try FlacDemuxer.next_packet(mut inner)
             d = .Flac { inner: inner }
-            match result {
-                .Ok(packet) => packet
-                .Err(err) => fail err
-            }
+            result?
+        }
+        .Mp3 { inner } => {
+            let result: Result<Option<DemuxPacket>, DemuxError> = try Mp3Demuxer.next_packet(mut inner)
+            d = .Mp3 { inner: inner }
+            result?
+        }
+        .Ogg { inner } => {
+            let result: Result<Option<DemuxPacket>, DemuxError> = try OggDemuxer.next_packet(mut inner)
+            d = .Ogg { inner: inner }
+            result?
+        }
+        .Avi { inner } => {
+            let result: Result<Option<DemuxPacket>, DemuxError> = try AviDemuxer.next_packet(mut inner)
+            d = .Avi { inner: inner }
+            result?
         }
     }
 }

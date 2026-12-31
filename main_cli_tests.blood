@@ -46,3 +46,93 @@ test "empty version-1 playlist exits cleanly in headless play-to-end mode" {
         assert run_play_cli(move opts) == 0u8
     }
 }
+
+priv fn cli_test_ogg_page(
+    header_type: u8,
+    granule: u64,
+    serial: u32,
+    seq: u32,
+    segments: [u8],
+    body: [u8],
+) -> Vec<u8> {
+    let page = std.bytes.Bytes.new()
+    page.push_str("OggS")
+    page.push_byte(0u8)
+    page.push_byte(header_type)
+    page.push_u64_le(granule)
+    page.push_u32_le(serial)
+    page.push_u32_le(seq)
+    page.push_u32_le(0u32)
+    page.push_byte(segments.len().to_u8())
+    page.push_bytes(segments)
+    page.push_bytes(body)
+    let crc: u32 = bobine.demux.ogg_page_crc32(page.view_of())
+    let raw = page.into_vec()
+    raw[22u64] = (crc & 0xFFu32).to_u8()
+    raw[23u64] = ((crc >> 8u32) & 0xFFu32).to_u8()
+    raw[24u64] = ((crc >> 16u32) & 0xFFu32).to_u8()
+    raw[25u64] = ((crc >> 24u32) & 0xFFu32).to_u8()
+    raw
+}
+
+priv fn cli_test_build_opus_5ms() -> Vec<u8> {
+    let head = std.bytes.Bytes.new()
+    head.push_str("OpusHead")
+    head.push_byte(1u8)
+    head.push_byte(2u8)
+    head.push_u16_le(312u16)
+    head.push_u32_le(48_000u32)
+    head.push_u16_le(0u16)
+    head.push_byte(0u8)
+
+    let tags = std.bytes.Bytes.new()
+    tags.push_str("OpusTags")
+    tags.push_u32_le(0u32)
+    tags.push_u32_le(0u32)
+
+    let pkt: [u8; 3] = [0xFCu8, 0xFFu8, 0xFEu8]
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(cli_test_ogg_page(0x02u8, 0u64, 42u32, 0u32, [head.len().to_u8()], head.view_of()).view_of())
+    out.push_bytes(cli_test_ogg_page(0x00u8, 0u64, 42u32, 1u32, [tags.len().to_u8()], tags.view_of()).view_of())
+    out.push_bytes(cli_test_ogg_page(0x04u8, 552u64, 42u32, 2u32, [3u8], pkt[0u64..3u64]).view_of())
+    out.into_vec()
+}
+
+test "decode-check reports exact frame counts for Opus, MP3, Vorbis, and 5ms Opus" {
+    provide {
+        std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture, bobine.codec.FfmpegRaw,
+    } {
+        let env_dir: str = match (try std.os.env("BOBINE_FFMPEG_LIB_DIR")) {
+            .Ok(v) => v
+            .Err(_) => ""
+        }
+        if env_dir.len() == 0u64 {
+            assert env_dir.len() == 0u64
+        } else {
+            let fixtures: [str; 5] = [
+                "fixtures/reference-vp9-opus.webm",
+                "fixtures/reference-av1-opus.webm",
+                "fixtures/reference-stereo.opus",
+                "fixtures/reference-stereo.mp3",
+                "fixtures/reference-stereo.ogg",
+            ]
+            for f in fixtures {
+                std.sys.Stdio.Capture.clear_stdout()
+                std.sys.Stdio.Capture.clear_stderr()
+                assert run_decode_check(std.path.OsPath.from_str(f), env_dir) == 0u8
+                let out = std.sys.Stdio.Capture.stdout_text()?
+                assert out.contains("audio_frames=72000 ")
+            }
+
+            let temp = std.test.TempDir.with_prefix("bobine-dc-opus5ms")?
+            defer std.test.TempDir.close_quiet(move temp)
+            let short_opus = std.path.OsPath.from_str(temp.path()).join_str("short.opus")
+            std.sys.Fs.write_atomic_os(short_opus, cli_test_build_opus_5ms())?
+            std.sys.Stdio.Capture.clear_stdout()
+            std.sys.Stdio.Capture.clear_stderr()
+            assert run_decode_check(short_opus, env_dir) == 0u8
+            let short_out = std.sys.Stdio.Capture.stdout_text()?
+            assert short_out.contains("audio_frames=240 ")
+        }
+    }
+}
