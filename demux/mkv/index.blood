@@ -1,5 +1,68 @@
 namespace bobine.demux
 
+priv fn validate_mkv_attachments(
+    mut d: MkvDemuxer,
+    elem_offset: u64,
+    hdr: ElementHeader,
+    parent_end: u64,
+    depth: u64,
+) -> () needs { bobine.io.MediaReader } fails { DemuxError } {
+    if d.validated_attachment_offsets.contains(elem_offset) {
+        skip_element(mut d, hdr, parent_end, depth)?
+        return
+    }
+    // Reject oversized embedded attachments by header size without buffering FileData.
+    let size = require_known_size(hdr)?
+    charge_metadata(mut d, hdr.header_len)?
+    let end = element_end(mut d, size, parent_end)?
+    while d.pos < end {
+        let child = read_child_header(mut d, end, depth + 1u64)?
+        if child.id == ID_ATTACHED_FILE {
+            let file_size = require_known_size(child)?
+            charge_metadata(mut d, child.header_len)?
+            let file_end = element_end(mut d, file_size, end)?
+            let has_file_data: bool = false
+            while d.pos < file_end {
+                let field = read_child_header(mut d, file_end, depth + 2u64)?
+                if field.id == ID_FILE_DATA {
+                    if has_file_data {
+                        fail .InvalidElement
+                    }
+                    has_file_data = true
+                    let data_size = require_known_size(field)?
+                    if data_size > MAX_ATTACHMENT_BYTES {
+                        fail .MetadataLimitExceeded
+                    }
+                    let next_total = std.u64.checked_add(
+                        d.attachment_bytes_total,
+                        data_size,
+                    ) catch {
+                        std.Overflow { .. } => fail .MetadataLimitExceeded,
+                    }
+                    if next_total > MAX_TOTAL_ATTACHMENT_BYTES {
+                        fail .MetadataLimitExceeded
+                    }
+                    d.attachment_bytes_total = next_total
+                } else if field.id == ID_ATTACHED_FILE || field.id == ID_ATTACHMENTS {
+                    fail .InvalidElement
+                }
+                charge_metadata(mut d, field.header_len)?
+                skip_element(mut d, field, file_end, depth + 2u64)?
+            }
+        } else if child.id == ID_FILE_DATA || child.id == ID_ATTACHMENTS {
+            fail .InvalidElement
+        } else {
+            charge_metadata(mut d, child.header_len)?
+            skip_element(mut d, child, end, depth + 1u64)?
+        }
+    }
+    if d.validated_attachment_offsets.len() >= MAX_VALIDATED_ATTACHMENTS {
+        fail .MetadataLimitExceeded
+    }
+    charge_metadata(mut d, std.mem.size_of<u64>())?
+    d.validated_attachment_offsets.push(elem_offset)
+}
+
 priv fn scan_segment_top_level(
     mut d: MkvDemuxer,
     mut state: OpenState,
@@ -44,7 +107,9 @@ priv fn scan_segment_top_level(
                 charge_metadata(mut d, hdr.header_len)?
                 skip_element(mut d, hdr, d.segment_end, 2u64)?
             }
-        } else if hdr.id == ID_TAGS || hdr.id == ID_CHAPTERS || hdr.id == ID_ATTACHMENTS
+        } else if hdr.id == ID_ATTACHMENTS {
+            validate_mkv_attachments(mut d, item_offset, hdr, d.segment_end, 2u64)?
+        } else if hdr.id == ID_TAGS || hdr.id == ID_CHAPTERS
             || hdr.id == ID_VOID || hdr.id == ID_CRC32 {
             if hdr.id == ID_CHAPTERS { d.chapter_offset = .Some(item_offset) }
             charge_metadata(mut d, hdr.header_len)?
@@ -57,7 +122,7 @@ priv fn scan_segment_top_level(
 }
 
 priv fn is_seekable_metadata_id(id: u32) -> bool {
-    id == ID_INFO || id == ID_TRACKS || id == ID_CUES
+    id == ID_INFO || id == ID_TRACKS || id == ID_CUES || id == ID_ATTACHMENTS
 }
 
 priv fn find_head_index(state: OpenState, offset: u64) -> Option<u64> {
@@ -180,14 +245,17 @@ priv fn process_seek_targets(
             if !allowed {
                 continue
             }
-            if state.jumps >= d.limits.max_seek_jumps {
-                fail .SeekLimitExceeded
-            }
             let absolute = std.u64.checked_add(d.segment_data_offset, target.position) catch {
                 std.Overflow { .. } => fail .OutOfBounds,
             }
             if absolute >= d.segment_end {
                 fail .OutOfBounds
+            }
+            if target.id == ID_ATTACHMENTS && d.validated_attachment_offsets.contains(absolute) {
+                continue
+            }
+            if state.jumps >= d.limits.max_seek_jumps {
+                fail .SeekLimitExceeded
             }
             state.jumps += 1u64
             d.pos = absolute
@@ -206,6 +274,8 @@ priv fn process_seek_targets(
             } else if target.id == ID_CUES {
                 parse_cues(mut d, hdr, d.segment_end, 2u64)?
                 state.cues_present = true
+            } else if target.id == ID_ATTACHMENTS {
+                validate_mkv_attachments(mut d, absolute, hdr, d.segment_end, 2u64)?
             } else if target.id == ID_CLUSTER {
                 d.first_cluster_offset = .Some(absolute)
             }

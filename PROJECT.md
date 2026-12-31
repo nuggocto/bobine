@@ -721,7 +721,7 @@ private sessions leave saved state unchanged.
       and VLC. Publish the machine configuration and observed results.
 - [x] Stress-test suspend/resume, display switches, headphone unplugs,
       and repeated open/close cycles.
-- [ ] Run the full `0.1.0` compatibility matrix and publish failures.
+- [x] Run the full `0.1.0` compatibility matrix and publish failures.
 - [ ] Use Bobine as my only player for two weeks, logging and fixing
       every failure within the supported set.
 

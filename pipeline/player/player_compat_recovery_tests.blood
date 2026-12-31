@@ -1,0 +1,574 @@
+namespace bobine.pipeline
+
+priv layer std.sys.Fs.CmFailEnospc: std.sys.Fs needs { std.sys.Fs } {
+    fn write(_p: str, _b: std.Vec<u8>) fails { std.sys.IoError } {
+        fail std.sys.io(.Other { code: std.os.ENOSPC }, "disk full")
+    }
+    fn write_os(_p: std.path.OsPath, _b: std.Vec<u8>) fails { std.sys.IoError } {
+        fail std.sys.io(.Other { code: std.os.ENOSPC }, "disk full")
+    }
+    fn write_all(_fd: std.os.Fd, _b: [u8]) fails { std.sys.IoError } {
+        fail std.sys.io(.Other { code: std.os.ENOSPC }, "disk full")
+    }
+    fn write_at(_fd: std.os.Fd, _at: u64, _b: [u8]) -> u64 fails { std.sys.IoError } {
+        fail std.sys.io(.Other { code: std.os.ENOSPC }, "disk full")
+    }
+    fn truncate(_fd: std.os.Fd, _len: u64) fails { std.sys.IoError } {
+        fail std.sys.io(.Other { code: std.os.ENOSPC }, "disk full")
+    }
+    fn sync(_fd: std.os.Fd, _how: std.os.SyncMode) fails { std.sys.IoError } {
+        fail std.sys.io(.Other { code: std.os.ENOSPC }, "disk full")
+    }
+    ..
+}
+
+priv fn cr_make_att_seek_head(att_pos: u64) -> std.bytes.Bytes {
+    let pos_body = std.bytes.Bytes.new()
+    cm_push_be(mut pos_body, att_pos, 8u64)
+    let entry = std.bytes.Bytes.new()
+    entry.push_bytes(cm_uint_elem(0x53ABu32, 0x1941A469u64).view_of())
+    entry.push_bytes(cm_elem(0x53ACu32, pos_body.view_of()).view_of())
+    let seek = cm_elem(0x4DBBu32, entry.view_of())
+    cm_elem(0x114D9B74u32, seek.view_of())
+}
+
+priv fn cr_write_sparse_ffv1_multi_audio_mkv(
+    path: std.path.OsPath,
+    att_sizes: [u64],
+    index_in_seek_head: bool,
+) needs { std.sys.Fs } fails { std.sys.IoError, ffv1.Error } {
+    let size = ffv1.Size { width: 32u64, height: 32u64 }
+    let opts = ffv1.EncoderOptions { format: .Yuv420p, cols: 2u64, rows: 2u64, crc: true, gop: 1u64 }
+    let enc = ffv1.Encoder.new(size, opts)?
+    let ffv1_priv = ffv1.Encoder.configuration(enc)
+    let yuv: Vec<u8> = Vec.filled(32u64 * 32u64 + 2u64 * 16u64 * 16u64, 16u8)
+    let ffv1_pkt = ffv1.Encoder.encode(mut enc, yuv.view_of())?
+    let pcm_pkt: Vec<u8> = Vec.filled(960u64 * 4u64, 0u8)
+
+    let ebml = cm_default_ebml()
+    let info = cm_default_info()
+
+    let vid_info = std.bytes.Bytes.new()
+    fmt_v2_ebml_uint(mut vid_info, [0xB0u8], 32u64)
+    fmt_v2_ebml_uint(mut vid_info, [0xBAu8], 32u64)
+    let t1 = std.bytes.Bytes.new()
+    fmt_v2_ebml_uint(mut t1, [0xD7u8], 1u64)
+    fmt_v2_ebml_uint(mut t1, [0x83u8], 1u64)
+    fmt_v2_ebml_elem(mut t1, [0x86u8], b"V_FFV1")
+    fmt_v2_ebml_elem(mut t1, [0x63u8, 0xA2u8], ffv1_priv.view_of())
+    fmt_v2_ebml_elem(mut t1, [0xE0u8], vid_info.view_of())
+
+    let aud_info = std.bytes.Bytes.new()
+    fmt_v2_ebml_f64(mut aud_info, [0xB5u8], 0x40E7700000000000u64)
+    fmt_v2_ebml_uint(mut aud_info, [0x9Fu8], 2u64)
+    fmt_v2_ebml_uint(mut aud_info, [0x62u8, 0x64u8], 16u64)
+
+    let t2 = std.bytes.Bytes.new()
+    fmt_v2_ebml_uint(mut t2, [0xD7u8], 2u64)
+    fmt_v2_ebml_uint(mut t2, [0x83u8], 2u64)
+    fmt_v2_ebml_elem(mut t2, [0x22u8, 0xB5u8, 0x9Cu8], b"eng")
+    fmt_v2_ebml_elem(mut t2, [0x86u8], b"A_PCM/INT/LIT")
+    fmt_v2_ebml_elem(mut t2, [0xE1u8], aud_info.view_of())
+
+    let t3 = std.bytes.Bytes.new()
+    fmt_v2_ebml_uint(mut t3, [0xD7u8], 3u64)
+    fmt_v2_ebml_uint(mut t3, [0x83u8], 2u64)
+    fmt_v2_ebml_elem(mut t3, [0x22u8, 0xB5u8, 0x9Cu8], b"jpn")
+    fmt_v2_ebml_elem(mut t3, [0x86u8], b"A_PCM/INT/LIT")
+    fmt_v2_ebml_elem(mut t3, [0xE1u8], aud_info.view_of())
+
+    let tracks_body = std.bytes.Bytes.new()
+    fmt_v2_ebml_elem(mut tracks_body, [0xAEu8], t1.view_of())
+    fmt_v2_ebml_elem(mut tracks_body, [0xAEu8], t2.view_of())
+    fmt_v2_ebml_elem(mut tracks_body, [0xAEu8], t3.view_of())
+    let tracks = cm_elem(0x1654AE6Bu32, tracks_body.view_of())
+
+    let c0_body = std.bytes.Bytes.new()
+    fmt_v2_ebml_uint(mut c0_body, [0xE7u8], 0u64)
+    fmt_v2_ebml_simple_block(mut c0_body, 1u8, 0i16, ffv1_pkt.view_of())
+    let cluster0 = cm_elem(0x1F43B675u32, c0_body.view_of())
+
+    // Both audio tracks sit after the attachment block so primary and extra probes both cross it.
+    let c1_body = std.bytes.Bytes.new()
+    fmt_v2_ebml_uint(mut c1_body, [0xE7u8], 40u64)
+    fmt_v2_ebml_simple_block(mut c1_body, 2u8, 0i16, pcm_pkt.view_of())
+    fmt_v2_ebml_simple_block(mut c1_body, 3u8, 0i16, pcm_pkt.view_of())
+    let cluster1 = cm_elem(0x1F43B675u32, c1_body.view_of())
+
+    let att_inner_len: u64 = 0u64
+    for sz in att_sizes {
+        att_inner_len += 10u64 + 10u64 + sz
+    }
+    let att_hdr = cm_elem_len(0x1941A469u32, att_inner_len)
+    let att_total_len = att_hdr.len() + att_inner_len
+
+    let sh_len: u64 = if index_in_seek_head { cr_make_att_seek_head(0u64).len() } else { 0u64 }
+    let cues_draft = fmt_v2_make_cues(0u64)
+    let cluster0_pos = sh_len + info.len() + tracks.len() + cues_draft.len()
+    let att_pos = cluster0_pos + cluster0.len()
+    let cues = fmt_v2_make_cues(cluster0_pos)
+    let seg_len = sh_len + info.len() + tracks.len() + cues.len()
+        + cluster0.len() + att_total_len + cluster1.len()
+
+    let fd = std.sys.Fs.open_mode_os(path, .ReadWriteCreateTrunc, 0o600u32)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let pos: u64 = 0u64
+    let _ = std.sys.Fs.write_at(fd, pos, ebml.view_of())?
+    pos += ebml.len()
+    let seg_hdr = cm_elem_len(0x18538067u32, seg_len)
+    let _ = std.sys.Fs.write_at(fd, pos, seg_hdr.view_of())?
+    pos += seg_hdr.len()
+    if index_in_seek_head {
+        let sh = cr_make_att_seek_head(att_pos)
+        let _ = std.sys.Fs.write_at(fd, pos, sh.view_of())?
+        pos += sh.len()
+    }
+    let _ = std.sys.Fs.write_at(fd, pos, info.view_of())?
+    pos += info.len()
+    let _ = std.sys.Fs.write_at(fd, pos, tracks.view_of())?
+    pos += tracks.len()
+    let _ = std.sys.Fs.write_at(fd, pos, cues.view_of())?
+    pos += cues.len()
+    let _ = std.sys.Fs.write_at(fd, pos, cluster0.view_of())?
+    pos += cluster0.len()
+    let _ = std.sys.Fs.write_at(fd, pos, att_hdr.view_of())?
+    pos += att_hdr.len()
+    for sz in att_sizes {
+        let fd_hdr = cm_elem_len(0x465Cu32, sz)
+        let af_hdr = cm_elem_len(0x61A7u32, fd_hdr.len() + sz)
+        let _ = std.sys.Fs.write_at(fd, pos, af_hdr.view_of())?
+        pos += af_hdr.len()
+        let _ = std.sys.Fs.write_at(fd, pos, fd_hdr.view_of())?
+        pos += fd_hdr.len()
+        pos += sz
+    }
+    let _ = std.sys.Fs.write_at(fd, pos, cluster1.view_of())?
+    pos += cluster1.len()
+    std.sys.Fs.truncate(fd, pos)?
+}
+
+test "matrix recovery: three 11 MiB attachments between clusters survive multi-audio probe" {
+    provide {
+        std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Null,
+        std.sys.Clock.Live, std.sys.Random.Fixed, bobine.codec.FfmpegRaw,
+    } {
+        let temp = std.test.TempDir.with_prefix("bobine-cm-att-probe")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let path = std.path.OsPath.from_str(temp.path()).join_str("multi-audio-3x11.mkv")
+        let eleven: u64 = 11u64 * 1_048_576u64
+        cr_write_sparse_ffv1_multi_audio_mkv(path, [eleven, eleven, eleven], false)?
+
+        // Track 3 sits after the attachment block, so probing both audio tracks rescans it.
+        let film = player_probe_film(path, "")?
+        assert film.audio_tracks.len() == 2u64
+    }
+}
+
+test "matrix recovery: SeekHead-indexed oversized post-cluster attachment rejected by probe" {
+    provide {
+        std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Null,
+        std.sys.Clock.Live, std.sys.Random.Fixed, bobine.codec.FfmpegRaw,
+    } {
+        let temp = std.test.TempDir.with_prefix("bobine-cm-att-shprobe")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let path = std.path.OsPath.from_str(temp.path()).join_str("seekhead-over.mkv")
+        cr_write_sparse_ffv1_multi_audio_mkv(path, [16_777_217u64], true)?
+        assert cm_probe_err(path) is .Some(.Demux { err: .MetadataLimitExceeded })
+    }
+}
+
+@timeout(ms: 15000)
+test "matrix recovery: mid-playback audio loss falls back for video and fails cleanly for audio-only" {
+    provide {
+        std.os.Libc, std.sys.Stdio.Null, std.sys.SystemFs, std.sys.Random.Fixed,
+        std.sys.SystemEnv, std.sys.Clock.Live, ui.WindowHost, std.tasks.PoolTasks,
+        std.sys.HostTelemetry.Live, bobine.codec.FfmpegRaw,
+        bobine.browser.DirReader.Memory(bobine.browser.MemoryDirTree { dirs: [] }),
+    } {
+        let dir = player_test_env_lib_dir()
+        if !dir.is_empty() {
+            let wake = bobine.audio.FakeWakeState.new()
+            let wake_out = wake.share()
+            let av_res: Result<PlayerReport, PlayerError> = provide {
+                bobine.audio.AudioOutput.Fake(move wake_out),
+                bobine.audio.AudioWake.Fake(move wake),
+                bobine.mpris.MprisNull,
+            } {
+                bobine.audio.FakeAudio.reset_script()
+                bobine.audio.FakeAudio.set_realtime_pacing(true)
+                let prior_opens = bobine.audio.FakeAudio.open_count()
+                let done = std.sync.Shared.new<std.sync.WaitFlag>(std.sync.WaitFlag.new())
+                let done_w = done.share()
+                let res: Result<PlayerReport, PlayerError> = .Err(.InvalidConfig)
+                scope {
+                    let watcher = fork {
+                        loop {
+                            if bobine.audio.FakeAudio.open_count() > prior_opens
+                                && bobine.audio.FakeAudio.active_handles() > 0u64
+                                && bobine.audio.FakeAudio.position().frames_played > 0u64 {
+                                bobine.audio.FakeAudio.inject_device_lost()
+                                break
+                            }
+                            let stop = done_w.with { f => f.wait_timeout(2_000_000u64) }
+                            if stop { break }
+                        }
+                    }
+                    res = player_run(PlayerConfig {
+                        path: std.path.OsPath.from_str("fixtures/reference-h264-aac.mkv")
+                        ffmpeg_lib_dir: dir
+                        private_mode: true
+                        headless: true
+                        duration_ms: 400u64
+                    })
+                    done.with { f => f.notify_all() }
+                    let _ = watcher.join()
+                }
+                std.sync.Shared.release<std.sync.WaitFlag>(move done_w)
+                std.sync.Shared.release<std.sync.WaitFlag>(move done)
+                res
+            }
+            let av_report = av_res?
+            assert av_report.silent_fallback
+            assert av_report.frames_rendered > 0u64
+            assert !av_report.reached_ended
+        }
+
+        let wake2 = bobine.audio.FakeWakeState.new()
+        let wake2_out = wake2.share()
+        let ao_res: Result<PlayerReport, PlayerError> = provide {
+            bobine.audio.AudioOutput.Fake(move wake2_out),
+            bobine.audio.AudioWake.Fake(move wake2),
+            bobine.mpris.MprisNull,
+        } {
+            bobine.audio.FakeAudio.reset_script()
+            bobine.audio.FakeAudio.set_realtime_pacing(true)
+            let prior_opens2 = bobine.audio.FakeAudio.open_count()
+            let done2 = std.sync.Shared.new<std.sync.WaitFlag>(std.sync.WaitFlag.new())
+            let done2_w = done2.share()
+            let res2: Result<PlayerReport, PlayerError> = .Err(.InvalidConfig)
+            scope {
+                let watcher2 = fork {
+                    loop {
+                        if bobine.audio.FakeAudio.open_count() > prior_opens2
+                            && bobine.audio.FakeAudio.active_handles() > 0u64
+                            && bobine.audio.FakeAudio.position().frames_played > 0u64 {
+                            bobine.audio.FakeAudio.inject_device_lost()
+                            break
+                        }
+                        let stop2 = done2_w.with { f => f.wait_timeout(2_000_000u64) }
+                        if stop2 { break }
+                    }
+                }
+                res2 = player_run(PlayerConfig {
+                    path: std.path.OsPath.from_str("fixtures/reference-16bit-stereo.flac")
+                    private_mode: true
+                    headless: true
+                    play_to_end: true
+                })
+                done2.with { f => f.notify_all() }
+                let _ = watcher2.join()
+            }
+            std.sync.Shared.release<std.sync.WaitFlag>(move done2_w)
+            std.sync.Shared.release<std.sync.WaitFlag>(move done2)
+            res2
+        }
+        assert ao_res is .Err(.AudioUnavailable)
+    }
+}
+
+test "matrix recovery: ENOSPC leaves prefs, playlist, screenshot, and SQLite intact" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/cfg")?
+        std.sys.Fs.make_dir_all("/media")?
+        std.sys.write_text("/media/m.flac", "ok")?
+        let prefs_path = "/cfg/prefs.toml"
+        bobine.storage.prefs_save_file(prefs_path, bobine.storage.BobinePrefs { theme: .Dark }, .ReadWrite)?
+        let prefs_before = std.sys.Fs.read(prefs_path)?
+
+        let pl_path = std.path.OsPath.from_str("/cfg/q.bobine-playlist")
+        let items: Vec<bobine.queue.QueueItem> = [
+            bobine.queue.QueueItem.from_path(std.path.OsPath.from_str("/media/m.flac")),
+        ]
+        bobine.queue.save_playlist(pl_path, items.view_of())?
+        let pl_before = std.sys.Fs.read(pl_path.display_safe())?
+
+        let shot_path = std.path.OsPath.from_str("/cfg/s.png")
+        let shot_new = std.path.OsPath.from_str("/cfg/s-new.png")
+        let rgba: Vec<u8> = Vec.filled(64u64, 0xFFu8)
+        let png = bobine.media.encode_screenshot_png(rgba.view_of(), 4u32, 4u32)?
+        bobine.media.screenshot_save_png_checked(shot_path, png.view_of())?
+        let shot_before = std.sys.Fs.read(shot_path.display_safe())?
+
+        // Target a new screenshot path so the call hits ENOSPC rather than AlreadyExists.
+        provide { std.sys.Fs.CmFailEnospc } {
+            assert (try bobine.storage.prefs_save_file(prefs_path, bobine.storage.BobinePrefs { theme: .Light }, .ReadWrite)).is_err()
+            assert (try bobine.queue.save_playlist(pl_path, items.view_of())).is_err()
+            assert (try bobine.media.screenshot_save_png_checked(shot_new, png.view_of())) is .Err(.NoSpace)
+        }
+
+        assert !(std.sys.Fs.exists(shot_new.display_safe())?)
+        assert std.sys.Fs.read(prefs_path)? == prefs_before
+        assert std.sys.Fs.read(pl_path.display_safe())? == pl_before
+        assert std.sys.Fs.read(shot_path.display_safe())? == shot_before
+        assert !cm_has_tmp_file("/cfg")?
+    }
+
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Fixed, std.sys.Clock.Live } {
+        let temp = std.test.TempDir.with_prefix("bobine-cm-sql-enospc")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let profile = temp.join("profile")?
+        std.sys.Fs.make_dir_all(profile)?
+        let db_path = std.path.join(profile, "bobine.sqlite")
+        let key = std.bytes.of_str("/media/keep.mkv")
+        let seed = bobine.storage.BobineStore.open(.Persistent(db_path.clone()))?
+        let s_res = try seed.add_bookmark(key.view_of(), 1_000_000_000i64, "keep", "line")
+        bobine.storage.BobineStore.close(move seed)
+        s_res?
+
+        let store = bobine.storage.BobineStore.open(.Persistent(db_path.clone()))?
+        let w_res = provide { std.sys.Fs.CmFailEnospc } {
+            player_write_storage_edit(
+                mut store,
+                .AddBookmark(bobine.storage.BookmarkRecord {
+                    id: 0i64
+                    file_bytes: key.clone()
+                    time_ns: 2_000_000_000i64
+                    label: "drop"
+                    cue_text: "nope"
+                }),
+                profile,
+            )
+        }
+        bobine.storage.BobineStore.close(move store)
+        assert !w_res.warning.is_empty()
+
+        let reopened = bobine.storage.BobineStore.open(.Persistent(db_path))?
+        let q_res = try reopened.list_bookmarks(key.view_of())
+        bobine.storage.BobineStore.close(move reopened)
+        let rows = q_res?
+        assert rows.len() == 1u64 && rows[0u64].label == "keep"
+    }
+}
+
+test "matrix recovery: replaced file identity skips resume prompt and starts at zero" {
+    provide {
+        std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Fixed,
+        std.sys.Clock.Live, std.sys.Stdio.Null, bobine.codec.FfmpegRaw,
+        bobine.browser.DirReader.Memory(bobine.browser.MemoryDirTree { dirs: [] }),
+    } {
+        let temp = std.test.TempDir.with_prefix("bobine-cm-replace")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let profile = temp.join("profile")?
+        let flac = std.path.OsPath.from_str("fixtures/reference-16bit-stereo.flac")
+        let store = player_open_store(PlayerConfig { path: flac.clone(), config_dir: profile.clone(), data_dir: profile })?
+        defer bobine.storage.BobineStore.close(move store)
+
+        let orig = player_probe_film(flac, "")?
+        let .Some(orig_id) = orig.file_identity else { fail PlayerError.InvalidConfig }
+        let s1 = player_transport_test_state(false)
+        let _ = storage_test_restore(mut s1, mut store, move orig, false)
+        store.save_resume_point(s1.storage_file.view_of(), orig_id, 750_000_000i64, 1_500_000_000i64, 10i64)?
+
+        let swapped = player_probe_film(flac, "")?
+        swapped.file_identity = .Some(bobine.storage.FileIdentity {
+            dev: orig_id.dev
+            ino: orig_id.ino + 42u64
+            size: orig_id.size + 128u64
+            mtime_ns: orig_id.mtime_ns + 5_000_000_000i64
+        })
+        let s2 = player_transport_test_state(false)
+        let settings = player_read_film_settings(
+            mut store, s2.prefs, swapped.path, subtitle_keys(swapped.subtitles), swapped.file_identity, false,
+        )
+        let _ = player_apply_film_settings(mut s2, settings, move swapped, false)
+        assert !s2.overlays.is_open(.ResumePrompt)
+        assert s2.resume_prompt_point is .None
+        assert s2.clock.last_media_ns == 0i64
+    }
+}
+
+@timeout(ms: 15000)
+test "matrix paths and privacy: non-UTF-8 filename resumes normally and leaves private profile identical" {
+    provide {
+        std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Fixed,
+        std.sys.Clock.Live, std.sys.Stdio.Null, ui.WindowHost, std.tasks.PoolTasks,
+        std.sys.HostTelemetry.Live, bobine.codec.FfmpegRaw,
+        bobine.browser.DirReader.Memory(bobine.browser.MemoryDirTree { dirs: [] }),
+    } {
+        let dir = player_test_env_lib_dir()
+        if dir.is_empty() { return }
+        let temp = std.test.TempDir.with_prefix("bobine-cm-nonutf8")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let profile = temp.join("profile")?
+        let raw_path = std.path.OsPath.from_str(temp.path()).join(b"ep-\xff\xfe.mkv")
+        let mkv_bytes = std.sys.Fs.read("fixtures/reference-h264-aac.mkv")?
+        std.sys.Fs.write_atomic_os(raw_path, mkv_bytes)?
+
+        // Display name escapes raw bytes lossily while storage key preserves exact bytes.
+        assert !raw_path.display_safe().is_empty()
+
+        let cfg = PlayerConfig { path: raw_path.clone(), ffmpeg_lib_dir: dir.clone(), config_dir: profile.clone(), data_dir: profile.clone() }
+        let film = player_probe_film(raw_path, dir)?
+        let .Some(id) = film.file_identity else { fail PlayerError.InvalidConfig }
+        let store = player_open_store(cfg)?
+        let s1 = player_transport_test_state(false)
+        let _ = storage_test_restore(mut s1, mut store, move film, false)
+        assert !std.bytes.eq(s1.storage_file.view_of(), b"")
+        let save_res = try store.save_resume_point(s1.storage_file.view_of(), id, 1_500_000_000i64, 5_000_000_000i64, 100i64)
+        bobine.storage.BobineStore.close(move store)
+        save_res?
+
+        // Normal reopen prompts to resume and queues seek to saved position.
+        let film2 = player_probe_film(raw_path, dir)?
+        let store2 = player_open_store(cfg)?
+        let s2 = player_transport_test_state(false)
+        let settings2 = player_read_film_settings(
+            mut store2, s2.prefs, film2.path, subtitle_keys(film2.subtitles), film2.file_identity, false,
+        )
+        let _ = player_apply_film_settings(mut s2, settings2, move film2, false)
+        bobine.storage.BobineStore.close(move store2)
+        assert s2.overlays.is_open(.ResumePrompt)
+        assert s2.resume_prompt_point is .Some(rp) && rp.position_ns == 1_500_000_000i64
+        player_resume_accept(mut s2)
+        assert s2.pending_seek_abs_ns == .Some(1_500_000_000i64)
+
+        // Private reopen must suppress the resume prompt via private_mode (without skip_resume).
+        let priv_cfg = PlayerConfig {
+            path: raw_path.clone()
+            ffmpeg_lib_dir: dir.clone()
+            config_dir: profile.clone()
+            data_dir: profile.clone()
+            private_mode: true
+        }
+        let film_p = player_probe_film(raw_path, dir)?
+        let store_p = player_open_store(priv_cfg)?
+        assert store_p.is_private()
+        let s_priv = player_transport_test_state(false)
+        s_priv.private_mode = true
+        let settings_p = player_read_film_settings(
+            mut store_p, s_priv.prefs, film_p.path, subtitle_keys(film_p.subtitles), film_p.file_identity, false,
+        )
+        let _ = player_apply_film_settings(mut s_priv, settings_p, move film_p, false)
+        bobine.storage.BobineStore.close(move store_p)
+        assert !s_priv.overlays.is_open(.ResumePrompt)
+        assert s_priv.resume_prompt_point is .None
+        assert s_priv.clock.last_media_ns == 0i64
+
+        let db_path = std.path.join(profile, "bobine.sqlite")
+        let db_before = std.sys.Fs.read(db_path)?
+
+        let priv_report = run_player_fake_headless(PlayerConfig {
+            path: raw_path.clone()
+            ffmpeg_lib_dir: dir.clone()
+            config_dir: profile.clone()
+            data_dir: profile.clone()
+            private_mode: true
+            headless: true
+            duration_ms: 250u64
+        })?
+        assert priv_report.display_path == "private"
+        assert priv_report.frames_rendered > 0u64
+        assert priv_report.audio_frames_played > 0u64
+        assert (priv_report.last_shown_pts_ns ?? -1i64) >= 0i64
+        assert (priv_report.last_shown_pts_ns ?? std.i64.MAX) < 1_000_000_000i64
+        assert std.sys.Fs.read(db_path)? == db_before
+
+        let wake = bobine.audio.FakeWakeState.new()
+        let wake_out = wake.share()
+        let err_report = provide {
+            bobine.audio.AudioOutput.Fake(move wake_out),
+            bobine.audio.AudioWake.Fake(move wake),
+            bobine.mpris.MprisNull,
+        } {
+            bobine.audio.FakeAudio.set_realtime_pacing(true)
+            bobine.audio.FakeAudio.inject_device_lost()
+            player_run(PlayerConfig {
+                path: raw_path
+                ffmpeg_lib_dir: dir
+                config_dir: profile.clone()
+                data_dir: profile
+                private_mode: true
+                headless: true
+                duration_ms: 200u64
+            })
+        }
+        assert err_report.is_ok()
+        let rep = err_report?
+        assert rep.silent_fallback
+        assert std.sys.Fs.read(db_path)? == db_before
+    }
+}
+
+@timeout(ms: 15000)
+test "matrix paths and privacy: non-UTF-8 audio-only private device loss fails cleanly and preserves profile" {
+    provide {
+        std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Fixed,
+        std.sys.Clock.Live, std.sys.Stdio.Null, ui.WindowHost, std.tasks.PoolTasks,
+        std.sys.HostTelemetry.Live, bobine.codec.FfmpegRaw,
+        bobine.browser.DirReader.Memory(bobine.browser.MemoryDirTree { dirs: [] }),
+    } {
+        let temp = std.test.TempDir.with_prefix("bobine-cm-nonutf8-flac")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let profile = temp.join("profile")?
+        let raw_path = std.path.OsPath.from_str(temp.path()).join(b"ep-\xff\xfe.flac")
+        let flac_bytes = std.sys.Fs.read("fixtures/reference-16bit-stereo.flac")?
+        std.sys.Fs.write_atomic_os(raw_path, flac_bytes)?
+
+        let cfg = PlayerConfig { path: raw_path.clone(), config_dir: profile.clone(), data_dir: profile.clone() }
+        let film = player_probe_film(raw_path, "")?
+        let .Some(id) = film.file_identity else { fail PlayerError.InvalidConfig }
+        let store = player_open_store(cfg)?
+        let s1 = player_transport_test_state(false)
+        let _ = storage_test_restore(mut s1, mut store, move film, false)
+        let save_res = try store.save_resume_point(s1.storage_file.view_of(), id, 750_000_000i64, 1_500_000_000i64, 100i64)
+        bobine.storage.BobineStore.close(move store)
+        save_res?
+
+        let db_path = std.path.join(profile, "bobine.sqlite")
+        let db_before = std.sys.Fs.read(db_path)?
+
+        let wake = bobine.audio.FakeWakeState.new()
+        let wake_out = wake.share()
+        let ao_res: Result<PlayerReport, PlayerError> = provide {
+            bobine.audio.AudioOutput.Fake(move wake_out),
+            bobine.audio.AudioWake.Fake(move wake),
+            bobine.mpris.MprisNull,
+        } {
+            bobine.audio.FakeAudio.reset_script()
+            bobine.audio.FakeAudio.set_realtime_pacing(true)
+            let prior_opens = bobine.audio.FakeAudio.open_count()
+            let done = std.sync.Shared.new<std.sync.WaitFlag>(std.sync.WaitFlag.new())
+            let done_w = done.share()
+            let res: Result<PlayerReport, PlayerError> = .Err(.InvalidConfig)
+            scope {
+                let watcher = fork {
+                    loop {
+                        if bobine.audio.FakeAudio.open_count() > prior_opens
+                            && bobine.audio.FakeAudio.active_handles() > 0u64
+                            && bobine.audio.FakeAudio.position().frames_played > 0u64 {
+                            bobine.audio.FakeAudio.inject_device_lost()
+                            break
+                        }
+                        let stop = done_w.with { f => f.wait_timeout(2_000_000u64) }
+                        if stop { break }
+                    }
+                }
+                res = player_run(PlayerConfig {
+                    path: raw_path
+                    config_dir: profile.clone()
+                    data_dir: profile
+                    private_mode: true
+                    headless: true
+                    play_to_end: true
+                })
+                done.with { f => f.notify_all() }
+                let _ = watcher.join()
+            }
+            std.sync.Shared.release<std.sync.WaitFlag>(move done_w)
+            std.sync.Shared.release<std.sync.WaitFlag>(move done)
+            res
+        }
+        assert ao_res is .Err(.AudioUnavailable)
+        assert std.sys.Fs.read(db_path)? == db_before
+    }
+}

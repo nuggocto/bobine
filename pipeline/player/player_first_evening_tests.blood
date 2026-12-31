@@ -1,0 +1,426 @@
+namespace bobine.pipeline
+
+// Generates two real multi-audio (eng, jpn) + multi-subtitle (fra, jpn) MKV episodes
+// in pure Blood (FFV1 + PCM + ASS) so the acceptance flow works offline and in the Nix sandbox.
+priv fn fe_block_group(
+    mut cluster: std.bytes.Bytes,
+    track: u8,
+    rel_ts: i16,
+    duration_ms: u64,
+    payload: str,
+) {
+    let block = std.bytes.Bytes.new()
+    block.push_byte(0x80u8 | track)
+    block.push_u16_be(rel_ts.to_u16())
+    block.push_byte(0x00u8)
+    block.push_bytes(std.bytes.of_str(payload).view_of())
+    let group = std.bytes.Bytes.new()
+    fmt_v2_ebml_elem(mut group, [0xA1u8], block.view_of())
+    fmt_v2_ebml_uint(mut group, [0x9Bu8], duration_ms)
+    fmt_v2_ebml_elem(mut cluster, [0xA0u8], group.view_of())
+}
+
+priv fn fe_build_episode_mkv(
+    dir: std.path.OsPath,
+    name: str,
+    duration_f64_bits: u64,
+    fr_line: str,
+    jp_line: str,
+) -> std.path.OsPath needs { std.sys.Fs } fails { std.sys.IoError, ffv1.Error } {
+    let size = ffv1.Size { width: 32u64, height: 32u64 }
+    let opts = ffv1.EncoderOptions { format: .Yuv420p, cols: 2u64, rows: 2u64, crc: true, gop: 1u64 }
+    let enc = ffv1.Encoder.new(size, opts)?
+    let ffv1_priv = ffv1.Encoder.configuration(enc)
+    let yuv: Vec<u8> = Vec.filled(32u64 * 32u64 + 2u64 * 16u64 * 16u64, 16u8)
+    let pcm_pkt: Vec<u8> = Vec.filled(960u64 * 4u64, 0u8)
+
+    let ass_header = """
+        [Script Info]
+        ScriptType: v4.00+
+        PlayResX: 320
+        PlayResY: 180
+
+        [V4+ Styles]
+        Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+        Style: Default,Noto Sans,18,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,0,0,0,0,100,100,0,0,1,1,0,2,10,10,10,1
+
+        [Events]
+        Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+        """
+
+    let hdr = std.bytes.Bytes.new()
+    fmt_v2_ebml_elem(mut hdr, [0x42u8, 0x82u8], b"matroska")
+    fmt_v2_ebml_uint(mut hdr, [0x42u8, 0x87u8], 4u64)
+    fmt_v2_ebml_uint(mut hdr, [0x42u8, 0x85u8], 2u64)
+
+    let info = std.bytes.Bytes.new()
+    fmt_v2_ebml_uint(mut info, [0x2Au8, 0xD7u8, 0xB1u8], 1_000_000u64)
+    fmt_v2_ebml_f64(mut info, [0x44u8, 0x89u8], duration_f64_bits)
+
+    let vid_info = std.bytes.Bytes.new()
+    fmt_v2_ebml_uint(mut vid_info, [0xB0u8], 32u64)
+    fmt_v2_ebml_uint(mut vid_info, [0xBAu8], 32u64)
+    let t1 = std.bytes.Bytes.new()
+    fmt_v2_ebml_uint(mut t1, [0xD7u8], 1u64)
+    fmt_v2_ebml_uint(mut t1, [0x73u8, 0xC5u8], 1u64)
+    fmt_v2_ebml_uint(mut t1, [0x83u8], 1u64)
+    fmt_v2_ebml_uint(mut t1, [0x9Cu8], 0u64)
+    fmt_v2_ebml_elem(mut t1, [0x86u8], b"V_FFV1")
+    fmt_v2_ebml_elem(mut t1, [0x63u8, 0xA2u8], ffv1_priv.view_of())
+    fmt_v2_ebml_elem(mut t1, [0xE0u8], vid_info.view_of())
+
+    let aud_info = std.bytes.Bytes.new()
+    fmt_v2_ebml_f64(mut aud_info, [0xB5u8], 0x40E7700000000000u64)
+    fmt_v2_ebml_uint(mut aud_info, [0x9Fu8], 2u64)
+    fmt_v2_ebml_uint(mut aud_info, [0x62u8, 0x64u8], 16u64)
+
+    let t2 = std.bytes.Bytes.new()
+    fmt_v2_ebml_uint(mut t2, [0xD7u8], 2u64)
+    fmt_v2_ebml_uint(mut t2, [0x73u8, 0xC5u8], 2u64)
+    fmt_v2_ebml_uint(mut t2, [0x83u8], 2u64)
+    fmt_v2_ebml_uint(mut t2, [0x88u8], 1u64)
+    fmt_v2_ebml_uint(mut t2, [0x9Cu8], 0u64)
+    fmt_v2_ebml_elem(mut t2, [0x22u8, 0xB5u8, 0x9Cu8], b"eng")
+    fmt_v2_ebml_elem(mut t2, [0x86u8], b"A_PCM/INT/LIT")
+    fmt_v2_ebml_elem(mut t2, [0xE1u8], aud_info.view_of())
+
+    let t3 = std.bytes.Bytes.new()
+    fmt_v2_ebml_uint(mut t3, [0xD7u8], 3u64)
+    fmt_v2_ebml_uint(mut t3, [0x73u8, 0xC5u8], 3u64)
+    fmt_v2_ebml_uint(mut t3, [0x83u8], 2u64)
+    fmt_v2_ebml_uint(mut t3, [0x88u8], 0u64)
+    fmt_v2_ebml_uint(mut t3, [0x9Cu8], 0u64)
+    fmt_v2_ebml_elem(mut t3, [0x22u8, 0xB5u8, 0x9Cu8], b"jpn")
+    fmt_v2_ebml_elem(mut t3, [0x86u8], b"A_PCM/INT/LIT")
+    fmt_v2_ebml_elem(mut t3, [0xE1u8], aud_info.view_of())
+
+    let t4 = std.bytes.Bytes.new()
+    fmt_v2_ebml_uint(mut t4, [0xD7u8], 4u64)
+    fmt_v2_ebml_uint(mut t4, [0x73u8, 0xC5u8], 4u64)
+    fmt_v2_ebml_uint(mut t4, [0x83u8], 17u64)
+    fmt_v2_ebml_uint(mut t4, [0x9Cu8], 0u64)
+    fmt_v2_ebml_elem(mut t4, [0x22u8, 0xB5u8, 0x9Cu8], b"fra")
+    fmt_v2_ebml_elem(mut t4, [0x86u8], b"S_TEXT/ASS")
+    fmt_v2_ebml_elem(mut t4, [0x63u8, 0xA2u8], std.bytes.of_str(ass_header).view_of())
+
+    let t5 = std.bytes.Bytes.new()
+    fmt_v2_ebml_uint(mut t5, [0xD7u8], 5u64)
+    fmt_v2_ebml_uint(mut t5, [0x73u8, 0xC5u8], 5u64)
+    fmt_v2_ebml_uint(mut t5, [0x83u8], 17u64)
+    fmt_v2_ebml_uint(mut t5, [0x9Cu8], 0u64)
+    fmt_v2_ebml_elem(mut t5, [0x22u8, 0xB5u8, 0x9Cu8], b"jpn")
+    fmt_v2_ebml_elem(mut t5, [0x86u8], b"S_TEXT/ASS")
+    fmt_v2_ebml_elem(mut t5, [0x63u8, 0xA2u8], std.bytes.of_str(ass_header).view_of())
+
+    let tracks = std.bytes.Bytes.new()
+    fmt_v2_ebml_elem(mut tracks, [0xAEu8], t1.view_of())
+    fmt_v2_ebml_elem(mut tracks, [0xAEu8], t2.view_of())
+    fmt_v2_ebml_elem(mut tracks, [0xAEu8], t3.view_of())
+    fmt_v2_ebml_elem(mut tracks, [0xAEu8], t4.view_of())
+    fmt_v2_ebml_elem(mut tracks, [0xAEu8], t5.view_of())
+
+    let cluster = std.bytes.Bytes.new()
+    fmt_v2_ebml_uint(mut cluster, [0xE7u8], 0u64)
+    for fi in 0u64..3u64 {
+        let vid_ts: i16 = (fi * 40u64).to_i16()
+        let aud_ts: i16 = (fi * 20u64).to_i16()
+        let frame_pkt = ffv1.Encoder.encode(mut enc, yuv.view_of())?
+        fmt_v2_ebml_simple_block(mut cluster, 1u8, vid_ts, frame_pkt.view_of())
+        fmt_v2_ebml_simple_block(mut cluster, 2u8, aud_ts, pcm_pkt.view_of())
+        fmt_v2_ebml_simple_block(mut cluster, 3u8, aud_ts, pcm_pkt.view_of())
+    }
+    fe_block_group(mut cluster, 4u8, 1_500i16, 2_500u64, "0,0,Default,,0,0,0,,$fr_line")
+    fe_block_group(mut cluster, 4u8, 6_000i16, 2_500u64, "1,0,Default,,0,0,0,,Départ imminent.")
+    fe_block_group(mut cluster, 5u8, 1_500i16, 2_500u64, "0,0,Default,,0,0,0,,$jp_line")
+
+    let info_elem = std.bytes.Bytes.new()
+    fmt_v2_ebml_elem(mut info_elem, [0x15u8, 0x49u8, 0xA9u8, 0x66u8], info.view_of())
+    let tracks_elem = std.bytes.Bytes.new()
+    fmt_v2_ebml_elem(mut tracks_elem, [0x16u8, 0x54u8, 0xAEu8, 0x6Bu8], tracks.view_of())
+    let cluster_elem = std.bytes.Bytes.new()
+    fmt_v2_ebml_elem(mut cluster_elem, [0x1Fu8, 0x43u8, 0xB6u8, 0x75u8], cluster.view_of())
+
+    let draft_cues = fmt_v2_make_cues(0u64)
+    let cluster_pos: u64 = info_elem.len() + tracks_elem.len() + draft_cues.len()
+    let cues_elem = fmt_v2_make_cues(cluster_pos)
+
+    let seg = std.bytes.Bytes.new()
+    seg.push_bytes(info_elem.view_of())
+    seg.push_bytes(tracks_elem.view_of())
+    seg.push_bytes(cues_elem.view_of())
+    seg.push_bytes(cluster_elem.view_of())
+
+    let file = std.bytes.Bytes.new()
+    fmt_v2_ebml_elem(mut file, [0x1Au8, 0x45u8, 0xDFu8, 0xA3u8], hdr.view_of())
+    fmt_v2_ebml_elem(mut file, [0x18u8, 0x53u8, 0x80u8, 0x67u8], seg.view_of())
+
+    let out = dir.join_str(name)
+    std.sys.Fs.write_atomic_os(out, file.view_of())?
+    out
+}
+
+priv fn fe_key(mut scene: ui.Scene<PlayerMsg>, mut state: PlayerState, key: ui.KeyIn) {
+    scene.input_with(mut state, .Key { key, mods: ui.Mods {} }, player_controls_scene_draw, player_controls_scene_on)
+    player_controls_scene_settle(mut scene, state)
+}
+
+priv fn fe_flush(mut state: PlayerState, cfg: PlayerConfig) needs {
+    std.os.Libc, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks,
+    std.sys.Random, std.sys.Clock, bobine.browser.DirReader,
+} {
+    let storage = player_storage_new()
+    defer player_storage_release(move storage)
+    let reqs: view std.sync.Channel<PlayerStorageRequest> = storage.requests
+    let reps: view std.sync.Channel<PlayerStorageResult> = storage.replies
+    scope {
+        let worker = fork { player_storage_worker(reqs, reps, cfg) }
+        assert (try storage.replies.recv()).is_ok()
+        player_finish_saves(mut state, storage, cfg)
+        player_apply_pending_series_populate(mut state)
+        std.sync.Channel.close(storage.requests)
+        std.tasks.Task.join_ok(move worker)
+    }
+}
+
+priv fn fe_restore(mut state: PlayerState, cfg: PlayerConfig, move film: PlayerFilm) -> PlayerFilm needs {
+    std.os.Libc, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks,
+    std.sys.Random, std.sys.Clock, bobine.browser.DirReader,
+} {
+    let storage = player_storage_new()
+    defer player_storage_release(move storage)
+    let reqs: view std.sync.Channel<PlayerStorageRequest> = storage.requests
+    let reps: view std.sync.Channel<PlayerStorageResult> = storage.replies
+    let saved: Option<PlayerFilm> = .None
+    scope {
+        let worker = fork { player_storage_worker(reqs, reps, cfg) }
+        assert (try storage.replies.recv()).is_ok()
+        saved = .Some(player_restore_film(mut state, storage, move film, false))
+        std.sync.Channel.close(storage.requests)
+        std.tasks.Task.join_ok(move worker)
+    }
+    let .Some(out) = saved else {
+        assert false
+        return player_controls_test_film(std.path.OsPath.from_str(""))
+    }
+    out
+}
+
+@timeout(ms: 30000)
+test "the first evening end-to-end acceptance flow with real multi-track episodes" {
+    let wake = bobine.audio.FakeWakeState.new()
+    provide {
+        std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Null,
+        std.tasks.PoolTasks, std.sys.Random.Fixed,
+        std.sys.Clock.Live, bobine.browser.DirReader.Live, ui.WindowHost,
+        std.sys.HostTelemetry.Live, bobine.codec.FfmpegRaw,
+        bobine.audio.AudioWake.Fake(move wake),
+    } {
+        let lib_dir = ""
+        let temp = std.test.TempDir.with_prefix("bobine-e2e-evening")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = std.path.OsPath.from_str(temp.path())
+        let profile = temp.join("profile")?
+
+        let ep9 = fe_build_episode_mkv(
+            dir,
+            "Series S01E09.mkv",
+            0x4143D62000000000u64,
+            "On se retrouve sur le quai de la gare ?",
+            "駅のホームで会おう。",
+        )?
+        let ep10 = fe_build_episode_mkv(
+            dir,
+            "Series S01E10.mkv",
+            0x40C3880000000000u64,
+            "La gare est déjà calme.",
+            "駅はもう静かだ。",
+        )?
+
+        let cfg = PlayerConfig {
+            path: ep9.clone()
+            ffmpeg_lib_dir: lib_dir.clone()
+            config_dir: profile.clone()
+            data_dir: profile.clone()
+        }
+        let cmds = ui.Cmds.new<PlayerMsg>()
+        let state = player_transport_test_state(false)
+
+        // Step 1: open Episode 9 via the file browser, mark series, check next, enable auto-advance,
+        // save Japanese audio and French subtitles as series defaults, and enter fullscreen.
+        player_execute_command(mut state, .OpenFileBrowser, mut cmds)
+        let _ = player_controls_drain_modal_ops(mut state, 1)
+        state.file_browser.open_dir(dir)
+        assert state.file_browser.error_message is .None
+        let ep9_idx: Option<u64> = .None
+        for i in 0u64..state.file_browser.filtered_indices.len() {
+            let e_idx = state.file_browser.filtered_indices[i]
+            if std.bytes.eq(state.file_browser.entries[e_idx].name_bytes.view_of(), b"Series S01E09.mkv") {
+                ep9_idx = .Some(i)
+            }
+        }
+        let .Some(sel9) = ep9_idx else { assert false; return }
+        state.file_browser.selected = sel9
+        let .Some(chosen) = state.file_browser.selected_entry() else { assert false; return }
+        let opened = state.file_browser.activate_entry(dir, chosen.name_bytes, chosen.kind)
+        assert opened is .Some(p) && p.eq_bytes(ep9.view_of())
+        state.file_browser.open = false
+        state.overlays.close(.FileBrowser)
+
+        let film9 = player_probe_film(ep9, lib_dir)?
+        assert film9.audio_tracks.len() == 2u64
+        assert film9.subtitles.tracks.len() == 2u64
+        assert (film9.duration_ns ?? 0u64) >= 2_590_000_000_000u64
+
+        let jp_track: Option<u64> = .None
+        for t in film9.audio_tracks {
+            if t.language == "jpn" { jp_track = .Some(t.track_number) }
+        }
+        let fra_idx: Option<u64> = .None
+        for i in 0u64..film9.subtitles.tracks.len() {
+            if film9.subtitles.tracks[i].data.language == "fra" { fra_idx = .Some(i) }
+        }
+        let .Some(jp_num) = jp_track else { assert false; return }
+        let .Some(fra_i) = fra_idx else { assert false; return }
+
+        state.has_film = true
+        state.film_path = ep9.clone()
+        state.display_path = ep9.display_safe()
+        state.available_audio_tracks = film9.audio_tracks.clone()
+        state.queue.set_single(ep9)
+        let restored9 = fe_restore(mut state, cfg, move film9)
+        player_apply_film_metadata(mut state, restored9)
+
+        player_execute_command(mut state, .ToggleSeriesFolder, mut cmds)
+        fe_flush(mut state, cfg)
+        assert player_queue_next_preview(state) == .Some("Series S01E10.mkv")
+        player_execute_command(mut state, .ToggleAutoAdvance, mut cmds)
+        assert state.queue.auto_advance
+
+        assert player_switch_audio_track(mut state, .Some(jp_num))
+        assert state.pending_audio_track == .Some(.Track { track_number: jp_num })
+        state.active_audio_track = .Some(jp_num)
+        state.pending_audio_track = .None
+        player_select_subtitle(mut state, .Some(fra_i), false)
+        assert state.active_audio_track == .Some(jp_num)
+        assert state.subtitle_lang == "fra"
+        player_execute_command(mut state, .SaveLanguagePreferences, mut cmds)
+        fe_flush(mut state, cfg)
+
+        let scene = player_controls_scene_open(state)
+        let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+        defer runner.close()
+        fe_key(mut scene, mut state, .Char { ch: 'f' })
+        assert state.fullscreen
+
+        // Step 2: shift French subtitles -300 ms, press R, confirm replay targets 250 ms before
+        // the adjusted (source 1500 ms - 300 ms = 1200 ms -> replay 950 ms) cue start.
+        for _ in 0..3 { player_execute_command(mut state, .SubtitleDelayEarlier, mut cmds) }
+        assert state.subtitle_delay_ms == -300
+        fe_flush(mut state, cfg)
+        state.clock.last_media_ns = 1_500_000_000i64
+        fe_key(mut scene, mut state, .Char { ch: 'R' })
+        assert state.pending_seek_abs_ns == .Some(950_000_000i64)
+        state.pending_seek_abs_ns = .None
+
+        // Step 3: open dialogue panel (D), search "quai", select line, run 2-pass cue loop,
+        // press Esc and confirm panel closes, loop stops, and fullscreen remains active.
+        fe_key(mut scene, mut state, .Char { ch: 'D' })
+        assert state.study.panel_open && scene.focused() == player_dialogue_query_id()
+        for ch in "quai".chars() { fe_key(mut scene, mut state, .Char { ch }) }
+        assert state.study.query == "quai"
+        assert state.dialogue_matches.len() == 1u64
+        let (stamp, text, _other) = player_dialogue_line(state, state.dialogue_matches[0])
+        assert stamp == "00:01.2"
+        assert text.contains("quai")
+
+        player_study_command(mut state, .LoopCueTwice)
+        assert state.study.loop_mode is .CueFinite { remaining: 2, .. }
+        for _ in 0..2 {
+            assert player_v10_process_pending(runner, mut state) == (.Seek { target_ns: 950_000_000i64 })
+            assert bobine.playback.complete_seek(mut state.session, state.session.generation, state.seek_target_ns)
+            player_study_step(mut state, 3_699_999_999i64)
+            assert state.pending_seek_abs_ns.is_none()
+            player_study_step(mut state, 3_700_000_000i64)
+        }
+        assert state.study.loop_mode == .Off
+
+        player_study_command(mut state, .ToggleLoopCue)
+        assert state.study.loop_mode is .CueContinuous
+        fe_key(mut scene, mut state, .Escape)
+        assert !state.study.panel_open && !state.overlays.has_any()
+        assert state.study.loop_mode == .Off && state.fullscreen
+
+        // Step 4: record resume at 42:18 (2_538 s), reopen with Resume (checks jpn, fra, -300 ms),
+        // then reopen with Start over (checks 00:00).
+        player_record_resume_snapshot(mut state, 2_538_000_000_000i64, true)
+        fe_flush(mut state, cfg)
+
+        let s_resume = player_transport_test_state(false)
+        s_resume.has_film = true
+        let f_resume = fe_restore(mut s_resume, cfg, player_probe_film(ep9, lib_dir)?)
+        player_apply_film_metadata(mut s_resume, f_resume)
+        assert s_resume.overlays.is_open(.ResumePrompt)
+        assert s_resume.transport.live_status.contains("42:18")
+        assert s_resume.active_audio_track == .Some(jp_num)
+        assert s_resume.subtitle_lang == "fra"
+        assert s_resume.subtitle_delay_ms == -300
+        player_queue_modal_action(mut s_resume, .ResumeAccept, mut cmds)
+        assert s_resume.pending_seek_abs_ns == .Some(2_538_000_000_000i64)
+
+        let s_start = player_transport_test_state(false)
+        s_start.has_film = true
+        let f_start = fe_restore(mut s_start, cfg, player_probe_film(ep9, lib_dir)?)
+        player_apply_film_metadata(mut s_start, f_start)
+        assert s_start.overlays.is_open(.ResumePrompt)
+        player_queue_modal_action(mut s_start, .ResumeStartOver, mut cmds)
+        assert s_start.pending_seek_abs_ns == .Some(0i64)
+
+        // Step 5: EOF auto-advances to Episode 10 with jpn audio, fra subs, and 0 ms offset;
+        // reopening Episode 9 restores -300 ms offset without a stale resume prompt.
+        s_resume.queue = state.queue
+        player_clear_resume_on_eof(mut s_resume)
+        assert player_queue_advance_eof(mut s_resume)
+        assert s_resume.queue_pending_open is .Some(next_p) && next_p.eq_bytes(ep10.view_of())
+        fe_flush(mut s_resume, cfg)
+
+        let s_ep10 = player_transport_test_state(false)
+        s_ep10.has_film = true
+        let f_ep10 = fe_restore(mut s_ep10, cfg, player_probe_film(ep10, lib_dir)?)
+        assert !s_ep10.overlays.is_open(.ResumePrompt)
+        assert f_ep10.active_audio_track == .Some(jp_num)
+        assert s_ep10.subtitle_lang == "fra"
+        assert s_ep10.subtitle_delay_ms == 0
+
+        let s_re9 = player_transport_test_state(false)
+        s_re9.has_film = true
+        let _ = fe_restore(mut s_re9, cfg, player_probe_film(ep9, lib_dir)?)
+        assert !s_re9.overlays.is_open(.ResumePrompt)
+        assert s_re9.subtitle_delay_ms == -300
+
+        // Step 6: run real headless playback from Episode 9 to EOF and verify auto-advance
+        // opens Episode 10 with Japanese audio and French subtitles while preserving Episode 9's offset.
+        let auto_report = run_player_fake_headless(PlayerConfig {
+            path: ep9.clone()
+            ffmpeg_lib_dir: lib_dir.clone()
+            config_dir: profile.clone()
+            data_dir: profile.clone()
+            headless: true
+            auto_advance: true
+            play_to_end: true
+            no_resume: true
+        })?
+        assert auto_report.reached_ended
+        assert auto_report.end_advances >= 1u64
+        assert auto_report.second_open_succeeded
+        assert auto_report.display_path.contains("Series S01E10.mkv")
+        assert auto_report.frames_rendered > 0u64
+        assert auto_report.audio_frames_played > 0u64
+        assert auto_report.active_audio_track == .Some(jp_num)
+        assert auto_report.subtitle_track_key == "sub:4"
+
+        let s_after9 = player_transport_test_state(false)
+        s_after9.has_film = true
+        let _ = fe_restore(mut s_after9, cfg, player_probe_film(ep9, lib_dir)?)
+        assert s_after9.subtitle_delay_ms == -300
+    }
+}
