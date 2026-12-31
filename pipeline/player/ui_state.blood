@@ -35,6 +35,15 @@ priv enum PlayerMsg {
     SpeedDown
     NextAudioTrack
     StepFrame
+    StepFrameBack
+    TakeScreenshot
+    ScreenshotPathEdit { field: ui.TextField }
+    ScreenshotConfirm
+    ScreenshotCancel
+    ToggleInspector
+    ToggleCompactMusic
+    MusicScroll { delta: i64 }
+    MusicKeyScroll { delta: i64, focus_pos: Option<u64> }
     Escape
     Quit
     HostClose
@@ -474,6 +483,52 @@ priv struct PlayerState {
     history_focus_needs_reconcile: bool = false
     list_modal_focus_pending: bool = false
     list_modal_focus_draw_epoch: Option<u64> = .None
+    inspector_open: bool = false
+    compact_music_mode: bool = false
+    music_scroll: Option<(u64, u64)> = .None
+    cover_art_image: Option<ui.ImageId> = .None
+    cover_art_w: u32 = 0u32
+    cover_art_h: u32 = 0u32
+    cover_art_upload_pending: bool = false
+    cover_art_pending_bytes: Vec<u8> = []
+    last_frame_rgba: Vec<u8> = []
+    last_frame_w: u32 = 0u32
+    last_frame_h: u32 = 0u32
+    last_av_offset_ns: i64 = 0i64
+    pending_seek_paused: bool = false
+    pending_replace_paused: bool = false
+    recent_video_pts_ns: Vec<i64> = []
+    paused_step_back_before_ns: Option<i64> = .None
+    mpris_active: bool = false
+    mpris_stopped: bool = false
+    mpris_bus_name: str = ""
+    mpris_last_sync_ns: u64 = 0u64
+    mpris_last_published: PlayerMprisPublished = PlayerMprisPublished {}
+    mpris_pending_seeked_us: Option<i64> = .None
+    mpris_poll_at_ns: Option<u64> = .None
+    video_frame_step_ns: i64 = 41_666_667i64
+    screenshot_dir: std.path.OsPath = std.path.OsPath.from_str(".")
+    pending_take_screenshot: bool = false
+    pending_screenshot_confirm: bool = false
+    screenshot_dialog_path: ui.TextField = ui.TextField {}
+    screenshot_dialog_error: str = ""
+    screenshot_pending_png: Vec<u8> = []
+    screenshots_saved: u64 = 0u64
+}
+
+@derive(Copy, Eq)
+priv struct PlayerMprisPublished {
+    valid: bool = false
+    status_code: u8 = 255u8
+    active_open_id: u64 = 0u64
+    volume_pct: u8 = 255u8
+    muted: bool = false
+    speed_milli: u32 = 0u32
+    can_go_next: bool = false
+    can_go_previous: bool = false
+    can_play: bool = false
+    can_pause: bool = false
+    can_seek: bool = false
 }
 
 priv fn player_begin_close(mut state: PlayerState) {
@@ -617,13 +672,18 @@ priv fn player_declare_shell(state: PlayerState, mut sh: ui.app.Shell<PlayerWinI
             .Some(deadline) => sh.at("player-transport-hide", deadline, .TransportHide)
             .None => ()
         }
+        match state.mpris_poll_at_ns {
+            .Some(deadline) => sh.at("player-mpris", deadline, .FrameTick)
+            .None => ()
+        }
     }
 }
 
 priv fn player_draw_window(_id: PlayerWinId, state: PlayerState, mut v: ui.View<PlayerMsg>) {
     v.stack("player-root", ui.Box { w: .Fill, h: .Fill }, |mut v| {
         let spec = player_active_theme_spec(state)
-        let use_flat_canvas: bool = !state.has_film || !state.has_video
+        let music = !state.has_video || state.compact_music_mode
+        let use_flat_canvas = !state.has_film || music
         let canvas = if use_flat_canvas { spec.to_ui_theme().bg } else { ui.Color.from_rgb(0x000000, 1.0) }
         let root_style = v.style(ui.Style.plain().with_bg(canvas))
         let pad = ui.Insets.zero()
@@ -634,7 +694,7 @@ priv fn player_draw_window(_id: PlayerWinId, state: PlayerState, mut v: ui.View<
             }
         }
         player_draw_overlays(state, spec, mut v)
-        v.col("root", ui.Box {
+        v.row("root", ui.Box {
             w: .Fill
             h: .Fill
             align: .Center
@@ -642,7 +702,7 @@ priv fn player_draw_window(_id: PlayerWinId, state: PlayerState, mut v: ui.View<
             style: root_style
             pad
         }) { mut v =>
-            if state.has_video && !state.frame_id.is_none() {
+            if !use_flat_canvas && !state.frame_id.is_none() {
                 let rect = bobine.fit_rect(
                     state.vp_w,
                     state.vp_h,
@@ -658,7 +718,7 @@ priv fn player_draw_window(_id: PlayerWinId, state: PlayerState, mut v: ui.View<
             }
             if !state.has_film {
                 player_draw_empty_canvas(state, spec, mut v)
-            } else if !state.has_video {
+            } else if music {
                 player_draw_audio_only_canvas(state, spec, mut v)
             }
             if !state.shortcuts.is_capturing() && state.overlays.topmost() is .None {

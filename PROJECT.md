@@ -699,12 +699,12 @@ loop.
 - [x] Add MP3 framing and seeking, Ogg Vorbis/Opus including pre-skip,
       WebM VP9/Opus, HEVC Main, AV1, AVI MJPEG/PCM and Matroska FFV1.
       Verify each combination before marking it supported.
-- [ ] Add compact music mode, frame stepping, screenshots (`pkg/image`),
+- [x] Add compact music mode, frame stepping, screenshots (`pkg/image`),
       and an inspector showing the active demuxer, decoder, upload path,
       and dropped-frame count.
-- [ ] Add a minimal D-Bus `extern service` for Linux MPRIS and media
+- [x] Add a minimal D-Bus `extern service` for Linux MPRIS and media
       keys.
-- [ ] Test full disk, interrupted writes, a deleted queue item, file
+- [x] Test full disk, interrupted writes, a deleted queue item, file
       replacement and failed database commits. Reject every unintended
       write in private-mode tests and check MPRIS metadata.
 

@@ -87,6 +87,7 @@ priv fn player_apply_pending_volume(
 priv fn player_command_requires_film(cmd: bobine.controls.CommandId) -> bool {
     cmd is .TogglePause || cmd is .SeekBack || cmd is .SeekForward
         || cmd is .SeekBackLong || cmd is .SeekForwardLong || cmd is .StepFrame
+        || cmd is .StepFrameBack || cmd is .TakeScreenshot
         || cmd is .SpeedUp || cmd is .SpeedDown || cmd is .SpeedReset
         || cmd is .NextAudioTrack || cmd is .SaveLanguagePreferences
         || cmd is .NextSubtitleTrack || cmd is .CycleSecondarySubtitle || cmd is .OpenSubtitles
@@ -117,6 +118,11 @@ priv fn player_replay_from_ended(mut state: PlayerState) -> PlayerStepOutcome {
     let gen_opt = bobine.playback.begin_seek(mut state.session, 0i64)
     match gen_opt {
         .Some(_gen) => {
+            state.mpris_stopped = false
+            state.pending_replace_paused = false
+            state.pending_seek_paused = false
+            state.paused_step_back_before_ns = .None
+            state.recent_video_pts_ns.clear()
             let _ = bobine.playback.PlaybackSession.resume(mut state.session)
             state.study.on_playback_ended()
             state.study_cue_end = .None
@@ -139,6 +145,14 @@ priv fn player_begin_replaced_film(
     state.wheel_remainder = .None
     state.overlays.close(.DialoguePanel)
     state.overlays.close(.ConfirmDialog)
+    state.overlays.close(.ScreenshotDialog)
+    player_clear_screenshot_dialog(mut state)
+    player_clear_last_frame_rgba(mut state)
+    state.recent_video_pts_ns.clear()
+    state.paused_step_back_before_ns = .None
+    state.pending_seek_paused = false
+    state.mpris_stopped = false
+    state.last_av_offset_ns = 0i64
     state.confirm_action = .None
     if state.overlays.is_open(.ResumePrompt) && !state.resume_prompt_path.eq_bytes(restored.path.view_of()) {
         state.overlays.close(.ResumePrompt)
@@ -229,6 +243,8 @@ priv fn player_process_pending_actions(
             || ((state.session.state is .Buffering || state.session.state is .Seeking)
                 && state.session.intent is .Pause)
         if will_resume {
+            state.mpris_stopped = false
+            state.pending_replace_paused = false
             state.pending_step_forward_count = 0u64
             player_bridge_set_paused_seek_active(bridge, false)
             match player_try_paused_step_realign(mut state, bridge) {
@@ -328,6 +344,8 @@ priv fn player_process_pending_actions(
     let resume_seek = state.pending_resume && state.pending_seek_abs_ns.is_some()
     if state.pending_resume && !resume_seek {
         state.pending_resume = false
+        state.mpris_stopped = false
+        state.pending_replace_paused = false
         state.pending_step_forward_count = 0u64
         if state.session.state is .Ended {
             let outcome = player_replay_from_ended(mut state)
@@ -448,9 +466,19 @@ priv fn player_process_pending_actions(
         let gen_opt = bobine.playback.begin_seek(mut state.session, clamped)
         match gen_opt {
             .Some(_gen) => {
-                if resume_seek {
+                let seek_paused = state.pending_seek_paused
+                state.pending_seek_paused = false
+                state.recent_video_pts_ns.clear()
+                if seek_paused {
                     state.pending_resume = false
-                    let _ = state.session.resume()
+                    let _ = bobine.playback.PlaybackSession.pause(mut state.session)
+                } else {
+                    state.paused_step_back_before_ns = .None
+                    if resume_seek {
+                        state.pending_resume = false
+                        state.pending_replace_paused = false
+                        let _ = state.session.resume()
+                    }
                 }
                 state.seek_target_ns = clamped
                 state.seek_target_this_epoch_ns = .Some(clamped)

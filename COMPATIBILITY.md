@@ -449,6 +449,25 @@ ffmpeg -i fixtures/reference-h264-aac.mkv -map 0:v:0 -map 0:a:0 -map 0:a:0 \
   -fflags +bitexact fixtures/multi-language.mkv
 ```
 
+## Music mode, screenshots, inspector, MPRIS2, and fault tests
+
+Headless tests in `mpris/mpris_tests.blood`, `media/image_ops_tests.blood`,
+`pipeline/player/music_view_tests.blood`,
+`pipeline/player/player_inspector_step_tests.blood`, and
+`pipeline/player/player_fault_privacy_tests.blood` pass alongside the full
+1,469-test suite:
+
+| Check | Result |
+| --- | --- |
+| Compact music mode & cover art | Real PNG cover art decodes via `pkg/image` (bounded to 512 px), defers upload until window `.Main` opens, uploads via `Window.upload_image`, and releases cleanly on film replace and close. Inline music queue keyboard navigation transfers focus cleanly across pages of 60+ tracks. |
+| Frame stepping | Forward (`.`) steps decoded frames while paused; backward (`,`) pauses playback (including from `.Ended`) and targets the exact previous presented PTS or scans backward from `cur_ns - 1` after a random seek. Audio-only media reports a safe no-op message. |
+| Screenshots | Encodes valid PNGs (verified by `image.decode`) immediately on capture, holding only compressed bytes in `state.screenshot_pending_png` while `ScreenshotDialog` is open (no second raw RGBA buffer; `state.last_frame_rgba` keeps updating live; 256 MiB budget covers `last_frame_rgba` plus the single transient PNG encode copy), avoids clobbering existing files with `-2.png` suffixes, and gates `--private` screenshots behind `ScreenshotDialog`. |
+| Pipeline inspector | Reports demuxer, pure-Blood vs. LGPL FFmpeg decoders, upload path, dimensions, rendered/dropped frames, live A/V offset, underruns, privacy badge, and MPRIS2 status across MKV H.264/AAC, FFV1/PCM MKV, AV1/Opus WebM, and FLAC. Direct and deferred `Escape` close the inspector before leaving fullscreen. |
+| MPRIS2 D-Bus & fake backend | C shim validates UTF-8 without mid-scalar truncation, validates D-Bus object paths, advertises `CanRaise = false` and `SupportedUriSchemes = []`, rejects non-finite/negative `Rate` or non-finite `Volume` (`Rate == 0.0` pauses), and checks `MPRIS_PRIVATE_TRACK_ID` in private `SetPosition`. `MprisBackend.Fake` verifies `active_open_id` track IDs, `Stop`, paused `Next`/`Previous`, `Seek`/`SetPosition` bounds, paused property sync, settled `Seeked` emission, and strict `MprisPrivacy.Private` redaction. |
+| Full disk, partial & interrupted writes | `ENOSPC`, partial-write, and interrupted `rename_os`/`link_os` faults during `prefs.toml`, `.bobine-playlist`, and `.png` saves leave pre-existing files byte-for-byte intact with zero leftover `.tmp`/`.blood-tmp-`/`.bobine-shot-` files. Real persistent SQLite write failures surface a notice and preserve pre-existing rows on reopen. |
+| Deleted queue item & replaced file | A missing/deleted queue item skips cleanly with an error while keeping playback and remaining valid entries intact. Mismatched `FileIdentity` (size/mtime/inode) skips the resume prompt and starts at `00:00`. |
+| Private-mode zero-write audit | Write-auditing `std.sys.Fs` layer asserts zero write/create/rename/link/remove calls across both normal and simulated device-loss `--private` runs, with pre-seeded profile bytes unchanged and zero writes until explicit screenshot confirmation. |
+
 ## Live hardware checks and 10-minute sync benchmarks
 
 Measured on `shrek` (Arch Linux `7.3.10-arch1-1` x86_64, Intel Core Ultra 9
@@ -471,4 +490,4 @@ audio interruption on resume, so the benchmark remains incomplete.
 
 With `BOBINE_FFMPEG_LIB_DIR=/tmp/bobine-ffmpeg-lgpl-prefix/lib`, both
 `blood test` and `BLOOD_THREADS=1 blood test` reported
-`listed=0 picked=1430 executed=1430 passed=1430 failed=0 skipped=0 refused=0`.
+`listed=0 picked=1469 executed=1469 passed=1469 failed=0 skipped=0 refused=0`.
