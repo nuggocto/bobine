@@ -1,0 +1,110 @@
+namespace bobine.media
+
+priv fn make_test_rgba(w: u32, h: u32) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(w.to_u64() * h.to_u64() * 4u64)
+    for y in 0u32..h {
+        for x in 0u32..w {
+            out.push(((x * 17u32) % 256u32).to_u8())
+            out.push(((y * 29u32) % 256u32).to_u8())
+            out.push((((x + y) * 13u32) % 256u32).to_u8())
+            out.push(255u8)
+        }
+    }
+    out
+}
+
+test "decode_cover_art_rgba decodes png and jpeg and downscales proportionally" {
+    let rgba = make_test_rgba(16u32, 8u32)
+    let png = encode_screenshot_png(rgba.view_of(), 16u32, 8u32)?
+    let decoded_png = decode_cover_art_rgba(png.view_of(), 8u32)?
+    assert decoded_png.width == 8u32
+    assert decoded_png.height == 4u32
+    assert decoded_png.rgba.len() == 8u64 * 4u64 * 4u64
+
+    let src_img = image.Image { w: 12u32, h: 12u32, pixels: make_test_rgba(12u32, 12u32) }
+    let jpeg = image.jpeg_encode(src_img, 85u32)?
+    let decoded_jpeg = decode_cover_art_rgba(jpeg.view_of(), 64u32)?
+    assert decoded_jpeg.width == 12u32
+    assert decoded_jpeg.height == 12u32
+    assert decoded_jpeg.rgba.len() == 12u64 * 12u64 * 4u64
+}
+
+test "decode_cover_art_rgba rejects empty, oversized, and invalid payloads" {
+    let empty: Vec<u8> = []
+    assert (try decode_cover_art_rgba(empty.view_of(), 128u32)) is .Err(.Empty)
+
+    let huge = Vec.filled(COVER_ART_MAX_BYTES + 1u64, 0u8)
+    assert (try decode_cover_art_rgba(huge.view_of(), 128u32)) is .Err(.TooLarge)
+
+    let garbage = b"not an image payload"
+    assert (try decode_cover_art_rgba(garbage, 128u32)) is .Err(.DecodeFailed)
+}
+
+test "encode_screenshot_png round-trips exact rgba pixels and rejects bad dims" {
+    let rgba = make_test_rgba(6u32, 4u32)
+    let png = encode_screenshot_png(rgba.view_of(), 6u32, 4u32)?
+    let decoded = image.decode(png.view_of(), image.Caps.default())?
+    assert decoded.w == 6u32
+    assert decoded.h == 4u32
+    assert decoded.pixels == rgba
+
+    let empty: Vec<u8> = []
+    assert (try encode_screenshot_png(empty.view_of(), 0u32, 4u32)) is .Err(.InvalidDimensions)
+    assert (try encode_screenshot_png(empty.view_of(), 8193u32, 4u32)) is .Err(.InvalidDimensions)
+    assert (try encode_screenshot_png(rgba.view_of(), 6u32, 5u32)) is .Err(.InvalidDimensions)
+}
+
+test "screenshot_default_path handles normal names, collisions, and private redaction" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bobine-shot-path")?
+        defer { let _ = try dir.close() }
+        let base = std.path.OsPath.from_str(dir.path())
+
+        let media_ns: i64 = (1i64 * 3600i64 + 2i64 * 60i64 + 3i64) * 1_000_000_000i64
+        let normal = screenshot_default_path(base, "/videos/My Secret Film!.mkv", media_ns, false)
+        assert normal.to_str()? == base.join_str("bobine-My-Secret-Film-010203.png").to_str()?
+
+        std.sys.Fs.write_os(normal, b"existing".to_vec())?
+        let collided = screenshot_default_path(base, "/videos/My Secret Film!.mkv", media_ns, false)
+        assert collided.to_str()? == base.join_str("bobine-My-Secret-Film-010203-2.png").to_str()?
+
+        let priv_path = screenshot_default_path(base, "/videos/My Secret Film!.mkv", media_ns, true)
+        let priv_str = priv_path.to_str()?
+        assert priv_str == base.join_str("bobine-screenshot-010203.png").to_str()?
+        assert !priv_str.contains("Secret")
+        assert !priv_str.contains("Film")
+    }
+}
+
+test "screenshot_save_png_checked saves atomically and refuses overwrite or symlink" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bobine-shot-save")?
+        defer { let _ = try dir.close() }
+        let base = std.path.OsPath.from_str(dir.path())
+
+        let rgba = make_test_rgba(4u32, 4u32)
+        let png = encode_screenshot_png(rgba.view_of(), 4u32, 4u32)?
+        let target = base.join_str("frame.png")
+
+        screenshot_save_png_checked(target, png.view_of())?
+        let saved = std.sys.Fs.read_os(target)?
+        assert saved == png
+
+        let other = b"do-not-overwrite"
+        assert (try screenshot_save_png_checked(target, other)) is .Err(.AlreadyExists)
+        assert std.sys.Fs.read_os(target)? == png
+
+        let real_dest = base.join_str("real.png")
+        let link_path = base.join_str("link.png")
+        std.sys.Fs.write_os(real_dest, other.to_vec())?
+        std.sys.Fs.symlink(real_dest.to_str()?, link_path.to_str()?)?
+        assert (try screenshot_save_png_checked(link_path, png.view_of())) is .Err(.NotRegular)
+        assert std.sys.Fs.read_os(real_dest)? == other
+
+        assert (try screenshot_save_png_checked(base, png.view_of())) is .Err(.NotRegular)
+
+        for entry in std.sys.Fs.list(dir.path())? {
+            assert !entry.name.starts_with(".bobine-shot-")
+        }
+    }
+}

@@ -1,0 +1,595 @@
+namespace bobine.mpris
+
+pub const MPRIS_PRIVATE_TRACK_ID: str = "/org/mpris/MediaPlayer2/TrackList/Private"
+pub const MPRIS_PRIVATE_TITLE: str = "Private playback"
+pub const MPRIS_DEFAULT_TRACK_ID: str = "/org/mpris/MediaPlayer2/TrackList/NoTrack"
+
+@derive(Copy, Eq, Show)
+pub enum MprisPlaybackStatus {
+    Stopped
+    Playing
+    Paused
+}
+
+@derive(Eq, Show)
+pub struct MprisMetadata {
+    pub track_id: str = MPRIS_DEFAULT_TRACK_ID
+    pub title: str = ""
+    pub artist: str = ""
+    pub album: str = ""
+    pub url: str = ""
+    pub art_url: str = ""
+    pub length_us: Option<i64> = .None
+}
+
+@derive(Copy, Eq, Show)
+pub enum MprisPrivacy {
+    Standard
+    Private
+}
+
+@derive(Copy, Eq, Show)
+pub struct MprisCapabilities {
+    pub can_go_next: bool = false
+    pub can_go_previous: bool = false
+    pub can_play: bool = false
+    pub can_pause: bool = false
+    pub can_seek: bool = false
+}
+
+@derive(Eq, Show)
+pub struct MprisSnapshot {
+    pub status: MprisPlaybackStatus = .Stopped
+    pub position_us: i64 = 0i64
+    pub rate: f64 = 1.0
+    pub volume: f64 = 1.0
+    pub caps: MprisCapabilities = MprisCapabilities {}
+    pub privacy: MprisPrivacy = .Standard
+    pub metadata: MprisMetadata = MprisMetadata {}
+}
+
+@derive(Copy, Eq, Show)
+pub enum MprisCommand {
+    Play
+    Pause
+    PlayPause
+    Stop
+    Next
+    Previous
+    Seek { offset_us: i64 }
+    SetPosition { position_us: i64 }
+    SetVolume { milli: u32 }
+    SetRate { milli: u32 }
+    Raise
+    Quit
+}
+
+@derive(Copy, Eq, Show)
+pub enum MprisOpenOutcome {
+    Ready
+    Unavailable
+    Failed { code: i32 }
+}
+
+pub struct MprisFakeState {
+    pub open: bool = false
+    pub bus_name: str = "org.mpris.MediaPlayer2.bobine.fake"
+    pub snapshots: Vec<MprisSnapshot> = []
+    pub pending_cmds: Vec<MprisCommand> = []
+    pub seeked_positions_us: Vec<i64> = []
+    pub close_count: u64 = 0u64
+}
+
+pub struct MprisDbusState {
+    pub handle: Option<MprisDbusHandle> = .None
+    pub bus_name: str = ""
+    pub test_addr: str = ""
+}
+
+pub enum MprisBackendKind {
+    Null
+    Fake { state: MprisFakeState }
+    Dbus { state: MprisDbusState }
+}
+
+pub fn mpris_clamp_rate(rate: f64) -> f64 {
+    if rate < 0.25 { 0.25 } else if rate > 4.0 { 4.0 } else { rate }
+}
+
+pub fn mpris_clamp_volume(volume: f64) -> f64 {
+    if volume < 0.0 { 0.0 } else if volume > 1.0 { 1.0 } else { volume }
+}
+
+/// Builds a redacted snapshot under `MprisPrivacy.Private` so private titles, paths,
+/// and artwork never cross into D-Bus or any other MPRIS backend.
+pub fn mpris_build_snapshot(
+    status: MprisPlaybackStatus,
+    position_us: i64,
+    rate: f64,
+    volume: f64,
+    caps: MprisCapabilities,
+    privacy: MprisPrivacy,
+    raw_metadata: MprisMetadata,
+) -> MprisSnapshot {
+    let clamped_pos: i64 = if position_us < 0i64 { 0i64 } else { position_us }
+    let metadata = match privacy {
+        .Private => MprisMetadata {
+            track_id: MPRIS_PRIVATE_TRACK_ID
+            title: MPRIS_PRIVATE_TITLE
+            artist: ""
+            album: ""
+            url: ""
+            art_url: ""
+            length_us: .None
+        }
+        .Standard => {
+            let tid = if raw_metadata.track_id.is_empty() {
+                MPRIS_DEFAULT_TRACK_ID
+            } else {
+                raw_metadata.track_id.clone()
+            }
+            MprisMetadata {
+                track_id: tid
+                title: raw_metadata.title.clone()
+                artist: raw_metadata.artist.clone()
+                album: raw_metadata.album.clone()
+                url: raw_metadata.url.clone()
+                art_url: raw_metadata.art_url.clone()
+                length_us: raw_metadata.length_us
+            }
+        }
+    }
+    MprisSnapshot {
+        status
+        position_us: clamped_pos
+        rate: mpris_clamp_rate(rate)
+        volume: mpris_clamp_volume(volume)
+        caps
+        privacy
+        metadata
+    }
+}
+
+priv fn mpris_status_byte(status: MprisPlaybackStatus) -> u8 {
+    match status {
+        .Stopped => MPRIS_STATUS_STOPPED
+        .Playing => MPRIS_STATUS_PLAYING
+        .Paused => MPRIS_STATUS_PAUSED
+    }
+}
+
+priv fn mpris_decode_cmd(raw: MprisCmdRaw) -> Option<MprisCommand> {
+    if raw.kind == MPRIS_CMD_PLAY {
+        .Some(.Play)
+    } else if raw.kind == MPRIS_CMD_PAUSE {
+        .Some(.Pause)
+    } else if raw.kind == MPRIS_CMD_PLAY_PAUSE {
+        .Some(.PlayPause)
+    } else if raw.kind == MPRIS_CMD_STOP {
+        .Some(.Stop)
+    } else if raw.kind == MPRIS_CMD_NEXT {
+        .Some(.Next)
+    } else if raw.kind == MPRIS_CMD_PREVIOUS {
+        .Some(.Previous)
+    } else if raw.kind == MPRIS_CMD_SEEK {
+        .Some(.Seek { offset_us: raw.arg_i64 })
+    } else if raw.kind == MPRIS_CMD_SET_POSITION {
+        .Some(.SetPosition { position_us: raw.arg_i64 })
+    } else if raw.kind == MPRIS_CMD_SET_VOLUME {
+        let clamped: i64 = std.num.clamp(raw.arg_i64, 0i64, 1000i64)
+        .Some(.SetVolume { milli: clamped.to_u32() })
+    } else if raw.kind == MPRIS_CMD_SET_RATE {
+        let clamped: i64 = std.num.clamp(raw.arg_i64, 250i64, 4000i64)
+        .Some(.SetRate { milli: clamped.to_u32() })
+    } else if raw.kind == MPRIS_CMD_RAISE {
+        .Some(.Raise)
+    } else if raw.kind == MPRIS_CMD_QUIT {
+        .Some(.Quit)
+    } else {
+        .None
+    }
+}
+
+priv fn mpris_read_bus_name(handle: MprisDbusHandle) -> str needs { MprisDbusRaw } {
+    let buf: Vec<u8> = Vec.filled(128u64, 0u8)
+    let len: u32 = 0u32
+    let rc: i32 = MprisDbusRaw.bus_name(handle, mut buf.slice_mut(0u64, 128u64), mut len)
+    if rc != MPRIS_OK || len == 0u32 {
+        return ""
+    }
+    let n: u64 = std.num.min(len.to_u64(), 128u64)
+    match (try std.text.from_utf8_slice(buf.view_of()[0u64..n])) {
+        .Ok(name) => name
+        .Err(std.Malformed { .. }) => ""
+    }
+}
+
+pub fn MprisBackendKind.open(mut backend: MprisBackendKind) -> MprisOpenOutcome needs { MprisDbusRaw } {
+    let current = std.mem.replace(mut backend, .Null)
+    match move current {
+        .Null => {
+            backend = .Null
+            .Unavailable
+        }
+        .Fake { state } => {
+            let next = state
+            next.open = true
+            backend = .Fake { state: next }
+            .Ready
+        }
+        .Dbus { state } => {
+            let next = state
+            if next.handle is .Some(_) {
+                backend = .Dbus { state: next }
+                return .Ready
+            }
+            let status: i32 = 0i32
+            let opened: Option<MprisDbusHandle> = if next.test_addr.is_empty() {
+                MprisDbusRaw.open(mut status)
+            } else {
+                MprisDbusRaw.open_at(next.test_addr, mut status)
+            }
+            let outcome: MprisOpenOutcome = match opened {
+                .Some(handle) => {
+                    next.handle = .Some(handle)
+                    next.bus_name = mpris_read_bus_name(handle)
+                    .Ready
+                }
+                .None => {
+                    if status == MPRIS_UNAVAILABLE {
+                        .Unavailable
+                    } else {
+                        .Failed { code: status }
+                    }
+                }
+            }
+            backend = .Dbus { state: next }
+            outcome
+        }
+    }
+}
+
+pub fn MprisBackendKind.bus_name(backend: MprisBackendKind) -> str {
+    match backend {
+        .Null => ""
+        .Fake { state } => if state.open { state.bus_name.clone() } else { "" }
+        .Dbus { state } => if state.handle is .Some(_) { state.bus_name.clone() } else { "" }
+    }
+}
+
+pub fn MprisBackendKind.update(
+    mut backend: MprisBackendKind,
+    snapshot: MprisSnapshot,
+) needs { MprisDbusRaw } {
+    let safe = mpris_build_snapshot(
+        snapshot.status,
+        snapshot.position_us,
+        snapshot.rate,
+        snapshot.volume,
+        snapshot.caps,
+        snapshot.privacy,
+        snapshot.metadata,
+    )
+    let current = std.mem.replace(mut backend, .Null)
+    match move current {
+        .Null => backend = .Null
+        .Fake { state } => {
+            let next = state
+            if next.open {
+                next.snapshots.push(safe)
+            }
+            backend = .Fake { state: next }
+        }
+        .Dbus { state } => {
+            if state.handle is .Some(handle) {
+                let has_len: bool = safe.metadata.length_us is .Some(_)
+                let len_us: i64 = match safe.metadata.length_us {
+                    .Some(v) => v
+                    .None => 0i64
+                }
+                let scalars = MprisScalarsRaw {
+                    position_us: safe.position_us
+                    length_us: len_us
+                    rate: safe.rate
+                    volume: safe.volume
+                    playback_status: mpris_status_byte(safe.status)
+                    can_go_next: if safe.caps.can_go_next { 1u8 } else { 0u8 }
+                    can_go_previous: if safe.caps.can_go_previous { 1u8 } else { 0u8 }
+                    can_play: if safe.caps.can_play { 1u8 } else { 0u8 }
+                    can_pause: if safe.caps.can_pause { 1u8 } else { 0u8 }
+                    can_seek: if safe.caps.can_seek { 1u8 } else { 0u8 }
+                    is_private: if safe.privacy is .Private { 1u8 } else { 0u8 }
+                    has_length: if has_len { 1u8 } else { 0u8 }
+                }
+                let _ = MprisDbusRaw.update(
+                    handle,
+                    scalars,
+                    safe.metadata.track_id,
+                    safe.metadata.title,
+                    safe.metadata.artist,
+                    safe.metadata.album,
+                    safe.metadata.url,
+                    safe.metadata.art_url,
+                )
+            }
+            backend = .Dbus { state }
+        }
+    }
+}
+
+pub fn MprisBackendKind.emit_seeked(
+    mut backend: MprisBackendKind,
+    position_us: i64,
+) needs { MprisDbusRaw } {
+    let clamped: i64 = if position_us < 0i64 { 0i64 } else { position_us }
+    let current = std.mem.replace(mut backend, .Null)
+    match move current {
+        .Null => backend = .Null
+        .Fake { state } => {
+            let next = state
+            if next.open {
+                next.seeked_positions_us.push(clamped)
+            }
+            backend = .Fake { state: next }
+        }
+        .Dbus { state } => {
+            if state.handle is .Some(handle) {
+                let _ = MprisDbusRaw.emit_seeked(handle, clamped)
+            }
+            backend = .Dbus { state }
+        }
+    }
+}
+
+pub fn MprisBackendKind.poll(mut backend: MprisBackendKind) -> Option<MprisCommand> needs { MprisDbusRaw } {
+    let current = std.mem.replace(mut backend, .Null)
+    match move current {
+        .Null => {
+            backend = .Null
+            .None
+        }
+        .Fake { state } => {
+            let next = state
+            if !next.open || next.pending_cmds.is_empty() {
+                backend = .Fake { state: next }
+                return .None
+            }
+            let first = next.pending_cmds[0u64]
+            let rest: Vec<MprisCommand> = []
+            for i in 1u64..next.pending_cmds.len() {
+                rest.push(next.pending_cmds[i])
+            }
+            next.pending_cmds = rest
+            backend = .Fake { state: next }
+            .Some(first)
+        }
+        .Dbus { state } => {
+            let out: Option<MprisCommand> = if state.handle is .Some(handle) {
+                let raw = MprisCmdRaw {}
+                if MprisDbusRaw.poll(handle, mut raw) == MPRIS_OK {
+                    mpris_decode_cmd(raw)
+                } else {
+                    .None
+                }
+            } else {
+                .None
+            }
+            backend = .Dbus { state }
+            out
+        }
+    }
+}
+
+pub fn MprisBackendKind.close(mut backend: MprisBackendKind) needs { MprisDbusRaw } {
+    let current = std.mem.replace(mut backend, .Null)
+    match move current {
+        .Null => backend = .Null
+        .Fake { state } => {
+            let next = state
+            next.open = false
+            next.close_count += 1u64
+            backend = .Fake { state: next }
+        }
+        .Dbus { state } => {
+            let next = state
+            if next.handle is .Some(handle) {
+                MprisDbusRaw.close(handle)
+                next.handle = .None
+                next.bus_name = ""
+            }
+            backend = .Dbus { state: next }
+        }
+    }
+}
+
+pub shareable service MprisBackend {
+    fn open() -> MprisOpenOutcome;
+    fn bus_name() -> str;
+    fn update(snapshot: MprisSnapshot);
+    fn emit_seeked(position_us: i64);
+    fn poll() -> Option<MprisCommand>;
+    fn close();
+}
+
+pub layer MprisNull: MprisBackend {
+    fn open() -> MprisOpenOutcome { .Unavailable }
+    fn bus_name() -> str { "" }
+    fn update(_snapshot: MprisSnapshot) {}
+    fn emit_seeked(_position_us: i64) {}
+    fn poll() -> Option<MprisCommand> { .None }
+    fn close() {}
+}
+
+priv fn mpris_new_dbus_holder(
+    move state: MprisDbusState,
+) -> std.sync.Shared<std.sync.Mutex<MprisBackendKind>> {
+    std.sync.Shared.new_mutex<MprisBackendKind>(.Dbus { state })
+}
+
+priv fn mpris_release_dbus_holder(
+    move holder: std.sync.Shared<std.sync.Mutex<MprisBackendKind>>,
+) {
+    std.sync.Shared.release_mutex<MprisBackendKind>(move holder)
+}
+
+priv fn mpris_dbus_open(
+    holder: std.sync.Shared<std.sync.Mutex<MprisBackendKind>>,
+) -> MprisOpenOutcome needs { MprisDbusRaw } {
+    std.sync.Shared.with_mutex<MprisBackendKind, MprisOpenOutcome>(holder, |mut b: MprisBackendKind| -> MprisOpenOutcome {
+        b.open()
+    })
+}
+
+priv fn mpris_dbus_bus_name(
+    holder: std.sync.Shared<std.sync.Mutex<MprisBackendKind>>,
+) -> str {
+    std.sync.Shared.with_mutex<MprisBackendKind, str>(holder, |mut b: MprisBackendKind| -> str {
+        b.bus_name()
+    })
+}
+
+priv fn mpris_dbus_update(
+    holder: std.sync.Shared<std.sync.Mutex<MprisBackendKind>>,
+    snapshot: MprisSnapshot,
+) needs { MprisDbusRaw } {
+    std.sync.Shared.with_mutex<MprisBackendKind, ()>(holder, |mut b: MprisBackendKind| {
+        b.update(snapshot)
+    })
+}
+
+priv fn mpris_dbus_emit_seeked(
+    holder: std.sync.Shared<std.sync.Mutex<MprisBackendKind>>,
+    position_us: i64,
+) needs { MprisDbusRaw } {
+    std.sync.Shared.with_mutex<MprisBackendKind, ()>(holder, |mut b: MprisBackendKind| {
+        b.emit_seeked(position_us)
+    })
+}
+
+priv fn mpris_dbus_poll(
+    holder: std.sync.Shared<std.sync.Mutex<MprisBackendKind>>,
+) -> Option<MprisCommand> needs { MprisDbusRaw } {
+    std.sync.Shared.with_mutex<MprisBackendKind, Option<MprisCommand>>(holder, |mut b: MprisBackendKind| -> Option<MprisCommand> {
+        b.poll()
+    })
+}
+
+priv fn mpris_dbus_close(
+    holder: std.sync.Shared<std.sync.Mutex<MprisBackendKind>>,
+) needs { MprisDbusRaw } {
+    std.sync.Shared.with_mutex<MprisBackendKind, ()>(holder, |mut b: MprisBackendKind| {
+        b.close()
+    })
+}
+
+priv fn mpris_take_fake_state(
+    move state: std.sync.Shared<std.sync.Mutex<MprisFakeState>>,
+) -> std.sync.Shared<std.sync.Mutex<MprisFakeState>> {
+    state
+}
+
+priv fn mpris_release_fake_state(
+    move state: std.sync.Shared<std.sync.Mutex<MprisFakeState>>,
+) {
+    std.sync.Shared.release_mutex<MprisFakeState>(move state)
+}
+
+priv fn mpris_fake_open(
+    state: std.sync.Shared<std.sync.Mutex<MprisFakeState>>,
+) -> MprisOpenOutcome {
+    std.sync.Shared.with_mutex<MprisFakeState, MprisOpenOutcome>(state, |mut st: MprisFakeState| -> MprisOpenOutcome {
+        st.open = true
+        .Ready
+    })
+}
+
+priv fn mpris_fake_bus_name(
+    state: std.sync.Shared<std.sync.Mutex<MprisFakeState>>,
+) -> str {
+    std.sync.Shared.with_mutex<MprisFakeState, str>(state, |mut st: MprisFakeState| -> str {
+        if st.open { st.bus_name.clone() } else { "" }
+    })
+}
+
+priv fn mpris_fake_update(
+    state: std.sync.Shared<std.sync.Mutex<MprisFakeState>>,
+    snapshot: MprisSnapshot,
+) {
+    let safe = mpris_build_snapshot(
+        snapshot.status,
+        snapshot.position_us,
+        snapshot.rate,
+        snapshot.volume,
+        snapshot.caps,
+        snapshot.privacy,
+        snapshot.metadata,
+    )
+    std.sync.Shared.with_mutex<MprisFakeState, ()>(state, |mut st: MprisFakeState| {
+        if st.open {
+            st.snapshots.push(safe)
+        }
+    })
+}
+
+priv fn mpris_fake_emit_seeked(
+    state: std.sync.Shared<std.sync.Mutex<MprisFakeState>>,
+    position_us: i64,
+) {
+    let clamped: i64 = if position_us < 0i64 { 0i64 } else { position_us }
+    std.sync.Shared.with_mutex<MprisFakeState, ()>(state, |mut st: MprisFakeState| {
+        if st.open {
+            st.seeked_positions_us.push(clamped)
+        }
+    })
+}
+
+priv fn mpris_fake_poll(
+    state: std.sync.Shared<std.sync.Mutex<MprisFakeState>>,
+) -> Option<MprisCommand> {
+    std.sync.Shared.with_mutex<MprisFakeState, Option<MprisCommand>>(state, |mut st: MprisFakeState| -> Option<MprisCommand> {
+        if !st.open || st.pending_cmds.is_empty() {
+            return .None
+        }
+        let first = st.pending_cmds[0u64]
+        let rest: Vec<MprisCommand> = []
+        for i in 1u64..st.pending_cmds.len() {
+            rest.push(st.pending_cmds[i])
+        }
+        st.pending_cmds = rest
+        .Some(first)
+    })
+}
+
+priv fn mpris_fake_close(
+    state: std.sync.Shared<std.sync.Mutex<MprisFakeState>>,
+) {
+    std.sync.Shared.with_mutex<MprisFakeState, ()>(state, |mut st: MprisFakeState| {
+        st.open = false
+        st.close_count += 1u64
+    })
+}
+
+pub layer MprisBackend.Dbus(move state: MprisDbusState): MprisBackend needs { MprisDbusRaw } {
+    let holder: std.sync.Shared<std.sync.Mutex<MprisBackendKind>> =
+        mpris_new_dbus_holder(move state)
+    defer mpris_release_dbus_holder(move holder)
+
+    fn open() -> MprisOpenOutcome { mpris_dbus_open(holder) }
+    fn bus_name() -> str { mpris_dbus_bus_name(holder) }
+    fn update(snapshot: MprisSnapshot) { mpris_dbus_update(holder, snapshot) }
+    fn emit_seeked(position_us: i64) { mpris_dbus_emit_seeked(holder, position_us) }
+    fn poll() -> Option<MprisCommand> { mpris_dbus_poll(holder) }
+    fn close() { mpris_dbus_close(holder) }
+}
+
+pub layer MprisBackend.Fake(move state_in: std.sync.Shared<std.sync.Mutex<MprisFakeState>>): MprisBackend {
+    let state: std.sync.Shared<std.sync.Mutex<MprisFakeState>> = mpris_take_fake_state(move state_in)
+    defer mpris_release_fake_state(move state)
+
+    fn open() -> MprisOpenOutcome { mpris_fake_open(state) }
+    fn bus_name() -> str { mpris_fake_bus_name(state) }
+    fn update(snapshot: MprisSnapshot) { mpris_fake_update(state, snapshot) }
+    fn emit_seeked(position_us: i64) { mpris_fake_emit_seeked(state, position_us) }
+    fn poll() -> Option<MprisCommand> { mpris_fake_poll(state) }
+    fn close() { mpris_fake_close(state) }
+}

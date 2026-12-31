@@ -1,0 +1,337 @@
+namespace bobine.media
+
+pub const COVER_ART_MAX_BYTES: u64 = 8_388_608u64
+pub const COVER_ART_MAX_SRC_DIM: u32 = 4096u32
+pub const COVER_ART_MAX_PIXELS: u64 = 16_777_216u64
+pub const SCREENSHOT_MAX_DIM: u32 = 8192u32
+pub const SCREENSHOT_MAX_COLLISION_INDEX: u32 = 999u32
+
+@derive(Copy, Eq, Show)
+pub enum ImageOpError {
+    Empty
+    TooLarge
+    InvalidDimensions
+    DecodeFailed
+    ResizeFailed
+    EncodeFailed
+    InvalidPath
+    AlreadyExists
+    NotRegular
+    NoSpace
+    Io(std.sys.IoKind)
+}
+
+pub struct DecodedRgbaImage {
+    pub width: u32
+    pub height: u32
+    pub rgba: Vec<u8>
+}
+
+priv fn image_map_io_error(kind: std.sys.IoKind) -> ImageOpError {
+    match kind {
+        .Other { code } if code == std.os.ENOSPC => .NoSpace
+        .Exists => .AlreadyExists
+        other => .Io(other)
+    }
+}
+
+priv fn image_scaled_dims(w: u32, h: u32, max_dim: u32) -> (u32, u32) {
+    if w <= max_dim && h <= max_dim {
+        return (w, h)
+    }
+    if w >= h {
+        let out_h: u64 = (h.to_u64() * max_dim.to_u64() + (w.to_u64() / 2u64)) / w.to_u64()
+        let clamped_h: u32 = std.num.clamp(out_h, 1u64, max_dim.to_u64()).to_u32()
+        (max_dim, clamped_h)
+    } else {
+        let out_w: u64 = (w.to_u64() * max_dim.to_u64() + (h.to_u64() / 2u64)) / h.to_u64()
+        let clamped_w: u32 = std.num.clamp(out_w, 1u64, max_dim.to_u64()).to_u32()
+        (clamped_w, max_dim)
+    }
+}
+
+pub fn decode_cover_art_rgba(bytes: [u8], max_dim: u32) -> DecodedRgbaImage fails { ImageOpError } {
+    if bytes.is_empty() {
+        fail .Empty
+    }
+    if bytes.len() > COVER_ART_MAX_BYTES {
+        fail .TooLarge
+    }
+    if max_dim == 0u32 {
+        fail .InvalidDimensions
+    }
+    let caps = image.Caps {
+        max_pixels: COVER_ART_MAX_PIXELS
+        max_chunks: image.DEFAULT_MAX_CHUNKS
+    }
+    let decoded = image.decode(bytes, caps) catch { _ => fail .DecodeFailed }
+    if decoded.w == 0u32 || decoded.h == 0u32
+        || decoded.w > COVER_ART_MAX_SRC_DIM || decoded.h > COVER_ART_MAX_SRC_DIM {
+        fail .InvalidDimensions
+    }
+    let (out_w, out_h) = image_scaled_dims(decoded.w, decoded.h, max_dim)
+    if out_w != decoded.w || out_h != decoded.h {
+        let resized = image.resize_with_cap(decoded, out_w, out_h, COVER_ART_MAX_PIXELS) catch { _ => fail .ResizeFailed }
+        return DecodedRgbaImage {
+            width: resized.w
+            height: resized.h
+            rgba: resized.pixels
+        }
+    }
+    DecodedRgbaImage {
+        width: decoded.w
+        height: decoded.h
+        rgba: decoded.pixels
+    }
+}
+
+pub fn encode_screenshot_png(rgba: [u8], width: u32, height: u32) -> Vec<u8> fails { ImageOpError } {
+    if width == 0u32 || height == 0u32
+        || width > SCREENSHOT_MAX_DIM || height > SCREENSHOT_MAX_DIM {
+        fail .InvalidDimensions
+    }
+    let expected: u64 = width.to_u64() * height.to_u64() * 4u64
+    if rgba.len() != expected {
+        fail .InvalidDimensions
+    }
+    // One transient RGBA copy; player_picture_queue_capacity budgets this slot up to 4K UHD.
+    let img = image.Image {
+        w: width
+        h: height
+        pixels: rgba.to_vec()
+    }
+    image.png_encode(img) catch { _ => fail .EncodeFailed }
+}
+
+pub fn screenshot_default_dir() -> std.path.OsPath needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty("XDG_PICTURES_DIR") is .Some(dir) {
+        return std.path.OsPath.from_str(dir)
+    }
+    if std.sys.Env.var_non_empty("HOME") is .Some(home) {
+        return std.path.OsPath.from_str(home).join_str("Pictures")
+    }
+    if std.sys.Env.var_non_empty("XDG_CONFIG_HOME") is .Some(cfg_dir) {
+        return std.path.OsPath.from_str(cfg_dir)
+    }
+    std.path.OsPath.from_str(".")
+}
+
+priv fn image_push_two_digits(mut out: str, value: u64) {
+    let tens: u8 = ((value / 10u64) % 10u64).to_u8()
+    let ones: u8 = (value % 10u64).to_u8()
+    out.push_char(std.text.Char((48u8 + tens).to_u32()))
+    out.push_char(std.text.Char((48u8 + ones).to_u32()))
+}
+
+pub fn screenshot_format_hhmmss(media_ns: i64) -> str {
+    let clamped_ns: u64 = if media_ns < 0i64 { 0u64 } else { media_ns.to_u64() }
+    let total_s: u64 = clamped_ns / 1_000_000_000u64
+    let hh: u64 = (total_s / 3600u64) % 100u64
+    let mm: u64 = (total_s / 60u64) % 60u64
+    let ss: u64 = total_s % 60u64
+    let out: str = ""
+    image_push_two_digits(mut out, hh)
+    image_push_two_digits(mut out, mm)
+    image_push_two_digits(mut out, ss)
+    out
+}
+
+priv fn image_is_safe_stem_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z')
+        || (b >= 'A' && b <= 'Z')
+        || (b >= '0' && b <= '9')
+        || b == '_'
+        || b == '-'
+}
+
+pub fn screenshot_sanitize_stem(display_name: str) -> str {
+    let start: u64 = 0u64
+    for i in 0u64..display_name.len() {
+        let b: u8 = display_name.byte(i)
+        if b == '/' || b == '\\' {
+            start = i + 1u64
+        }
+    }
+    let end: u64 = display_name.len()
+    let i: u64 = end
+    while i > start {
+        i -= 1u64
+        let b: u8 = display_name.byte(i)
+        if b == '.' {
+            if i > start {
+                end = i
+            }
+            break
+        }
+    }
+
+    let out: str = ""
+    let last_dash: bool = true
+    for pos in start..end {
+        if out.len() >= 64u64 {
+            break
+        }
+        let b: u8 = display_name.byte(pos)
+        if image_is_safe_stem_byte(b) {
+            if b == '-' {
+                if !last_dash {
+                    out.push_char('-')
+                    last_dash = true
+                }
+            } else {
+                out.push_char(std.text.Char(b.to_u32()))
+                last_dash = false
+            }
+        } else if !last_dash {
+            out.push_char('-')
+            last_dash = true
+        }
+    }
+    while out.ends_with("-") {
+        out = out[0u64..out.len() - 1u64].clone()
+    }
+    if out.is_empty() { "media" } else { out }
+}
+
+priv fn image_path_exists(path: std.path.OsPath) -> bool needs { std.sys.Fs } {
+    match (try std.sys.Fs.exists_os(path)) {
+        .Ok(exists) => exists
+        .Err(std.sys.IoError { .. }) => false
+    }
+}
+
+pub fn screenshot_default_path(
+    dir: std.path.OsPath,
+    display_name: str,
+    media_ns: i64,
+    private_mode: bool,
+) -> std.path.OsPath needs { std.sys.Fs } {
+    let stamp = screenshot_format_hhmmss(media_ns)
+    // Never embed media stems into screenshot filenames while private mode is active.
+    let base: str = if private_mode {
+        "bobine-screenshot-${stamp}"
+    } else {
+        "bobine-${screenshot_sanitize_stem(display_name)}-${stamp}"
+    }
+    let first = dir.join_str("${base}.png")
+    if !image_path_exists(first) {
+        return first
+    }
+    for n in 2u32..=SCREENSHOT_MAX_COLLISION_INDEX {
+        let candidate = dir.join_str("${base}-${n}.png")
+        if !image_path_exists(candidate) {
+            return candidate
+        }
+    }
+    dir.join_str("${base}-${SCREENSHOT_MAX_COLLISION_INDEX + 1u32}.png")
+}
+
+priv fn image_check_save_target(path: std.path.OsPath) needs { std.sys.Fs } fails { ImageOpError } {
+    if path.is_empty() || path.len() > 4096u64 || path.has_nul() {
+        fail .InvalidPath
+    }
+    bobine.io.validate_local_path(path) catch { _ => fail .InvalidPath }
+    let stat_res: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat_os(path)
+    match stat_res {
+        .Ok(st) => {
+            if st.kind != .File {
+                fail .NotRegular
+            }
+            fail .AlreadyExists
+        }
+        .Err(e) => {
+            if e.kind != .NotFound {
+                fail image_map_io_error(e.kind)
+            }
+        }
+    }
+}
+
+priv fn image_create_temp_file(
+    parent: std.path.OsPath,
+    leaf: str,
+) -> (std.path.OsPath, std.os.Fd) needs { std.sys.Fs } fails { ImageOpError } {
+    let (pid, nonce) = std.sys.Fs.temp_seed(leaf)
+    for attempt in 0u64..16u64 {
+        let candidate = parent.join_str(".bobine-shot-${pid}-${nonce + attempt}.tmp")
+        let open_res: Result<std.os.Fd, std.sys.IoError> =
+            try std.sys.Fs.open_mode_os(candidate, .CreateNew, 0o644u32)
+        match move open_res {
+            .Ok(fd) => return (candidate, move fd)
+            .Err(e) => {
+                if e.kind != .Exists {
+                    fail image_map_io_error(e.kind)
+                }
+            }
+        }
+    }
+    fail .Io(.Exists)
+}
+
+priv fn image_cleanup_temp(tmp_path: std.path.OsPath) needs { std.sys.Fs } {
+    match (try std.sys.Fs.remove_os(tmp_path)) {
+        .Ok(_) => ()
+        .Err(std.sys.IoError { .. }) => ()
+    }
+}
+
+pub fn screenshot_save_png_checked(
+    path: std.path.OsPath,
+    png_bytes: [u8],
+) needs { std.sys.Fs } fails { ImageOpError } {
+    if png_bytes.is_empty() {
+        fail .Empty
+    }
+    image_check_save_target(path)?
+
+    let parent = match path.parent() {
+        .Some(bytes) if !bytes.is_empty() => std.path.OsPath.from_bytes(bytes)
+        _ => std.path.OsPath.from_str(".")
+    }
+    let leaf: str = match path.file_name() {
+        .Some(bytes) => match (try std.text.from_utf8_slice(bytes)) {
+            .Ok(name) => name
+            .Err(std.Malformed { .. }) => "screenshot.png"
+        }
+        .None => "screenshot.png"
+    }
+    let (tmp_path, fd) = image_create_temp_file(parent, leaf)?
+
+    let write_res: Result<(), std.sys.IoError> = try std.sys.Fs.write_all(fd, png_bytes)
+    let sync_res: Result<(), std.sys.IoError> = if write_res.is_ok() {
+        try std.sys.Fs.sync(fd, .Stable)
+    } else {
+        .Ok(())
+    }
+    let close_res: Result<(), std.sys.IoError> = try std.sys.Fs.close(move fd)
+
+    if write_res is .Err(e) {
+        image_cleanup_temp(tmp_path)
+        fail image_map_io_error(e.kind)
+    }
+    if sync_res is .Err(e) {
+        image_cleanup_temp(tmp_path)
+        fail image_map_io_error(e.kind)
+    }
+    if close_res is .Err(e) {
+        image_cleanup_temp(tmp_path)
+        fail image_map_io_error(e.kind)
+    }
+
+    // Publish with hard link so we never overwrite a target created between stat and commit.
+    let link_res: Result<(), std.sys.IoError> = try std.sys.Fs.link_os(tmp_path, path)
+    image_cleanup_temp(tmp_path)
+    match link_res {
+        .Ok(_) => ()
+        .Err(e) => {
+            if e.kind == .Exists {
+                let recheck: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat_os(path)
+                if recheck is .Ok(st) && st.kind != .File {
+                    fail .NotRegular
+                }
+                fail .AlreadyExists
+            }
+            fail image_map_io_error(e.kind)
+        }
+    }
+}

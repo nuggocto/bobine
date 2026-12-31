@@ -1,0 +1,699 @@
+namespace bobine.pipeline
+
+priv const PLAYER_COVER_ART_MAX_DIM: u32 = 512u32
+priv const PLAYER_MPRIS_SYNC_INTERVAL_NS: u64 = 500_000_000u64
+priv const PLAYER_MPRIS_PAUSED_POLL_NS: u64 = 100_000_000u64
+
+priv fn player_release_cover_art(
+    mut runner: ui.app.Runner<PlayerWinId, PlayerMsg>,
+    mut state: PlayerState,
+) needs { ui.WindowHost } {
+    if state.cover_art_image is .Some(id) {
+        if runner.is_open(.Main) {
+            let _ = runner.with_window(.Main, { mut w => w.release_image(id) })
+        }
+    }
+    state.cover_art_image = .None
+    state.cover_art_w = 0u32
+    state.cover_art_h = 0u32
+    state.cover_art_upload_pending = false
+    state.cover_art_pending_bytes = []
+}
+
+priv fn player_upload_cover_art_bytes(
+    mut runner: ui.app.Runner<PlayerWinId, PlayerMsg>,
+    mut state: PlayerState,
+    bytes: [u8],
+) -> bool needs { ui.WindowHost } {
+    if bytes.is_empty() || !runner.is_open(.Main) {
+        return false
+    }
+    let decoded = match (try bobine.media.decode_cover_art_rgba(bytes, PLAYER_COVER_ART_MAX_DIM)) {
+        .Ok(img) => img
+        .Err(.Empty) | .Err(.TooLarge) | .Err(.InvalidDimensions)
+        | .Err(.DecodeFailed) | .Err(.ResizeFailed) | .Err(.EncodeFailed)
+        | .Err(.InvalidPath) | .Err(.AlreadyExists) | .Err(.NotRegular)
+        | .Err(.NoSpace) | .Err(.Io(_)) => return false
+    }
+    let uploaded: ui.ImageId = ui.ImageId.none()
+    let with_ok = runner.with_window(.Main, { mut w =>
+        uploaded = w.upload_image(
+            decoded.rgba.view_of(),
+            decoded.width.to_u64(),
+            decoded.height.to_u64(),
+        )
+    })
+    if with_ok && !uploaded.is_none() {
+        state.cover_art_image = .Some(uploaded)
+        state.cover_art_w = decoded.width
+        state.cover_art_h = decoded.height
+        return true
+    }
+    false
+}
+
+priv fn player_load_cover_art(
+    mut runner: ui.app.Runner<PlayerWinId, PlayerMsg>,
+    mut state: PlayerState,
+    art_opt: Option<bobine.demux.CoverArt>,
+) needs { ui.WindowHost } {
+    player_release_cover_art(mut runner, mut state)
+    let .Some(art) = art_opt else { return }
+    if art.data.is_empty() {
+        return
+    }
+    if !runner.is_open(.Main) {
+        // Defer GPU upload until the first window turn opens .Main.
+        state.cover_art_pending_bytes = art.data.clone()
+        state.cover_art_upload_pending = true
+        return
+    }
+    let _ = player_upload_cover_art_bytes(mut runner, mut state, art.data.view_of())
+}
+
+priv fn player_sync_compact_music_for_film(mut state: PlayerState, film: PlayerFilm) {
+    state.compact_music_mode = !film.has_video
+    state.video_frame_step_ns = if film.frame_step_ns >= 1_000_000i64 {
+        film.frame_step_ns
+    } else {
+        41_666_667i64
+    }
+}
+
+priv fn player_store_last_frame_rgba(
+    mut state: PlayerState,
+    width: u64,
+    height: u64,
+    rgba: [u8],
+) {
+    if width == 0u64 || height == 0u64
+        || width > std.u32.MAX.to_u64() || height > std.u32.MAX.to_u64() {
+        return
+    }
+    let expected: u64 = width * height * 4u64
+    if expected == 0u64 || rgba.len() != expected || expected > PLAYER_ROTATE_SCRATCH_MAX_RGBA_BYTES {
+        return
+    }
+    state.last_frame_rgba.clear()
+    state.last_frame_rgba.push_bytes(rgba)
+    state.last_frame_w = width.to_u32()
+    state.last_frame_h = height.to_u32()
+}
+
+priv fn player_clear_last_frame_rgba(mut state: PlayerState) {
+    state.last_frame_rgba = []
+    state.last_frame_w = 0u32
+    state.last_frame_h = 0u32
+}
+
+priv fn player_screenshot_error_text(err: bobine.media.ImageOpError) -> str {
+    match err {
+        .Empty => "Screenshot image buffer is empty"
+        .TooLarge => "Screenshot image exceeds size limit"
+        .InvalidDimensions => "Invalid screenshot image dimensions"
+        .DecodeFailed => "Could not decode image"
+        .ResizeFailed => "Could not resize image"
+        .EncodeFailed => "Could not encode PNG screenshot"
+        .InvalidPath => "Invalid destination path (.png)"
+        .AlreadyExists => "File already exists; choose a new path"
+        .NotRegular => "Destination is not a regular file"
+        .NoSpace => "Not enough disk space to save screenshot"
+        .Io(kind) => "Could not save screenshot: ${std.sys.IoKind.message(kind)}"
+    }
+}
+
+priv fn player_close_competing_popovers_for_screenshot(mut state: PlayerState) {
+    player_clear_pointer_drags(mut state)
+    player_close_transport_menu(mut state)
+    if state.overlays.is_open(.Palette) {
+        state.palette.close_palette()
+        state.overlays.close(.Palette)
+        state.palette_opened_in_batch = false
+        state.palette_query_focused = false
+    }
+    if state.overlays.is_open(.Menu) {
+        player_hide_shortcuts_panel(mut state)
+    }
+    if state.overlays.is_open(.FileBrowser) {
+        state.file_browser.close()
+        state.overlays.close(.FileBrowser)
+        state.browser_opened_in_batch = false
+        state.browser_query_focused = false
+    }
+}
+
+priv fn player_take_screenshot_now(
+    mut state: PlayerState,
+) -> bool needs { std.sys.Fs } {
+    if !state.has_film || !state.has_video || state.last_frame_rgba.is_empty()
+        || state.last_frame_w == 0u32 || state.last_frame_h == 0u32 {
+        state.transport.live_status = "No video frame available for screenshot"
+        state.transport.needs_repaint = true
+        return false
+    }
+    let media_ns: i64 = state.last_shown_pts_ns ?? state.clock.last_media_ns
+    let default_path = bobine.media.screenshot_default_path(
+        state.screenshot_dir,
+        state.display_path,
+        media_ns,
+        state.private_mode,
+    )
+    let png = bobine.media.encode_screenshot_png(
+        state.last_frame_rgba.view_of(),
+        state.last_frame_w,
+        state.last_frame_h,
+    ) catch {
+        err => {
+            state.transport.live_status = player_screenshot_error_text(err)
+            state.transport.needs_repaint = true
+            return false
+        }
+    }
+    if state.private_mode {
+        // Hold only compressed PNG bytes while confirming so live frames keep updating.
+        state.screenshot_pending_png = move png
+        let path_text = default_path.display_safe()
+        let path_len = path_text.len()
+        state.screenshot_dialog_path = ui.TextField {
+            value: path_text
+            selection: ui.doc.Selection {
+                anchor: path_len
+                caret: path_len
+            }
+        }
+        state.screenshot_dialog_error = ""
+        player_close_competing_popovers_for_screenshot(mut state)
+        state.overlays.open(.ScreenshotDialog)
+        state.transport.live_status = "Confirm screenshot destination"
+        state.transport.needs_repaint = true
+        return true
+    }
+    let save_res: Result<(), bobine.media.ImageOpError> =
+        try bobine.media.screenshot_save_png_checked(default_path, png.view_of())
+    match save_res {
+        .Ok(_) => {
+            state.screenshots_saved += 1u64
+            state.transport.live_status = "Screenshot saved: ${default_path.display_safe()}"
+            state.transport.needs_repaint = true
+            false
+        }
+        .Err(err) => {
+            state.transport.live_status = player_screenshot_error_text(err)
+            state.transport.needs_repaint = true
+            false
+        }
+    }
+}
+
+priv fn player_confirm_screenshot_now(
+    mut state: PlayerState,
+) -> bool needs { std.sys.Fs } {
+    if !state.overlays.is_open(.ScreenshotDialog) {
+        return false
+    }
+    let raw_path = state.screenshot_dialog_path.value.trim()
+    if raw_path.is_empty() {
+        state.screenshot_dialog_error = "Enter a destination path ending in .png"
+        state.transport.needs_repaint = true
+        return false
+    }
+    if state.screenshot_pending_png.is_empty() {
+        state.screenshot_dialog_error = "No video frame available for screenshot"
+        state.transport.needs_repaint = true
+        return false
+    }
+    let target_path = std.path.OsPath.from_str(raw_path)
+    let save_res: Result<(), bobine.media.ImageOpError> =
+        try bobine.media.screenshot_save_png_checked(
+            target_path,
+            state.screenshot_pending_png.view_of(),
+        )
+    match save_res {
+        .Ok(_) => {
+            state.screenshots_saved += 1u64
+            state.overlays.close(.ScreenshotDialog)
+            player_clear_screenshot_dialog(mut state)
+            state.transport.live_status = "Screenshot saved: ${target_path.display_safe()}"
+            state.transport.needs_repaint = true
+            true
+        }
+        .Err(err) => {
+            state.screenshot_dialog_error = player_screenshot_error_text(err)
+            state.transport.needs_repaint = true
+            false
+        }
+    }
+}
+
+priv fn player_record_recent_video_pts(mut state: PlayerState, pts_ns: i64) {
+    let n = state.recent_video_pts_ns.len()
+    if n > 0u64 && pts_ns <= state.recent_video_pts_ns[n - 1u64] {
+        return
+    }
+    if n >= 128u64 {
+        state.recent_video_pts_ns = state.recent_video_pts_ns.slice(1u64, n)
+    }
+    state.recent_video_pts_ns.push(pts_ns)
+}
+
+priv fn player_note_seek_completed(mut state: PlayerState, landed_ns: i64) {
+    state.seeks_completed += 1u64
+    state.mpris_pending_seeked_us = .Some(std.num.max(0i64, landed_ns) / 1_000i64)
+}
+
+priv fn player_step_frame_back(mut state: PlayerState) {
+    if !state.has_film || state.overlays.is_open(.ResumePrompt) {
+        return
+    }
+    if !state.has_video {
+        state.transport.live_status = "Frame step unavailable for audio-only media"
+        state.transport.needs_repaint = true
+        return
+    }
+    let cur_ns: i64 = state.last_shown_pts_ns ?? state.clock.last_media_ns
+    if cur_ns <= 0i64 {
+        state.transport.live_status = "Already at start of media"
+        state.transport.needs_repaint = true
+        return
+    }
+    let best_prev: Option<i64> = .None
+    for pts in state.recent_video_pts_ns {
+        if pts < cur_ns {
+            match best_prev {
+                .Some(prev) => { if pts > prev { best_prev = .Some(pts) } }
+                .None => best_prev = .Some(pts)
+            }
+        }
+    }
+    // Always scan strictly before cur_ns so a long-duration earlier frame cannot stop early.
+    state.paused_step_back_before_ns = .Some(cur_ns)
+    let target_ns: i64 = best_prev ?? (cur_ns - 1i64)
+    state.pending_step_forward_count = 0u64
+    state.pending_resume = false
+    state.pending_pause = true
+    state.pending_seek_paused = true
+    let _ = bobine.playback.PlaybackSession.pause(mut state.session)
+    state.phase_paused = true
+    player_queue_absolute_seek(mut state, target_ns)
+    state.transport.live_status = "Step back to ${player_format_time_ns(target_ns)}"
+    state.transport.needs_repaint = true
+}
+
+priv fn player_toggle_compact_music(mut state: PlayerState) {
+    state.compact_music_mode = !state.compact_music_mode
+    state.transport.live_status = if state.compact_music_mode {
+        "Compact music mode on"
+    } else {
+        "Compact music mode off"
+    }
+    state.transport.needs_repaint = true
+}
+
+priv fn player_toggle_inspector(mut state: PlayerState) {
+    state.inspector_open = !state.inspector_open
+    state.transport.live_status = if state.inspector_open {
+        "Pipeline inspector shown"
+    } else {
+        "Pipeline inspector hidden"
+    }
+    state.transport.needs_repaint = true
+}
+
+priv fn player_extras_turn(
+    mut runner: ui.app.Runner<PlayerWinId, PlayerMsg>,
+    mut state: PlayerState,
+) needs { std.sys.Fs, ui.WindowHost } {
+    if state.cover_art_upload_pending && runner.is_open(.Main) {
+        let pending = std.mem.replace(mut state.cover_art_pending_bytes, [])
+        state.cover_art_upload_pending = false
+        if player_upload_cover_art_bytes(mut runner, mut state, pending.view_of()) {
+            state.transport.needs_repaint = true
+            runner.invalidate(.Main)
+        }
+    }
+    if state.pending_take_screenshot {
+        state.pending_take_screenshot = false
+        if player_take_screenshot_now(mut state) {
+            let focus_id = player_queue_modal_id("screenshot").child("screenshot-path")
+            let _ = runner.send(mut state, .Main, .FocusNode { id: focus_id }, player_handle_msg)
+        }
+        runner.invalidate(.Main)
+    }
+    if state.pending_screenshot_confirm {
+        state.pending_screenshot_confirm = false
+        if player_confirm_screenshot_now(mut state) {
+            let _ = runner.send(mut state, .Main, .FocusTopOverlay, player_handle_msg)
+        }
+        runner.invalidate(.Main)
+    }
+}
+
+priv fn player_mpris_open(mut state: PlayerState) needs { bobine.mpris.MprisBackend } {
+    match bobine.mpris.MprisBackend.open() {
+        .Ready => {
+            state.mpris_active = true
+            state.mpris_bus_name = bobine.mpris.MprisBackend.bus_name()
+        }
+        .Unavailable | .Failed { .. } => {
+            state.mpris_active = false
+            state.mpris_bus_name = ""
+        }
+    }
+}
+
+priv fn player_mpris_close(mut state: PlayerState) needs { bobine.mpris.MprisBackend } {
+    if state.mpris_active {
+        bobine.mpris.MprisBackend.close()
+        state.mpris_active = false
+        state.mpris_bus_name = ""
+    }
+    state.mpris_poll_at_ns = .None
+}
+
+priv fn player_mpris_status(state: PlayerState) -> bobine.mpris.MprisPlaybackStatus {
+    if !state.has_film || state.mpris_stopped || state.reached_ended || state.session.state is .Ended {
+        return .Stopped
+    }
+    if state.phase_paused || state.session.state is .Paused || state.overlays.is_open(.ResumePrompt) {
+        return .Paused
+    }
+    .Playing
+}
+
+priv fn player_mpris_status_code(status: bobine.mpris.MprisPlaybackStatus) -> u8 {
+    match status {
+        .Stopped => 0u8
+        .Playing => 1u8
+        .Paused => 2u8
+    }
+}
+
+priv fn player_mpris_file_url(path: std.path.OsPath) -> str {
+    if path.is_empty() {
+        return ""
+    }
+    let text = path.display_safe()
+    if text.starts_with("/") {
+        "file://$text"
+    } else {
+        ""
+    }
+}
+
+priv fn player_mpris_snapshot(state: PlayerState) -> bobine.mpris.MprisSnapshot {
+    let status = player_mpris_status(state)
+    let pos_ns: i64 = std.num.max(0i64, state.clock.last_media_ns)
+    let pos_us: i64 = pos_ns / 1_000i64
+    let rate: f64 = state.speed_milli.to_f64() / 1000.0
+    let volume: f64 = if state.volume.muted {
+        0.0
+    } else {
+        state.volume.percent.to_f64() / 100.0
+    }
+    let caps = bobine.mpris.MprisCapabilities {
+        can_go_next: state.queue.peek_next_index().is_some()
+        can_go_previous: state.queue.peek_prev_index().is_some()
+        can_play: state.has_film
+        can_pause: state.has_film
+        can_seek: state.has_film
+    }
+    let privacy: bobine.mpris.MprisPrivacy = if state.private_mode { .Private } else { .Standard }
+    let title: str = if !state.media_title.is_empty() {
+        state.media_title.clone()
+    } else {
+        state.display_path.clone()
+    }
+    let len_us: Option<i64> = match state.duration_ns {
+        .Some(dur) => {
+            let max_i64: u64 = std.i64.MAX.to_u64()
+            let us: u64 = dur / 1_000u64
+            .Some(if us > max_i64 { std.i64.MAX } else { us.to_i64() })
+        }
+        .None => .None
+    }
+    let raw = bobine.mpris.MprisMetadata {
+        track_id: "/org/mpris/MediaPlayer2/TrackList/Track${state.session.active_open_id}"
+        title
+        artist: state.media_artist.clone()
+        album: state.media_album.clone()
+        url: player_mpris_file_url(state.film_path)
+        art_url: ""
+        length_us: len_us
+    }
+    bobine.mpris.mpris_build_snapshot(status, pos_us, rate, volume, caps, privacy, raw)
+}
+
+priv fn player_mpris_published_key(state: PlayerState, snap: bobine.mpris.MprisSnapshot) -> PlayerMprisPublished {
+    PlayerMprisPublished {
+        valid: true
+        status_code: player_mpris_status_code(snap.status)
+        active_open_id: state.session.active_open_id
+        volume_pct: state.volume.percent
+        muted: state.volume.muted
+        speed_milli: state.speed_milli
+        can_go_next: snap.caps.can_go_next
+        can_go_previous: snap.caps.can_go_previous
+        can_play: snap.caps.can_play
+        can_pause: snap.caps.can_pause
+        can_seek: snap.caps.can_seek
+    }
+}
+
+priv fn player_mpris_publish(mut state: PlayerState, now_ns: u64) needs { bobine.mpris.MprisBackend } {
+    if !state.mpris_active {
+        return
+    }
+    let snap = player_mpris_snapshot(state)
+    bobine.mpris.MprisBackend.update(snap)
+    state.mpris_last_sync_ns = now_ns
+    state.mpris_last_published = player_mpris_published_key(state, snap)
+}
+
+priv fn player_mpris_dispatch_cmd(
+    mut runner: ui.app.Runner<PlayerWinId, PlayerMsg>,
+    mut state: PlayerState,
+    cmd: bobine.mpris.MprisCommand,
+) needs { ui.WindowHost } {
+    let blocked_by_resume: bool = state.overlays.is_open(.ResumePrompt)
+    match cmd {
+        .Play => {
+            if state.has_film && !blocked_by_resume {
+                state.mpris_stopped = false
+                state.pending_replace_paused = false
+                state.pending_toggle_pause = false
+                state.pending_pause = false
+                state.pending_resume = true
+                state.pending_step_forward_count = 0u64
+            }
+        }
+        .Pause => {
+            if state.has_film && !blocked_by_resume {
+                state.pending_toggle_pause = false
+                state.pending_resume = false
+                state.pending_pause = true
+            }
+        }
+        .PlayPause => {
+            if state.has_film && !blocked_by_resume {
+                if state.mpris_stopped {
+                    state.mpris_stopped = false
+                    state.pending_replace_paused = false
+                    state.pending_toggle_pause = false
+                    state.pending_pause = false
+                    state.pending_resume = true
+                    state.pending_step_forward_count = 0u64
+                } else {
+                    player_toggle_pause_pending(mut state)
+                }
+            }
+        }
+        .Stop => {
+            if state.has_film && !blocked_by_resume {
+                state.mpris_stopped = true
+                state.pending_toggle_pause = false
+                state.pending_resume = false
+                state.pending_pause = true
+                state.pending_seek_paused = true
+                player_queue_absolute_seek(mut state, 0i64)
+            }
+        }
+        .Next => {
+            if !blocked_by_resume {
+                let will_stay_paused: bool = state.phase_paused
+                    || state.session.state is .Paused
+                    || state.mpris_stopped
+                    || state.pending_pause
+                if state.queue.peek_next_index().is_some() && will_stay_paused {
+                    state.pending_replace_paused = true
+                }
+                player_queue_command(mut state, .NextQueueItem)
+            }
+        }
+        .Previous => {
+            if !blocked_by_resume {
+                let will_stay_paused: bool = state.phase_paused
+                    || state.session.state is .Paused
+                    || state.mpris_stopped
+                    || state.pending_pause
+                if state.queue.peek_prev_index().is_some() && will_stay_paused {
+                    state.pending_replace_paused = true
+                }
+                player_queue_command(mut state, .PrevQueueItem)
+            }
+        }
+        .Seek { offset_us } => {
+            if state.has_film && !blocked_by_resume {
+                let cur_us: i64 = std.num.max(0i64, state.clock.last_media_ns) / 1_000i64
+                let target_us: i64 = std.i64.saturating_add(cur_us, offset_us)
+                if target_us < 0i64 {
+                    player_queue_absolute_seek(mut state, 0i64)
+                } else if state.duration_ns is .Some(dur) && target_us.to_u64() >= dur / 1_000u64 {
+                    if state.queue.peek_next_index().is_some() {
+                        if state.phase_paused
+                            || state.session.state is .Paused
+                            || state.mpris_stopped
+                            || state.pending_pause {
+                            state.pending_replace_paused = true
+                        }
+                        player_queue_command(mut state, .NextQueueItem)
+                    } else {
+                        state.mpris_stopped = true
+                        state.pending_seek_paused = true
+                        player_queue_absolute_seek(mut state, 0i64)
+                    }
+                } else {
+                    player_queue_absolute_seek(mut state, std.i64.saturating_mul(target_us, 1_000i64))
+                }
+            }
+        }
+        .SetPosition { position_us } => {
+            if state.has_film && !blocked_by_resume && position_us >= 0i64 {
+                let in_bounds: bool = match state.duration_ns {
+                    .Some(dur) => position_us.to_u64() <= dur / 1_000u64
+                    .None => true
+                }
+                if in_bounds {
+                    let abs_ns: i64 = std.i64.saturating_mul(position_us, 1_000i64)
+                    player_queue_absolute_seek(mut state, abs_ns)
+                }
+            }
+        }
+        .SetVolume { milli } => {
+            let clamped: u32 = std.num.min(milli, 1000u32)
+            let pct: u8 = ((clamped + 5u32) / 10u32).to_u8()
+            state.pending_volume_pct = .Some(pct)
+            state.transport.live_status = "Volume ${pct}%"
+        }
+        .SetRate { milli } => {
+            if state.has_film && !blocked_by_resume {
+                let clamped: u32 = std.num.clamp(
+                    milli,
+                    bobine.resample.MIN_SPEED_MILLI,
+                    bobine.resample.MAX_SPEED_MILLI,
+                )
+                player_set_pending_speed(mut state, clamped)
+            }
+        }
+        .Raise => {
+            state.transport.live_status = "Window raised"
+            runner.invalidate(.Main)
+        }
+        .Quit => {
+            player_begin_close(mut state)
+            state.quitting = true
+        }
+    }
+    state.transport.needs_repaint = true
+}
+
+priv fn player_mpris_poll_commands(
+    mut runner: ui.app.Runner<PlayerWinId, PlayerMsg>,
+    mut state: PlayerState,
+) needs { bobine.mpris.MprisBackend, ui.WindowHost } {
+    if !state.mpris_active {
+        state.mpris_poll_at_ns = .None
+        return
+    }
+    loop {
+        match bobine.mpris.MprisBackend.poll() {
+            .Some(cmd) => {
+                player_mpris_dispatch_cmd(mut runner, mut state, cmd)
+                if state.quitting {
+                    break
+                }
+            }
+            .None => break
+        }
+    }
+}
+
+priv fn player_mpris_sync_state(
+    runner: ui.app.Runner<PlayerWinId, PlayerMsg>,
+    mut state: PlayerState,
+    cfg: PlayerConfig,
+) needs { bobine.mpris.MprisBackend } {
+    if !state.mpris_active {
+        state.mpris_poll_at_ns = .None
+        return
+    }
+    let seeked_us: Option<i64> = std.mem.replace(mut state.mpris_pending_seeked_us, .None)
+    let now_ns: u64 = std.perf.now_ns()
+    let snap = player_mpris_snapshot(state)
+    if seeked_us is .Some(pos_us) {
+        // Refresh cached D-Bus Position before signaling Seeked even if other fields stayed equal.
+        snap.position_us = pos_us
+    }
+    let cur = player_mpris_published_key(state, snap)
+    let due_periodic: bool = snap.status is .Playing
+        && std.u64.saturating_sub(now_ns, state.mpris_last_sync_ns) >= PLAYER_MPRIS_SYNC_INTERVAL_NS
+    if seeked_us.is_some() || cur != state.mpris_last_published || due_periodic {
+        bobine.mpris.MprisBackend.update(snap)
+        state.mpris_last_sync_ns = now_ns
+        state.mpris_last_published = cur
+    }
+    if seeked_us is .Some(pos_us) {
+        bobine.mpris.MprisBackend.emit_seeked(pos_us)
+    }
+    if !cfg.headless && !(snap.status is .Playing) && !state.quitting {
+        state.mpris_poll_at_ns = .Some(std.u64.saturating_add(
+            player_current_runner_ns(runner),
+            PLAYER_MPRIS_PAUSED_POLL_NS,
+        ))
+    } else {
+        state.mpris_poll_at_ns = .None
+    }
+}
+
+priv fn player_open_film_extras(
+    mut runner: ui.app.Runner<PlayerWinId, PlayerMsg>,
+    mut state: PlayerState,
+    film: PlayerFilm,
+) needs { ui.WindowHost, bobine.mpris.MprisBackend } {
+    player_sync_compact_music_for_film(mut state, film)
+    player_load_cover_art(mut runner, mut state, film.cover_art)
+    player_mpris_publish(mut state, std.perf.now_ns())
+}
+
+priv fn player_shutdown_extras(
+    mut runner: ui.app.Runner<PlayerWinId, PlayerMsg>,
+    mut state: PlayerState,
+) needs { ui.WindowHost, bobine.mpris.MprisBackend } {
+    player_mpris_close(mut state)
+    player_release_cover_art(mut runner, mut state)
+    player_clear_screenshot_dialog(mut state)
+    player_clear_last_frame_rgba(mut state)
+}
+
+priv fn player_try_escape_inspector(
+    mut state: PlayerState,
+    mut cmds: ui.Cmds<PlayerMsg>,
+) -> bool {
+    if state.overlays.topmost() is .None && state.inspector_open {
+        state.inspector_open = false
+        state.transport.live_status = "Pipeline inspector hidden"
+        state.transport.needs_repaint = true
+        player_focus_top_overlay(mut state, mut cmds)
+        return true
+    }
+    false
+}

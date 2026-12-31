@@ -1,0 +1,259 @@
+namespace bobine.pipeline
+
+priv fn player_check_stage(scene: ui.Scene<PlayerMsg>, state: PlayerState) {
+    let findings: Vec<ui.LayoutFinding> = []
+    ui.lint_contrast(scene, ui.ContrastConfig {
+        theme: state.theme.tokens_theme()
+        min_text: if state.theme is .HighContrast { 7.0 } else { 4.5 }
+    }, mut findings)
+    assert findings.is_empty()
+    for problem in ui.lint_layout(scene, ui.LayoutLintConfig { overflow_tol_pt: 0.0 }) {
+        assert !(problem.rule is .ContentOverflow)
+        assert !(problem.rule is .AuditDefect { kind: .TextOverflow })
+    }
+}
+
+test "music mode fits cover art and track controls between the notice and transport" {
+    for viewport in [(320.0f32, 180.0f32), (560.0, 300.0), (960.0, 540.0), (1280.0, 720.0)] {
+        for theme in [bobine.controls.ThemeKind.Dark, .Light, .HighContrast] {
+            let state = player_transport_test_state(false)
+            state.vp_w = viewport.0
+            state.vp_h = viewport.1
+            state.private_mode = true
+            state.theme = theme
+            state.storage_notice = .Some("Read-only profile")
+            state.compact_music_mode = true
+            state.frame_id = ui.ImageId { raw: 1 }
+            state.cover_art_image = .Some(ui.ImageId { raw: 2 })
+            state.cover_art_w = 600
+            state.cover_art_h = 300
+            state.media_title = "A very long track name with details that cannot fit on one line"
+            state.media_artist = "Artist"
+            state.media_album = "Album"
+            state.queue.auto_advance = true
+            for i in 0..20u64 {
+                let path = std.path.OsPath.from_str("/music/Track $i.flac")
+                assert state.queue.enqueue(bobine.queue.QueueItem.from_path(path))
+            }
+            let scene = player_controls_scene_open(state)
+            player_check_stage(scene, state)
+            let root = player_root_id().child("root")
+            let card = root.child("audio-only-canvas")
+            assert scene.rect_of(root.child("frame")).is_none()
+            let cover = if state.vp_w >= 560.0 { card } else { root }
+            let art = scene.rect_of(cover.child("music-cover").child("music-cover-art")) ?? ui.Rect.zero()
+            assert art.h > 0.0 && art.w == 2.0 * art.h
+            for key in ["previous", "play", "next", "auto", "queue"] {
+                let button = scene.rect_of(card.child("music-controls").child(key)) ?? ui.Rect.zero()
+                assert player_controls_inside(button, state.vp_w, player_transport_bar_rect(state).y)
+                assert button.y >= player_storage_notice_h(state)
+            }
+            if state.vp_w >= 560.0 {
+                assert scene.a11y.speak(root.child("music-queue").child("track-0")).contains("Current track")
+            } else {
+                assert scene.a11y.speak(card.child("up-next")).contains("Track 1.flac")
+            }
+        }
+    }
+}
+
+test "inspector and screenshot keep their actions visible during private playback with errors" {
+    for viewport in [(320.0f32, 180.0f32), (960.0, 540.0), (1280.0, 720.0)] {
+        for theme in [bobine.controls.ThemeKind.Dark, .Light, .HighContrast] {
+            let state = player_transport_test_state(false)
+            state.vp_w = viewport.0
+            state.vp_h = viewport.1
+            state.private_mode = true
+            state.theme = theme
+            state.storage_notice = .Some("Storage warning")
+            state.inspector_open = true
+            state.frames_dropped = 7
+            state.mpris_active = true
+            state.mpris_bus_name = "org.mpris.MediaPlayer2.bobine.instance123"
+            let scene = player_controls_scene_open(state)
+            player_check_stage(scene, state)
+            let hud = player_root_id().child("inspector-layer").child("inspector")
+            let rect = scene.rect_of(hud) ?? ui.Rect.zero()
+            assert player_controls_inside(rect, state.vp_w, player_transport_bar_rect(state).y)
+            assert rect.y >= player_storage_notice_h(state)
+            assert scene.a11y.speak(hud.child("header").child("title")).contains("Pipeline Inspector")
+            state.overlays.open(.ScreenshotDialog)
+            for _ in 0..12u64 { state.screenshot_dialog_error.push("Cannot write this file. ") }
+            let modal = player_controls_scene_open(state)
+            player_check_stage(modal, state)
+            let dialog = player_queue_modal_id("screenshot")
+            for key in ["save", "cancel"] {
+                let button = modal.rect_of(dialog.child("actions").child(key)) ?? ui.Rect.zero()
+                assert player_controls_inside(button, state.vp_w, state.vp_h)
+                assert player_controls_within(button, modal.rect_of(dialog) ?? ui.Rect.zero())
+            }
+        }
+    }
+}
+
+test "overflow playback commands fit beside the original menu actions" {
+    for viewport in [(320.0f32, 180.0f32), (540.0, 360.0), (640.0, 280.0),
+        (640.0, 360.0), (640.0, 440.0), (960.0, 540.0)] {
+        let state = player_transport_test_state(false)
+        state.vp_w = viewport.0
+        state.vp_h = viewport.1
+        state.theme = .HighContrast
+        state.overlays.open(.Menu)
+        state.transport.active_menu = .Overflow
+        let scene = player_controls_scene_open(state)
+        player_check_stage(scene, state)
+        for name in ["menu-music", "menu-inspector", "menu-step-back", "menu-screenshot", "menu-close"] {
+            let button = scene.rect_of(player_menu_content_id().child(name)) ?? ui.Rect.zero()
+            assert player_controls_inside(button, state.vp_w, state.vp_h)
+        }
+    }
+}
+
+test "screenshot field edits destination and ignores held Escape before cancel" {
+    provide { ui.WindowHost } {
+        let state = player_transport_test_state(true)
+        state.overlays.open(.ScreenshotDialog)
+        state.screenshot_dialog_error = "Choose a destination"
+        let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+        defer runner.close()
+        player_transport_test_open_runner(mut runner, mut state)
+        let field = player_queue_modal_id("screenshot").child("screenshot-path")
+        player_transport_test_click_id(mut runner, mut state, field)
+        let host = runner.window_handle(.Main)
+        qv5_type_ascii(host, "/tmp/test.png")
+        let _ = player_transport_test_turn(mut runner, mut state)
+        assert state.screenshot_dialog_path.value == "/tmp/test.png"
+        assert state.screenshot_dialog_error.is_empty()
+        player_transport_test_key(host, ui.engine.HOST_KEY_ESCAPE, ui.engine.MOD_REPEAT)
+        let _ = player_transport_test_turn(mut runner, mut state)
+        assert state.overlays.topmost() is .Some(.ScreenshotDialog)
+        player_transport_test_key(host, ui.engine.HOST_KEY_ESCAPE, 0)
+        let _ = player_transport_test_turn(mut runner, mut state)
+        assert state.overlays.topmost().is_none()
+    }
+}
+
+test "music and inspector controls dispatch through the live player while transport remains available" {
+    provide { ui.WindowHost } {
+        let state = player_transport_test_state(false)
+        for i in 0..30u64 {
+            let path = std.path.OsPath.from_str("/music/Track $i.flac")
+            assert state.queue.enqueue(bobine.queue.QueueItem.from_path(path))
+        }
+        let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+        defer runner.close()
+        player_transport_test_open_runner(mut runner, mut state)
+        player_transport_test_click_id(mut runner, mut state, player_transport_overflow_btn_id())
+        player_transport_test_click_menu(mut runner, mut state, "menu-music")
+        assert state.compact_music_mode
+        let root = player_root_id().child("root")
+        let controls = root.child("audio-only-canvas").child("music-controls")
+        player_transport_test_click_id(mut runner, mut state, controls.child("auto"))
+        assert state.queue.auto_advance
+        let queue = root.child("music-queue")
+        let row = player_transport_test_rect(mut runner, queue.child("track-0")) ?? ui.Rect.zero()
+        qv4_post_scroll(runner.window_handle(.Main), row.x + 8.0, row.y + 8.0, 24.0)
+        let _ = player_transport_test_turn(mut runner, mut state)
+        player_transport_test_redraw(mut runner, mut state)
+        assert player_transport_test_rect(mut runner, queue.child("track-0")).is_none()
+        player_transport_test_click_id(mut runner, mut state, queue.child("track-2"))
+        assert state.queue_pending_open_index == .Some(2)
+        player_transport_test_click_id(mut runner, mut state, player_transport_overflow_btn_id())
+        player_transport_test_click_menu(mut runner, mut state, "menu-inspector")
+        assert state.inspector_open
+        let close = player_root_id().child("inspector-layer").child("inspector").child("header").child("close")
+        assert player_transport_test_focus(mut runner) != close
+        player_transport_test_click_id(mut runner, mut state, player_transport_play_id())
+        assert state.pending_toggle_pause
+        player_transport_test_click_id(mut runner, mut state, close)
+        assert !state.inspector_open
+    }
+}
+
+test "compact inspector scrolls independently and leaves its close action in place" {
+    provide { ui.WindowHost } {
+        let state = player_transport_test_state(true)
+        state.inspector_open = true
+        state.storage_notice = .Some("Read-only profile")
+        let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+        defer runner.close()
+        player_transport_test_open_runner(mut runner, mut state)
+
+        let hud = player_root_id().child("inspector-layer").child("inspector")
+        let details = hud.child("details")
+        let body = player_transport_test_rect(mut runner, details) ?? ui.Rect.zero()
+        let close = hud.child("header").child("close")
+        let before = player_transport_test_rect(mut runner, close) ?? ui.Rect.zero()
+        qv4_post_scroll(runner.window_handle(.Main), body.x + 8.0, body.y + 8.0, 96.0)
+        let _ = player_transport_test_turn(mut runner, mut state)
+        let .Some(index) = runner.find_slot(.Main) else { assert false; return }
+        let .Some(slot) = runner.take_slot(index) else { assert false; return }
+        let offset = slot.session.scene.scroll_of(details)
+        runner.restore_slot(index, move slot)
+        assert offset > 0.0
+        let after = player_transport_test_rect(mut runner, close) ?? ui.Rect.zero()
+        assert before.y == after.y && after.h > 0.0
+    }
+}
+
+test "audio-only playback falls back to bars and elapsed time without usable artwork or duration" {
+    let state = player_transport_test_state(true)
+    state.has_video = false
+    state.duration_ns = .None
+    state.cover_art_image = .Some(ui.ImageId { raw: 3 })
+    state.cover_art_w = 120
+    state.cover_art_h = 0
+    state.transport.scrubbing = true
+    state.transport.scrub_preview_ns = .Some(72_000_000_000i64)
+
+    let scene = player_controls_scene_open(state)
+    player_check_stage(scene, state)
+    let root = player_root_id().child("root")
+    let cover = root.child("music-cover")
+    assert scene.rect_of(cover.child("music-cover-art")).is_none()
+    assert scene.rect_of(cover.child("audio-only-mark")).is_some()
+    let clock = root.child("audio-only-canvas").child("music-time").child("elapsed")
+    let text = scene.a11y.speak(clock)
+    assert text.contains("01:12") && !text.contains("/")
+}
+
+test "inline music queue PageDown transfers focus across consecutive pages of 60+ tracks" {
+    provide { ui.WindowHost } {
+        let state = player_transport_test_state(false)
+        state.vp_w = 960.0f32
+        state.vp_h = 540.0f32
+        state.compact_music_mode = true
+        for i in 0..65u64 {
+            let path = std.path.OsPath.from_str("/music/Track $i.flac")
+            assert state.queue.enqueue(bobine.queue.QueueItem.from_path(path))
+        }
+        let (init_top, rows) = player_music_queue_window(state)
+        assert init_top == 0u64
+        assert rows == 11u64
+
+        let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+        defer runner.close()
+        player_transport_test_open_runner(mut runner, mut state)
+        let _ = runner.send(mut state, .Main, .FocusNode { id: player_music_track_id(0u64) }, player_handle_msg)
+        let _ = player_transport_test_turn(mut runner, mut state)
+        let host = runner.window_handle(.Main)
+
+        player_transport_test_key(host, ui.engine.HOST_KEY_PAGE_DOWN, 0)
+        let _ = player_transport_test_turn(mut runner, mut state)
+        player_transport_test_redraw(mut runner, mut state)
+        assert player_music_queue_window(state).0 == 11u64
+        assert player_transport_test_focus(mut runner) == player_music_track_id(11u64)
+
+        player_transport_test_key(host, ui.engine.HOST_KEY_PAGE_DOWN, 0)
+        let _ = player_transport_test_turn(mut runner, mut state)
+        player_transport_test_redraw(mut runner, mut state)
+        assert player_music_queue_window(state).0 == 22u64
+        assert player_transport_test_focus(mut runner) == player_music_track_id(22u64)
+
+        player_transport_test_key(host, ui.engine.HOST_KEY_PAGE_UP, 0)
+        let _ = player_transport_test_turn(mut runner, mut state)
+        player_transport_test_redraw(mut runner, mut state)
+        assert player_music_queue_window(state).0 == 11u64
+        assert player_transport_test_focus(mut runner) == player_music_track_id(11u64)
+    }
+}

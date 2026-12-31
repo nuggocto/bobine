@@ -1,0 +1,739 @@
+namespace bobine.pipeline
+
+priv layer std.sys.Fs.FailWriteEnospc: std.sys.Fs needs { std.sys.Fs } {
+    fn write(_path: str, _bytes: std.Vec<u8>) fails { std.sys.IoError } {
+        fail std.sys.io(.Other { code: std.os.ENOSPC }, "disk full")
+    }
+    fn write_os(_path: std.path.OsPath, _bytes: std.Vec<u8>) fails { std.sys.IoError } {
+        fail std.sys.io(.Other { code: std.os.ENOSPC }, "disk full")
+    }
+    fn write_all(_fd: std.os.Fd, _bytes: [u8]) fails { std.sys.IoError } {
+        fail std.sys.io(.Other { code: std.os.ENOSPC }, "disk full")
+    }
+    fn write_at(_fd: std.os.Fd, _at: u64, _bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        fail std.sys.io(.Other { code: std.os.ENOSPC }, "disk full")
+    }
+    fn truncate(_fd: std.os.Fd, _len: u64) fails { std.sys.IoError } {
+        fail std.sys.io(.Other { code: std.os.ENOSPC }, "disk full")
+    }
+    fn sync(_fd: std.os.Fd, _how: std.os.SyncMode) fails { std.sys.IoError } {
+        fail std.sys.io(.Other { code: std.os.ENOSPC }, "disk full")
+    }
+    ..
+}
+
+priv layer std.sys.Fs.FailPartialWrite: std.sys.Fs needs { std.sys.Fs } {
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        let prefix = std.num.min(8u64, bytes.len())
+        if prefix > 0u64 {
+            std.sys.Fs.write_all(fd, bytes[0u64..prefix])?
+        }
+        fail std.sys.io(.Other { code: std.os.ENOSPC }, "partial write interrupted")
+    }
+    ..
+}
+
+priv fn fault_record_write(counter: std.sync.Shared<std.sync.Mutex<u64>>) {
+    std.sync.Shared.with_mutex<u64, ()>(counter, |mut n: u64| { n += 1u64 })
+}
+
+priv fn fault_is_read_only_open(how: std.sys.OpenHow) -> bool {
+    how is .Read || how is .ReadNonBlock || how is .ReadNonBlockNoFollow
+}
+
+priv layer std.sys.Fs.AuditNoWrites(counter: std.sync.Shared<std.sync.Mutex<u64>>): std.sys.Fs needs { std.sys.Fs } {
+    fn write(path: str, _bytes: std.Vec<u8>) fails { std.sys.IoError } {
+        fault_record_write(counter)
+        fail std.sys.io(.Denied, path)
+    }
+    fn write_os(path: std.path.OsPath, _bytes: std.Vec<u8>) fails { std.sys.IoError } {
+        fault_record_write(counter)
+        fail std.sys.io(.Denied, path.display_safe())
+    }
+    fn write_all(_fd: std.os.Fd, _bytes: [u8]) fails { std.sys.IoError } {
+        fault_record_write(counter)
+        fail std.sys.io(.Denied, "write forbidden in private mode")
+    }
+    fn write_at(_fd: std.os.Fd, _at: u64, _bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        fault_record_write(counter)
+        fail std.sys.io(.Denied, "write_at forbidden in private mode")
+    }
+    fn truncate(_fd: std.os.Fd, _len: u64) fails { std.sys.IoError } {
+        fault_record_write(counter)
+        fail std.sys.io(.Denied, "truncate forbidden in private mode")
+    }
+    fn sync(_fd: std.os.Fd, _how: std.os.SyncMode) fails { std.sys.IoError } {
+        fault_record_write(counter)
+        fail std.sys.io(.Denied, "sync forbidden in private mode")
+    }
+    fn sync_dir_os(dir: std.path.OsPath) fails { std.sys.IoError } {
+        fault_record_write(counter)
+        fail std.sys.io(.Denied, dir.display_safe())
+    }
+    fn allow_native_child_mutations(_dir: std.os.Fd) -> bool { false }
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        if !fault_is_read_only_open(how) {
+            fault_record_write(counter)
+            fail std.sys.io(.Denied, path)
+        }
+        std.sys.Fs.open(path, how)?
+    }
+    fn open_mode_os(path: std.path.OsPath, how: std.sys.OpenHow, mode: u32) -> std.os.Fd fails { std.sys.IoError } {
+        if !fault_is_read_only_open(how) {
+            fault_record_write(counter)
+            fail std.sys.io(.Denied, path.display_safe())
+        }
+        std.sys.Fs.open_mode_os(path, how, mode)?
+    }
+    fn make_dir_all(path: str) fails { std.sys.IoError } {
+        fault_record_write(counter)
+        fail std.sys.io(.Denied, path)
+    }
+    fn create_dir_mode(path: str, _mode: u32) fails { std.sys.IoError } {
+        fault_record_write(counter)
+        fail std.sys.io(.Denied, path)
+    }
+    fn create_dir_mode_os(path: std.path.OsPath, _mode: u32) fails { std.sys.IoError } {
+        fault_record_write(counter)
+        fail std.sys.io(.Denied, path.display_safe())
+    }
+    fn rename(r#from: str, _to: str) fails { std.sys.IoError } {
+        fault_record_write(counter)
+        fail std.sys.io(.Denied, r#from)
+    }
+    fn rename_os(r#from: std.path.OsPath, _to: std.path.OsPath) fails { std.sys.IoError } {
+        fault_record_write(counter)
+        fail std.sys.io(.Denied, r#from.display_safe())
+    }
+    fn exchange(r#from: str, _to: str) fails { std.sys.IoError } {
+        fault_record_write(counter)
+        fail std.sys.io(.Denied, r#from)
+    }
+    fn link_os(r#from: std.path.OsPath, _to: std.path.OsPath) fails { std.sys.IoError } {
+        fault_record_write(counter)
+        fail std.sys.io(.Denied, r#from.display_safe())
+    }
+    fn symlink(_target: str, link: str) fails { std.sys.IoError } {
+        fault_record_write(counter)
+        fail std.sys.io(.Denied, link)
+    }
+    fn copy_file_with(r#from: str, _to: str, _opts: std.sys.CopyOptions) -> u64 fails { std.sys.IoError } {
+        fault_record_write(counter)
+        fail std.sys.io(.Denied, r#from)
+    }
+    fn set_times(path: str, _atime: std.sys.FileTime, _mtime: std.sys.FileTime) fails { std.sys.IoError } {
+        fault_record_write(counter)
+        fail std.sys.io(.Denied, path)
+    }
+    fn set_times_nofollow(path: str, _atime: std.sys.FileTime, _mtime: std.sys.FileTime) fails { std.sys.IoError } {
+        fault_record_write(counter)
+        fail std.sys.io(.Denied, path)
+    }
+    fn set_times_fd(_fd: std.os.Fd, _atime: std.sys.FileTime, _mtime: std.sys.FileTime) fails { std.sys.IoError } {
+        fault_record_write(counter)
+        fail std.sys.io(.Denied, "set_times_fd forbidden in private mode")
+    }
+    fn remove(path: str) fails { std.sys.IoError } {
+        fault_record_write(counter)
+        fail std.sys.io(.Denied, path)
+    }
+    fn remove_os(path: std.path.OsPath) fails { std.sys.IoError } {
+        fault_record_write(counter)
+        fail std.sys.io(.Denied, path.display_safe())
+    }
+    fn remove_tree(path: str) fails { std.sys.IoError } {
+        fault_record_write(counter)
+        fail std.sys.io(.Denied, path)
+    }
+    ..
+}
+
+priv layer std.sys.Fs.FailPublish: std.sys.Fs needs { std.sys.Fs } {
+    fn rename_os(r#from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        fail std.sys.io(.Denied, "interrupted rename")
+    }
+    fn link_os(r#from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        fail std.sys.io(.Denied, "interrupted link")
+    }
+    ..
+}
+
+priv fn fault_make_test_rgba(w: u32, h: u32) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(w.to_u64() * h.to_u64() * 4u64)
+    for y in 0u32..h {
+        for x in 0u32..w {
+            out.push_byte(((x * 16u32) & 0xFFu32).to_u8())
+            out.push_byte(((y * 16u32) & 0xFFu32).to_u8())
+            out.push_byte(0x88u8)
+            out.push_byte(0xFFu8)
+        }
+    }
+    out
+}
+
+priv fn fault_has_tmp_entry(dir: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let entries = std.sys.Fs.list(dir)?
+    for entry in entries {
+        if entry.name.ends_with(".tmp")
+            || entry.name.contains(".tmp.")
+            || entry.name.contains(".blood-tmp-")
+            || entry.name.contains(".bobine-shot-") {
+            return true
+        }
+    }
+    false
+}
+
+priv fn fault_read_all_files(dir: str) -> Vec<(str, Vec<u8>)> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<(str, Vec<u8>)> = []
+    let entries = std.sys.Fs.list(dir)?
+    for entry in entries {
+        if entry.kind != .File {
+            continue
+        }
+        let full = std.path.join(dir, entry.name)
+        let bytes = std.sys.Fs.read(full)?
+        out.push((entry.name.clone(), bytes))
+    }
+    out
+}
+
+priv fn fault_wait_for_mpris_snapshots(
+    fake: std.sync.Shared<std.sync.Mutex<bobine.mpris.MprisFakeState>>,
+) -> Vec<bobine.mpris.MprisSnapshot> {
+    std.sync.Shared.with_mutex<bobine.mpris.MprisFakeState, Vec<bobine.mpris.MprisSnapshot>>(
+        fake,
+        |mut st: bobine.mpris.MprisFakeState| -> Vec<bobine.mpris.MprisSnapshot> {
+            let copy: Vec<bobine.mpris.MprisSnapshot> = []
+            for snap in st.snapshots {
+                copy.push(bobine.mpris.MprisSnapshot {
+                    status: snap.status
+                    position_us: snap.position_us
+                    rate: snap.rate
+                    volume: snap.volume
+                    caps: snap.caps
+                    privacy: snap.privacy
+                    metadata: bobine.mpris.MprisMetadata {
+                        track_id: snap.metadata.track_id.clone()
+                        title: snap.metadata.title.clone()
+                        artist: snap.metadata.artist.clone()
+                        album: snap.metadata.album.clone()
+                        url: snap.metadata.url.clone()
+                        art_url: snap.metadata.art_url.clone()
+                        length_us: snap.metadata.length_us
+                    }
+                })
+            }
+            copy
+        },
+    )
+}
+
+test "full disk ENOSPC during prefs, playlist, and screenshot saves leaves originals intact with zero tmp files" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/cfg")?
+        std.sys.Fs.make_dir_all("/shots")?
+        std.sys.Fs.make_dir_all("/media")?
+        std.sys.write_text("/media/ep1.mkv", "media")?
+        let prefs_path = "/cfg/prefs.toml"
+        let orig_prefs = bobine.storage.BobinePrefs { theme: .Dark }
+        bobine.storage.prefs_save_file(prefs_path, orig_prefs, .ReadWrite)?
+        let prefs_before = std.sys.Fs.read(prefs_path)?
+
+        let pl_path = std.path.OsPath.from_str("/cfg/queue.bobine-playlist")
+        let items: Vec<bobine.queue.QueueItem> = [
+            bobine.queue.QueueItem.from_path(std.path.OsPath.from_str("/media/ep1.mkv")),
+        ]
+        bobine.queue.save_playlist(pl_path, items.view_of())?
+        let pl_before = std.sys.Fs.read(pl_path.display_safe())?
+
+        let shot_path = std.path.OsPath.from_str("/shots/keep.png")
+        let png = bobine.media.encode_screenshot_png(fault_make_test_rgba(4u32, 4u32).view_of(), 4u32, 4u32)?
+        bobine.media.screenshot_save_png_checked(shot_path, png.view_of())?
+        let shot_before = std.sys.Fs.read(shot_path.display_safe())?
+
+        let state = player_transport_test_state(false)
+        state.has_film = true
+        state.has_video = true
+        state.display_path = "film.mkv"
+        state.screenshot_dir = std.path.OsPath.from_str("/shots")
+        state.last_frame_rgba = fault_make_test_rgba(4u32, 4u32)
+        state.last_frame_w = 4u32
+        state.last_frame_h = 4u32
+
+        provide { std.sys.Fs.FailWriteEnospc } {
+            let next_prefs = bobine.storage.BobinePrefs { theme: .Light }
+            assert (try bobine.storage.prefs_save_file(prefs_path, next_prefs, .ReadWrite)).is_err()
+            assert (try bobine.queue.save_playlist(pl_path, items.view_of())).is_err()
+            let _ = player_take_screenshot_now(mut state)
+        }
+
+        assert state.screenshots_saved == 0u64
+        assert state.transport.live_status.contains("disk space")
+        assert std.sys.Fs.read(prefs_path)? == prefs_before
+        assert std.sys.Fs.read(pl_path.display_safe())? == pl_before
+        assert std.sys.Fs.read(shot_path.display_safe())? == shot_before
+        assert !fault_has_tmp_entry("/cfg")?
+        assert !fault_has_tmp_entry("/shots")?
+    }
+}
+
+test "interrupted rename and link writes preserve pre-existing files byte-for-byte" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/data")?
+        std.sys.Fs.make_dir_all("/media")?
+        std.sys.write_text("/media/a.flac", "media")?
+        let prefs_path = "/data/prefs.toml"
+        bobine.storage.prefs_save_file(prefs_path, bobine.storage.BobinePrefs { theme: .Dark }, .ReadWrite)?
+        let prefs_before = std.sys.Fs.read(prefs_path)?
+
+        let pl_path = std.path.OsPath.from_str("/data/list.bobine-playlist")
+        let items: Vec<bobine.queue.QueueItem> = [
+            bobine.queue.QueueItem.from_path(std.path.OsPath.from_str("/media/a.flac")),
+        ]
+        bobine.queue.save_playlist(pl_path, items.view_of())?
+        let pl_before = std.sys.Fs.read(pl_path.display_safe())?
+
+        let png = bobine.media.encode_screenshot_png(fault_make_test_rgba(4u32, 4u32).view_of(), 4u32, 4u32)?
+        let new_shot = std.path.OsPath.from_str("/data/new.png")
+
+        provide { std.sys.Fs.FailPublish } {
+            assert (try bobine.storage.prefs_save_file(prefs_path, bobine.storage.BobinePrefs { theme: .Light }, .ReadWrite)).is_err()
+            assert (try bobine.queue.save_playlist(pl_path, items.view_of())).is_err()
+            assert (try bobine.media.screenshot_save_png_checked(new_shot, png.view_of())).is_err()
+        }
+
+        assert std.sys.Fs.read(prefs_path)? == prefs_before
+        assert std.sys.Fs.read(pl_path.display_safe())? == pl_before
+        assert !std.sys.Fs.exists_os(new_shot)?
+        assert !fault_has_tmp_entry("/data")?
+
+        provide { std.sys.Fs.FailPartialWrite } {
+            assert (try bobine.storage.prefs_save_file(prefs_path, bobine.storage.BobinePrefs { theme: .HighContrast }, .ReadWrite)).is_err()
+            assert (try bobine.queue.save_playlist(pl_path, items.view_of())).is_err()
+            assert (try bobine.media.screenshot_save_png_checked(new_shot, png.view_of())).is_err()
+        }
+
+        assert std.sys.Fs.read(prefs_path)? == prefs_before
+        assert std.sys.Fs.read(pl_path.display_safe())? == pl_before
+        assert !std.sys.Fs.exists_os(new_shot)?
+        assert !fault_has_tmp_entry("/data")?
+    }
+}
+
+test "deleted queue item mid-session skips gracefully and preserves remaining queue" {
+    provide {
+        std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Fixed,
+        std.sys.Clock.Live, std.sys.Stdio.Null, ui.WindowHost, std.tasks.PoolTasks,
+        std.sys.HostTelemetry.Live, bobine.codec.FfmpegRaw,
+        bobine.browser.DirReader.Memory(bobine.browser.MemoryDirTree { dirs: [] }),
+    } {
+        let state = player_transport_test_state(false)
+        let first = std.path.OsPath.from_str("fixtures/reference-16bit-stereo.flac")
+        let gone = std.path.OsPath.from_str("/nonexistent/bobine-deleted-mid-session.flac")
+        let third = std.path.OsPath.from_str("fixtures/reference-16bit-mono.flac")
+        let items: Vec<bobine.queue.QueueItem> = [
+            bobine.queue.QueueItem.from_path(first),
+            bobine.queue.QueueItem.from_path(gone),
+            bobine.queue.QueueItem.from_path(third),
+        ]
+        assert state.queue.set_items(move items)
+        state.queue.current = .Some(0u64)
+        state.has_film = true
+        state.film_path = first.clone()
+
+        let probe_slot = std.sync.Shared.new_mutex<PlayerProbeSlot>(PlayerProbeSlot {})
+        defer std.sync.Shared.release_mutex<PlayerProbeSlot>(move probe_slot)
+        let probe_req_ch = std.sync.Channel.new<u8>(1u64)
+        defer std.sync.Channel.release<u8>(move probe_req_ch)
+
+        let bad_outcome = PlayerProbeOutcome {
+            open_id: 7u64
+            path: gone
+            interactive: true
+            from_auto_advance: true
+            pending_queue_index: .Some(1u64)
+            pending_playlist_items: .None
+            result: .Err(.Io { err: .Io { kind: .NotFound } })
+        }
+        state.probe_open_id = 7u64
+        state.probe_active = true
+        assert !player_apply_probe_outcome(mut state, move bad_outcome, false)
+        assert state.queue.items.len() == 2u64
+        assert state.queue.items[0u64].path.eq_bytes(first.view_of())
+        assert state.queue.items[1u64].path.eq_bytes(third.view_of())
+        assert state.has_film
+        assert state.film_path.eq_bytes(first.view_of())
+        assert !state.transport.live_status.is_empty()
+
+        let .Some(next_item) = state.queue.jump_to(1u64) else { assert false; return }
+        assert next_item.path.eq_bytes(third.view_of())
+    }
+}
+
+test "file replacement mismatch skips resume prompt and starts at zero" {
+    provide {
+        std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Fixed,
+        std.sys.Clock.Live, std.sys.Stdio.Null, bobine.codec.FfmpegRaw,
+        bobine.browser.DirReader.Memory(bobine.browser.MemoryDirTree { dirs: [] }),
+    } {
+        let temp = std.test.TempDir.with_prefix("bobine-replace-id")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let profile = temp.join("profile")?
+        let flac_path = std.path.OsPath.from_str("fixtures/reference-16bit-stereo.flac")
+        let cfg = PlayerConfig {
+            path: flac_path.clone()
+            config_dir: profile.clone()
+            data_dir: profile.clone()
+        }
+        let store = player_open_store(cfg)?
+        defer bobine.storage.BobineStore.close(move store)
+
+        let orig_film = player_probe_film(flac_path, "")?
+        let .Some(orig_id) = orig_film.file_identity else { fail PlayerError.InvalidConfig }
+        let save_state = player_transport_test_state(false)
+        let _ = storage_test_restore(mut save_state, mut store, move orig_film, false)
+        store.save_resume_point(
+            save_state.storage_file.view_of(),
+            orig_id,
+            750_000_000i64,
+            1_500_000_000i64,
+            100i64,
+        )?
+
+        let replaced_film = player_probe_film(flac_path, "")?
+        replaced_film.file_identity = .Some(bobine.storage.FileIdentity {
+            dev: orig_id.dev
+            ino: orig_id.ino + 1u64
+            size: orig_id.size + 512u64
+            mtime_ns: orig_id.mtime_ns + 1_000_000_000i64
+        })
+        let reopen_state = player_transport_test_state(false)
+        let settings = player_read_film_settings(
+            mut store,
+            reopen_state.prefs,
+            replaced_film.path,
+            subtitle_keys(replaced_film.subtitles),
+            replaced_film.file_identity,
+            false,
+        )
+        let _ = player_apply_film_settings(mut reopen_state, settings, move replaced_film, false)
+        assert !reopen_state.overlays.is_open(.ResumePrompt)
+        assert reopen_state.resume_prompt_point is .None
+        assert reopen_state.clock.last_media_ns == 0i64
+    }
+}
+
+test "failed SQLite commits report storage failure notice and preserve pre-existing rows" {
+    provide {
+        std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Fixed,
+        std.sys.Clock.Live, ui.WindowHost, std.sys.HostTelemetry.Live,
+        bobine.audio.AudioWake.Fake(bobine.audio.FakeWakeState.new()),
+    } {
+        let temp = std.test.TempDir.with_prefix("bobine-sqlite-fail")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let profile = temp.join("profile")?
+        std.sys.Fs.make_dir_all(profile)?
+        let db_path = std.path.join(profile, "bobine.sqlite")
+        let file_key = std.bytes.of_str("/media/keep.mkv")
+        let file_id = bobine.storage.FileIdentity { dev: 1u64, ino: 2u64, size: 1024u64, mtime_ns: 10i64 }
+
+        let seed_store = bobine.storage.BobineStore.open(.Persistent(db_path.clone()))?
+        let seed_res = try {
+            seed_store.add_bookmark(file_key.view_of(), 5_000_000_000i64, "Keep me", "hello")?
+            seed_store.save_resume_point(file_key.view_of(), file_id, 9_000_000_000i64, 30_000_000_000i64, 100i64)?
+        }
+        bobine.storage.BobineStore.close(move seed_store)
+        seed_res?
+
+        let store = bobine.storage.BobineStore.open(.Persistent(db_path.clone()))?
+        let res = provide { std.sys.Fs.FailWriteEnospc } {
+            player_write_storage_edit(
+                mut store,
+                .AddBookmark(bobine.storage.BookmarkRecord {
+                    id: 0i64
+                    file_bytes: file_key.clone()
+                    time_ns: 12_000_000_000i64
+                    label: "Should fail"
+                    cue_text: "nope"
+                }),
+                profile,
+            )
+        }
+        bobine.storage.BobineStore.close(move store)
+        assert !res.warning.is_empty()
+
+        let state = player_transport_test_state(false)
+        state.has_film = true
+        state.has_video = true
+        state.duration_ns = .Some(10_000_000_000u64)
+        let oid = bobine.playback.begin_open(mut state.session)
+        assert bobine.playback.probe_succeeded(mut state.session, oid, 0i64)
+        assert bobine.playback.buffering_ready(mut state.session, state.session.generation)
+        state.recent_video_pts_ns = [0i64, 40_000_000i64, 80_000_000i64]
+        state.last_shown_pts_ns = .Some(80_000_000i64)
+        player_show_storage_warning(mut state, res.warning)
+        assert state.storage_notice is .Some(_)
+        assert !state.quitting
+
+        let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+        defer runner.close()
+        let bridge = std.sync.Shared.new_mutex<PlayerShared>(PlayerShared {})
+        defer std.sync.Shared.release_mutex<PlayerShared>(move bridge)
+        let cmd_ch = std.sync.Channel.new<PlayerAudioCmd>(4u64)
+        defer std.sync.Channel.release<PlayerAudioCmd>(move cmd_ch)
+        let audio_q_none: Option<BoundedQueue<PlayerPacket>> = .None
+        defer player_release_optional_queue(move audio_q_none)
+
+        // Drive pause, resume, seek, and back-step after the failed commit.
+        player_toggle_pause_pending(mut state)
+        assert player_process_pending_actions(runner, mut state, bridge, cmd_ch, audio_q_none) is .Ok
+        assert state.session.state is .Paused
+        player_toggle_pause_pending(mut state)
+        assert player_process_pending_actions(runner, mut state, bridge, cmd_ch, audio_q_none) is .Ok
+        assert state.session.state is .Playing
+        player_queue_absolute_seek(mut state, 2_000_000_000i64)
+        assert player_process_pending_actions(runner, mut state, bridge, cmd_ch, audio_q_none) is .Seek { target_ns: 2_000_000_000i64 }
+        assert bobine.playback.complete_seek(mut state.session, state.session.generation, 2_000_000_000i64)
+        state.last_shown_pts_ns = .Some(80_000_000i64)
+        player_step_frame_back(mut state)
+        assert player_process_pending_actions(runner, mut state, bridge, cmd_ch, audio_q_none) is .Seek { target_ns: 79_999_999i64 }
+        assert state.session.intent is .Pause
+        assert state.storage_notice is .Some(_)
+        assert !state.quitting
+
+        let reopened = bobine.storage.BobineStore.open(.Persistent(db_path))?
+        let check_res = try {
+            let marks = reopened.list_bookmarks(file_key.view_of())?
+            let resume = reopened.load_resume_point(file_key.view_of(), file_id)?
+            (marks, resume)
+        }
+        bobine.storage.BobineStore.close(move reopened)
+        let (marks, resume) = check_res?
+        assert marks.len() == 1u64 && marks[0u64].label == "Keep me"
+        assert resume is .Some(pt) && pt.position_ns == 9_000_000_000i64
+    }
+}
+
+@timeout(ms: 15000)
+test "private mode makes zero config writes across normal and error exits and gates screenshots behind dialog" {
+    provide {
+        std.os.Libc, std.sys.Stdio.Null, std.sys.SystemFs, std.sys.Random.Fixed,
+        std.sys.SystemEnv, std.sys.Clock.Live, ui.WindowHost, std.tasks.PoolTasks,
+        std.sys.HostTelemetry.Live, bobine.codec.FfmpegRaw,
+        bobine.browser.DirReader.Memory(bobine.browser.MemoryDirTree { dirs: [] }),
+    } {
+        let temp = std.test.TempDir.with_prefix("bobine-private-audit")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let profile = temp.join("profile")?
+        let shots = temp.join("shots")?
+        std.sys.Fs.make_dir_all(profile)?
+        std.sys.Fs.make_dir_all(shots)?
+
+        let flac_path = std.path.OsPath.from_str("fixtures/reference-16bit-stereo.flac")
+        let seed_cfg = PlayerConfig {
+            path: flac_path.clone()
+            config_dir: profile.clone()
+            data_dir: profile.clone()
+        }
+        let seed_film = player_probe_film(flac_path, "")?
+        let .Some(seed_id) = seed_film.file_identity else { fail PlayerError.InvalidConfig }
+        let seed_state = player_transport_test_state(false)
+        let seed_store = player_open_store(seed_cfg)?
+        let seed_res = try {
+            let _ = storage_test_restore(mut seed_state, mut seed_store, move seed_film, false)
+            seed_store.save_resume_point(
+                seed_state.storage_file.view_of(),
+                seed_id,
+                500_000_000i64,
+                1_000_000_000i64,
+                42i64,
+            )?
+        }
+        bobine.storage.BobineStore.close(move seed_store)
+        seed_res?
+        bobine.storage.prefs_save_file(
+            std.path.join(profile, "prefs.toml"),
+            bobine.storage.BobinePrefs { theme: .Dark },
+            .ReadWrite,
+        )?
+
+        let before = fault_read_all_files(profile)?
+        let probe_writes = std.sync.Shared.new_mutex<u64>(0u64)
+        defer std.sync.Shared.release_mutex<u64>(move probe_writes)
+        let copy_res = provide { std.sys.Fs.AuditNoWrites(probe_writes) } {
+            try std.sys.Fs.copy_file_with(
+                std.path.join(profile, "prefs.toml"),
+                std.path.join(profile, "copy-probe.toml"),
+                std.sys.CopyOptions {},
+            )
+        }
+        assert copy_res.is_err()
+        assert std.sync.Shared.with_mutex<u64, u64>(probe_writes, |mut n: u64| -> u64 { n }) == 1u64
+
+        let audit_writes = std.sync.Shared.new_mutex<u64>(0u64)
+        defer std.sync.Shared.release_mutex<u64>(move audit_writes)
+        let report = provide { std.sys.Fs.AuditNoWrites(audit_writes) } {
+            run_player_fake_headless(PlayerConfig {
+                path: flac_path.clone()
+                config_dir: profile.clone()
+                data_dir: profile.clone()
+                private_mode: true
+                headless: true
+                duration_ms: 250u64
+            })?
+        }
+        assert std.sync.Shared.with_mutex<u64, u64>(audit_writes, |mut n: u64| -> u64 { n }) == 0u64
+        assert report.display_path == "private"
+        assert !report.reached_ended
+        let after_ok = fault_read_all_files(profile)?
+        assert before.len() == after_ok.len()
+        for i in 0u64..before.len() {
+            assert before[i].0 == after_ok[i].0
+            assert before[i].1 == after_ok[i].1
+        }
+
+        let wake = bobine.audio.FakeWakeState.new()
+        let wake_out = wake.share()
+        let err_res = provide {
+            std.sys.Fs.AuditNoWrites(audit_writes),
+            bobine.audio.AudioOutput.Fake(move wake_out),
+            bobine.audio.AudioWake.Fake(move wake),
+            bobine.mpris.MprisNull,
+        } {
+            bobine.audio.FakeAudio.set_realtime_pacing(true)
+            bobine.audio.FakeAudio.inject_device_lost()
+            player_run(PlayerConfig {
+                path: flac_path
+                config_dir: profile.clone()
+                data_dir: profile.clone()
+                private_mode: true
+                headless: true
+                play_to_end: true
+            })
+        }
+        assert std.sync.Shared.with_mutex<u64, u64>(audit_writes, |mut n: u64| -> u64 { n }) == 0u64
+        assert err_res is .Err(.AudioUnavailable)
+        let after_err = fault_read_all_files(profile)?
+        assert before.len() == after_err.len()
+        for i in 0u64..before.len() {
+            assert before[i].0 == after_err[i].0
+            assert before[i].1 == after_err[i].1
+        }
+
+        // Private screenshots open confirmation dialog with redacted name and write only on confirm.
+        let shot_state = player_transport_test_state(false)
+        shot_state.private_mode = true
+        shot_state.has_film = true
+        shot_state.has_video = true
+        shot_state.display_path = "top-secret-movie.mkv"
+        shot_state.screenshot_dir = std.path.OsPath.from_str(shots)
+        shot_state.last_frame_rgba = fault_make_test_rgba(8u32, 6u32)
+        shot_state.last_frame_w = 8u32
+        shot_state.last_frame_h = 6u32
+
+        assert player_take_screenshot_now(mut shot_state)
+        assert shot_state.overlays.is_open(.ScreenshotDialog)
+        assert shot_state.screenshot_dialog_path.value.contains("bobine-screenshot-")
+        assert !shot_state.screenshot_dialog_path.value.contains("top-secret")
+        assert std.sys.Fs.list(shots)?.is_empty()
+
+        let confirmed_path = shot_state.screenshot_dialog_path.value.clone()
+        shot_state.overlays.close(.ScreenshotDialog)
+        player_clear_screenshot_dialog(mut shot_state)
+        assert std.sys.Fs.list(shots)?.is_empty()
+
+        assert player_take_screenshot_now(mut shot_state)
+        assert player_confirm_screenshot_now(mut shot_state)
+        assert shot_state.screenshots_saved == 1u64
+        assert std.sys.Fs.exists(confirmed_path)?
+    }
+}
+
+@timeout(ms: 15000)
+test "MPRIS fake backend receives normal metadata, Seeked signals, media commands, and strict private redaction" {
+    provide {
+        std.os.Libc, std.sys.Stdio.Null, std.sys.SystemFs, std.sys.Random.Fixed,
+        std.sys.SystemEnv, std.sys.Clock.Live, ui.WindowHost, std.tasks.PoolTasks,
+        std.sys.HostTelemetry.Live, bobine.codec.FfmpegRaw,
+        bobine.browser.DirReader.Memory(bobine.browser.MemoryDirTree { dirs: [] }),
+    } {
+        let flac_path = std.path.OsPath.from_str("fixtures/reference-16bit-stereo.flac")
+        let normal_fake = std.sync.Shared.new_mutex<bobine.mpris.MprisFakeState>(
+            bobine.mpris.MprisFakeState {
+                pending_cmds: [
+                    .SetVolume { milli: 600u32 },
+                    .SetRate { milli: 1250u32 },
+                    .Pause,
+                    .Play,
+                    .Seek { offset_us: 200_000i64 },
+                ]
+            },
+        )
+        defer std.sync.Shared.release_mutex<bobine.mpris.MprisFakeState>(move normal_fake)
+        let normal_layer = normal_fake.share()
+        let report = provide { bobine.mpris.MprisBackend.Fake(move normal_layer) } {
+            run_player_fake_headless_with_mpris(PlayerConfig {
+                path: flac_path.clone()
+                private_mode: false
+                headless: true
+                duration_ms: 450u64
+            })?
+        }
+        let normal_snaps = fault_wait_for_mpris_snapshots(normal_fake)
+        let normal_seeks = std.sync.Shared.with_mutex<bobine.mpris.MprisFakeState, Vec<i64>>(
+            normal_fake,
+            |mut st: bobine.mpris.MprisFakeState| -> Vec<i64> { st.seeked_positions_us.clone() },
+        )
+        let normal_closed = std.sync.Shared.with_mutex<bobine.mpris.MprisFakeState, u64>(
+            normal_fake,
+            |mut st: bobine.mpris.MprisFakeState| -> u64 { st.close_count },
+        )
+        let expected_title = if !report.media_title.is_empty() {
+            report.media_title.clone()
+        } else {
+            report.display_path.clone()
+        }
+        assert !normal_snaps.is_empty()
+        assert normal_snaps[0u64].privacy is .Standard
+        assert !normal_snaps[0u64].metadata.title.is_empty()
+        assert normal_snaps[0u64].metadata.title == expected_title
+        assert normal_snaps[0u64].metadata.artist == report.media_artist
+        assert normal_snaps[0u64].metadata.album == report.media_album
+        assert normal_closed == 1u64
+        assert report.volume_percent == 60u8
+        assert report.speed_milli == 1250u32
+        assert !normal_seeks.is_empty()
+
+        let priv_fake = std.sync.Shared.new_mutex<bobine.mpris.MprisFakeState>(
+            bobine.mpris.MprisFakeState {},
+        )
+        defer std.sync.Shared.release_mutex<bobine.mpris.MprisFakeState>(move priv_fake)
+        let priv_layer = priv_fake.share()
+        let _ = provide { bobine.mpris.MprisBackend.Fake(move priv_layer) } {
+            run_player_fake_headless_with_mpris(PlayerConfig {
+                path: flac_path
+                private_mode: true
+                headless: true
+                duration_ms: 250u64
+            })?
+        }
+        let priv_snaps = fault_wait_for_mpris_snapshots(priv_fake)
+        let priv_closed = std.sync.Shared.with_mutex<bobine.mpris.MprisFakeState, u64>(
+            priv_fake,
+            |mut st: bobine.mpris.MprisFakeState| -> u64 { st.close_count },
+        )
+        assert !priv_snaps.is_empty()
+        assert priv_closed == 1u64
+        for snap in priv_snaps {
+            assert snap.privacy is .Private
+            assert snap.metadata.track_id == bobine.mpris.MPRIS_PRIVATE_TRACK_ID
+            assert snap.metadata.title == bobine.mpris.MPRIS_PRIVATE_TITLE
+            assert snap.metadata.artist.is_empty()
+            assert snap.metadata.album.is_empty()
+            assert snap.metadata.url.is_empty()
+            assert snap.metadata.art_url.is_empty()
+            assert snap.metadata.length_us is .None
+        }
+    }
+}

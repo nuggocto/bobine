@@ -1,0 +1,143 @@
+namespace bobine.pipeline
+
+pub struct PlayerInspectorSnapshot {
+    pub has_film: bool
+    pub has_video: bool
+    pub has_audio: bool
+    pub demuxer_label: str
+    pub video_decoder_label: str
+    pub audio_decoder_label: str
+    pub upload_path_label: str
+    pub video_dims_label: str
+    pub audio_spec_label: str
+    pub frames_rendered: u64
+    pub frames_dropped: u64
+    pub av_offset_ms: f64
+    pub underruns: u64
+    pub speed_milli: u32
+    pub private_mode: bool
+    pub mpris_status_label: str
+}
+
+priv fn player_clear_screenshot_dialog(mut state: PlayerState) {
+    state.screenshot_dialog_error = ""
+    state.screenshot_pending_png = []
+}
+
+priv fn inspector_demuxer_label(state: PlayerState) -> str {
+    if !state.has_film {
+        return "None"
+    }
+    match state.format {
+        .Mkv => "MKV (pure Blood)"
+        .Webm => "WebM (pure Blood)"
+        .Mp4 => "MP4 (pure Blood)"
+        .Wav => "WAV (pure Blood)"
+        .Flac => "FLAC (pure Blood)"
+        .Mp3 => "MP3 (pure Blood)"
+        .Ogg => "OGG (pure Blood)"
+        .Avi => "AVI (pure Blood)"
+    }
+}
+
+priv fn inspector_video_decoder_label(state: PlayerState) -> str {
+    if !state.has_film || !state.has_video {
+        return "Audio-only"
+    }
+    match state.video_codec {
+        .Ffv1 => "FFV1 (pure Blood)"
+        .H264 => "H.264 (FFmpeg LGPL)"
+        .Hevc => "HEVC (FFmpeg LGPL)"
+        .Vp9 => "VP9 (FFmpeg LGPL)"
+        .Av1 => "AV1 (FFmpeg LGPL, libdav1d)"
+        .Mjpeg => "MJPEG (FFmpeg LGPL)"
+        .Unknown => "Unknown"
+    }
+}
+
+priv fn inspector_audio_decoder_label(state: PlayerState) -> str {
+    if !state.has_film || !state.has_audio {
+        return "None"
+    }
+    match state.audio_codec {
+        .Pcm { bits_per_sample, is_float } => {
+            let kind: str = if is_float { "float" } else { "int" }
+            "PCM ${bits_per_sample}-bit $kind (pure Blood)"
+        }
+        .Flac => "FLAC (pure Blood)"
+        .Aac => "AAC (FFmpeg LGPL)"
+        .Mp3 => "MP3 (FFmpeg LGPL)"
+        .Vorbis => "Vorbis (FFmpeg LGPL)"
+        .Opus => "Opus (FFmpeg LGPL, libopus)"
+        .Unknown => "Unknown"
+    }
+}
+
+priv fn inspector_upload_path_label(state: PlayerState) -> str {
+    if !state.has_film {
+        return "Idle"
+    }
+    if state.has_video {
+        return "CPU YUV420p->RGBA8 (SIMD) -> Window.replace_image"
+    }
+    if state.cover_art_image is .Some(_) {
+        return "Cover art RGBA8 -> Window.upload_image"
+    }
+    "Audio-only"
+}
+
+priv fn inspector_rotation_deg(rot: bobine.Rotation) -> u32 {
+    match rot {
+        .Deg0 => 0u32
+        .Deg90 => 90u32
+        .Deg180 => 180u32
+        .Deg270 => 270u32
+    }
+}
+
+pub fn player_build_inspector_snapshot(state: PlayerState) -> PlayerInspectorSnapshot {
+    let video_dims_label: str = if state.has_film && state.has_video {
+        let deg: u32 = inspector_rotation_deg(state.rotation)
+        "${state.img_w}x${state.img_h} (rot ${deg} deg, display ${state.display_width}x${state.display_height})"
+    } else {
+        "-"
+    }
+    let audio_spec_label: str = if state.has_film && state.has_audio {
+        let rate: u32 = if state.audio_sample_rate > 0u32 {
+            state.audio_sample_rate
+        } else {
+            state.last_audio_snapshot.sample_rate
+        }
+        "${rate} Hz, vol ${state.volume.percent}%"
+    } else {
+        "None"
+    }
+    let mpris_status_label: str = if state.mpris_active {
+        if state.mpris_bus_name.is_empty() {
+            "Active"
+        } else {
+            "Active (${state.mpris_bus_name})"
+        }
+    } else {
+        "Inactive"
+    }
+    let underruns: u64 = std.num.max(state.audio_underruns, state.seen_audio_underruns)
+    PlayerInspectorSnapshot {
+        has_film: state.has_film
+        has_video: state.has_film && state.has_video
+        has_audio: state.has_film && state.has_audio
+        demuxer_label: inspector_demuxer_label(state)
+        video_decoder_label: inspector_video_decoder_label(state)
+        audio_decoder_label: inspector_audio_decoder_label(state)
+        upload_path_label: inspector_upload_path_label(state)
+        video_dims_label
+        audio_spec_label
+        frames_rendered: state.frames_rendered
+        frames_dropped: state.frames_dropped
+        av_offset_ms: state.last_av_offset_ns.to_f64() / 1_000_000.0
+        underruns
+        speed_milli: state.speed_milli
+        private_mode: state.private_mode
+        mpris_status_label
+    }
+}

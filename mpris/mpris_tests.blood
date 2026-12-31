@@ -1,0 +1,159 @@
+namespace bobine.mpris
+
+test "mpris_build_snapshot preserves metadata in normal mode and clamps bounds" {
+    let raw = MprisMetadata {
+        track_id: "/org/mpris/MediaPlayer2/TrackList/Track1"
+        title: "Sample Film"
+        artist: "Director Name"
+        album: "Season 1"
+        url: "file:///home/user/videos/sample.mkv"
+        art_url: "file:///tmp/cover.png"
+        length_us: .Some(120_000_000i64)
+    }
+    let caps = MprisCapabilities {
+        can_go_next: true
+        can_go_previous: false
+        can_play: true
+        can_pause: true
+        can_seek: true
+    }
+    let snap = mpris_build_snapshot(
+        .Playing,
+        -500i64,
+        10.0,
+        -0.5,
+        caps,
+        .Standard,
+        raw,
+    )
+    assert snap.status == .Playing
+    assert snap.position_us == 0i64
+    assert snap.rate == 4.0
+    assert snap.volume == 0.0
+    assert snap.metadata.track_id == "/org/mpris/MediaPlayer2/TrackList/Track1"
+    assert snap.metadata.title == "Sample Film"
+    assert snap.metadata.artist == "Director Name"
+    assert snap.metadata.album == "Season 1"
+    assert snap.metadata.url == "file:///home/user/videos/sample.mkv"
+    assert snap.metadata.art_url == "file:///tmp/cover.png"
+    assert snap.metadata.length_us == .Some(120_000_000i64)
+}
+
+test "mpris_build_snapshot strictly redacts metadata in private mode" {
+    let raw = MprisMetadata {
+        track_id: "/org/mpris/MediaPlayer2/TrackList/Secret99"
+        title: "Secret Movie Title"
+        artist: "Secret Artist"
+        album: "Secret Album"
+        url: "file:///home/alice/private/secret.mp4"
+        art_url: "file:///home/alice/.cache/secret.jpg"
+        length_us: .Some(999_000_000i64)
+    }
+    let caps = MprisCapabilities {
+        can_go_next: true
+        can_go_previous: true
+        can_play: true
+        can_pause: true
+        can_seek: true
+    }
+    let snap = mpris_build_snapshot(
+        .Paused,
+        42_000i64,
+        1.25,
+        0.75,
+        caps,
+        .Private,
+        raw,
+    )
+    assert snap.privacy is .Private
+    assert snap.metadata.track_id == MPRIS_PRIVATE_TRACK_ID
+    assert snap.metadata.title == MPRIS_PRIVATE_TITLE
+    assert snap.metadata.artist.is_empty()
+    assert snap.metadata.album.is_empty()
+    assert snap.metadata.url.is_empty()
+    assert snap.metadata.art_url.is_empty()
+    assert snap.metadata.length_us is .None
+}
+
+test "fake backend records redacted updates, seeked signals, and drains injected commands" {
+    provide { MprisDbusRaw } {
+        let fake = MprisBackendKind.Fake {
+            state: MprisFakeState {
+                pending_cmds: [
+                    .PlayPause,
+                    .Seek { offset_us: 5_000_000i64 },
+                    .SetVolume { milli: 650u32 },
+                ]
+            }
+        }
+        assert fake.open() == .Ready
+        assert fake.bus_name() == "org.mpris.MediaPlayer2.bobine.fake"
+
+        let secret = MprisMetadata {
+            title: "Do Not Leak"
+            artist: "Private Creator"
+            album: "Hidden"
+            url: "file:///tmp/hidden.mkv"
+            art_url: "file:///tmp/hidden.png"
+            length_us: .Some(5000i64)
+        }
+        fake.update(MprisSnapshot {
+            status: .Playing
+            privacy: .Private
+            metadata: secret
+        })
+        fake.emit_seeked(12_345i64)
+
+        assert fake.poll() == .Some(.PlayPause)
+        assert fake.poll() == .Some(.Seek { offset_us: 5_000_000i64 })
+        assert fake.poll() == .Some(.SetVolume { milli: 650u32 })
+        assert fake.poll() is .None
+
+        match fake {
+            .Fake { state } => {
+                assert state.snapshots.len() == 1u64
+                let recorded = state.snapshots[0u64]
+                assert recorded.metadata.track_id == MPRIS_PRIVATE_TRACK_ID
+                assert recorded.metadata.title == MPRIS_PRIVATE_TITLE
+                assert recorded.metadata.url.is_empty()
+                assert recorded.metadata.art_url.is_empty()
+                assert recorded.metadata.artist.is_empty()
+                assert recorded.metadata.album.is_empty()
+                assert state.seeked_positions_us.len() == 1u64
+                assert state.seeked_positions_us[0u64] == 12_345i64
+            }
+            _ => assert false
+        }
+
+        fake.close()
+        assert fake.bus_name().is_empty()
+        assert fake.poll() is .None
+    }
+}
+
+test "dbus backend returns unavailable gracefully for unreachable bus address" {
+    provide { MprisDbusRaw } {
+        let dbus = MprisBackendKind.Dbus {
+            state: MprisDbusState {
+                test_addr: "unix:path=/nonexistent/bobine-mpris-test-socket"
+            }
+        }
+        assert dbus.open() == .Unavailable
+        assert dbus.bus_name().is_empty()
+        assert dbus.poll() is .None
+        dbus.close()
+        dbus.close()
+    }
+}
+
+test "null backend reports unavailable and ignores calls" {
+    provide { MprisDbusRaw } {
+        let none_backend = MprisBackendKind.Null
+        assert none_backend.open() == .Unavailable
+        assert none_backend.bus_name().is_empty()
+        none_backend.update(MprisSnapshot {})
+        none_backend.emit_seeked(100i64)
+        assert none_backend.poll() is .None
+        none_backend.close()
+    }
+}

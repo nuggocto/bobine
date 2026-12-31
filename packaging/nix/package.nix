@@ -14,6 +14,7 @@
   harfbuzz,
   fontconfig,
   alsa-lib,
+  dbus,
   dav1d,
   libopus,
   vulkan-loader,
@@ -397,7 +398,7 @@ let
 
     outputHashMode = "recursive";
     outputHashAlgo = "sha256";
-    outputHash = "sha256-dw1VoqU/cSNE5FFv+qCnitipb5HnNGT67dzzaHc0Zx0=";
+    outputHash = "sha256-2uCbkM2JbpCi2gSAPhthiBDyqMO6rj4kQMqsyd4TKOY=";
 
     dontConfigure = true;
     dontBuild = true;
@@ -411,7 +412,7 @@ let
       mkdir -p "$out"
       "${bloodToolchain}/blood" pkg fetch
       # Strip the bare git mirror; `blood --frozen pkg fetch` validates the
-      # 17 content-addressed package directories and receipt files offline.
+      # 18 content-addressed package directories and receipt files offline.
       rm -rf "$out/git"
     '';
   };
@@ -546,6 +547,9 @@ stdenv.mkDerivation {
     desktop-file-utils
   ];
   buildInputs = buildLibraries;
+
+  # mpris_dbus.c loads libdbus-1.so.3 via dlopen, so keep it on RUNPATH.
+  appendRunpaths = [ "${lib.getLib dbus}/lib" ];
 
   dontConfigure = true;
 

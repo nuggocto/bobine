@@ -1,0 +1,777 @@
+namespace bobine.pipeline
+
+priv fn insp_make_rgba(w: u32, h: u32, r: u8, g: u8, b: u8) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(w.to_u64() * h.to_u64() * 4u64)
+    for y in 0u32..h {
+        for x in 0u32..w {
+            out.push_byte(((r.to_u32() + x * 4u32) & 0xFFu32).to_u8())
+            out.push_byte(((g.to_u32() + y * 4u32) & 0xFFu32).to_u8())
+            out.push_byte(b)
+            out.push_byte(0xFFu8)
+        }
+    }
+    out
+}
+
+priv fn insp_make_cover_png(w: u32, h: u32) -> Vec<u8> fails { bobine.media.ImageOpError } {
+    let rgba = insp_make_rgba(w, h, 20u8, 120u8, 220u8)
+    bobine.media.encode_screenshot_png(rgba.view_of(), w, h)?
+}
+
+test "compact music mode decodes cover art, uploads via headless window, and releases on replace and close" {
+    provide {
+        ui.WindowHost, std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Live,
+        bobine.mpris.MprisNull,
+    } {
+        let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+        defer runner.close()
+        let state = player_transport_test_state(false)
+        let _ = runner.next(mut state, player_declare_shell, player_draw_window, player_handle_msg)
+        assert runner.is_open(.Main)
+
+        let png = insp_make_cover_png(32u32, 24u32)?
+        let art = bobine.demux.CoverArt { mime: "image/png", data: png }
+        let audio_film = PlayerFilm {
+            display_path: "album/track01.flac"
+            path: std.path.OsPath.from_str("/album/track01.flac")
+            width: 0u64
+            height: 0u64
+            sar_num: 1u64
+            sar_den: 1u64
+            duration_ns: .Some(180_000_000_000u64)
+            has_video: false
+            video_track: 0u64
+            video_extradata: []
+            video_colour: bobine.demux.ColourInfo {}
+            format: .Flac
+            title: "Nocturne"
+            artist: "Suie"
+            album: "Projection Room"
+            cover_art: .Some(art)
+            has_audio: true
+            audio_track: 1u64
+            audio_codec: .Flac
+            audio_sample_rate: 48_000u32
+            audio_channels: 2u32
+            audio_extradata: []
+            audio_seek_preroll_ns: 0u64
+        }
+
+        state.has_film = true
+        player_apply_film_metadata(mut state, audio_film)
+        player_open_film_extras(mut runner, mut state, audio_film)
+        assert state.compact_music_mode
+        assert state.cover_art_image is .Some(_)
+        assert state.cover_art_w == 32u32
+        assert state.cover_art_h == 24u32
+
+        let snap = player_build_inspector_snapshot(state)
+        assert snap.upload_path_label.contains("Cover art")
+
+        // Replacing with a video film releases cover art and turns compact mode off.
+        let video_film = PlayerFilm {
+            display_path: "film.mkv"
+            path: std.path.OsPath.from_str("/film.mkv")
+            width: 320u64
+            height: 180u64
+            sar_num: 1u64
+            sar_den: 1u64
+            duration_ns: .Some(10_000_000_000u64)
+            has_video: true
+            video_track: 1u64
+            video_codec: .H264
+            video_extradata: []
+            video_colour: bobine.demux.ColourInfo {}
+            format: .Mkv
+            has_audio: true
+            audio_track: 2u64
+            audio_codec: .Aac
+            audio_sample_rate: 48_000u32
+            audio_channels: 2u32
+            audio_extradata: []
+            audio_seek_preroll_ns: 0u64
+        }
+        player_apply_film_metadata(mut state, video_film)
+        player_open_film_extras(mut runner, mut state, video_film)
+        assert !state.compact_music_mode
+        assert state.cover_art_image is .None
+        assert state.cover_art_w == 0u32
+        assert state.cover_art_h == 0u32
+
+        player_toggle_compact_music(mut state)
+        assert state.compact_music_mode
+        assert state.transport.live_status == "Compact music mode on"
+        player_toggle_compact_music(mut state)
+        assert !state.compact_music_mode
+        assert state.transport.live_status == "Compact music mode off"
+
+        player_shutdown_extras(mut runner, mut state)
+        assert state.cover_art_image is .None
+    }
+}
+
+test "bidirectional frame stepping handles video back-step, start clamp, and audio-only no-op" {
+    let audio_state = player_transport_test_state(false)
+    audio_state.has_film = true
+    audio_state.has_video = false
+    player_step_frame_back(mut audio_state)
+    assert audio_state.pending_seek_abs_ns is .None
+    assert audio_state.transport.live_status == "Frame step unavailable for audio-only media"
+
+    let start_state = player_transport_test_state(false)
+    start_state.has_film = true
+    start_state.has_video = true
+    start_state.last_shown_pts_ns = .Some(0i64)
+    player_step_frame_back(mut start_state)
+    assert start_state.pending_seek_abs_ns is .None
+    assert start_state.transport.live_status == "Already at start of media"
+
+    let video_state = player_transport_test_state(false)
+    video_state.has_film = true
+    video_state.has_video = true
+    video_state.video_frame_step_ns = 33_333_333i64
+    video_state.last_shown_pts_ns = .Some(500_000_000i64)
+    video_state.last_shown_end_ns = .Some(540_000_000i64)
+    player_step_frame_back(mut video_state)
+    assert video_state.phase_paused
+    assert video_state.pending_pause
+    assert video_state.pending_seek_paused
+    assert video_state.paused_step_back_before_ns == .Some(500_000_000i64)
+    assert video_state.pending_seek_abs_ns == .Some(499_999_999i64)
+    assert video_state.transport.live_status.contains("Step back")
+}
+
+test "normal screenshots capture real RGBA frame, round-trip PNG, and avoid clobbering" {
+    provide { ui.WindowHost, std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Live } {
+        std.sys.Fs.make_dir_all("/shots")?
+        let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+        defer runner.close()
+        let state = player_transport_test_state(false)
+        let _ = runner.next(mut state, player_declare_shell, player_draw_window, player_handle_msg)
+
+        state.has_film = true
+        state.has_video = true
+        state.display_path = "scene-one.mkv"
+        state.screenshot_dir = std.path.OsPath.from_str("/shots")
+        state.last_shown_pts_ns = .Some(65_000_000_000i64)
+
+        let frame = insp_make_rgba(16u32, 12u32, 40u8, 180u8, 90u8)
+        assert player_upload_picture(mut runner, mut state, 16u64, 12u64, frame)
+        assert state.last_frame_w == 16u32
+        assert state.last_frame_h == 12u32
+
+        assert !player_take_screenshot_now(mut state)
+        assert state.screenshots_saved == 1u64
+        let first_path = "/shots/bobine-scene-one-000105.png"
+        assert std.sys.Fs.exists(first_path)?
+        let raw_png = std.sys.Fs.read(first_path)?
+        let decoded = image.decode(raw_png.view_of(), image.Caps {
+            max_pixels: 1_000_000u64
+            max_chunks: image.DEFAULT_MAX_CHUNKS
+        })?
+        assert decoded.w == 16u32
+        assert decoded.h == 12u32
+        assert decoded.pixels[0u64] == 40u8
+        assert decoded.pixels[1u64] == 180u8
+        assert decoded.pixels[2u64] == 90u8
+
+        assert !player_take_screenshot_now(mut state)
+        assert state.screenshots_saved == 2u64
+        assert std.sys.Fs.exists("/shots/bobine-scene-one-000105-2.png")?
+
+        player_clear_presented_frame(mut runner, mut state)
+        assert state.last_frame_rgba.is_empty()
+        assert state.last_frame_w == 0u32
+        assert state.last_frame_h == 0u32
+    }
+}
+
+test "pipeline inspector reports accurate labels across MKV H.264/AAC, FFV1/PCM, AV1/Opus WebM, and FLAC" {
+    let mkv = player_transport_test_state(false)
+    mkv.has_film = true
+    mkv.has_video = true
+    mkv.has_audio = true
+    mkv.format = .Mkv
+    mkv.video_codec = .H264
+    mkv.audio_codec = .Aac
+    mkv.img_w = 1280u64
+    mkv.img_h = 720u64
+    mkv.display_width = 1280u64
+    mkv.display_height = 720u64
+    mkv.frames_rendered = 120u64
+    mkv.frames_dropped = 3u64
+    mkv.last_av_offset_ns = -4_500_000i64
+    mkv.private_mode = true
+    mkv.mpris_active = true
+    mkv.mpris_bus_name = "org.mpris.MediaPlayer2.bobine"
+    let s1 = player_build_inspector_snapshot(mkv)
+    assert s1.demuxer_label == "MKV (pure Blood)"
+    assert s1.video_decoder_label == "H.264 (FFmpeg LGPL)"
+    assert s1.audio_decoder_label == "AAC (FFmpeg LGPL)"
+    assert s1.upload_path_label.contains("SIMD")
+    assert s1.frames_rendered == 120u64
+    assert s1.frames_dropped == 3u64
+    assert s1.av_offset_ms < -4.0 && s1.av_offset_ms > -5.0
+    assert s1.private_mode
+    assert s1.mpris_status_label.contains("org.mpris.MediaPlayer2.bobine")
+
+    let ffv1 = player_transport_test_state(false)
+    ffv1.has_film = true
+    ffv1.has_video = true
+    ffv1.has_audio = true
+    ffv1.format = .Mkv
+    ffv1.video_codec = .Ffv1
+    ffv1.audio_codec = .Pcm { bits_per_sample: 16u16, is_float: false }
+    let s2 = player_build_inspector_snapshot(ffv1)
+    assert s2.video_decoder_label == "FFV1 (pure Blood)"
+    assert s2.audio_decoder_label.contains("PCM 16-bit int (pure Blood)")
+
+    let webm = player_transport_test_state(false)
+    webm.has_film = true
+    webm.has_video = true
+    webm.has_audio = true
+    webm.format = .Webm
+    webm.video_codec = .Av1
+    webm.audio_codec = .Opus
+    let s3 = player_build_inspector_snapshot(webm)
+    assert s3.demuxer_label == "WebM (pure Blood)"
+    assert s3.video_decoder_label.contains("libdav1d")
+    assert s3.audio_decoder_label.contains("libopus")
+
+    let flac = player_transport_test_state(false)
+    flac.has_film = true
+    flac.has_video = false
+    flac.has_audio = true
+    flac.format = .Flac
+    flac.audio_codec = .Flac
+    let s4 = player_build_inspector_snapshot(flac)
+    assert s4.demuxer_label == "FLAC (pure Blood)"
+    assert s4.video_decoder_label == "Audio-only"
+    assert s4.audio_decoder_label == "FLAC (pure Blood)"
+}
+
+test "escape closes pipeline inspector before leaving fullscreen" {
+    provide { ui.WindowHost, std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Live } {
+        let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+        defer runner.close()
+        let state = player_transport_test_state(false)
+        let _ = runner.next(mut state, player_declare_shell, player_draw_window, player_handle_msg)
+        state.inspector_open = true
+        state.fullscreen = true
+        assert runner.send(mut state, .Main, .Escape, player_handle_msg)
+        assert !state.inspector_open
+        assert state.fullscreen
+        assert state.transport.live_status == "Pipeline inspector hidden"
+    }
+}
+
+test "deferred Escape batch closes palette then inspector before leaving fullscreen" {
+    provide {
+        bobine.browser.DirReader.Memory(bobine.browser.MemoryDirTree { dirs: [] }),
+    } {
+        let state = player_transport_test_state(false)
+        state.inspector_open = true
+        state.fullscreen = true
+        state.palette.open_palette(state.shortcuts)
+        state.palette_committed_open = true
+        state.palette_session_id = 1u64
+        state.palette_committed_session_id = 1u64
+        state.palette_next_session_id = 2u64
+        state.overlays.open(.Palette)
+        state.pending_modal_ops = [.ModalEscape, .ModalEscape]
+
+        let probe_slot = std.sync.Shared.new_mutex<PlayerProbeSlot>(PlayerProbeSlot {})
+        defer std.sync.Shared.release_mutex<PlayerProbeSlot>(move probe_slot)
+        let probe_req_ch = std.sync.Channel.new<u8>(1u64)
+        defer std.sync.Channel.release<u8>(move probe_req_ch)
+
+        let res = player_step_modal_ops_core(
+            mut state,
+            probe_slot,
+            probe_req_ch,
+            0u64,
+            PlayerConfig {},
+            |move _| PlayerClipboardReply.Read { text: .None },
+            |mut _f, _x, _y, _e| 0u64,
+        )
+        assert !state.palette.open
+        assert !state.inspector_open
+        assert state.fullscreen
+        assert !res.need_toggle_fullscreen
+    }
+}
+
+test "command palette executes StepFrameBack and TakeScreenshot and preserves private screenshot modal" {
+    provide {
+        bobine.browser.DirReader.Memory(bobine.browser.MemoryDirTree { dirs: [] }),
+    } {
+        let state = player_transport_test_state(false)
+        state.has_film = true
+        state.has_video = true
+        state.recent_video_pts_ns = [0i64, 40_000_000i64, 80_000_000i64]
+        state.last_shown_pts_ns = .Some(80_000_000i64)
+        state.pending_modal_ops = [
+            .PaletteOpen { session_id: 1u64 },
+            .PaletteActivateCommand {
+                cmd: .StepFrameBack
+                session_id: 1u64
+                target_session_id: 0u64
+            },
+        ]
+
+        let probe_slot = std.sync.Shared.new_mutex<PlayerProbeSlot>(PlayerProbeSlot {})
+        defer std.sync.Shared.release_mutex<PlayerProbeSlot>(move probe_slot)
+        let probe_req_ch = std.sync.Channel.new<u8>(1u64)
+        defer std.sync.Channel.release<u8>(move probe_req_ch)
+
+        let _ = player_step_modal_ops_core(
+            mut state,
+            probe_slot,
+            probe_req_ch,
+            0u64,
+            PlayerConfig {},
+            |move _| PlayerClipboardReply.Read { text: .None },
+            |mut _f, _x, _y, _e| 0u64,
+        )
+        assert state.phase_paused
+        assert state.pending_seek_abs_ns == .Some(40_000_000i64)
+        assert state.pending_seek_paused
+
+        state.private_mode = true
+        state.pending_modal_ops = [
+            .PaletteOpen { session_id: 2u64 },
+            .PaletteActivateCommand {
+                cmd: .TakeScreenshot
+                session_id: 2u64
+                target_session_id: 0u64
+            },
+        ]
+        let shot_res = player_step_modal_ops_core(
+            mut state,
+            probe_slot,
+            probe_req_ch,
+            0u64,
+            PlayerConfig {},
+            |move _| PlayerClipboardReply.Read { text: .None },
+            |mut _f, _x, _y, _e| 0u64,
+        )
+        assert state.pending_take_screenshot
+        assert player_modal_command_changes_modal(.TakeScreenshot, true)
+        assert shot_res.focus_target_id is .None
+    }
+}
+
+test "FLAC cover art upload defers until window Main opens" {
+    provide {
+        std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Fixed,
+        std.sys.Clock.Live, ui.WindowHost, bobine.codec.FfmpegRaw, bobine.mpris.MprisNull,
+    } {
+        let flac_film = player_probe_film(
+            std.path.OsPath.from_str("fixtures/reference-16bit-stereo.flac"),
+            "",
+        )?
+        assert flac_film.cover_art is .Some(_)
+
+        let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+        defer runner.close()
+        let state = player_transport_test_state(false)
+        assert !runner.is_open(.Main)
+
+        state.has_film = true
+        player_apply_film_metadata(mut state, flac_film)
+        player_open_film_extras(mut runner, mut state, flac_film)
+        assert state.cover_art_upload_pending
+        assert !state.cover_art_pending_bytes.is_empty()
+        assert state.cover_art_image is .None
+
+        let _ = runner.next(mut state, player_declare_shell, player_draw_window, player_handle_msg)
+        assert runner.is_open(.Main)
+        player_extras_turn(mut runner, mut state)
+        assert state.cover_art_image is .Some(_)
+        assert !state.cover_art_upload_pending
+        assert state.cover_art_pending_bytes.is_empty()
+    }
+}
+
+test "VFR StepFrameBack lands on exact prior PTS, handles post-seek scan, and stays paused from Ended" {
+    provide { ui.WindowHost, bobine.audio.AudioWake.Fake(bobine.audio.FakeWakeState.new()), std.sys.HostTelemetry.Live } {
+        let vfr = player_transport_test_state(false)
+        vfr.has_film = true
+        vfr.has_video = true
+        vfr.recent_video_pts_ns = [0i64, 40_000_000i64, 80_000_000i64]
+        vfr.last_shown_pts_ns = .Some(80_000_000i64)
+        vfr.last_shown_end_ns = .Some(180_000_000i64)
+        player_step_frame_back(mut vfr)
+        assert vfr.pending_seek_abs_ns == .Some(40_000_000i64)
+        assert vfr.pending_seek_paused
+
+        // From Ended, begin_seek followed by pending_seek_paused MUST leave intent as .Pause.
+        let ended = player_transport_test_state(false)
+        ended.has_film = true
+        ended.has_video = true
+        ended.session.state = .Ended
+        ended.session.intent = .Play
+        ended.recent_video_pts_ns = [0i64, 40_000_000i64, 80_000_000i64]
+        ended.last_shown_pts_ns = .Some(80_000_000i64)
+        player_step_frame_back(mut ended)
+        assert ended.pending_seek_paused
+        let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+        defer runner.close()
+        let bridge = std.sync.Shared.new_mutex<PlayerShared>(PlayerShared {})
+        defer std.sync.Shared.release_mutex<PlayerShared>(move bridge)
+        let cmd_ch = std.sync.Channel.new<PlayerAudioCmd>(4u64)
+        defer std.sync.Channel.release<PlayerAudioCmd>(move cmd_ch)
+        let audio_q_none: Option<BoundedQueue<PlayerPacket>> = .None
+        defer player_release_optional_queue(move audio_q_none)
+        let outcome = player_process_pending_actions(runner, mut ended, bridge, cmd_ch, audio_q_none)
+        assert outcome is .Seek { target_ns: 40_000_000i64 }
+        assert ended.session.intent is .Pause
+        assert ended.session.state is .Seeking
+        assert ended.recent_video_pts_ns.is_empty()
+
+        // Without recent PTS history, paused_step_back_before_ns selects the last frame < cur_ns.
+        let scan = player_transport_test_state(false)
+        scan.has_film = true
+        scan.has_video = true
+        scan.last_shown_pts_ns = .Some(120_000_000i64)
+        player_step_frame_back(mut scan)
+        assert scan.paused_step_back_before_ns == .Some(120_000_000i64)
+        assert scan.pending_seek_abs_ns == .Some(119_999_999i64)
+        let gen = bobine.playback.begin_seek(mut scan.session, 119_999_999i64) ?? 0u64
+        assert bobine.playback.PlaybackSession.pause(mut scan.session)
+        scan.paused_target_pending = true
+        scan.paused_target_deadline_ns = std.u64.saturating_add(std.perf.now_ns(), 5_000_000_000u64)
+        let pq = player_picture_queue(4u64, 4u64 * 16u64, 16u64)?
+        let pq_opt: Option<BoundedQueue<PlayerPictureItem>> = .Some(pq)
+        defer player_release_optional_pic_queue(move pq_opt)
+        for pts in [0i64, 40_000_000i64, 90_000_000i64, 120_000_000i64] {
+            if pq_opt is .Some(q) {
+                assert q.send(.Picture {
+                    generation: gen
+                    frame_index: 0u64
+                    pts_ns: pts
+                    duration_ns: .Some(30_000_000u64)
+                    width: 2u64
+                    height: 2u64
+                    rgba: Vec.filled(16u64, 255u8)
+                }, 16u64).is_ok()
+            }
+        }
+        let _ = runner.next(mut scan, player_declare_shell, player_draw_window, player_handle_msg)
+        assert player_paused_target_tick(mut runner, mut scan, bridge, pq_opt) is .Ok
+        assert scan.paused_step_back_before_ns is .None
+        assert scan.last_shown_pts_ns == .Some(90_000_000i64)
+        assert scan.session.state is .Paused
+    }
+}
+
+test "MPRIS track_id, Stop, paused Next/Previous, Seek/SetPosition bounds, and paused property sync" {
+    provide { ui.WindowHost } {
+        let fake = std.sync.Shared.new_mutex<bobine.mpris.MprisFakeState>(bobine.mpris.MprisFakeState {})
+        defer std.sync.Shared.release_mutex<bobine.mpris.MprisFakeState>(move fake)
+        let layer_fake = fake.share()
+        provide { bobine.mpris.MprisBackend.Fake(move layer_fake) } {
+            let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+            defer runner.close()
+            let state = player_transport_test_state(false)
+            state.has_film = true
+            state.duration_ns = .Some(10_000_000_000u64)
+            state.open_id = 1u64
+            state.session.active_open_id = 42u64
+            assert state.queue.set_items([
+                bobine.queue.QueueItem.from_path(std.path.OsPath.from_str("/a.mkv")),
+                bobine.queue.QueueItem.from_path(std.path.OsPath.from_str("/b.mkv")),
+            ])
+            state.queue.current = .Some(0u64)
+            player_mpris_open(mut state)
+
+            let snap1 = player_mpris_snapshot(state)
+            assert snap1.metadata.track_id == "/org/mpris/MediaPlayer2/TrackList/Track42"
+            state.session.active_open_id = 99u64
+            let snap2 = player_mpris_snapshot(state)
+            assert snap2.metadata.track_id == "/org/mpris/MediaPlayer2/TrackList/Track99"
+
+            // SetPosition out of bounds is ignored (no clamp, no seek).
+            player_mpris_dispatch_cmd(mut runner, mut state, .SetPosition { position_us: -100i64 })
+            assert state.pending_seek_abs_ns is .None
+            player_mpris_dispatch_cmd(mut runner, mut state, .SetPosition { position_us: 10_000_001i64 })
+            assert state.pending_seek_abs_ns is .None
+            player_mpris_dispatch_cmd(mut runner, mut state, .SetPosition { position_us: 2_500_000i64 })
+            assert state.pending_seek_abs_ns == .Some(2_500_000_000i64)
+            state.pending_seek_abs_ns = .None
+
+            // Negative Seek past 0 clamps to 0; Seek past duration dispatches Next.
+            state.last_shown_pts_ns = .Some(1_000_000_000i64)
+            player_mpris_dispatch_cmd(mut runner, mut state, .Seek { offset_us: -5_000_000i64 })
+            assert state.pending_seek_abs_ns == .Some(0i64)
+            state.pending_seek_abs_ns = .None
+            state.phase_paused = true
+            player_mpris_dispatch_cmd(mut runner, mut state, .Seek { offset_us: 20_000_000i64 })
+            assert state.pending_replace_paused
+            assert state.queue_pending_open.is_some()
+
+            // Stop from Playing, Paused, or Ended sets Stopped + paused seek to 0.
+            state.phase_paused = false
+            state.session.state = .Ended
+            state.pending_seek_abs_ns = .None
+            player_mpris_dispatch_cmd(mut runner, mut state, .Stop)
+            assert state.mpris_stopped
+            assert state.pending_seek_paused
+            assert state.pending_seek_abs_ns == .Some(0i64)
+            assert player_mpris_status(state) is .Stopped
+
+            // Settled volume/speed changes publish immediately even while paused/stopped, and Seeked waits for completion.
+            let cfg = PlayerConfig { headless: true }
+            player_mpris_sync_state(runner, mut state, cfg)
+            state.volume = bobine.audio.VolumeControl.new(45u8, false)
+            player_note_seek_completed(mut state, 3_000_000_000i64)
+            player_mpris_sync_state(runner, mut state, cfg)
+            player_mpris_close(mut state)
+        }
+        let snaps_len = std.sync.Shared.with_mutex<bobine.mpris.MprisFakeState, u64>(
+            fake,
+            |mut st: bobine.mpris.MprisFakeState| -> u64 { st.snapshots.len() },
+        )
+        let seeked = std.sync.Shared.with_mutex<bobine.mpris.MprisFakeState, Vec<i64>>(
+            fake,
+            |mut st: bobine.mpris.MprisFakeState| -> Vec<i64> { st.seeked_positions_us.clone() },
+        )
+        assert snaps_len >= 2u64
+        assert seeked.len() == 1u64
+        assert seeked[0u64] == 3_000_000i64
+    }
+}
+
+test "VFR StepFrameBack with long-duration history lands on 40ms and realigns audio on resume" {
+    provide { ui.WindowHost } {
+        let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+        defer runner.close()
+        let bridge = std.sync.Shared.new_mutex<PlayerShared>(PlayerShared {})
+        defer std.sync.Shared.release_mutex<PlayerShared>(move bridge)
+        let state = player_transport_test_state(false)
+        state.has_film = true
+        state.has_video = true
+        state.has_audio = true
+        state.audio_worker_stopped = false
+        state.recent_video_pts_ns = [0i64, 40_000_000i64, 80_000_000i64]
+        state.last_shown_pts_ns = .Some(80_000_000i64)
+        state.last_shown_end_ns = .Some(180_000_000i64)
+
+        player_step_frame_back(mut state)
+        assert state.paused_step_back_before_ns == .Some(80_000_000i64)
+        assert state.pending_seek_abs_ns == .Some(40_000_000i64)
+        let gen = bobine.playback.begin_seek(mut state.session, 79_999_999i64) ?? 0u64
+        assert bobine.playback.PlaybackSession.pause(mut state.session)
+        state.seek_target_ns = 79_999_999i64
+        state.paused_target_pending = true
+        state.paused_target_deadline_ns = std.u64.saturating_add(std.perf.now_ns(), 5_000_000_000u64)
+        std.sync.Shared.with_mutex<PlayerShared, ()>(bridge, |mut b: PlayerShared| {
+            b.audio_opened = true
+            b.generation = gen
+        })
+
+        let pq = player_picture_queue(4u64, 4u64 * 16u64, 16u64)?
+        let pq_opt: Option<BoundedQueue<PlayerPictureItem>> = .Some(pq)
+        defer player_release_optional_pic_queue(move pq_opt)
+        for pts in [0i64, 40_000_000i64, 80_000_000i64] {
+            if pq_opt is .Some(q) {
+                assert q.send(.Picture {
+                    generation: gen
+                    frame_index: 0u64
+                    pts_ns: pts
+                    duration_ns: .Some(100_000_000u64)
+                    width: 2u64
+                    height: 2u64
+                    rgba: Vec.filled(16u64, 255u8)
+                }, 16u64).is_ok()
+            }
+        }
+        let _ = runner.next(mut state, player_declare_shell, player_draw_window, player_handle_msg)
+        assert player_paused_target_tick(mut runner, mut state, bridge, pq_opt) is .Ok
+        assert state.paused_step_back_before_ns is .None
+        assert state.last_shown_pts_ns == .Some(40_000_000i64)
+        assert state.paused_step_realign_ns == .Some(40_000_000i64)
+        assert player_bridge_snapshot(bridge).paused_audio_needs_realign
+
+        // Resume realigns audio to the displayed 40ms frame, not the 79.999999ms seek target.
+        state.seek_target_ns = 79_999_999i64
+        assert player_try_paused_step_realign(mut state, bridge) == .Some(40_000_000i64)
+    }
+}
+
+test "MPRIS Previous at index 0 does not poison Play then Next, and Seek uses media clock" {
+    provide { ui.WindowHost } {
+        let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+        defer runner.close()
+        let state = player_transport_test_state(false)
+        state.has_film = true
+        state.phase_paused = true
+        state.duration_ns = .Some(10_000_000_000u64)
+        assert state.queue.set_items([
+            bobine.queue.QueueItem.from_path(std.path.OsPath.from_str("/a.mkv")),
+            bobine.queue.QueueItem.from_path(std.path.OsPath.from_str("/b.mkv")),
+        ])
+        state.queue.current = .Some(0u64)
+
+        player_mpris_dispatch_cmd(mut runner, mut state, .Previous)
+        assert !state.pending_replace_paused
+        state.pending_replace_paused = true
+        player_mpris_dispatch_cmd(mut runner, mut state, .Play)
+        assert !state.pending_replace_paused
+        state.phase_paused = false
+        state.pending_pause = false
+        player_mpris_dispatch_cmd(mut runner, mut state, .Next)
+        assert !state.pending_replace_paused
+        assert state.queue_pending_open.is_some()
+
+        // Held frame 9.0s with clock 9.75s: Seek(+250ms) reaches 10.0s end and advances/stops.
+        state.queue_pending_open = .None
+        state.last_shown_pts_ns = .Some(9_000_000_000i64)
+        state.clock.last_media_ns = 9_750_000_000i64
+        state.pending_seek_abs_ns = .None
+        player_mpris_dispatch_cmd(mut runner, mut state, .Seek { offset_us: 250_000i64 })
+        assert state.pending_seek_abs_ns is .None
+        assert state.queue_pending_open.is_some()
+
+        // Without a next track, reaching 10.0s stops at 0 instead of seeking back to 9.25s.
+        state.queue_pending_open = .None
+        state.queue.current = .Some(1u64)
+        player_mpris_dispatch_cmd(mut runner, mut state, .Seek { offset_us: 250_000i64 })
+        assert state.mpris_stopped
+        assert state.pending_seek_paused
+        assert state.pending_seek_abs_ns == .Some(0i64)
+    }
+}
+
+test "canceling private ScreenshotDialog captures fresh frame pixels on next screenshot" {
+    provide { ui.WindowHost, std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Live } {
+        std.sys.Fs.make_dir_all("/shots-fresh")?
+        let state = player_transport_test_state(false)
+        state.private_mode = true
+        state.has_film = true
+        state.has_video = true
+        state.display_path = "private-film.mkv"
+        state.screenshot_dir = std.path.OsPath.from_str("/shots-fresh")
+
+        let frame_a = insp_make_rgba(8u32, 6u32, 200u8, 10u8, 20u8)
+        let frame_b = insp_make_rgba(8u32, 6u32, 10u8, 40u8, 220u8)
+        player_store_last_frame_rgba(mut state, 8u64, 6u64, frame_a.view_of())
+        assert player_take_screenshot_now(mut state)
+        assert !state.screenshot_pending_png.is_empty()
+
+        player_store_last_frame_rgba(mut state, 8u64, 6u64, frame_b.view_of())
+        state.overlays.close(.ScreenshotDialog)
+        player_clear_screenshot_dialog(mut state)
+        assert state.screenshot_pending_png.is_empty()
+
+        assert player_take_screenshot_now(mut state)
+        let target_path = state.screenshot_dialog_path.value.clone()
+        assert player_confirm_screenshot_now(mut state)
+        assert state.screenshot_pending_png.is_empty()
+
+        let raw_png = std.sys.Fs.read(target_path)?
+        let decoded = image.decode(raw_png.view_of(), image.Caps {
+            max_pixels: 100_000u64
+            max_chunks: image.DEFAULT_MAX_CHUNKS
+        })?
+        assert decoded.pixels[0u64] == 10u8
+        assert decoded.pixels[1u64] == 40u8
+        assert decoded.pixels[2u64] == 220u8
+    }
+}
+
+@timeout(ms: 15000)
+test "MPRIS Seeked refreshes cached Position on FLAC and paused Next renders silent video frame" {
+    provide {
+        std.os.Libc, std.sys.Stdio.Null, std.sys.SystemFs, std.sys.Random.Fixed,
+        std.sys.SystemEnv, std.sys.Clock.Live, ui.WindowHost, std.tasks.PoolTasks,
+        std.sys.HostTelemetry.Live, bobine.codec.FfmpegRaw,
+        bobine.browser.DirReader.Memory(bobine.browser.MemoryDirTree { dirs: [] }),
+    } {
+        let flac_path = std.path.OsPath.from_str("fixtures/reference-16bit-stereo.flac")
+        let silent_mp4 = std.path.OsPath.from_str("fixtures/silent-h264.mp4")
+
+        // Real FLAC SetPosition refreshes cached Position to 800,000 us.
+        let seek_fake = std.sync.Shared.new_mutex<bobine.mpris.MprisFakeState>(
+            bobine.mpris.MprisFakeState { pending_cmds: [.SetPosition { position_us: 800_000i64 }] },
+        )
+        defer std.sync.Shared.release_mutex<bobine.mpris.MprisFakeState>(move seek_fake)
+        let seek_layer = seek_fake.share()
+        let _ = provide { bobine.mpris.MprisBackend.Fake(move seek_layer) } {
+            run_player_fake_headless_with_mpris(PlayerConfig {
+                path: flac_path.clone()
+                headless: true
+                duration_ms: 450u64
+            })?
+        }
+        let seek_snaps = fault_wait_for_mpris_snapshots(seek_fake)
+        let seek_ev = std.sync.Shared.with_mutex<bobine.mpris.MprisFakeState, Vec<i64>>(
+            seek_fake,
+            |mut st: bobine.mpris.MprisFakeState| -> Vec<i64> { st.seeked_positions_us.clone() },
+        )
+        assert seek_ev.contains(800_000i64)
+        let saw_seek_pos: bool = false
+        for s in seek_snaps {
+            if s.position_us == 800_000i64 { saw_seek_pos = true }
+        }
+        assert saw_seek_pos
+
+        // Real FLAC Stop refreshes cached Position to 0 us.
+        let stop_fake = std.sync.Shared.new_mutex<bobine.mpris.MprisFakeState>(
+            bobine.mpris.MprisFakeState { pending_cmds: [.SetPosition { position_us: 800_000i64 }, .Stop] },
+        )
+        defer std.sync.Shared.release_mutex<bobine.mpris.MprisFakeState>(move stop_fake)
+        let stop_layer = stop_fake.share()
+        let _ = provide { bobine.mpris.MprisBackend.Fake(move stop_layer) } {
+            run_player_fake_headless_with_mpris(PlayerConfig {
+                path: flac_path.clone()
+                no_resume: true
+                headless: true
+                duration_ms: 450u64
+            })?
+        }
+        let stop_snaps = fault_wait_for_mpris_snapshots(stop_fake)
+        let stop_ev = std.sync.Shared.with_mutex<bobine.mpris.MprisFakeState, Vec<i64>>(
+            stop_fake,
+            |mut st: bobine.mpris.MprisFakeState| -> Vec<i64> { st.seeked_positions_us.clone() },
+        )
+        assert stop_ev.contains(0i64)
+        assert !stop_snaps.is_empty()
+        let last_stop = stop_snaps[stop_snaps.len() - 1u64]
+        assert last_stop.status is .Stopped
+        assert last_stop.position_us == 0i64
+
+        // Paused volume refresh keeps media-clock position (815,555 us) instead of held frame PTS (800,000 us).
+        let pos_st = player_transport_test_state(false)
+        pos_st.last_shown_pts_ns = .Some(800_000_000i64)
+        pos_st.clock.last_media_ns = 815_555_000i64
+        assert player_mpris_snapshot(pos_st).position_us == 815_555i64
+
+        // Seeked + paused Next from FLAC into silent-h264.mp4 resets Position to 0 and renders first paused frame.
+        let lib_dir = std.sys.Env.var("BOBINE_FFMPEG_LIB_DIR") ?? ""
+        if lib_dir.is_empty() { return }
+        let next_fake = std.sync.Shared.new_mutex<bobine.mpris.MprisFakeState>(
+            bobine.mpris.MprisFakeState { pending_cmds: [.SetPosition { position_us: 800_000i64 }, .Pause, .Next] },
+        )
+        defer std.sync.Shared.release_mutex<bobine.mpris.MprisFakeState>(move next_fake)
+        let next_layer = next_fake.share()
+        let next_report = provide { bobine.mpris.MprisBackend.Fake(move next_layer) } {
+            run_player_fake_headless_with_mpris(PlayerConfig {
+                path: flac_path.clone()
+                queue_paths: [flac_path, silent_mp4]
+                ffmpeg_lib_dir: lib_dir
+                no_resume: true
+                headless: true
+                duration_ms: 1000u64
+            })?
+        }
+        let next_snaps = fault_wait_for_mpris_snapshots(next_fake)
+        assert next_snaps.len() >= 2u64
+        let first_id = next_snaps[0u64].metadata.track_id
+        let last_snap = next_snaps[next_snaps.len() - 1u64]
+        assert last_snap.metadata.track_id != first_id
+        assert last_snap.status is .Paused
+        assert last_snap.position_us == 0i64
+        assert next_report.frames_rendered >= 1u64
+    }
+}

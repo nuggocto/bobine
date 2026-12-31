@@ -62,8 +62,8 @@ point.
 ### Entry point, CLI, and desktop integration
 
 - `package.blood` / `package.lock`: manifest and pinned Blood `v0.0.28`
-  dependencies (`abi`, `audio`, `bsqlite`, `ffv1`, `fuzzy`, `toml`, `ui`, `ui.app`, `ui.doc`,
-  `ui.tokens`) plus the ALSA C shim.
+  dependencies (`abi`, `audio`, `bsqlite`, `ffv1`, `fuzzy`, `image`, `toml`, `ui`, `ui.app`, `ui.doc`,
+  `ui.tokens`) plus the ALSA, FFmpeg, and `mpris_dbus.c` C shims.
 - `main.blood` and `cli/{options,parse,decode_check,decode_check_video,pattern_check}.blood`:
   raw-byte argument parsing (`OsPath.from_owned_bytes`, `--` leading-dash
   paths), CLI option validation, mode dispatch (tone, sync-demo, ffv1-demo,
@@ -425,6 +425,14 @@ never runs a storage query during playback. See
   - `queue_view.blood` and `queue_wire.blood`: Resume prompt, confirmation
     dialogs, Queue / Chapters / History modals, chapter stepping, and playlist
     load/save wiring; see decision `0017`.
+  - `audio_only_view.blood` shows local artwork, track details and controls
+    for audio files. Compact Music Mode in Overflow also switches video
+    playback to this layout. At 560 × 300 and above, Up Next shows a
+    scrollable window of queue entries. Smaller windows show the next title.
+  - `inspector_view.blood` displays the live pipeline snapshot above the
+    transport without taking focus. Its details scroll independently.
+    `screenshot_dialog_view.blood` keeps the destination and confirmation
+    buttons visible while long errors scroll, with a warning in private mode.
 
 ### Tests, fixtures, and CI
 
@@ -443,7 +451,24 @@ never runs a storage query during playback. See
 - `.github/workflows/ci.yml`: Linux x86_64 check, lint, build, pattern check,
   headless tests and playback checks, shellcheck, desktop entry validation, and
   offline `nix build` audit.
-- `docs/decisions/`: accepted architecture decision records (`0001`–`0019`).
+- `docs/decisions/`: accepted architecture decision records (`0001`–`0020`).
+- `media/image_ops.blood`: bounded cover art decoding/resizing (up to 512 px) and
+  non-clobbering PNG screenshot encoding/saving via `pkg/image`.
+- `mpris/`: minimal `libdbus-1` `dlopen` adapter (`MprisDbusRaw`), redacted
+  snapshot builder (`MprisPrivacy`), and `MprisBackend` service (`Dbus`, `Fake`,
+  `Null`) for Linux MPRIS2 media keys and playback status.
+- `pipeline/player/extras_wire.blood`, `inspector.blood`, `inspector_view.blood`,
+  `screenshot_dialog_view.blood`: runtime wiring for compact music mode, cover
+  art lifecycle, reusable displayed-frame capture, backward frame stepping,
+  live pipeline inspector HUD, and MPRIS2 command dispatch.
+- `pipeline/player/player_fault_privacy_tests.blood` and
+  `player_inspector_step_tests.blood`: fault-injection (`ENOSPC`, partial and
+  interrupted writes with `.tmp`/`.blood-tmp-` cleanup checks, deleted queue
+  items, mismatched file identity, persistent SQLite write failures),
+  write-audited `--private` runs, MPRIS2 metadata/redaction/bounds/sync,
+  deferred cover art upload, VFR backward frame stepping, PNG screenshot
+  round-trips, and inspector snapshot tests (1,469 total tests across the
+  repository).
 
 ## Diagnostic commands
 

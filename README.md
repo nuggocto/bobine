@@ -123,6 +123,28 @@ The bottom transport bar shows play/pause, time, mute and volume, speed, audio t
 
 The Audio Tracks, Subtitles, Playback Speed and overflow menus open above the video. Click outside a menu or press `Esc` to close it. `Esc` closes a menu before leaving fullscreen.
 
+## Music mode, screenshots, inspector, and MPRIS2
+
+Audio-only files open in compact music mode with decoded embedded cover art (up
+to 512 px, released on replace and exit), elapsed time, queue, and transport
+controls. Use the command palette (`Ctrl+K`) to toggle compact music mode on
+video files or open the Pipeline Inspector HUD showing the active demuxer,
+decoder (pure Blood vs. LGPL FFmpeg), upload path, rendered/dropped frames,
+live A/V offset, underruns, privacy badge, and MPRIS2 status.
+
+Press `.` to step forward and `,` to step backward one frame while paused
+(backward stepping pauses active playback and issues a paused seek without
+starting audio). Take a PNG screenshot from the command palette; normal mode
+saves to a non-clobbering `bobine-<stem>-<HHMMSS>.png` path, while `--private`
+mode opens a confirmation dialog pre-filled with `bobine-screenshot-<HHMMSS>.png`
+and writes nothing until confirmed.
+
+Interactive Linux runs expose an MPRIS2 D-Bus interface (`libdbus-1` via
+`dlopen`, advertising `CanRaise = false` and `SupportedUriSchemes = []`) for
+playback controls, seeking, volume, speed, and track metadata. In `--private`
+mode, MPRIS2 publishes a redacted track ID and title and omits paths, artist,
+album, artwork URL, and duration.
+
 ## Keyboard shortcuts
 
 - `Space` or `K`: pause and resume
@@ -132,12 +154,12 @@ The Audio Tracks, Subtitles, Playback Speed and overflow menus open above the vi
 - `D` opens Dialogue with search focused. `R` replays a line outside the search field
 - `[` and `]` jump to the previous and next subtitle cue
 - `Ctrl+[` and `Ctrl+]` lower and raise playback speed
-- `.`: step one frame while paused
+- `.` / `,`: step forward and backward one frame
 - `F`: toggle fullscreen
 - `Ctrl+O`: file browser; `Ctrl+K` or `Ctrl+P`: command palette
 - `Ctrl+,`: keyboard shortcuts editor
 - `Ctrl+Shift+T`: cycle theme; `Ctrl+Shift+M`: toggle reduced motion
-- `Esc`: dismiss the top overlay, then leave fullscreen
+- `Esc`: dismiss the top overlay or inspector, then leave fullscreen
 - `Q`: quit
 
 ## Documentation
