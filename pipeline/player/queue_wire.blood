@@ -1,0 +1,775 @@
+namespace bobine.pipeline
+
+pub fn playlist_error_message(err: bobine.queue.PlaylistError) -> str {
+    match err {
+        .InvalidPath => "invalid local playlist path"
+        .NotRegular => "playlist entry is not a regular file"
+        .InvalidFormat => "invalid Bobine playlist format"
+        .UnsupportedVersion => "unsupported Bobine playlist version"
+        .Cycle => "playlist contains a cycle"
+        .DepthLimit => "playlist nesting exceeds limit"
+        .EntryLimit => "playlist exceeds 10,000 entries"
+        .TooLarge => "playlist file is too large"
+        .MediaOverwrite => "refusing to overwrite a non-playlist or queued media file"
+        .Io(kind) => std.sys.IoKind.message(kind)
+    }
+}
+
+pub fn player_resolve_from_cwd(path: std.path.OsPath, cwd: std.path.OsPath) -> std.path.OsPath {
+    if path.is_empty() || path.is_absolute() || cwd.is_empty() {
+        return path.clone()
+    }
+    if (try bobine.io.validate_local_path(path)).is_err() { return path.clone() }
+    cwd.join_path(path)
+}
+
+@derive(Eq)
+priv enum PlayerConfirmAction {
+    ForgetFile { file_key: Vec<u8>, display: str }
+    ClearHistory
+    SavePlaylist { path: std.path.OsPath }
+}
+
+priv enum PlayerQueueModalAction {
+    Close
+    ResumeAccept
+    ResumeStartOver
+    ConfirmAccept
+    ConfirmCancel
+    QueueJump(u64)
+    QueueMoveUp(u64)
+    QueueMoveDown(u64)
+    QueueRemove(u64)
+    QueueEnqueueCurrent
+    QueueClear
+    QueueToggleAutoAdvance
+    QueueSavePlaylist
+    QueueLoadPlaylist
+    QueuePathEdit(ui.FieldChange)
+    QueuePathFocus
+    QueueNavigate { key: ui.KeyIn }
+    QueueScroll { session_id: u64, delta: i64 }
+    ChapterJump(u64)
+    ChapterNavigate { key: ui.KeyIn }
+    ChapterScroll { session_id: u64, delta: i64 }
+    HistoryOpen(u64)
+    HistorySearchPick(u64)
+    HistoryNavigate { key: ui.KeyIn }
+    HistoryScroll { session_id: u64, delta: i64 }
+    RowFocus { target: PlayerListRowFocus, focused: bool }
+}
+
+priv fn player_queue_shortcut(cmd: bobine.controls.CommandId) -> bool {
+    match cmd {
+        .OpenQueue | .NextQueueItem | .PrevQueueItem | .ToggleAutoAdvance | .SavePlaylist
+        | .NextChapter | .PrevChapter | .OpenChapters | .OpenHistory
+        | .ForgetCurrentFile | .ClearHistory => true
+        _ => false
+    }
+}
+
+priv fn player_queue_changes_modal(cmd: bobine.controls.CommandId, private_mode: bool = false) -> bool {
+    match cmd {
+        .OpenQueue | .OpenChapters | .OpenHistory | .ForgetCurrentFile | .ClearHistory => true
+        .SavePlaylist => private_mode
+        _ => false
+    }
+}
+
+priv fn player_init_queue(mut state: PlayerState, cfg: PlayerConfig) {
+    state.cli_auto_advance = cfg.auto_advance
+    state.initial_cwd = cfg.initial_cwd.clone()
+    state.queue.auto_advance = cfg.auto_advance
+    if cfg.queue_paths.len() > 1 || cfg.from_playlist {
+        let items: Vec<bobine.queue.QueueItem> = []
+        for path in cfg.queue_paths {
+            items.push(bobine.queue.QueueItem.from_path(path))
+        }
+        let _ = state.queue.set_items(move items)
+    } else if !cfg.open_empty && !cfg.path.is_empty() {
+        state.queue.set_single(cfg.path)
+    }
+}
+
+priv fn player_queue_next_preview(state: PlayerState) -> Option<str> {
+    let .Some(next) = state.queue.peek_next() else { return .None }
+    let name = if next.path.file_name() is .Some(raw) {
+        std.path.OsPath.from_bytes(raw).display_safe()
+    } else {
+        next.display.clone()
+    }
+    .Some(name)
+}
+
+priv fn player_maybe_populate_series(
+    mut state: PlayerState,
+    series: Option<bobine.storage.SeriesPrefs>,
+) needs { bobine.browser.DirReader } {
+    let .Some(info) = series else { return }
+    let playing = if !state.storage_file.view_of().is_empty() {
+        state.storage_file.clone()
+    } else {
+        state.film_path.clone()
+    }
+    if playing.is_empty() { return }
+    // Scan the episode's own directory even when an ancestor folder is marked.
+    let folder = player_browser_initial_dir(playing)
+    match (try state.queue.populate_series(folder, playing)) {
+        .Ok(updated) => if updated { player_reset_queue_view(mut state) }
+        .Err(_) => state.transport.live_status = "Cannot scan series folder for episodes"
+    }
+    if !state.queue.manual_override && !state.cli_auto_advance {
+        state.queue.auto_advance = info.auto_advance
+    }
+}
+
+priv fn player_apply_pending_series_populate(mut state: PlayerState) needs { bobine.browser.DirReader } {
+    if std.mem.replace(mut state.pending_series_populate, .None) is .Some(series) {
+        player_maybe_populate_series(mut state, .Some(series))
+    }
+}
+
+priv fn player_should_offer_resume(rp: bobine.storage.ResumePoint) -> bool {
+    if rp.position_ns <= 0i64 { return false }
+    if rp.duration_ns > 0i64 && rp.position_ns >= rp.duration_ns {
+        return false
+    }
+    if rp.duration_ns > 5_000_000_000i64 && rp.duration_ns - rp.position_ns < 2_000_000_000i64 {
+        return false
+    }
+    true
+}
+
+priv fn player_list_nav_target(
+    selected: u64,
+    focused: Option<u64>,
+    total: u64,
+    step: u64,
+    key: ui.KeyIn,
+) -> u64 {
+    let origin = match focused {
+        .Some(r) if r < total => r
+        _ => std.num.min(selected, total - 1u64)
+    }
+    match key {
+        .Home => 0u64
+        .End => total - 1u64
+        _ => player_page_selection(origin, total, step, key is .Down || key is .PageDown)
+    }
+}
+
+priv fn player_open_resume_prompt(mut state: PlayerState, rp: bobine.storage.ResumePoint) {
+    state.resume_prompt_point = .Some(rp)
+    state.resume_prompt_focus_pending = true
+    state.resume_prompt_warning = ""
+    state.overlays.open(.ResumePrompt)
+    state.transport.live_status = "Resume at ${player_format_time_ns(rp.position_ns)}?"
+}
+
+priv fn player_resume_accept(mut state: PlayerState) {
+    let .Some(rp) = std.mem.replace(mut state.resume_prompt_point, .None) else {
+        state.resume_prompt_focus_pending = false
+        state.overlays.close(.ResumePrompt)
+        state.resume_prompt_path = std.path.OsPath.new()
+        state.resume_prompt_warning = ""
+        return
+    }
+    state.resume_prompt_focus_pending = false
+    state.overlays.close(.ResumePrompt)
+    state.resume_prompt_path = std.path.OsPath.new()
+    let warning = std.mem.replace(mut state.resume_prompt_warning, "")
+    if !state.history_play_counted {
+        state.history_play_counted = true
+        player_record_history_snapshot(mut state, rp.position_ns, true)
+    }
+    player_queue_absolute_seek(mut state, rp.position_ns)
+    state.pending_resume = true
+    let status = "Resumed at ${player_format_time_ns(rp.position_ns)}"
+    if !warning.is_empty() { status.push(" · $warning") }
+    state.transport.live_status = status
+}
+
+priv fn player_resume_start_over(mut state: PlayerState) {
+    state.resume_prompt_point = .None
+    state.resume_prompt_path = std.path.OsPath.new()
+    state.resume_prompt_focus_pending = false
+    state.overlays.close(.ResumePrompt)
+    let warning = std.mem.replace(mut state.resume_prompt_warning, "")
+    if !state.history_play_counted {
+        state.history_play_counted = true
+        player_record_history_snapshot(mut state, 0i64, true)
+    }
+    player_queue_absolute_seek(mut state, 0i64)
+    state.pending_resume = true
+    let status = "Starting from beginning"
+    if !warning.is_empty() { status.push(" · $warning") }
+    state.transport.live_status = status
+}
+
+priv fn player_record_resume_snapshot(mut state: PlayerState, position_ns: i64, force: bool) {
+    if state.resume_suppressed || state.overlays.is_open(.ResumePrompt) { return }
+    if !state.has_film || state.storage_file.view_of().is_empty() { return }
+    let .Some(identity) = state.current_file_identity else { return }
+    let pos = std.num.max(0i64, position_ns)
+    if !force && pos == state.last_saved_resume_ns { return }
+    if !force && (pos - state.last_saved_resume_ns).abs() < 5_000_000_000i64 { return }
+    let dur = (state.duration_ns ?? 0u64).to_i64()
+    state.last_saved_resume_ns = pos
+    state.storage_commands.push(.Resume {
+        file: state.storage_file.clone()
+        identity
+        position_ns: pos
+        duration_ns: std.num.max(0i64, dur)
+        now_unix_s: 0i64
+    })
+}
+
+priv fn player_record_history_snapshot(mut state: PlayerState, position_ns: i64, count_play: bool = true) {
+    if state.overlays.is_open(.ResumePrompt) { return }
+    if !state.has_film || state.storage_file.view_of().is_empty() { return }
+    let pos = std.num.max(0i64, position_ns)
+    let dur = (state.duration_ns ?? 0u64).to_i64()
+    let display = if state.private_mode { "private" } else { state.display_path.clone() }
+    state.storage_commands.push(.History {
+        file: state.storage_file.clone()
+        display_name: display
+        position_ns: pos
+        duration_ns: std.num.max(0i64, dur)
+        now_unix_s: 0i64
+        count_play
+    })
+}
+
+priv fn player_clear_resume_on_eof(mut state: PlayerState) {
+    if state.resume_suppressed || state.overlays.is_open(.ResumePrompt) || !state.has_film || state.storage_file.view_of().is_empty() { return }
+    if state.current_file_identity is .Some(identity) {
+        let dur = (state.duration_ns ?? 0u64).to_i64()
+        state.last_saved_resume_ns = 0i64
+        state.storage_commands.push(.Resume {
+            file: state.storage_file.clone()
+            identity
+            position_ns: 0i64
+            duration_ns: std.num.max(0i64, dur)
+            now_unix_s: 0i64
+        })
+    }
+    player_record_history_snapshot(mut state, 0i64, false)
+}
+
+priv fn player_record_dialogue_search(mut state: PlayerState, query: str) {
+    let trimmed = query.trim()
+    if trimmed.is_empty() || trimmed == state.last_recorded_search { return }
+    state.last_recorded_search = trimmed.clone()
+    state.storage_commands.push(.Search {
+        scope: "dialogue"
+        query: trimmed
+        now_unix_s: 0i64
+    })
+}
+
+priv fn player_chapter_index_for_time(chapters: [bobine.demux.Chapter], pos_ns: i64) -> Option<u64> {
+    if chapters.is_empty() { return .None }
+    let found: Option<u64> = .None
+    for i in 0..chapters.len() {
+        if chapters[i].start_ns <= pos_ns {
+            found = .Some(i)
+        } else {
+            break
+        }
+    }
+    found
+}
+
+priv fn player_jump_chapter(mut state: PlayerState, index: u64) {
+    if index >= state.chapters.len() { return }
+    let ch = state.chapters[index].clone()
+    state.chapters_selected = index
+    player_queue_absolute_seek(mut state, ch.start_ns)
+    state.transport.live_status = "Chapter: ${ch.title}"
+}
+
+priv fn player_step_chapter(mut state: PlayerState, next: bool) {
+    if state.chapters.is_empty() {
+        state.transport.live_status = "No chapters in this file"
+        return
+    }
+    let now = state.pending_seek_abs_ns ?? state.clock.last_media_ns
+    if next {
+        for i in 0..state.chapters.len() {
+            if state.chapters[i].start_ns > now {
+                player_jump_chapter(mut state, i)
+                return
+            }
+        }
+        state.transport.live_status = "No next chapter"
+        return
+    }
+    let target: Option<u64> = .None
+    for i in 0..state.chapters.len() {
+        if state.chapters[i].start_ns < now.saturating_sub(1_000_000_000i64) {
+            target = .Some(i)
+        }
+    }
+    if target is .Some(i) {
+        player_jump_chapter(mut state, i)
+    } else {
+        player_jump_chapter(mut state, 0u64)
+    }
+}
+
+priv fn player_queue_open_path(
+    mut state: PlayerState,
+    path: std.path.OsPath,
+    from_auto_advance: bool,
+    pending_queue_index: Option<u64> = .None,
+    move pending_playlist_items: Option<Vec<bobine.queue.QueueItem>> = .None,
+) {
+    state.queue_pending_open_auto = from_auto_advance
+    state.queue_pending_open_index = pending_queue_index
+    state.queue_pending_open_playlist = move pending_playlist_items
+    state.queue_pending_open = .Some(path.clone())
+    state.transport.live_status = "Opening ${path.display_safe()}"
+}
+
+priv fn player_drain_queue_and_playlist_ops(
+    mut state: PlayerState,
+    probe_slot: std.sync.Shared<std.sync.Mutex<PlayerProbeSlot>>,
+    probe_req_ch: std.sync.Channel<u8>,
+    runner_now_ns: u64,
+) needs { std.sys.Fs } {
+    player_run_pending_playlist_io(mut state)
+    if !state.probe_launched && state.queue_pending_open.is_some() {
+        let from_auto = state.queue_pending_open_auto
+        let pending_idx = std.mem.replace(mut state.queue_pending_open_index, .None)
+        let pending_pl = std.mem.replace(mut state.queue_pending_open_playlist, .None)
+        if std.mem.replace(mut state.queue_pending_open, .None) is .Some(next_path) {
+            let _ = player_launch_probe_request(
+                mut state,
+                probe_slot,
+                probe_req_ch,
+                next_path,
+                false,
+                runner_now_ns,
+                from_auto,
+                pending_idx,
+                move pending_pl,
+            )
+        }
+    }
+}
+
+priv fn player_queue_toggle_auto_advance(mut state: PlayerState) {
+    let next = !state.queue.auto_advance
+    state.queue.auto_advance = next
+    let folder = if state.has_film && !state.storage_file.view_of().is_empty() {
+        player_browser_initial_dir(state.storage_file)
+    } else if state.has_film {
+        player_browser_initial_dir(state.film_path)
+    } else {
+        state.file_browser.current_dir.clone()
+    }
+    state.storage_commands.push(.ToggleAutoAdvance { file: state.storage_file.clone(), folder, auto_advance: next })
+    let preview = player_queue_next_preview(state)
+    if next {
+        if preview is .Some(name) {
+            state.transport.live_status = "Auto-advance on · Next: $name"
+        } else {
+            state.transport.live_status = "Auto-advance on"
+        }
+    } else {
+        state.transport.live_status = "Auto-advance off"
+    }
+}
+
+priv fn player_queue_advance_eof(mut state: PlayerState) -> bool {
+    let .Some(next_idx) = state.queue.peek_advance_index() else { return false }
+    let .Some(next) = state.queue.items.get_cloned(next_idx) else { return false }
+    player_queue_open_path(mut state, next.path, true, .Some(next_idx))
+    true
+}
+
+priv fn player_queue_handle_open_failure(mut state: PlayerState, failed: std.path.OsPath) -> bool {
+    let .Some(next) = state.queue.mark_deleted_skip() else {
+        state.transport.live_status = "Skipped missing file: ${failed.display_safe()}"
+        return false
+    }
+    state.transport.live_status = "Skipped missing file: ${failed.display_safe()} · Trying ${next.display}"
+    player_queue_open_path(mut state, next.path, true, state.queue.current)
+    true
+}
+
+priv fn player_open_confirm(
+    mut state: PlayerState,
+    move action: PlayerConfirmAction,
+    title: str,
+    body: str,
+    confirm_label: str,
+) {
+    state.confirm_action = .Some(move action)
+    state.confirm_title = title.clone()
+    state.confirm_body = body.clone()
+    state.confirm_label = confirm_label.clone()
+    state.overlays.open(.ConfirmDialog)
+    state.transport.live_status = title.clone()
+}
+
+priv fn player_confirm_cancel(mut state: PlayerState) {
+    state.confirm_action = .None
+    state.overlays.close(.ConfirmDialog)
+    state.transport.live_status = "Cancelled"
+}
+
+priv fn player_request_save_playlist(mut state: PlayerState, path: std.path.OsPath) {
+    if path.is_empty() {
+        state.transport.live_status = "Enter a destination playlist path first"
+        return
+    }
+    if state.private_mode {
+        player_open_confirm(
+            mut state,
+            .SavePlaylist { path: path.clone() },
+            "Save Playlist (Private Mode)",
+            "Write ${state.queue.items.len()} entries to ${path.display_safe()}?",
+            "Save",
+        )
+        return
+    }
+    player_execute_save_playlist(mut state, path)
+}
+
+priv fn player_execute_save_playlist(mut state: PlayerState, path: std.path.OsPath) {
+    let items: [bobine.queue.QueueItem] = state.queue.items.view_of()
+    state.pending_playlist_save = .Some(path.clone())
+    let _ = items
+}
+
+priv fn player_run_pending_playlist_io(mut state: PlayerState) needs { std.sys.Fs } {
+    if std.mem.replace(mut state.pending_playlist_save, .None) is .Some(raw_path) {
+        let path = player_resolve_from_cwd(raw_path, state.initial_cwd)
+        let abs_items: Vec<bobine.queue.QueueItem> = []
+        for item in state.queue.items {
+            let abs_path = player_resolve_from_cwd(item.path, state.initial_cwd)
+            abs_items.push(bobine.queue.QueueItem {
+                path: abs_path.clone()
+                display: abs_path.display_safe()
+                is_series_auto: item.is_series_auto
+            })
+        }
+        let saved = try bobine.queue.save_playlist(path, abs_items.view_of())
+        match saved {
+            .Ok(_) => state.transport.live_status = "Playlist saved to ${path.display_safe()}"
+            .Err(err) => {
+                let msg = "Cannot save playlist: ${playlist_error_message(err)}"
+                player_show_storage_warning(mut state, msg)
+            }
+        }
+    }
+    if std.mem.replace(mut state.pending_playlist_load, .None) is .Some(raw_path) {
+        let path = player_resolve_from_cwd(raw_path, state.initial_cwd)
+        let loaded = try bobine.queue.load_playlist(path)
+        match move loaded {
+            .Ok(items) => {
+                if items.len() > bobine.queue.MAX_QUEUE_ITEMS {
+                    player_show_storage_warning(mut state, "Playlist exceeds 10,000 entries")
+                } else if items.is_empty() {
+                    let _ = state.queue.set_items([])
+                    player_reset_queue_view(mut state)
+                    state.transport.live_status = "Loaded empty playlist"
+                } else {
+                    let first = items[0].path.clone()
+                    player_queue_open_path(mut state, first, false, .Some(0u64), .Some(move items))
+                }
+            }
+            .Err(err) => {
+                let msg = "Cannot load playlist: ${playlist_error_message(err)}"
+                player_show_storage_warning(mut state, msg)
+            }
+        }
+    }
+}
+
+priv fn player_confirm_accept(mut state: PlayerState) {
+    let .Some(action) = std.mem.replace(mut state.confirm_action, .None) else {
+        state.overlays.close(.ConfirmDialog)
+        return
+    }
+    state.overlays.close(.ConfirmDialog)
+    match move action {
+        .ForgetFile { file_key, display } => {
+            if file_key.is_empty() {
+                state.transport.live_status = "No saved file to forget"
+                return
+            }
+            if std.bytes.eq(file_key.view_of(), state.storage_file.view_of()) {
+                state.bookmarks.clear()
+                state.last_saved_resume_ns = 0i64
+                state.resume_suppressed = true
+                state.subtitle_delay_ms = 0i64
+                state.study_cue_end = .None
+                for track in mut state.subtitles.tracks {
+                    track.delay_ms = 0i64
+                }
+            }
+            state.storage_commands.push(.ForgetFile { file: std.path.OsPath.from_bytes(file_key.view_of()) })
+            state.transport.live_status = "Forgetting saved data for $display"
+        }
+        .ClearHistory => {
+            state.history_entries.clear()
+            state.recent_searches.clear()
+            state.last_saved_resume_ns = 0i64
+            state.resume_suppressed = true
+            state.storage_commands.push(.ClearHistory)
+            state.transport.live_status = "Clearing playback history"
+        }
+        .SavePlaylist { path } => player_execute_save_playlist(mut state, path),
+    }
+}
+
+priv fn player_close_queue_panels(mut state: PlayerState) {
+    state.wheel_remainder = .None
+    player_clear_queue_modal_focus_state(mut state)
+    state.overlays.close(.QueuePanel)
+    state.overlays.close(.ChaptersPanel)
+    state.overlays.close(.HistoryPanel)
+}
+
+priv fn player_queue_command(mut state: PlayerState, cmd: bobine.controls.CommandId) {
+    match cmd {
+        .OpenQueue => {
+            player_close_transport_menu(mut state)
+            player_close_queue_panels(mut state)
+            state.queue_session_id += 1u64
+            state.queue_selected = state.queue.current ?? 0u64
+            let visible = player_queue_visible_rows_for_state(state)
+            state.queue_scroll_top = player_clamp_scroll_for_selection(0u64, state.queue_selected, state.queue.items.len(), visible)
+            state.queue_scroll_detached = false
+            player_mark_list_modal_focus_pending(mut state)
+            state.overlays.open(.QueuePanel)
+            if player_queue_next_preview(state) is .Some(name) {
+                state.transport.live_status = "Queue · Next: $name"
+            }
+        }
+        .NextQueueItem => {
+            if state.queue.peek_next_index() is .Some(next_idx)
+                && state.queue.items.get_cloned(next_idx) is .Some(next) {
+                player_queue_open_path(mut state, next.path, false, .Some(next_idx))
+                return
+            }
+            state.transport.live_status = "End of queue"
+        }
+        .PrevQueueItem => {
+            if state.queue.peek_prev_index() is .Some(prev_idx)
+                && state.queue.items.get_cloned(prev_idx) is .Some(prev) {
+                player_queue_open_path(mut state, prev.path, false, .Some(prev_idx))
+                return
+            }
+            state.transport.live_status = "Start of queue"
+        }
+        .ToggleAutoAdvance => player_queue_toggle_auto_advance(mut state)
+        .SavePlaylist => {
+            let path = std.path.OsPath.from_str(state.playlist_path_field.value.trim())
+            player_request_save_playlist(mut state, path)
+        }
+        .NextChapter => player_step_chapter(mut state, true)
+        .PrevChapter => player_step_chapter(mut state, false)
+        .OpenChapters => {
+            player_close_transport_menu(mut state)
+            player_close_queue_panels(mut state)
+            state.chapters_session_id += 1u64
+            let now = state.pending_seek_abs_ns ?? state.clock.last_media_ns
+            state.chapters_selected = player_chapter_index_for_time(state.chapters.view_of(), now) ?? 0u64
+            let visible = player_chapters_visible_rows(state)
+            state.chapters_scroll_top = player_clamp_scroll_for_selection(0u64, state.chapters_selected, state.chapters.len(), visible)
+            state.chapters_scroll_detached = false
+            player_mark_list_modal_focus_pending(mut state)
+            state.overlays.open(.ChaptersPanel)
+        }
+        .OpenHistory => {
+            player_close_transport_menu(mut state)
+            player_close_queue_panels(mut state)
+            state.history_session_id += 1u64
+            state.history_selected = 0u64
+            state.history_scroll_top = 0u64
+            state.history_scroll_detached = false
+            state.history_refresh_requested = true
+            player_mark_list_modal_focus_pending(mut state)
+            state.overlays.open(.HistoryPanel)
+        }
+        .ForgetCurrentFile => {
+            if state.storage_file.view_of().is_empty() {
+                state.transport.live_status = "No saved file to forget"
+                return
+            }
+            let file_key = state.storage_file.view_of().to_vec()
+            let display = state.display_path.clone()
+            player_open_confirm(
+                mut state,
+                .ForgetFile { file_key, display: display.clone() },
+                "Forget This File?",
+                "Remove saved resume point, history, bookmarks, languages and delays for $display. Media on disk is untouched.",
+                "Forget",
+            )
+        }
+        .ClearHistory => {
+            player_open_confirm(
+                mut state,
+                .ClearHistory,
+                "Clear History?",
+                "Remove playback history, resume points and recent searches. Bookmarks and saved playlists are kept.",
+                "Clear History",
+            )
+        }
+        _ => ()
+    }
+}
+
+priv fn player_queue_modal_action(
+    mut state: PlayerState,
+    move action: PlayerQueueModalAction,
+    mut cmds: ui.Cmds<PlayerMsg>,
+) {
+    match move action {
+        .Close => player_handle_escape(mut state, mut cmds)
+        .ResumeAccept => {
+            player_resume_accept(mut state)
+            player_focus_top_overlay(mut state, mut cmds)
+        }
+        .ResumeStartOver => {
+            player_resume_start_over(mut state)
+            player_focus_top_overlay(mut state, mut cmds)
+        }
+        .ConfirmAccept => {
+            player_confirm_accept(mut state)
+            player_focus_top_overlay(mut state, mut cmds)
+        }
+        .ConfirmCancel => {
+            player_confirm_cancel(mut state)
+            player_focus_top_overlay(mut state, mut cmds)
+        }
+        .QueueJump(index) => {
+            if state.queue.items.get_cloned(index) is .Some(item) {
+                state.queue_selected = index
+                player_clear_queue_modal_focus_state(mut state)
+                state.overlays.close(.QueuePanel)
+                player_queue_open_path(mut state, item.path, false, .Some(index))
+            }
+        }
+        .QueueMoveUp(index) => {
+            if index > 0u64 && state.queue.move_item(index, index - 1u64) {
+                state.queue_selected = index - 1u64
+            }
+        }
+        .QueueMoveDown(index) => {
+            if index + 1u64 < state.queue.items.len() && state.queue.move_item(index, index + 1u64) {
+                state.queue_selected = index + 1u64
+            }
+        }
+        .QueueRemove(index) => {
+            if state.queue.remove_at(index) && state.queue_selected >= state.queue.items.len() {
+                state.queue_selected = state.queue.items.len().saturating_sub(1u64)
+            }
+        }
+        .QueueEnqueueCurrent => {
+            if state.has_film && !state.film_path.is_empty() {
+                let item = bobine.queue.QueueItem.from_path(state.film_path)
+                if state.queue.enqueue(move item) {
+                    state.transport.live_status = "Added current file to queue"
+                } else {
+                    state.transport.live_status = "Queue is full"
+                }
+            }
+        }
+        .QueueClear => {
+            state.queue.clear()
+            player_reset_queue_view(mut state)
+            state.transport.live_status = "Queue cleared"
+        }
+        .QueueToggleAutoAdvance => player_queue_toggle_auto_advance(mut state)
+        .QueueSavePlaylist => {
+            let path = std.path.OsPath.from_str(state.playlist_path_field.value.trim())
+            player_request_save_playlist(mut state, path)
+            if state.overlays.is_open(.ConfirmDialog) { player_focus_top_overlay(mut state, mut cmds) }
+        }
+        .QueueLoadPlaylist => {
+            let raw = state.playlist_path_field.value.trim()
+            if raw.is_empty() {
+                state.transport.live_status = "Enter a playlist path to load"
+            } else {
+                state.pending_playlist_load = .Some(std.path.OsPath.from_str(raw))
+            }
+        }
+        .QueuePathEdit(change) => player_apply_query_change(mut state.playlist_path_field, change)
+        .QueuePathFocus => state.queue_focused_row = .None
+        .QueueNavigate { key } => {
+            let total = state.queue.items.len()
+            if total == 0u64 { return }
+            state.wheel_remainder = .None
+            state.queue_scroll_detached = false
+            let visible = player_queue_visible_rows_for_state(state)
+            let step = if key is .PageUp || key is .PageDown { visible } else { 1u64 }
+            let next = player_list_nav_target(state.queue_selected, state.queue_focused_row, total, step, key)
+            state.queue_selected = next
+            state.queue_focused_row = .Some(next)
+            state.queue_scroll_top = player_clamp_scroll_for_selection(state.queue_scroll_top, next, total, visible)
+            player_mark_list_modal_focus_pending(mut state)
+            cmds.focus(player_queue_row_id(next))
+        }
+        .QueueScroll { session_id, delta } => player_apply_queue_scroll(mut state, session_id, delta, mut cmds)
+        .ChapterJump(index) => {
+            player_jump_chapter(mut state, index)
+            player_clear_queue_modal_focus_state(mut state)
+            state.overlays.close(.ChaptersPanel)
+            player_focus_top_overlay(mut state, mut cmds)
+        }
+        .ChapterNavigate { key } => {
+            let total = state.chapters.len()
+            if total == 0u64 { return }
+            state.wheel_remainder = .None
+            state.chapters_scroll_detached = false
+            let visible = player_chapters_visible_rows(state)
+            let step = if key is .PageUp || key is .PageDown { visible } else { 1u64 }
+            let next = player_list_nav_target(state.chapters_selected, state.chapters_focused_row, total, step, key)
+            state.chapters_selected = next
+            state.chapters_focused_row = .Some(next)
+            state.chapters_scroll_top = player_clamp_scroll_for_selection(state.chapters_scroll_top, next, total, visible)
+            player_mark_list_modal_focus_pending(mut state)
+            cmds.focus(player_chapter_row_id(next))
+        }
+        .ChapterScroll { session_id, delta } => player_apply_chapters_scroll(mut state, session_id, delta, mut cmds)
+        .HistoryOpen(index) => {
+            if index < state.history_entries.len() {
+                let path = std.path.OsPath.from_bytes(state.history_entries[index].file_key)
+                player_clear_queue_modal_focus_state(mut state)
+                state.overlays.close(.HistoryPanel)
+                player_queue_open_path(mut state, path, false)
+            }
+        }
+        .HistorySearchPick(index) => {
+            if index < state.recent_searches.len() {
+                let query = state.recent_searches[index].query.clone()
+                player_clear_queue_modal_focus_state(mut state)
+                state.overlays.close(.HistoryPanel)
+                player_study_command(mut state, .OpenDialoguePanel)
+                state.dialogue_query_field.set(query)
+                player_dialogue_refresh(mut state)
+                player_focus_top_overlay(mut state, mut cmds)
+            }
+        }
+        .HistoryNavigate { key } => {
+            let total = state.history_entries.len()
+            if total == 0u64 { return }
+            state.wheel_remainder = .None
+            state.history_scroll_detached = false
+            let visible = player_history_visible_rows(state)
+            let step = if key is .PageUp || key is .PageDown { visible } else { 1u64 }
+            let next = player_list_nav_target(state.history_selected, state.history_focused_row, total, step, key)
+            state.history_selected = next
+            state.history_focused_row = .Some(next)
+            state.history_scroll_top = player_clamp_scroll_for_selection(state.history_scroll_top, next, total, visible)
+            player_mark_list_modal_focus_pending(mut state)
+            cmds.focus(player_history_row_id(next))
+        }
+        .HistoryScroll { session_id, delta } => player_apply_history_scroll(mut state, session_id, delta, mut cmds)
+        .RowFocus { target, focused } => player_set_list_modal_focused_row(mut state, target, focused)
+    }
+}

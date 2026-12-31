@@ -4,12 +4,18 @@ priv struct PlayerProbeRequest {
     open_id: u64
     path: std.path.OsPath
     interactive: bool
+    from_auto_advance: bool = false
+    pending_queue_index: Option<u64> = .None
+    pending_playlist_items: Option<Vec<bobine.queue.QueueItem>> = .None
 }
 
 priv struct PlayerProbeOutcome {
     open_id: u64
     path: std.path.OsPath
     interactive: bool
+    from_auto_advance: bool = false
+    pending_queue_index: Option<u64> = .None
+    pending_playlist_items: Option<Vec<bobine.queue.QueueItem>> = .None
     result: Result<PlayerFilm, PlayerError>
 }
 
@@ -31,18 +37,37 @@ priv fn player_probe_outcome_matches(state: PlayerState, open_id: u64) -> bool {
 priv fn player_apply_probe_outcome(
     mut state: PlayerState,
     move outcome: PlayerProbeOutcome,
+    play_to_end: bool = false,
 ) -> bool {
     state.probe_active = false
     state.probe_launched = false
     state.probe_poll_at_ns = .None
     state.pending_browser_open_path = .None
+    state.queue_pending_open_auto = false
 
     let interactive: bool = outcome.interactive
+    let from_auto_advance: bool = outcome.from_auto_advance
+    let pending_queue_index: Option<u64> = outcome.pending_queue_index
+    let pending_playlist_items: Option<Vec<bobine.queue.QueueItem>> = move outcome.pending_playlist_items
     let path: std.path.OsPath = outcome.path
     let open_id: u64 = state.probe_open_id
     match move outcome.result {
         .Ok(new_film) => {
             if bobine.playback.probe_succeeded(mut state.session, open_id, 0i64) {
+                if pending_playlist_items is .Some(items) {
+                    let _ = state.queue.set_items(move items)
+                    if pending_queue_index is .Some(index) {
+                        let _ = state.queue.jump_to(index)
+                    }
+                    player_reset_queue_view(mut state)
+                } else if pending_queue_index is .Some(index) {
+                    let _ = state.queue.jump_to(index)
+                    player_reset_queue_view(mut state)
+                } else if !from_auto_advance {
+                    state.queue.set_single(new_film.path)
+                    state.queue.auto_advance = state.cli_auto_advance
+                    player_reset_queue_view(mut state)
+                }
                 state.second_open_succeeded = true
                 state.pending_film = .Some(move new_film)
                 return true
@@ -54,6 +79,21 @@ priv fn player_apply_probe_outcome(
         .Err(err) => {
             let _ = bobine.playback.probe_failed(mut state.session, open_id)
             state.second_open_failed = true
+            if from_auto_advance {
+                if pending_queue_index is .Some(index) {
+                    let _ = state.queue.jump_to(index)
+                }
+                let has_next = player_queue_handle_open_failure(mut state, path)
+                if !has_next && play_to_end && state.session.state is .Ended {
+                    player_begin_close(mut state)
+                    state.quitting = true
+                }
+                return false
+            }
+            if !interactive {
+                state.transport.live_status = "Could not open ${path.display_safe()}: ${player_error_message(err)}"
+                return false
+            }
             if interactive {
                 let message: str =
                     "Could not open ${path.display_safe()}: ${player_error_message(err)}"
@@ -121,6 +161,9 @@ priv fn player_probe_worker(
                         open_id: req.open_id
                         path: req.path
                         interactive: req.interactive
+                        from_auto_advance: req.from_auto_advance
+                        pending_queue_index: req.pending_queue_index
+                        pending_playlist_items: move req.pending_playlist_items
                         result: probe_result
                     }
                     std.sync.Shared.with_mutex<PlayerProbeSlot, ()>(

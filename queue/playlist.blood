@@ -1,0 +1,167 @@
+namespace bobine.queue
+
+pub const MAX_PLAYLIST_ENTRIES: u64 = MAX_QUEUE_ITEMS
+pub const MAX_PLAYLIST_DEPTH: u64 = 8
+priv const MAX_PLAYLIST_BYTES: u64 = 4_194_304
+
+@derive(Copy, Eq, Show)
+pub enum PlaylistError {
+    InvalidPath
+    NotRegular
+    InvalidFormat
+    UnsupportedVersion
+    Cycle
+    DepthLimit
+    EntryLimit
+    TooLarge
+    MediaOverwrite
+    Io(std.sys.IoKind)
+}
+
+priv fn check_local(path: std.path.OsPath) fails { PlaylistError } {
+    if path.len() > 4096 { fail .InvalidPath }
+    bobine.io.validate_local_path(path) catch { _ => fail .InvalidPath }
+}
+
+priv fn check_regular_stat(path: std.path.OsPath) -> std.sys.Stat needs { std.sys.Fs } fails { PlaylistError } {
+    check_local(path)?
+    let stat = std.sys.Fs.stat_follow_os(path) catch { e => fail .Io(e.kind) }
+    if stat.kind != .File { fail .NotRegular }
+    stat
+}
+
+priv fn check_regular(path: std.path.OsPath) needs { std.sys.Fs } fails { PlaylistError } {
+    let _ = check_regular_stat(path)?
+}
+
+priv fn parse_playlist_entries(bytes: [u8]) -> Vec<toml.Value> fails { PlaylistError } {
+    let doc = toml.parse_bytes(bytes) catch { _ => fail .InvalidFormat }
+    let .Some(format) = doc.get_str("format") else { fail .InvalidFormat }
+    if format != "bobine-playlist" { fail .InvalidFormat }
+    let .Some(version) = doc.get_int("version") else { fail .InvalidFormat }
+    if version != 1 { fail .UnsupportedVersion }
+    let .Some(entries) = doc.get_array("entries") else { fail .InvalidFormat }
+    if entries.len() > MAX_PLAYLIST_ENTRIES { fail .EntryLimit }
+    entries
+}
+
+priv fn check_save_target(path: std.path.OsPath) -> Option<std.sys.FileId> needs { std.sys.Fs } fails { PlaylistError } {
+    // Use lstat so final-component symlinks are rejected instead of followed or replaced.
+    let lstat = match (try std.sys.Fs.stat_os(path)) {
+        .Ok(st) => st
+        .Err(e) => {
+            if e.kind == .NotFound { return .None }
+            fail .Io(e.kind)
+        }
+    }
+    if lstat.kind != .File { fail .NotRegular }
+    let fd = std.sys.Fs.open_os(path, .ReadNonBlockNoFollow) catch { e => {
+        if e.kind == .IsDir { fail .NotRegular }
+        if (try std.sys.Fs.stat_os(path)) is .Ok(st) && st.kind != .File { fail .NotRegular }
+        fail .Io(e.kind)
+    } }
+    defer std.sys.Fs.close_quiet(move fd)
+    let stat = std.sys.Fs.stat_fd(fd) catch { e => fail .Io(e.kind) }
+    if stat.kind != .File { fail .NotRegular }
+    if stat.len == 0 || stat.len > MAX_PLAYLIST_BYTES { fail .MediaOverwrite }
+    let bytes = std.sys.Fs.read_regular_bounded_fd(fd, MAX_PLAYLIST_BYTES) catch { e => fail .Io(e.kind) }
+    let entries = parse_playlist_entries(bytes.view_of()) catch { _ => fail .MediaOverwrite }
+    for entry in entries {
+        let .Some(hex) = entry.get_str("path_hex") else { fail .MediaOverwrite }
+        if hex.len() > 8192 { fail .MediaOverwrite }
+        let raw = std.enc.hex_decode_vec(hex) catch { _ => fail .MediaOverwrite }
+        check_local(std.path.OsPath.from_bytes(raw)) catch { _ => fail .MediaOverwrite }
+    }
+    stat.file_id()
+}
+
+priv fn entry_path(list: std.path.OsPath, path: std.path.OsPath) -> std.path.OsPath fails { PlaylistError } {
+    check_local(path)?
+    if !path.is_absolute() && list.parent() is .Some(parent) {
+        return std.path.OsPath.from_bytes(parent).join_path(path)
+    }
+    path.clone()
+}
+
+priv fn is_playlist(path: std.path.OsPath) -> bool {
+    let .Some(ext) = path.extension() else { return false }
+    std.bytes.eq_ignore_ascii_case(ext, 0, ext.len(), "bobine-playlist")
+        || std.bytes.eq_ignore_ascii_case(ext, 0, ext.len(), "toml")
+}
+
+priv struct Expansion {
+    items: Vec<QueueItem> = []
+    ancestors: Vec<std.sys.FileId> = []
+    lists: u64 = 0
+}
+
+priv fn read_entries(fd: std.os.Fd) -> Vec<toml.Value> needs { std.sys.Fs } fails { PlaylistError } {
+    let bytes = std.sys.Fs.read_regular_bounded_fd(fd, MAX_PLAYLIST_BYTES) catch { e => fail .Io(e.kind) }
+    parse_playlist_entries(bytes.view_of())?
+}
+
+priv fn expand_playlist(mut state: Expansion, path: std.path.OsPath)
+    needs { std.sys.Fs } fails { PlaylistError } {
+    if state.ancestors.len() >= MAX_PLAYLIST_DEPTH { fail .DepthLimit }
+    // Empty nested lists consume work even when they produce no media.
+    if state.lists > MAX_PLAYLIST_ENTRIES { fail .EntryLimit }
+    state.lists += 1
+    check_regular(path)?
+    let fd = std.sys.Fs.open_os(path, .ReadNonBlock) catch { e => fail .Io(e.kind) }
+    defer std.sys.Fs.close_quiet(move fd)
+    let stat = std.sys.Fs.stat_fd(fd) catch { e => fail .Io(e.kind) }
+    if stat.len > MAX_PLAYLIST_BYTES { fail .TooLarge }
+
+    // The resolved descriptor identity also catches symlink and hardlink aliases.
+    let .Some(id) = stat.file_id() else { fail .InvalidPath }
+    if state.ancestors.contains(id) { fail .Cycle }
+    state.ancestors.push(id)
+    let entries = read_entries(fd)?
+    for entry in entries {
+        let .Some(hex) = entry.get_str("path_hex") else { fail .InvalidFormat }
+        if hex.len() > 8192 { fail .InvalidPath }
+        let raw = std.enc.hex_decode_vec(hex) catch { _ => fail .InvalidFormat }
+        let target = entry_path(path, std.path.OsPath.from_bytes(raw))?
+        if is_playlist(target) {
+            expand_playlist(mut state, target)?
+        } else {
+            if state.items.len() >= MAX_PLAYLIST_ENTRIES { fail .EntryLimit }
+            check_regular(target)?
+            state.items.push(QueueItem.from_path(target))
+        }
+    }
+    let _ = state.ancestors.pop() catch { _ => fail .InvalidFormat }
+}
+
+pub fn load_playlist(path: std.path.OsPath) -> Vec<QueueItem> needs { std.sys.Fs } fails { PlaylistError } {
+    let state = Expansion {}
+    expand_playlist(mut state, path)?
+    state.items
+}
+
+pub fn save_playlist(path: std.path.OsPath, items: [QueueItem]) needs { std.sys.Fs } fails { PlaylistError } {
+    check_local(path)?
+    let dest_id = check_save_target(path)?
+    let dest_norm = path.normalize()
+    if items.len() > MAX_PLAYLIST_ENTRIES { fail .EntryLimit }
+    let out = std.bytes.Bytes.new()
+    out.push_str("version = 1\nformat = \"bobine-playlist\"\nentries = [\n")
+    for item in items {
+        let target = entry_path(path, item.path)?
+        let item_stat = check_regular_stat(target)?
+        if dest_id is .Some(did) && item_stat.file_id() is .Some(iid) && did == iid {
+            fail .MediaOverwrite
+        }
+        if dest_norm.eq_bytes(target.normalize().view_of()) {
+            fail .MediaOverwrite
+        }
+        out.push_str("  { path_hex = \"")
+        out.push_str(std.enc.hex_str(item.path.view_of()))
+        out.push_str("\", display = ")
+        toml.write_toml_basic_str(mut out, item.path.display_safe())
+        out.push_str(" },\n")
+        if out.len() + 2 > MAX_PLAYLIST_BYTES { fail .TooLarge }
+    }
+    out.push_str("]\n")
+    bobine.storage.write_private_atomic_os(path, out.view_of()) catch { e => fail .Io(e.kind) }
+}

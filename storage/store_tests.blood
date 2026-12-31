@@ -112,6 +112,7 @@ priv fn store_contract(mode: StoreMode) needs { std.sys.Fs, std.sys.Random } fai
     series_contract(mut store, file)?
     delay_contract(mut store, file)?
     bookmark_contract(mut store, file)?
+    playback_contract(mut store)?
 }
 
 test "private store implements the full contract with all filesystem writes denied" {
@@ -155,7 +156,7 @@ test "a future schema version is refused without replacing the database" {
         defer std.test.TempDir.close_quiet(move temp)
         let path = temp.join("state.db")?
         let db = bsqlite.Database.open_rw(path)?
-        let _ = db.exec("PRAGMA user_version = 2") catch {
+        let _ = db.exec("PRAGMA user_version = 3") catch {
             e => {
                 bsqlite.Database.close(move db)
                 fail e
@@ -168,7 +169,7 @@ test "a future schema version is refused without replacing the database" {
                 BobineStore.close(move store)
                 assert false
             },
-            .Err(e) => { assert e == .UnsupportedVersion(2) },
+            .Err(e) => { assert e == .UnsupportedVersion(3) },
         }
         assert std.sys.Fs.read(path)? == before
     }
@@ -208,7 +209,7 @@ test "direct SQL cannot bypass playback record bounds on read" {
         let file = bsqlite.OwnedVal.blob(b"/tv/a")
         let dir = bsqlite.OwnedVal.blob(b"/tv")
         let _ = store.db.exec_params("INSERT INTO languages VALUES (?, ?, '', '')", [file.clone(), huge.clone()])?
-        let _ = store.db.exec_params("INSERT INTO series VALUES (?, '', '', ?)", [dir, huge.clone()])?
+        let _ = store.db.exec_params("INSERT INTO series(folder,audio,subtitle,secondary) VALUES (?, '', '', ?)", [dir, huge.clone()])?
         assert (try store.get_file_languages(b"/tv/a")) is .Err(.Limit)
         assert (try store.get_series_folder(b"/tv")) is .Err(.Limit)
         assert (try store.resolve_series_for_file(b"/tv/a")) is .Err(.Limit)
@@ -220,5 +221,157 @@ test "direct SQL cannot bypass playback record bounds on read" {
         assert (try list_track_delays(mut store, b"/tv/a")) is .Err(.Limit)
         let _ = store.db.exec_params("INSERT INTO bookmarks VALUES (1, ?, 0, '', ?)", [file, huge])?
         assert (try store.list_bookmarks(b"/tv/a")) is .Err(.Limit)
+    }
+}
+
+priv fn playback_contract(mut store: BobineStore) needs { std.sys.Fs } fails { StoreError } {
+    let file = b"/series/\xff.mkv"
+    let other = b"/series/keep"
+    let id = FileIdentity { dev: 5, ino: std.u64.MAX, size: 31, mtime_ns: -55 }
+    let series = SeriesPrefs { folder_bytes: b"/series".to_vec(), auto_advance: true }
+    store.mark_series_folder(series)?
+    assert store.resolve_series_for_file(file)? is .Some(saved) && saved.auto_advance
+
+    for key in [file.to_vec(), other.to_vec()] {
+        store.save_resume_point(key, id, 100, 300, 10)?
+        store.record_history(key, "l'été", 100, 300, 10)?
+        store.set_file_languages(FileLanguageChoice { file_bytes: key.clone(), audio_lang: "ja" })?
+        store.set_track_delay(key, "sub", -300)?
+        let _ = store.add_bookmark(key, 1, "stop", "")?
+    }
+    store.save_resume_point(file, id, 200, 300, 11)?
+    assert store.load_resume_point(file, id)? is .Some(point)
+        && point.position_ns == 200 && point.duration_ns == 300 && point.updated_at == 11
+    let changed = id
+    changed.dev += 1
+    assert store.load_resume_point(file, changed)?.is_none()
+    changed = id
+    changed.ino -= 1
+    assert store.load_resume_point(file, changed)?.is_none()
+    changed = id
+    changed.size += 1
+    assert store.load_resume_point(file, changed)?.is_none()
+    changed = id
+    changed.mtime_ns += 1
+    assert store.load_resume_point(file, changed)?.is_none()
+
+    store.record_history(file, "最新", 200, 300, 11)?
+    let recent = store.list_history(1)?
+    assert recent.len() == 1 && std.bytes.eq(recent[0].file_key, file)
+    assert recent[0].play_count == 2 && recent[0].display_name == "最新"
+    assert recent[0].last_position_ns == 200 && recent[0].updated_at == 11
+    store.record_recent_search("dialogue", "quai", 10)?
+    store.record_recent_search("other", "x", 12)?
+    store.record_recent_search("dialogue", "l'été", 11)?
+    let searches = store.list_recent_searches("dialogue", 10)?
+    assert searches.len() == 2 && searches[0].query == "l'été" && searches[1].query == "quai"
+
+    store.forget_file(file)?
+    assert store.load_resume_point(file, id)?.is_none()
+    assert store.list_history(10)?.len() == 1
+    assert store.list_bookmarks(file)?.is_empty()
+    assert store.get_track_delay(file, "sub")? == 0
+    assert store.get_file_languages(file)?.is_none()
+    assert store.load_resume_point(other, id)?.is_some()
+    assert store.list_recent_searches("dialogue", 1)?.len() == 1
+
+    store.clear_history()?
+    assert store.load_resume_point(other, id)?.is_none()
+    assert store.list_history(10)?.is_empty()
+    assert store.list_recent_searches("dialogue", 10)?.is_empty()
+    assert store.list_bookmarks(other)?.len() == 1
+    assert store.get_track_delay(other, "sub")? == -300
+    assert store.get_file_languages(other)?.is_some()
+    assert store.resolve_series_for_file(other)? is .Some(saved) && saved == series
+}
+
+test "migration retains existing choices and resume matches the opened file" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Fixed, std.sys.Clock.Live } {
+        let temp = std.test.TempDir.with_prefix("bobine-migrate")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let path = temp.join("old.db")?
+        let db = bsqlite.Database.open_rw(path)?
+        let _ = db.exec(STORE_SCHEMA) catch { e => {
+            bsqlite.Database.close(move db)
+            fail e
+        } }
+        let _ = db.exec("""
+            INSERT INTO series VALUES (x'2f61', 'ja', 'fr', '');
+            INSERT INTO languages VALUES (x'2f612f62', 'en', '', '');
+            INSERT INTO bookmarks VALUES (1, x'2f612f62', 12, 'mark', '');
+            INSERT INTO delays VALUES (x'2f612f62', 'fr', -300);
+        """) catch { e => {
+            bsqlite.Database.close(move db)
+            fail e
+        } }
+        bsqlite.Database.close(move db)
+
+        let media = std.path.OsPath.from_str(temp.join("film.mkv")?)
+        std.sys.Fs.write_os(media, [1])?
+        let opened = bobine.io.MediaFile.open(media)?
+        defer bobine.io.MediaFile.close(move opened)
+        let id = FileIdentity.from_opened(opened)
+        assert id == file_identity_os(media)?
+        let now = std.time.wall_ns() / 1_000_000_000
+        let store = BobineStore.open(.Persistent(path.clone()))?
+        let result = try store.save_resume_point(media.view_of(), id, 12, 45, now)
+        BobineStore.close(move store)
+        if result is .Err(err) { fail err }
+
+        let reopened = BobineStore.open(.Persistent(path))?
+        defer BobineStore.close(move reopened)
+        assert reopened.get_series_folder(b"/a")? is .Some(s) && s.audio_lang == "ja" && !s.auto_advance
+        assert reopened.get_file_languages(b"/a/b")? is .Some(choice) && choice.audio_lang == "en"
+        assert reopened.list_bookmarks(b"/a/b")?.len() == 1
+        assert reopened.get_track_delay(b"/a/b", "fr")? == -300
+        assert reopened.load_resume_point(media.view_of(), id)? is .Some(r) && r.updated_at == now
+        std.sys.Fs.write_os(media, [2, 3])?
+        assert FileIdentity.from_opened(opened) == id
+        assert reopened.load_resume_point(media.view_of(), file_identity_os(media)?)?.is_none()
+        reopened.forget_file(media.view_of())?
+        assert std.sys.Fs.read_os(media)? == [2u8, 3u8].to_vec()
+    }
+}
+
+test "bounded lists prune by timestamp with insertion order breaking ties" {
+    provide { std.sys.Fs.Empty, std.sys.Random.Fixed } {
+        let store = BobineStore.open(.Private)?
+        defer BobineStore.close(move store)
+        for i in 0..101 {
+            store.record_recent_search("s", "$i", 100)?
+        }
+        let all = store.list_recent_searches("s", std.u64.MAX)?
+        assert all.len() == 100 && all[0].query == "100" && all[99].query == "1"
+        for i in 0..2000 {
+            let _ = store.db.exec_params("INSERT INTO history VALUES (?, 'a', 1, 2, 1, 123)", [
+                bsqlite.OwnedVal.blob(std.bytes.of_str("/$i")),
+            ])?
+        }
+        store.record_history(b"old", "old", 0, 0, 11)?
+        let rows = store.db.query("SELECT COUNT(*) FROM history WHERE updated_at = 11")?
+        assert row_int(rows, 0, 0)? == 0
+        assert store.list_history(3000)?.len() == 2000
+    }
+}
+
+test "failure midway through forgetting a file or clearing history restores earlier deletions" {
+    provide { std.sys.Fs.Empty, std.sys.Random.Fixed } {
+        let store = BobineStore.open(.Private)?
+        defer BobineStore.close(move store)
+        let id = FileIdentity { dev: 1, ino: 2, size: 3, mtime_ns: 4 }
+        store.record_history(b"film", "film", 1, 2, 10)?
+        store.save_resume_point(b"film", id, 1, 2, 10)?
+        let _ = store.add_bookmark(b"film", 1, "stop", "")?
+
+        let _ = store.db.exec("DROP TABLE languages")?
+        assert (try store.forget_file(b"film")).is_err()
+        assert store.list_bookmarks(b"film")?.len() == 1
+        assert store.list_history(1)?.len() == 1
+        assert store.load_resume_point(b"film", id)?.is_some()
+
+        let _ = store.db.exec("DROP TABLE recent_searches")?
+        assert (try store.clear_history()).is_err()
+        assert store.list_history(1)?.len() == 1
+        assert store.load_resume_point(b"film", id)?.is_some()
     }
 }

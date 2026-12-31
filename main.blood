@@ -138,11 +138,20 @@ priv fn profile_dir(variable: str, fallback: str) -> str needs { std.sys.Env } {
     ""
 }
 
+priv fn reject_invalid_cli_path(flag: str, path: std.path.OsPath) -> bool needs { std.sys.Stdio } {
+    if (try bobine.io.validate_local_path(path)).is_err() {
+        std.sys.Stdio.eprintln("bobine: $flag: invalid local path")
+        return true
+    }
+    false
+}
+
 priv fn run_play_cli(move opts: CliOptions) -> u8 needs {
     std.os.Libc,
     std.sys.Env,
     std.sys.Stdio,
     std.sys.Fs,
+    std.sys.Clock,
     ui.WindowHost,
     bobine.audio.AlsaRaw,
     bobine.audio.AlsaWake,
@@ -154,10 +163,55 @@ priv fn run_play_cli(move opts: CliOptions) -> u8 needs {
 } {
     let print_report = opts.play_report
     let headless = opts.play_headless
-    let open_empty: bool = opts.play_path is .None
+    // Reject URL schemes and NUL bytes before prepending initial_cwd hides them.
+    for p in opts.play_queue_paths {
+        if reject_invalid_cli_path("media path", p) { return 1u8 }
+    }
+    if opts.play_path is .Some(value) && reject_invalid_cli_path("media path", value) {
+        return 1u8
+    }
+    if opts.playlist_path is .Some(list_path) && reject_invalid_cli_path("--playlist", list_path) {
+        return 1u8
+    }
+    if opts.play_second_path is .Some(sec) && reject_invalid_cli_path("--open-second", sec) {
+        return 1u8
+    }
+    let cwd_opt = bobine.browser.canonical_directory(std.path.OsPath.from_str("."))
+    let initial_cwd = cwd_opt.clone() ?? std.path.OsPath.new()
+    let raw_queue: Vec<std.path.OsPath> = opts.play_queue_paths.clone()
+    let queue_paths: Vec<std.path.OsPath> = []
+    for p in raw_queue {
+        queue_paths.push(bobine.pipeline.player_resolve_from_cwd(p, initial_cwd))
+    }
+    let from_playlist: bool = opts.playlist_path.is_some()
+    let open_empty: bool = opts.play_path is .None && !from_playlist
     let path: std.path.OsPath = match opts.play_path {
-        .Some(value) => value
+        .Some(value) => bobine.pipeline.player_resolve_from_cwd(value, initial_cwd)
         .None => std.path.OsPath.from_str(""),
+    }
+    if opts.playlist_path is .Some(list_path) {
+        let loaded = match (try bobine.queue.load_playlist(list_path)) {
+            .Ok(items) => items
+            .Err(err) => {
+                let msg = if opts.private_mode {
+                    "bobine: --playlist: ${bobine.pipeline.playlist_error_message(err)}"
+                } else {
+                    "bobine: --playlist ${list_path.display_safe()}: ${bobine.pipeline.playlist_error_message(err)}"
+                }
+                std.sys.Stdio.eprintln(msg)
+                return 1u8
+            }
+        }
+        queue_paths.clear()
+        for item in loaded {
+            queue_paths.push(bobine.pipeline.player_resolve_from_cwd(item.path, initial_cwd))
+        }
+        if queue_paths.is_empty() {
+            open_empty = true
+        } else {
+            path = queue_paths[0].clone()
+            open_empty = false
+        }
     }
     let config_dir = opts.config_dir.clone()
     let data_dir = config_dir.clone()
@@ -171,6 +225,11 @@ priv fn run_play_cli(move opts: CliOptions) -> u8 needs {
     }
     let cfg = bobine.pipeline.PlayerConfig {
         private_mode: opts.private_mode
+        no_resume: opts.no_resume
+        auto_advance: opts.auto_advance
+        from_playlist
+        initial_cwd
+        queue_paths
         config_dir
         data_dir
         theme_file: opts.theme_file
@@ -231,6 +290,7 @@ priv fn run_play_cli(move opts: CliOptions) -> u8 needs {
 priv fn run_cli() -> u8 needs {
     std.os.Libc, std.sys.Env,
     std.sys.Fs,
+    std.sys.Clock,
     std.sys.Stdio,
     ui.WindowHost,
     bobine.audio.AlsaRaw,

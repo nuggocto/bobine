@@ -1,0 +1,48 @@
+namespace bobine
+
+test "run_play_cli rejects URL operands before cwd resolution even when matching local path exists" {
+    provide {
+        std.os.Libc, std.sys.SystemFs, std.sys.Random.Fixed, std.sys.Clock.Live,
+        std.sys.SystemEnv, std.sys.Stdio.Null, ui.WindowHost,
+        bobine.audio.AlsaRaw, bobine.audio.AlsaWake,
+        std.tasks.PoolTasks, std.sys.HostTelemetry.Live,
+        bobine.codec.FfmpegRaw, bobine.browser.DirReader.Live,
+    } {
+        let temp = std.test.TempDir.with_prefix("bobine-url-cli")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let nested = std.path.OsPath.from_str(temp.path()).join_str("https:/example.invalid")
+        std.sys.Fs.make_dir_all(nested.display_safe())?
+        let decoy = nested.join_str("demo.mp4")
+        std.sys.Fs.write_atomic_os(decoy, b"decoy")?
+
+        let url = std.path.OsPath.from_str("https://example.invalid/demo.mp4")
+        let resolved = bobine.pipeline.player_resolve_from_cwd(url, std.path.OsPath.from_str(temp.path()))
+        assert resolved.eq_bytes(url.view_of())
+
+        let opts = parse_cli(cli_args(["https://example.invalid/demo.mp4", "--headless", "--private"])) ?? CliOptions {}
+        assert run_play_cli(move opts) == 1u8
+
+        let pl_opts = parse_cli(cli_args(["--playlist", "https://example.invalid/list.toml", "--headless", "--private"])) ?? CliOptions {}
+        assert run_play_cli(move pl_opts) == 1u8
+    }
+}
+
+test "empty version-1 playlist exits cleanly in headless play-to-end mode" {
+    provide {
+        std.os.Libc, std.sys.SystemFs, std.sys.Random.Fixed, std.sys.Clock.Live,
+        std.sys.SystemEnv, std.sys.Stdio.Null, ui.WindowHost,
+        bobine.audio.AlsaRaw, bobine.audio.AlsaWake,
+        std.tasks.PoolTasks, std.sys.HostTelemetry.Live,
+        bobine.codec.FfmpegRaw, bobine.browser.DirReader.Live,
+    } {
+        let temp = std.test.TempDir.with_prefix("bobine-empty-pl")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let list = std.path.OsPath.from_str(temp.path()).join_str("empty.toml")
+        std.sys.Fs.write_atomic_os(list, b"version = 1\nformat = \"bobine-playlist\"\nentries = []\n")?
+
+        let opts = parse_cli(cli_args([
+            "--headless", "--private", "--play-to-end", "--playlist", list.display_safe(),
+        ])) ?? CliOptions {}
+        assert run_play_cli(move opts) == 0u8
+    }
+}

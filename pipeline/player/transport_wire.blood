@@ -231,6 +231,8 @@ priv fn player_reconcile_transport_on_resize(mut state: PlayerState) -> bool {
         match state.transport.focused_control {
             .Some(control) => {
                 let removed: bool = control == "transport-step"
+                    || control == "transport-prev"
+                    || control == "transport-next"
                     || control == "transport-vol-down"
                     || control == "transport-vol-up"
                     || control == "transport-volume"
@@ -331,7 +333,10 @@ priv fn player_handle_transport_msg(
             let opens_modal: bool = match action {
                 .Command { id } => id is .OpenFileBrowser
                     || id is .OpenCommandPalette
-                    || id is .OpenShortcuts || id is .OpenSubtitles,
+                    || id is .OpenShortcuts
+                    || id is .OpenSubtitles
+                    || id is .OpenDialoguePanel
+                    || player_queue_changes_modal(id, state.private_mode),
                 _ => false,
             }
             let via_space: bool = key is .Some(k) && k is ui.KeyIn.Space
@@ -345,10 +350,10 @@ priv fn player_handle_transport_msg(
             if via_space && (closes_menu || opens_modal) {
                 state.transport.suppress_space_repeat = true
             }
-            if via_enter && closes_menu && !opens_modal {
+            if via_enter && closes_menu && !opens_modal && !state.overlays.has_any() {
                 state.transport.suppress_enter_repeat = true
             }
-            if closes_menu && !opens_modal && (via_space || via_enter) {
+            if closes_menu && !opens_modal && !state.overlays.has_any() && (via_space || via_enter) {
                 cmds.focus(player_root_id())
             }
         }
@@ -593,19 +598,20 @@ priv fn player_handle_transport_msg(
 
 priv fn player_transport_scene_probe(
     mut runner: ui.app.Runner<PlayerWinId, PlayerMsg>,
-) -> (bool, bool, ui.Id, f32, f32) {
+) -> (bool, bool, ui.Id, f32, f32, u64) {
     let .Some(slot_index) = runner.find_slot(.Main) else {
-        return (false, false, ui.Id.none(), -1.0f32, -1.0f32)
+        return (false, false, ui.Id.none(), -1.0f32, -1.0f32, 0u64)
     }
     let .Some(slot) = runner.take_slot(slot_index) else {
-        return (false, false, ui.Id.none(), -1.0f32, -1.0f32)
+        return (false, false, ui.Id.none(), -1.0f32, -1.0f32, 0u64)
     }
     let visible: bool = slot.session.scene.focus_visible()
     let focus_id: ui.Id = slot.session.scene.eph.focus
     let px: f32 = slot.session.scene.eph.pointer_x
     let py: f32 = slot.session.scene.eph.pointer_y
+    let frames: u64 = slot.session.scene.frames
     runner.restore_slot(slot_index, move slot)
-    (true, visible, focus_id, px, py)
+    (true, visible, focus_id, px, py, frames)
 }
 
 priv fn player_sync_transport_after_turn(
@@ -615,7 +621,7 @@ priv fn player_sync_transport_after_turn(
     state.study_key_echo = .None
     let playing: bool = state.session.state is .Playing
     let has_overlay: bool = state.overlays.has_any()
-    let (has_window, focus_visible, focus_id, px, py) =
+    let (has_window, focus_visible, focus_id, px, py, _) =
         player_transport_scene_probe(mut runner)
     let focus_none: bool = focus_id.is_none()
     if has_window {
@@ -669,6 +675,7 @@ priv fn player_sync_transport_after_turn(
             player_handle_msg,
         )
     }
+    player_reconcile_queue_modal_focus(mut runner, mut state)
     let has_focus: bool = state.transport.focused_control is .Some(_)
     let reveal_pending: bool = state.transport.reveal_focus_pending
     state.transport.keyboard_focused = has_focus && (focus_visible || reveal_pending)

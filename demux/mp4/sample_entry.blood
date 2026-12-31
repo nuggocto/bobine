@@ -71,3 +71,78 @@ priv fn mp4_parse_colr(
         }
     }
 }
+
+priv fn mp4_asc_read_bits(asc: [u8], bit_pos: u64, count: u64) -> Option<u32> {
+    if count == 0u64 || count > 32u64 || bit_pos + count > asc.len() * 8u64 {
+        return .None
+    }
+    let val: u32 = 0u32
+    let i: u64 = 0u64
+    while i < count {
+        let pos: u64 = bit_pos + i
+        let byte_val: u8 = asc[pos / 8u64]
+        let shift: u64 = 7u64 - (pos % 8u64)
+        let bit: u32 = ((byte_val.to_u64() >> shift) & 1u64).to_u32()
+        val = (val << 1u32) | bit
+        i += 1u64
+    }
+    .Some(val)
+}
+
+priv fn mp4_aac_frame_samples(asc: [u8]) -> u64 {
+    let pos: u64 = 0u64
+    let aot: u32 = match mp4_asc_read_bits(asc, pos, 5u64) {
+        .Some(v) => v
+        .None => return 1_024u64,
+    }
+    pos += 5u64
+    if aot == 31u32 {
+        let ext: u32 = match mp4_asc_read_bits(asc, pos, 6u64) {
+            .Some(v) => v
+            .None => return 1_024u64,
+        }
+        aot = 32u32 + ext
+        pos += 6u64
+    }
+    let sr_index: u32 = match mp4_asc_read_bits(asc, pos, 4u64) {
+        .Some(v) => v
+        .None => return 1_024u64,
+    }
+    pos += 4u64
+    if sr_index == 15u32 {
+        pos += 24u64
+    }
+    let _chan: u32 = match mp4_asc_read_bits(asc, pos, 4u64) {
+        .Some(v) => v
+        .None => return 1_024u64,
+    }
+    pos += 4u64
+    let is_ga: bool = aot == 1u32 || aot == 2u32 || aot == 3u32 || aot == 4u32
+        || aot == 6u32 || aot == 7u32 || aot == 17u32 || aot == 19u32
+        || aot == 20u32 || aot == 21u32 || aot == 22u32 || aot == 23u32
+    if is_ga {
+        match mp4_asc_read_bits(asc, pos, 1u64) {
+            .Some(1u32) => return 960u64,
+            _ => (),
+        }
+    }
+    1_024u64
+}
+
+priv fn mp4_aac_frame_dur_ns(d: Mp4Demuxer, index: u64) -> u64 {
+    match d.tracks[index].audio {
+        .Some(audio) => {
+            if !(audio.sample_rate > 0.0f64) || audio.sample_rate > 1_000_000_000.0f64 {
+                return 0u64
+            }
+            let rate: u64 = audio.sample_rate.to_u64()
+            if rate == 0u64 {
+                return 0u64
+            }
+            let samples: u64 = mp4_aac_frame_samples(d.tracks[index].codec_private.view_of())
+            let numerator: u64 = samples * 1_000_000_000u64
+            numerator / rate
+        }
+        .None => 0u64,
+    }
+}

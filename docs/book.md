@@ -79,16 +79,16 @@ point.
 - `io/media_file.blood`: lossless `OsPath` validation (rejecting URIs and
   non-regular files), resumable file identity, positional reads, and the
   `MediaReader` `File` and `Memory` layers.
-- `demux/ebml.blood` and `demux/mkv/{types,reader,headers,index,packets}.blood`:
+- `demux/ebml.blood` and `demux/mkv/{types,reader,headers,index,packets,chapters}.blood`:
   bounded streaming Matroska demuxer with graph-checked `SeekHead` scanning,
-  `CodecDelay` and discard-padding handling, RFC 9559 lacing, and binary-search
-  cue seeking; see decision `0005`.
-- `demux/container.blood` and `demux/mp4/{types,ftyp,boxes,sample_entry,tables,search,reader}.blood`:
+  `CodecDelay` and discard-padding handling, RFC 9559 lacing, binary-search
+  cue seeking, and chapter parsing; see decisions `0005` and `0017`.
+- `demux/container.blood` and `demux/mp4/{types,ftyp,boxes,sample_entry,tables,search,reader,chapters}.blood`:
   magic-byte format dispatch (`MediaDemuxer`) and a bounded streaming MP4
   demuxer supporting `tkhd` display rotation, `pasp`/`colr`, `ctts`
   presentation-order durations, edit lists (`elst`), multi-audio track
-  selection, and direct `mdat` offset reads while rejecting encrypted or
-  fragmented streams; see decisions `0008` and `0009`.
+  selection, Nero `chpl` chapters, and direct `mdat` offset reads while
+  rejecting encrypted or fragmented streams; see decisions `0008`, `0009`, and `0017`.
 - `codec/{decoder,audio_trim,h264_chroma,fake_decoders,ffmpeg}.blood` and
   `codec/ffmpeg/codec_ffmpeg.{c,h}`: decoder error/outcome types, H.264
   AVCC chroma tracking, zero-allocation stereo audio trimming, deterministic
@@ -129,9 +129,13 @@ point.
 - `controls/shortcuts.blood`: rebindable shortcut map with Linux physical
   Ctrl/Super translation, conflict policies, capture mode, and reserved
   shell-owned chords.
+- `queue/{natural,queue,playlist}.blood`: ordered play queue state with natural
+  ASCII sorting, series auto-population, manual override rules, and bounded
+  versioned TOML playlist load/save preserving raw path bytes and refusing to
+  overwrite media or non-playlist files; see decision `0017`.
 - `controls/palette.blood`: fuzzy `CommandPaletteState`, default action
   catalog, and `OverlayStack` Escape dismissal priority
-  (`ShortcutCapture -> Menu -> Palette -> FileBrowser -> DialoguePanel`).
+  (`ShortcutCapture -> ConfirmDialog -> ResumePrompt -> Menu -> Palette -> FileBrowser -> QueuePanel -> ChaptersPanel -> HistoryPanel -> DialoguePanel -> Fullscreen`).
 - `controls/themes.blood`: flat `ThemeSpec` for Dark (deep black `#050507`/
   `#0C0C0F` with Blood crimson `#E8605B`), Light (`#FFFFFF`/`#F7F7F8` with
   Blood crimson `#C52B30`), and WCAG-AAA High Contrast (`#000000` with
@@ -147,7 +151,7 @@ or relative XDG variables use the home directory defaults.
 | Contents | XDG location | Default |
 | --- | --- | --- |
 | Appearance, shortcuts and language defaults | `$XDG_CONFIG_HOME/bobine/prefs.toml` | `~/.config/bobine/prefs.toml` |
-| Series folders, file languages, subtitle delays and bookmarks | `$XDG_DATA_HOME/bobine/bobine.sqlite` | `~/.local/share/bobine/bobine.sqlite` |
+| Series folders (with `auto_advance`), file languages, subtitle delays, bookmarks, `resume_points`, `history`, and `recent_searches` (SQLite `v2` schema) | `$XDG_DATA_HOME/bobine/bobine.sqlite` | `~/.local/share/bobine/bobine.sqlite` |
 
 `--config-dir DIR` puts both files in one directory. Choose a directory
 dedicated to Bobine. On Linux, Bobine sets new and existing profile
@@ -409,6 +413,9 @@ never runs a storage query during playback. See
     and formatting state, 3-second pointer-idle auto-hide, `View.on_drag` seek
     scrubber and volume slider, Audio Tracks / Playback Speed / Overflow menus,
     repeat-key suppression, and semantic accessibility; see decision `0012`.
+  - `queue_view.blood` and `queue_wire.blood`: Resume prompt, confirmation
+    dialogs, Queue / Chapters / History modals, chapter stepping, and playlist
+    load/save wiring; see decision `0017`.
 
 ### Tests, fixtures, and CI
 
@@ -422,7 +429,7 @@ never runs a storage query during playback. See
 - `.github/workflows/ci.yml`: Linux x86_64 check, lint, build, pattern check,
   headless tests and playback checks, shellcheck, desktop entry validation, and
   offline `nix build` audit.
-- `docs/decisions/`: accepted architecture decision records (`0001`–`0016`).
+- `docs/decisions/`: accepted architecture decision records (`0001`–`0017`).
 
 ## Diagnostic commands
 
@@ -447,14 +454,15 @@ Run from the repository root after `blood build`:
 - `./bobine --decode-check <file.mkv|file.mp4> [--ffmpeg-lib-dir DIR]`: audits
   the pinned LGPL FFmpeg libraries and decodes all video and audio frames to
   EOF.
-- `./bobine [options] [--] [<file.mkv|file.mp4>]`: opens a local film or
-  launches bare into the file browser. Supports `--device`, `--ffmpeg-lib-dir`,
-  `--volume`, `--mute`, `--theme dark|light|high-contrast`,
-  `--theme-file PATH`, `--config-dir DIR`, `--private`, `--reduced-motion`,
-  `--headless`, `--report`, and scripted playback/seek/
-  pause/speed/audio-track/second-open flags (`--` terminates option parsing so
-  leading-dash filenames work). Invalid CLI options exit 2; missing files or
-  decode failures exit 1.
+- `./bobine [options] [--] [<file.mkv|file.mp4> ...]`: opens one or more local
+  films into the play queue, or launches bare into the file browser. Supports
+  `--playlist PATH` (versioned `.bobine-playlist`), `--no-resume`,
+  `--auto-advance`, `--device`, `--ffmpeg-lib-dir`, `--volume`, `--mute`,
+  `--theme dark|light|high-contrast`, `--theme-file PATH`, `--config-dir DIR`,
+  `--private`, `--reduced-motion`, `--headless`, `--report`, and scripted
+  playback/seek/pause/speed/audio-track/second-open flags (`--` terminates
+  option parsing so leading-dash filenames work). Invalid CLI options exit 2;
+  missing files, invalid/cyclic playlists, or decode failures exit 1.
 - `./scripts/build-ffmpeg-lgpl.sh`: downloads, builds, and audits pinned
   LGPL FFmpeg `8.0.1` and verifies vendored headers (`--verify-headers`); pass
   `--help` for usage.

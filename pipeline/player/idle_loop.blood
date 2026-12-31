@@ -4,6 +4,7 @@ priv fn player_probe_step(
     mut runner: ui.app.Runner<PlayerWinId, PlayerMsg>,
     mut state: PlayerState,
     probe_slot: std.sync.Shared<std.sync.Mutex<PlayerProbeSlot>>,
+    play_to_end: bool = false,
 ) -> bool needs { ui.WindowHost } {
     if !state.probe_active {
         return false
@@ -26,7 +27,7 @@ priv fn player_probe_step(
                 let restore_focus: bool = probe_outcome.interactive
                     && probe_outcome.result.is_err()
                     && !already_open
-                if player_apply_probe_outcome(mut state, move probe_outcome) {
+                if player_apply_probe_outcome(mut state, move probe_outcome, play_to_end) {
                     return true
                 }
                 if restore_focus {
@@ -51,6 +52,137 @@ priv fn player_probe_step(
     false
 }
 
+priv fn player_send_list_modal_focus(
+    mut runner: ui.app.Runner<PlayerWinId, PlayerMsg>,
+    mut state: PlayerState,
+    target: ui.Id,
+    frames: u64,
+) needs { ui.WindowHost } {
+    player_sync_list_focused_row(mut state, target)
+    state.list_modal_focus_pending = true
+    state.list_modal_focus_draw_epoch = .Some(frames)
+    let _ = runner.send(mut state, .Main, .FocusNode { id: target }, player_handle_msg)
+    runner.invalidate(.Main)
+}
+
+priv fn player_reconcile_replaced_list_modal_focus(
+    mut runner: ui.app.Runner<PlayerWinId, PlayerMsg>,
+    mut state: PlayerState,
+) -> bool needs { ui.WindowHost } {
+    if state.queue_focus_needs_reconcile {
+        state.queue_focus_needs_reconcile = false
+        if state.overlays.topmost() is .Some(.QueuePanel) {
+            let (has_window, _, _, _, _, frames) = player_transport_scene_probe(mut runner)
+            if has_window {
+                state.queue_focused_row = player_list_modal_initial_row(
+                    state.queue.items.len(),
+                    state.queue_selected,
+                )
+                player_send_list_modal_focus(
+                    mut runner,
+                    mut state,
+                    player_queue_initial_focus_id(state),
+                    frames,
+                )
+                return true
+            }
+        }
+    }
+    if state.chapters_focus_needs_reconcile {
+        state.chapters_focus_needs_reconcile = false
+        if state.overlays.topmost() is .Some(.ChaptersPanel) {
+            let (has_window, _, _, _, _, frames) = player_transport_scene_probe(mut runner)
+            if has_window {
+                state.chapters_focused_row = player_list_modal_initial_row(
+                    state.chapters.len(),
+                    state.chapters_selected,
+                )
+                player_send_list_modal_focus(
+                    mut runner,
+                    mut state,
+                    player_chapters_initial_focus_id(state),
+                    frames,
+                )
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn player_reconcile_history_focus(
+    mut runner: ui.app.Runner<PlayerWinId, PlayerMsg>,
+    mut state: PlayerState,
+) needs { ui.WindowHost } {
+    if !state.history_focus_needs_reconcile { return }
+    if !(state.overlays.topmost() is .Some(.HistoryPanel)) {
+        state.history_focus_needs_reconcile = false
+        return
+    }
+    if state.history_entries.is_empty() { return }
+    let (has_window, _, focus, _, _, frames) = player_transport_scene_probe(mut runner)
+    if !has_window { return }
+    state.history_focus_needs_reconcile = false
+    let close_id = player_queue_modal_id("history").child("header").child("history-close")
+    if focus.is_none() || focus == close_id || focus == player_overlays_id() {
+        state.history_focused_row = player_list_modal_initial_row(
+            state.history_entries.len(),
+            state.history_selected,
+        )
+        player_send_list_modal_focus(
+            mut runner,
+            mut state,
+            player_history_initial_focus_id(state),
+            frames,
+        )
+    }
+}
+
+priv fn player_reconcile_queue_modal_focus(
+    mut runner: ui.app.Runner<PlayerWinId, PlayerMsg>,
+    mut state: PlayerState,
+) needs { ui.WindowHost } {
+    if !player_list_modal_topmost(state) {
+        state.queue_focus_needs_reconcile = false
+        state.chapters_focus_needs_reconcile = false
+        state.history_focus_needs_reconcile = false
+        player_clear_list_modal_focus_pending(mut state)
+        return
+    }
+    if player_reconcile_replaced_list_modal_focus(mut runner, mut state) { return }
+    player_reconcile_history_focus(mut runner, mut state)
+    let (has_window, _, focus, _, _, frames) = player_transport_scene_probe(mut runner)
+    if !has_window { return }
+    if !focus.is_none() {
+        player_clear_list_modal_focus_pending(mut state)
+        player_sync_list_focused_row(mut state, focus)
+        return
+    }
+    // Keep pending_focus_key intact until a draw advances Scene.frames.
+    if state.list_modal_focus_pending {
+        match state.list_modal_focus_draw_epoch {
+            .None => {
+                state.list_modal_focus_draw_epoch = .Some(frames)
+                runner.invalidate(.Main)
+                return
+            }
+            .Some(epoch) => {
+                if frames <= epoch { return }
+                player_clear_list_modal_focus_pending(mut state)
+            }
+        }
+    }
+    state.queue_focused_row = .None
+    state.chapters_focused_row = .None
+    state.history_focused_row = .None
+    let _ = runner.send(
+        mut state,
+        .Main,
+        .FocusNode { id: player_overlays_id() },
+        player_handle_msg,
+    )
+}
+
 priv fn player_runner_control_turn(
     mut runner: ui.app.Runner<PlayerWinId, PlayerMsg>,
     mut state: PlayerState,
@@ -61,7 +193,7 @@ priv fn player_runner_control_turn(
     // A row scrolled out of view leaves no input handler to intercept repeats.
     // Preserve pending Close focus requested by Escape capture cancellation.
     if player_shortcuts_panel_active(state) {
-        let (has_window, _, focus, _, _) = player_transport_scene_probe(mut runner)
+        let (has_window, _, focus, _, _, _) = player_transport_scene_probe(mut runner)
         if !focus.is_none() {
             state.shortcuts_pending_close_focus = false
         } else if has_window && !state.shortcuts_pending_close_focus {
@@ -71,6 +203,7 @@ priv fn player_runner_control_turn(
     } else {
         state.shortcuts_pending_close_focus = false
     }
+    player_reconcile_queue_modal_focus(mut runner, mut state)
     if player_runner_step_modal_ops(
         mut runner,
         mut state,
@@ -80,7 +213,7 @@ priv fn player_runner_control_turn(
     ) {
         runner.invalidate(.Main)
     }
-    let replacing: bool = player_probe_step(mut runner, mut state, probe_slot)
+    let replacing: bool = player_probe_step(mut runner, mut state, probe_slot, cfg.play_to_end)
     let had_batch_modal: bool = state.palette_opened_in_batch || state.browser_opened_in_batch
     state.palette_opened_in_batch = false
     state.browser_opened_in_batch = false
@@ -102,6 +235,7 @@ priv fn player_idle_epoch(
 ) -> PlayerLoopOutcome needs {
     ui.WindowHost,
     bobine.browser.DirReader,
+    std.sys.Fs,
     std.sys.HostTelemetry,
     std.tasks.Tasks,
 } {
@@ -120,6 +254,12 @@ priv fn player_idle_epoch(
         }
         let first_open: bool = !state.window_opened
         state.window_opened = true
+        if cfg.headless && cfg.from_playlist && cfg.open_empty {
+            player_begin_close(mut state)
+            state.quitting = true
+            outcome = .Quit
+            break
+        }
         if first_open && state.file_browser.open && state.browser_query_focused {
             let _ = runner.send(
                 mut state,
@@ -142,6 +282,12 @@ priv fn player_idle_epoch(
                 }
             }
         }
+        player_drain_queue_and_playlist_ops(
+            mut state,
+            probe_slot,
+            probe_req_ch,
+            player_current_runner_ns(runner),
+        )
         let replacing = player_runner_control_turn(
             mut runner,
             mut state,
@@ -150,11 +296,12 @@ priv fn player_idle_epoch(
             cfg,
         )
         player_storage_turn(mut runner, mut state, storage, cfg)
+        player_apply_pending_series_populate(mut state)
         if replacing {
             outcome = .Replace
             break
         }
-        if state.probe_active {
+        if state.probe_active || state.queue_pending_open.is_some() {
             player_yield_pool_token()
         }
     }

@@ -1,0 +1,151 @@
+namespace bobine.queue
+
+pub const MAX_QUEUE_ITEMS: u64 = 10_000
+
+pub struct QueueItem {
+    pub path: std.path.OsPath
+    pub display: str
+    pub is_series_auto: bool = false
+}
+
+pub fn QueueItem.from_path(path: std.path.OsPath) -> QueueItem {
+    QueueItem { path: path.clone(), display: path.display_safe() }
+}
+
+pub struct QueueState {
+    pub items: Vec<QueueItem> = []
+    pub current: Option<u64> = .None
+    pub auto_advance: bool = false
+    pub manual_override: bool = false
+    pub current_removed: bool = false
+}
+
+pub fn QueueState.set_single(mut q: QueueState, path: std.path.OsPath) {
+    let auto = q.auto_advance
+    q = QueueState { items: [QueueItem.from_path(path)], current: .Some(0), auto_advance: auto }
+}
+
+pub fn QueueState.set_items(mut q: QueueState, move items: Vec<QueueItem>) -> bool {
+    if items.len() > MAX_QUEUE_ITEMS { return false }
+    let auto = q.auto_advance
+    let current: Option<u64> = if items.is_empty() { .None } else { .Some(0) }
+    q = QueueState { items: move items, current, auto_advance: auto, manual_override: true }
+    true
+}
+
+pub fn QueueState.populate_series(
+    mut q: QueueState,
+    folder: std.path.OsPath,
+    playing: std.path.OsPath,
+) -> bool needs { bobine.browser.DirReader } fails { bobine.browser.BrowserError } {
+    if q.manual_override { return false }
+    let page = bobine.browser.DirReader.read_dir(folder, MAX_QUEUE_ITEMS)?
+    // An incomplete listing could silently skip the actual next episode.
+    if page.truncated { return false }
+
+    let items: Vec<QueueItem> = []
+    for entry in page.entries {
+        if !entry.is_media { continue }
+        if items.len() >= MAX_QUEUE_ITEMS { return false }
+        let path = page.dir.join(entry.name_bytes)
+        items.push(QueueItem { path, display: entry.display_name.clone(), is_series_auto: true })
+    }
+    items.sort_by { a, b => natural_cmp_bytes(a.path.view_of(), b.path.view_of()) }
+    let auto = q.auto_advance
+    for i in 0..items.len() {
+        if items[i].path.eq_bytes(playing.view_of()) {
+            q = QueueState { items: move items, current: .Some(i), auto_advance: auto }
+            return true
+        }
+    }
+    false
+}
+
+pub fn QueueState.enqueue(mut q: QueueState, move item: QueueItem) -> bool {
+    if q.items.len() >= MAX_QUEUE_ITEMS { return false }
+    q.items.push(move item)
+    if q.current.is_none() { q.current = .Some(q.items.len() - 1) }
+    q.manual_override = true
+    true
+}
+
+pub fn QueueState.remove_at(mut q: QueueState, index: u64) -> bool {
+    let _ = q.items.remove(index) catch { std.NotFound { .. } => return false }
+    q.manual_override = true
+    if q.current is .Some(i) {
+        if q.items.is_empty() {
+            q.current = .None
+            q.current_removed = false
+        } else if index < i {
+            q.current = .Some(i - 1)
+        } else if index == i {
+            if i == q.items.len() {
+                q.current = .Some(i - 1)
+                q.current_removed = false
+            } else {
+                // Keep the successor that shifted into slot i as the next item.
+                q.current_removed = true
+            }
+        }
+    }
+    true
+}
+
+pub fn QueueState.move_item(mut q: QueueState, from: u64, to: u64) -> bool {
+    if to >= q.items.len() { return false }
+    let item = q.items.remove(from) catch { std.NotFound { .. } => return false }
+    q.items.insert(to, move item) catch { std.NotFound { .. } => return false }
+    q.manual_override = true
+    if q.current is .Some(i) {
+        if from == i { q.current = .Some(to) }
+        else if from < i && i <= to { q.current = .Some(i - 1) }
+        else if to <= i && i < from { q.current = .Some(i + 1) }
+    }
+    true
+}
+
+pub fn QueueState.clear(mut q: QueueState) {
+    let auto = q.auto_advance
+    q = QueueState { auto_advance: auto, manual_override: true }
+}
+
+pub fn QueueState.peek_next(q: QueueState) -> Option<QueueItem> {
+    let .Some(i) = q.current else { return .None }
+    if q.current_removed { return q.items.get_cloned(i) }
+    q.items.get_cloned(i + 1)
+}
+
+pub fn QueueState.jump_to(mut q: QueueState, index: u64) -> Option<QueueItem> {
+    if index >= q.items.len() { return .None }
+    q.current = .Some(index)
+    q.current_removed = false
+    q.items.get_cloned(index)
+}
+
+pub fn QueueState.peek_prev_index(q: QueueState) -> Option<u64> {
+    let .Some(i) = q.current else { return .None }
+    if i == 0 { return .None }
+    .Some(i - 1)
+}
+
+pub fn QueueState.peek_next_index(q: QueueState) -> Option<u64> {
+    let .Some(i) = q.current else { return .None }
+    let next = if q.current_removed { i } else { i + 1 }
+    if next >= q.items.len() { return .None }
+    .Some(next)
+}
+
+// The player calls this only on natural EOF. Explicit navigation ignores the toggle.
+pub fn QueueState.peek_advance_index(q: QueueState) -> Option<u64> {
+    if !q.auto_advance { return .None }
+    q.peek_next_index()
+}
+
+// A failed open consumes exactly one candidate, including the final one.
+pub fn QueueState.mark_deleted_skip(mut q: QueueState) -> Option<QueueItem> {
+    q.current_removed = false
+    let .Some(i) = q.current else { return .None }
+    let _ = q.items.remove(i) catch { std.NotFound { .. } => return .None }
+    if i == q.items.len() { q.current = .None }
+    q.items.get_cloned(i)
+}

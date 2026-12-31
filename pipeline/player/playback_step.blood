@@ -85,6 +85,10 @@ priv fn player_playback_step(
     pic_q: BoundedQueue<PlayerPictureItem>,
     snap: PlayerShared,
 ) -> PlayerStepOutcome needs { ui.WindowHost } {
+    if state.overlays.is_open(.ResumePrompt) {
+        state.next_frame_deadline_ns = .None
+        return .Ok
+    }
     if state.pending_step_forward_count > 0u64
         && state.audio_pending is .None
         && !state.paused_target_pending
@@ -385,6 +389,7 @@ priv fn player_check_drain_end(
     mut state: PlayerState,
     play_to_end: bool,
 ) -> PlayerStepOutcome {
+    if state.overlays.is_open(.ResumePrompt) { return .Ok }
     if player_draining_last_frame(state) {
         let now_ns: u64 = std.perf.now_ns()
         let clk_now = state.clock
@@ -435,7 +440,12 @@ priv fn player_check_drain_end(
             state.clock = clk
             state.session.position_ns = terminal_ns
             state.next_frame_deadline_ns = .None
-            if play_to_end {
+            player_clear_resume_on_eof(mut state)
+            if !state.eof_from_seek {
+                let _ = player_queue_advance_eof(mut state)
+            }
+            state.eof_from_seek = false
+            if play_to_end && state.queue_pending_open.is_none() {
                 player_begin_close(mut state)
                 state.quitting = true
                 return .Quit
@@ -472,6 +482,9 @@ priv fn player_step(
     let ui_clock = state.clock
     let ui_media_ns: i64 = player_live_media_ns(mut ui_clock, wall_now)
     player_bridge_set_ui_media_ns(bridge, ui_media_ns)
+    if state.session.state is .Playing && !state.phase_paused {
+        player_record_resume_snapshot(mut state, ui_media_ns, false)
+    }
     player_telemetry_accumulate(mut state, wall_now)
     let snap = player_observe_audio_health(mut state, bridge, wall_now)
 

@@ -90,9 +90,27 @@ priv fn player_apply_profile(mut state: PlayerState, cfg: PlayerConfig, profile:
     if !profile.warning.is_empty() { player_show_storage_warning(mut state, profile.warning) }
 }
 
+priv fn player_append_live_status(mut state: PlayerState, message: str) {
+    if message.is_empty() { return }
+    if state.pending_audio_fallback || state.overlays.is_open(.ResumePrompt) {
+        if !state.transport.live_status.is_empty() {
+            state.transport.live_status.push(" · ")
+        }
+        state.transport.live_status.push(message)
+    } else {
+        state.transport.live_status = message.clone()
+    }
+    if state.overlays.is_open(.ResumePrompt) {
+        if !state.resume_prompt_warning.is_empty() {
+            state.resume_prompt_warning.push(" · ")
+        }
+        state.resume_prompt_warning.push(message)
+    }
+}
+
 priv fn player_show_storage_warning(mut state: PlayerState, message: str) {
     state.storage_notice = .Some(message.clone())
-    state.transport.live_status = message.clone()
+    player_append_live_status(mut state, message)
 }
 
 priv struct PlayerFilmSettings {
@@ -100,6 +118,8 @@ priv struct PlayerFilmSettings {
     bookmarks: Vec<bobine.storage.BookmarkRecord> = []
     delays: Vec<i64> = []
     languages: Option<bobine.storage.FileLanguageChoice> = .None
+    series: Option<bobine.storage.SeriesPrefs> = .None
+    resume: Option<bobine.storage.ResumePoint> = .None
     warning: str = ""
 }
 
@@ -108,6 +128,8 @@ priv fn player_read_film_settings(
     prefs: bobine.storage.BobinePrefs,
     path: std.path.OsPath,
     keys: Vec<str>,
+    file_identity: Option<bobine.storage.FileIdentity> = .None,
+    skip_resume: bool = false,
 ) -> PlayerFilmSettings needs { std.os.Libc, std.sys.Fs } {
     let file = player_storage_key(path, false, store.is_private())
     let settings = PlayerFilmSettings { file: file.clone() }
@@ -131,6 +153,22 @@ priv fn player_read_film_settings(
     settings.languages = (try bobine.storage.resolve_effective_languages(mut store, prefs, file.view_of())).ok()
     if settings.languages.is_none() {
         settings.warning = "Cannot read languages. Check storage."
+    }
+    settings.series = match (try store.resolve_series_for_file(file.view_of())) {
+        .Ok(opt) => opt
+        .Err(_) => .None
+    }
+    if !store.is_private() && !skip_resume {
+        let id_opt: Option<bobine.storage.FileIdentity> = match file_identity {
+            .Some(id) => .Some(id)
+            .None => (try bobine.storage.file_identity_os(path)).ok()
+        }
+        if id_opt is .Some(id) {
+            settings.resume = match (try store.load_resume_point(file.view_of(), id)) {
+                .Ok(opt) => opt
+                .Err(_) => .None
+            }
+        }
     }
     settings
 }
@@ -159,6 +197,18 @@ priv fn player_apply_film_settings(
 ) -> PlayerFilm {
     state.storage_file = settings.file.clone()
     state.bookmarks = settings.bookmarks.clone()
+    state.current_file_identity = film.file_identity
+    state.chapters = film.chapters.clone()
+    state.resume_prompt_point = .None
+    state.resume_prompt_path = std.path.OsPath.new()
+    state.resume_prompt_focus_pending = false
+    state.resume_prompt_warning = ""
+    state.overlays.close(.ResumePrompt)
+    if !state.private_mode && !state.no_resume && settings.resume is .Some(rp)
+        && player_should_offer_resume(rp) {
+        state.resume_prompt_path = film.path.clone()
+        player_open_resume_prompt(mut state, rp)
+    }
     state.pending_audio_fallback = false
     if settings.languages is .Some(langs) {
         state.subtitle_lang = langs.subtitle_lang.clone()
@@ -169,8 +219,8 @@ priv fn player_apply_film_settings(
     }
     player_restore_subtitles(mut state, std.mem.replace(mut film.subtitles, PlayerSubtitles {}), settings.delays)
     if !settings.warning.is_empty() {
-        state.pending_audio_fallback = true
         player_show_storage_warning(mut state, settings.warning)
+        state.pending_audio_fallback = true
     }
     let .Some(langs) = settings.languages else { return film }
     if explicit_track || langs.audio_lang.is_empty() { return film }
@@ -182,11 +232,7 @@ priv fn player_apply_film_settings(
         }
     }
     let audio_notice = "Preferred audio unavailable. Using the default track."
-    if state.pending_audio_fallback {
-        state.transport.live_status.push(" · $audio_notice")
-    } else {
-        state.transport.live_status = audio_notice
-    }
+    player_append_live_status(mut state, audio_notice)
     state.pending_audio_fallback = true
     film
 }
@@ -222,9 +268,18 @@ priv fn player_mark_series(
     mut store: bobine.storage.BobineStore,
     folder: [u8],
     choice: bobine.storage.FileLanguageChoice,
+    auto_advance: Option<bool> = .None,
 ) needs { std.sys.Fs } fails { bobine.storage.StoreError } {
+    let keep_auto = match auto_advance {
+        .Some(v) => v
+        .None => match store.get_series_folder(folder)? {
+            .Some(prev) => prev.auto_advance
+            .None => false
+        }
+    }
     store.mark_series_folder(bobine.storage.SeriesPrefs {
         folder_bytes: folder.to_vec()
+        auto_advance: keep_auto
         audio_lang: choice.audio_lang.clone()
         subtitle_lang: choice.subtitle_lang.clone()
         secondary_subtitle_lang: choice.secondary_subtitle_lang.clone()

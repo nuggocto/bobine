@@ -1,0 +1,132 @@
+namespace bobine.queue
+
+priv fn playlist_text(raw: [u8], count: u64) -> str {
+    let hex = std.enc.hex_str(raw)
+    let line = "  { path_hex = \"$hex\" },\n"
+    "version = 1\nformat = \"bobine-playlist\"\nentries = [\n${line.repeat(count)}]\n"
+}
+
+test "playlists preserve raw relative paths, duplicate entries and private file permissions" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let temp = std.test.TempDir.with_prefix("bobine-playlist")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = std.path.OsPath.from_str(temp.path())
+        let raw = std.path.OsPath.from_bytes(b"ep\"\n\xff.mkv")
+        let path = dir.join_path(raw)
+        std.sys.Fs.write_os(path, [1])?
+        let list = dir.join_str("queue.bobine-playlist")
+        save_playlist(list, [QueueItem.from_path(raw), QueueItem.from_path(path)])?
+        assert (std.sys.Fs.stat_os(list)?.mode & 0o777) == 0o600
+        let items = load_playlist(list)?
+        assert items.len() == 2
+        for item in items {
+            assert item.path.eq_bytes(path.view_of())
+            assert item.display == path.display_safe()
+        }
+        let before = std.sys.Fs.read_os(list)?
+        assert (try save_playlist(list, [QueueItem.from_path(dir)])) is .Err(.NotRegular)
+        assert before == std.sys.Fs.read_os(list)?
+    }
+}
+
+test "nested lists resolve each parent and allow repeated sibling includes" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/show/sub")?
+        std.sys.Fs.write("/show/sub/ep.mkv", [])?
+        std.sys.write_text("/show/sub/a.toml", playlist_text(b"ep.mkv", 1))?
+        std.sys.write_text("/show/q.toml", playlist_text(b"sub/a.toml", 2))?
+        let path = std.path.OsPath.from_str("/show/q.toml")
+        let items = load_playlist(path)?
+        assert items.len() == 2 && items[1].path.eq_bytes(b"/show/sub/ep.mkv")
+        std.sys.write_text("/show/sub/a.toml", playlist_text(b"/show/q.toml", 1))?
+        assert (try load_playlist(path)) is .Err(.Cycle)
+    }
+}
+
+test "reject damaged TOML, bad hex, remote, empty, NUL and directory paths" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/dir")?
+        let path = std.path.OsPath.from_str("/q.toml")
+        for text in ["version =", "entries = []", playlist_text(b"A", 1).replace("41", "zz")] {
+            std.sys.write_text("/q.toml", text)?
+            assert (try load_playlist(path)) is .Err(.InvalidFormat)
+        }
+        std.sys.write_text("/q.toml", playlist_text(b"A", 1).replace("version = 1", "version = 2"))?
+        assert (try load_playlist(path)) is .Err(.UnsupportedVersion)
+        for raw in ["", "http://host/t", "https://x", "file:///x", "rtsp://x", "pipe:1", "a\x00b"] {
+            std.sys.write_text("/q.toml", playlist_text(std.bytes.of_str(raw), 1))?
+            assert (try load_playlist(path)) is .Err(.InvalidPath)
+        }
+        std.sys.write_text("/q.toml", playlist_text(b"dir", 1))?
+        assert (try load_playlist(path)) is .Err(.NotRegular)
+        std.sys.write_text("/q.toml", " ".repeat(MAX_PLAYLIST_BYTES + 1))?
+        assert (try load_playlist(path)) is .Err(.TooLarge)
+    }
+}
+
+test "playlist bounds apply to depth and total media after expansion" {
+    provide { std.sys.MemFs } {
+        let path = std.path.OsPath.from_str("/0.toml")
+        std.sys.Fs.write("/ep", [])?
+        for i in 0..8 {
+            std.sys.write_text("/$i.toml", playlist_text(std.bytes.of_str("${i + 1}.toml"), 1))?
+        }
+        assert (try load_playlist(path)) is .Err(.DepthLimit)
+        std.sys.write_text("/7.toml", playlist_text(b"ep", 1))?
+        assert load_playlist(path)?.len() == 1
+        std.sys.write_text("/0.toml", playlist_text(b"1.toml", 100))?
+        std.sys.write_text("/1.toml", playlist_text(b"ep", 100))?
+        assert load_playlist(path)?.len() == 10_000
+        std.sys.write_text("/0.toml", playlist_text(b"1.toml", 101))?
+        assert (try load_playlist(path)) is .Err(.EntryLimit)
+        std.sys.write_text("/0.toml", playlist_text(b"ep", 10_001))?
+        assert (try load_playlist(path)) is .Err(.EntryLimit)
+    }
+}
+
+test "playlists reject devices, FIFOs, symlinks to FIFOs and aliased cycles" {
+    provide { std.sys.Host } {
+        let temp = std.test.TempDir.with_prefix("bobine-fifo")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let cmd = std.sys.command("mkfifo")
+        cmd.args.push(temp.join("pipe")?)
+        let _ = std.sys.Process.run(cmd)?
+        std.sys.Fs.symlink("pipe", temp.join("link")?)?
+        let fifo = std.path.OsPath.from_str(temp.join("pipe")?)
+        assert (try save_playlist(fifo, [])) is .Err(.NotRegular)
+        let name = temp.join("queue.toml")?
+        let path = std.path.OsPath.from_str(name)
+        for target in ["pipe", "link", "/dev/null"] {
+            std.sys.write_text(name, playlist_text(std.bytes.of_str(target), 1))?
+            assert (try load_playlist(path)) is .Err(.NotRegular)
+        }
+        std.sys.Fs.symlink("queue.toml", temp.join("alias.toml")?)?
+        std.sys.write_text(name, playlist_text(b"alias.toml", 1))?
+        assert (try load_playlist(path)) is .Err(.Cycle)
+    }
+}
+
+test "save_playlist rejects header-spoofed files and preserves symlinks to empty files" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let temp = std.test.TempDir.with_prefix("bobine-playlist-safe")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = std.path.OsPath.from_str(temp.path())
+        let ep = dir.join_str("ep.mkv")
+        let notes = dir.join_str("notes.md")
+        let target = dir.join_str("empty.txt")
+        let link = dir.join_str("link.bobine-playlist")
+        let note_bytes = b"# bobine-playlist meeting notes\nImportant: keep this.\n"
+        std.sys.Fs.write_atomic_os(ep, b"media")?
+        std.sys.Fs.write_atomic_os(notes, note_bytes)?
+        std.sys.Fs.write_atomic_os(target, b"")?
+        std.sys.Fs.symlink("empty.txt", link.display_safe())?
+
+        let items: Vec<QueueItem> = [QueueItem.from_path(ep)]
+        assert (try save_playlist(notes, items.view_of())) is .Err(.MediaOverwrite)
+        assert std.sys.Fs.read_os(notes)? == note_bytes
+
+        assert (try save_playlist(link, items.view_of())) is .Err(.NotRegular)
+        assert std.sys.Fs.stat_os(link)?.kind == .Symlink
+        assert std.sys.Fs.read_os(target)? == b""
+    }
+}

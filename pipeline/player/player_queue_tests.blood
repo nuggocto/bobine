@@ -1,0 +1,401 @@
+namespace bobine.pipeline
+
+priv fn queue_test_flush_worker(
+    mut state: PlayerState,
+    cfg: PlayerConfig,
+) needs {
+    std.os.Libc, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks,
+    std.sys.Random, std.sys.Clock, bobine.browser.DirReader,
+} {
+    let storage = player_storage_new()
+    defer player_storage_release(move storage)
+    let requests: view std.sync.Channel<PlayerStorageRequest> = storage.requests
+    let replies: view std.sync.Channel<PlayerStorageResult> = storage.replies
+    scope {
+        let worker = fork { player_storage_worker(requests, replies, cfg) }
+        assert (try storage.replies.recv()).is_ok()
+        player_finish_saves(mut state, storage, cfg)
+        player_apply_pending_series_populate(mut state)
+        std.sync.Channel.close(storage.requests)
+        std.tasks.Task.join_ok(move worker)
+    }
+}
+
+priv fn queue_test_restore_worker(
+    mut state: PlayerState,
+    cfg: PlayerConfig,
+    move film: PlayerFilm,
+) -> PlayerFilm needs {
+    std.os.Libc, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks,
+    std.sys.Random, std.sys.Clock, bobine.browser.DirReader,
+} {
+    let storage = player_storage_new()
+    defer player_storage_release(move storage)
+    let requests: view std.sync.Channel<PlayerStorageRequest> = storage.requests
+    let replies: view std.sync.Channel<PlayerStorageResult> = storage.replies
+    let out: Option<PlayerFilm> = .None
+    scope {
+        let worker = fork { player_storage_worker(requests, replies, cfg) }
+        assert (try storage.replies.recv()).is_ok()
+        let restored = player_restore_film(mut state, storage, move film, false)
+        out = .Some(restored)
+        std.sync.Channel.close(storage.requests)
+        std.tasks.Task.join_ok(move worker)
+    }
+    let .Some(final_film) = out else {
+        assert false
+        return queue_test_film(std.path.OsPath.from_str(""), bobine.storage.FileIdentity { dev: 0, ino: 0, size: 0, mtime_ns: 0 })
+    }
+    final_film
+}
+
+priv fn queue_test_film(path: std.path.OsPath, id: bobine.storage.FileIdentity) -> PlayerFilm {
+    let film = player_controls_test_film(path)
+    film.file_identity = .Some(id)
+    film.duration_ns = .Some(60_000_000_000u64)
+    film.audio_tracks = [
+        PlayerAudioTrackInfo { track_number: 1, language: "eng", sample_rate: 48_000, channels: 2, codec_private: [] },
+        PlayerAudioTrackInfo { track_number: 2, language: "jpn", sample_rate: 48_000, channels: 2, codec_private: [] },
+    ]
+    subtitle_add(mut film.subtitles, bobine.subtitles.SubtitleTrackData {
+        key: "sub:3", format: .Ass, language: "fra", cues: [
+            bobine.subtitles.SubtitleCue { id: 1, start_ns: 1_200_000_000, end_ns: 3_000_000_000, plain_text: "Le quai de la gare" },
+            bobine.subtitles.SubtitleCue { id: 2, start_ns: 5_000_000_000, end_ns: 7_000_000_000, plain_text: "Prochaine station" },
+        ]
+    })
+    film
+}
+
+priv fn queue_test_copy_fixture(dir: std.path.OsPath, name: str) -> (std.path.OsPath, bobine.storage.FileIdentity)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dst = dir.join_str(name)
+    let bytes = std.sys.Fs.read(ASS_FILM)?
+    std.sys.Fs.write_atomic_os(dst, bytes)?
+    let st = std.sys.Fs.stat_follow_os(dst)?
+    let id = bobine.storage.FileIdentity { dev: st.dev, ino: st.inode, size: st.len, mtime_ns: st.modified.ns }
+    (dst, id)
+}
+
+test "the first evening workflow covers series order, delay, dialogue loop, resume prompt, and auto-advance" {
+    provide {
+        std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Null,
+        std.tasks.PoolTasks, std.sys.Random.Fixed, std.sys.Clock.Live,
+        bobine.browser.DirReader.Live, ui.WindowHost,
+    } {
+        let temp = std.test.TempDir.with_prefix("bobine-first-evening")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = std.path.OsPath.from_str(temp.path())
+        let profile = temp.join("profile")?
+        let (ep9, id9) = queue_test_copy_fixture(dir, "episode-9.mkv")?
+        let (ep10, id10) = queue_test_copy_fixture(dir, "episode-10.mkv")?
+        let cfg = PlayerConfig { path: ep9.clone(), config_dir: profile.clone(), data_dir: profile.clone() }
+        let cmds = ui.Cmds.new<PlayerMsg>()
+
+        let state = player_transport_test_state(false)
+        state.has_film = true
+        state.film_path = ep9.clone()
+        state.display_path = ep9.display_safe()
+        state.prefs.default_subtitle_lang = "fra"
+        state.queue.set_single(ep9)
+        let restored9 = queue_test_restore_worker(mut state, cfg, queue_test_film(ep9, id9))
+        player_apply_film_metadata(mut state, restored9)
+
+        // Mark folder as series and verify worker feedback populates ep10 naturally.
+        player_execute_command(mut state, .ToggleSeriesFolder, mut cmds)
+        queue_test_flush_worker(mut state, cfg)
+        assert player_queue_next_preview(state) == .Some("episode-10.mkv")
+        player_execute_command(mut state, .ToggleAutoAdvance, mut cmds)
+        assert state.queue.auto_advance
+        assert state.transport.live_status.contains("Next: episode-10.mkv")
+
+        // Save Japanese audio + French subtitles defaults on series folder.
+        state.active_audio_track = .Some(2)
+        state.subtitle_lang = "fra"
+        player_execute_command(mut state, .SaveLanguagePreferences, mut cmds)
+        queue_test_flush_worker(mut state, cfg)
+
+        // Enter fullscreen, apply -300 ms subtitle delay on episode 9, search quai, loop twice, Esc.
+        state.fullscreen = true
+        for _ in 0..3 { player_execute_command(mut state, .SubtitleDelayEarlier, mut cmds) }
+        assert state.subtitle_delay_ms == -300
+        player_execute_command(mut state, .OpenDialoguePanel, mut cmds)
+        player_record_dialogue_search(mut state, "quai")
+        player_dialogue_refresh(mut state)
+        player_study_command(mut state, .LoopCueTwice)
+        assert state.study.loop_mode is .CueFinite { remaining: 2, .. }
+        player_handle_escape(mut state, mut cmds)
+        assert !state.overlays.is_open(.DialoguePanel)
+        assert state.study.loop_mode == .Off && state.fullscreen
+
+        // Save mid-film resume point and flush through worker.
+        player_record_resume_snapshot(mut state, 12_000_000_000i64, true)
+        queue_test_flush_worker(mut state, cfg)
+
+        // Reopen episode 9 -> Resume prompt appears, Resume restores position/langs/-300ms.
+        let s_resume = player_transport_test_state(false)
+        s_resume.has_film = true
+        let f_resume = queue_test_restore_worker(mut s_resume, cfg, queue_test_film(ep9, id9))
+        player_apply_film_metadata(mut s_resume, f_resume)
+        assert s_resume.overlays.is_open(.ResumePrompt)
+        assert s_resume.active_audio_track == .Some(2)
+        assert s_resume.subtitle_lang == "fra"
+        assert s_resume.subtitle_delay_ms == -300
+        player_queue_modal_action(mut s_resume, .ResumeAccept, mut cmds)
+        assert !s_resume.overlays.is_open(.ResumePrompt)
+        assert s_resume.pending_seek_abs_ns == .Some(12_000_000_000i64)
+
+        // Repeat with Start over -> begins at 0 keeping languages and -300ms delay.
+        let s_fresh = player_transport_test_state(false)
+        s_fresh.has_film = true
+        let f_fresh = queue_test_restore_worker(mut s_fresh, cfg, queue_test_film(ep9, id9))
+        player_apply_film_metadata(mut s_fresh, f_fresh)
+        assert s_fresh.overlays.is_open(.ResumePrompt)
+        player_queue_modal_action(mut s_fresh, .ResumeStartOver, mut cmds)
+        assert s_fresh.pending_seek_abs_ns == .Some(0i64)
+        assert s_fresh.subtitle_delay_ms == -300
+
+        // Natural EOF clears ep9 resume point and auto-advances to ep10 with saved langs & 0ms delay.
+        s_resume.queue = state.queue
+        player_clear_resume_on_eof(mut s_resume)
+        assert player_queue_advance_eof(mut s_resume)
+        assert s_resume.queue_pending_open is .Some(next_path) && next_path.eq_bytes(ep10.view_of())
+        queue_test_flush_worker(mut s_resume, cfg)
+
+        let s_ep10 = player_transport_test_state(false)
+        s_ep10.has_film = true
+        let f_ep10 = queue_test_restore_worker(mut s_ep10, cfg, queue_test_film(ep10, id10))
+        assert !s_ep10.overlays.is_open(.ResumePrompt)
+        assert f_ep10.active_audio_track == .Some(2)
+        assert s_ep10.subtitle_lang == "fra"
+        assert s_ep10.subtitle_delay_ms == 0
+
+        // Reopening ep9 restores -300 ms and does not prompt to resume after natural EOF.
+        let s_re9 = player_transport_test_state(false)
+        s_re9.has_film = true
+        let _ = queue_test_restore_worker(mut s_re9, cfg, queue_test_film(ep9, id9))
+        assert !s_re9.overlays.is_open(.ResumePrompt)
+        assert s_re9.subtitle_delay_ms == -300
+    }
+}
+
+test "playlists preserve raw non-UTF-8 paths, require private confirmation, and skip deleted items" {
+    provide {
+        std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Null,
+        std.tasks.PoolTasks, std.sys.Random.Fixed, std.sys.Clock.Live,
+        bobine.browser.DirReader.Live,
+    } {
+        let temp = std.test.TempDir.with_prefix("bobine-playlist-wire")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = std.path.OsPath.from_str(temp.path())
+        let raw_ep = dir.join(b"ep-\xff.mkv")
+        let ep2 = dir.join_str("ep-2.mkv")
+        std.sys.Fs.write_atomic_os(raw_ep, b"one")?
+        std.sys.Fs.write_atomic_os(ep2, b"two")?
+        let list_path = dir.join_str("list.bobine-playlist")
+
+        let state = player_transport_test_state(false)
+        state.private_mode = true
+        assert state.queue.set_items([
+            bobine.queue.QueueItem.from_path(raw_ep),
+            bobine.queue.QueueItem.from_path(ep2),
+        ])
+        let cmds = ui.Cmds.new<PlayerMsg>()
+        // Private mode requires explicit destination + confirmation before writing playlist.
+        player_request_save_playlist(mut state, list_path)
+        assert state.overlays.is_open(.ConfirmDialog)
+        assert !std.sys.Fs.exists_os(list_path)?
+        player_queue_modal_action(mut state, .ConfirmAccept, mut cmds)
+        player_run_pending_playlist_io(mut state)
+        assert std.sys.Fs.exists_os(list_path)?
+
+        let loaded = bobine.queue.load_playlist(list_path)?
+        assert loaded.len() == 2 && loaded[0].path.eq_bytes(raw_ep.view_of())
+
+        // Missing queued item is skipped cleanly via mark_deleted_skip.
+        state.queue_pending_open_auto = true
+        assert player_queue_handle_open_failure(mut state, raw_ep)
+        assert state.queue.items.len() == 1
+        assert state.queue_pending_open is .Some(next) && next.eq_bytes(ep2.view_of())
+    }
+}
+
+test "chapters navigate forward and backward and file identity mismatch skips resume prompt" {
+    provide {
+        std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Null,
+        std.tasks.PoolTasks, std.sys.Random.Fixed, std.sys.Clock.Live,
+        bobine.browser.DirReader.Live,
+    } {
+        let temp = std.test.TempDir.with_prefix("bobine-chapters-id")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = std.path.OsPath.from_str(temp.path())
+        let profile = temp.join("profile")?
+        let (ep, id1) = queue_test_copy_fixture(dir, "movie.mkv")?
+        let cfg = PlayerConfig { path: ep.clone(), config_dir: profile.clone(), data_dir: profile.clone() }
+        let cmds = ui.Cmds.new<PlayerMsg>()
+
+        let state = player_transport_test_state(false)
+        state.has_film = true
+        state.duration_ns = .Some(30_000_000_000u64)
+        state.chapters = [
+            bobine.demux.Chapter { title: "Opening", start_ns: 0i64 },
+            bobine.demux.Chapter { title: "Act I", start_ns: 10_000_000_000i64 },
+            bobine.demux.Chapter { title: "Credits", start_ns: 20_000_000_000i64 },
+        ]
+        state.clock.last_media_ns = 0i64
+        player_execute_command(mut state, .NextChapter, mut cmds)
+        assert state.pending_seek_abs_ns == .Some(10_000_000_000i64)
+        state.clock.last_media_ns = 15_000_000_000i64
+        state.pending_seek_abs_ns = .None
+        player_execute_command(mut state, .NextChapter, mut cmds)
+        assert state.pending_seek_abs_ns == .Some(20_000_000_000i64)
+        state.clock.last_media_ns = 22_000_000_000i64
+        state.pending_seek_abs_ns = .None
+        player_execute_command(mut state, .PrevChapter, mut cmds)
+        assert state.pending_seek_abs_ns == .Some(20_000_000_000i64)
+
+        // Save resume point with id1, then reopen with mismatched id2 -> no prompt.
+        let s_save = player_transport_test_state(false)
+        s_save.has_film = true
+        let _ = queue_test_restore_worker(mut s_save, cfg, queue_test_film(ep, id1))
+        player_record_resume_snapshot(mut s_save, 15_000_000_000i64, true)
+        queue_test_flush_worker(mut s_save, cfg)
+
+        let id2 = bobine.storage.FileIdentity { dev: id1.dev, ino: id1.ino, size: id1.size + 1, mtime_ns: id1.mtime_ns }
+        let s_mismatch = player_transport_test_state(false)
+        s_mismatch.has_film = true
+        let _ = queue_test_restore_worker(mut s_mismatch, cfg, queue_test_film(ep, id2))
+        assert !s_mismatch.overlays.is_open(.ResumePrompt)
+    }
+}
+
+test "forget file and clear history require confirmation, preserve media and bookmarks, and private mode writes nothing" {
+    provide {
+        std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Null,
+        std.tasks.PoolTasks, std.sys.Random.Fixed, std.sys.Clock.Live,
+        bobine.browser.DirReader.Live,
+    } {
+        let temp = std.test.TempDir.with_prefix("bobine-privacy-history")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let dir = std.path.OsPath.from_str(temp.path())
+        let profile = temp.join("profile")?
+        let (ep, id) = queue_test_copy_fixture(dir, "ep.mkv")?
+        let cfg = PlayerConfig { path: ep.clone(), config_dir: profile.clone(), data_dir: profile.clone() }
+        let cmds = ui.Cmds.new<PlayerMsg>()
+
+        let state = player_transport_test_state(false)
+        state.has_film = true
+        let _ = queue_test_restore_worker(mut state, cfg, queue_test_film(ep, id))
+        player_toggle_bookmark(mut state, 2_000_000_000i64, "sub:3#1", "quai")
+        player_record_resume_snapshot(mut state, 8_000_000_000i64, true)
+        player_record_history_snapshot(mut state, 8_000_000_000i64)
+        player_record_dialogue_search(mut state, "quai")
+        queue_test_flush_worker(mut state, cfg)
+
+        // Private mode leaves existing DB bytes untouched.
+        let db = std.path.join(profile, "bobine.sqlite")
+        let before = std.sys.Fs.read(db)?
+        let p_cfg = PlayerConfig { path: ep.clone(), private_mode: true, config_dir: profile.clone(), data_dir: profile.clone() }
+        let p_state = player_transport_test_state(false)
+        p_state.private_mode = true
+        p_state.has_film = true
+        let _ = queue_test_restore_worker(mut p_state, p_cfg, queue_test_film(ep, id))
+        assert !p_state.overlays.is_open(.ResumePrompt)
+        player_record_resume_snapshot(mut p_state, 15_000_000_000i64, true)
+        player_record_history_snapshot(mut p_state, 15_000_000_000i64)
+        player_record_dialogue_search(mut p_state, "secret")
+        queue_test_flush_worker(mut p_state, p_cfg)
+        assert std.sys.Fs.read(db)? == before
+
+        // Clear history keeps bookmarks, clears history/resume/searches.
+        player_execute_command(mut state, .ClearHistory, mut cmds)
+        assert state.overlays.is_open(.ConfirmDialog)
+        player_queue_modal_action(mut state, .ConfirmAccept, mut cmds)
+        queue_test_flush_worker(mut state, cfg)
+        let store = bobine.storage.BobineStore.open(.Persistent(db.clone()))?
+        defer bobine.storage.BobineStore.close(move store)
+        assert store.list_history(10)?.is_empty()
+        assert store.list_recent_searches("dialogue", 10)?.is_empty()
+        assert store.load_resume_point(state.storage_file.view_of(), id)?.is_none()
+        assert store.list_bookmarks(state.storage_file.view_of())?.len() == 1
+
+        // Forget current file removes bookmarks too, keeps media file on disk.
+        player_execute_command(mut state, .ForgetCurrentFile, mut cmds)
+        assert state.overlays.is_open(.ConfirmDialog)
+        player_queue_modal_action(mut state, .ConfirmAccept, mut cmds)
+        queue_test_flush_worker(mut state, cfg)
+        let store2 = bobine.storage.BobineStore.open(.Persistent(db))?
+        defer bobine.storage.BobineStore.close(move store2)
+        assert store2.list_bookmarks(state.storage_file.view_of())?.is_empty()
+        assert std.sys.Fs.exists_os(ep)?
+    }
+}
+
+test "escape priority and modal layout and contrast pass across viewports and themes" {
+    let stack = bobine.controls.OverlayStack.new()
+    for kind in [
+        bobine.controls.OverlayKind.DialoguePanel, .HistoryPanel, .ChaptersPanel,
+        .QueuePanel, .FileBrowser, .Palette, .Menu, .ResumePrompt, .ConfirmDialog, .ShortcutCapture,
+    ] {
+        stack.open(kind)
+    }
+    for expected in [
+        bobine.controls.OverlayKind.ShortcutCapture, .ConfirmDialog, .ResumePrompt,
+        .Menu, .Palette, .FileBrowser, .QueuePanel, .ChaptersPanel, .HistoryPanel, .DialoguePanel,
+    ] {
+        assert stack.dismiss_topmost(true) == (.Dismissed { kind: expected })
+    }
+    assert stack.dismiss_topmost(true) == .ExitFullscreen
+
+    let state = player_transport_test_state(true)
+    state.queue.set_items([
+        bobine.queue.QueueItem.from_path(std.path.OsPath.from_str("/show/ep9.mkv")),
+        bobine.queue.QueueItem.from_path(std.path.OsPath.from_str("/show/ep10.mkv")),
+    ])
+    state.chapters = [
+        bobine.demux.Chapter { title: "Opening", start_ns: 0i64 },
+        bobine.demux.Chapter { title: "Finale", start_ns: 12_000_000_000i64 },
+    ]
+    state.history_entries = [
+        bobine.storage.HistoryEntry {
+            file_key: b"/show/ep9.mkv".to_vec(), display_name: "ep9.mkv",
+            last_position_ns: 42_000_000_000i64, duration_ns: 60_000_000_000i64,
+            play_count: 1, updated_at: 100
+        },
+    ]
+    state.recent_searches = [bobine.storage.RecentSearch { query: "quai", updated_at: 100 }]
+    state.resume_prompt_point = .Some(bobine.storage.ResumePoint {
+        position_ns: 42_000_000_000i64, duration_ns: 60_000_000_000i64, updated_at: 100
+    })
+    state.confirm_title = "Forget This File?"
+    state.confirm_body = "Remove saved data for ep9.mkv."
+    state.confirm_label = "Forget"
+
+    for notice in [false, true] {
+        state.storage_notice = if notice { .Some("Storage warning") } else { .None }
+        for kind in [
+            bobine.controls.OverlayKind.ResumePrompt, .ConfirmDialog,
+            .QueuePanel, .ChaptersPanel, .HistoryPanel,
+        ] {
+            state.overlays.clear()
+            state.overlays.open(kind)
+            for size in [(320.0f32, 180.0f32), (640.0, 360.0), (960.0, 540.0)] {
+                player_overlay_test_resize(mut state, size.0, size.1)
+                for theme in [bobine.controls.ThemeKind.Dark, .Light, .HighContrast] {
+                    state.theme = theme
+                    let scene = player_controls_scene_open(state)
+                    let findings: Vec<ui.LayoutFinding> = []
+                    ui.lint_contrast(scene, ui.ContrastConfig {
+                        theme: theme.tokens_theme()
+                        min_text: if theme is .HighContrast { 7.0 } else { 4.5 }
+                    }, mut findings)
+                    assert findings.is_empty()
+                    for finding in ui.lint_layout(scene, ui.LayoutLintConfig { overflow_tol_pt: 0.0 }) {
+                        if finding.rule is .ContentOverflow || finding.rule is .AuditDefect { kind: .TextOverflow } {
+                            assert false
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

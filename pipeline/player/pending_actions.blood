@@ -92,6 +92,7 @@ priv fn player_command_requires_film(cmd: bobine.controls.CommandId) -> bool {
         || cmd is .NextSubtitleTrack || cmd is .CycleSecondarySubtitle || cmd is .OpenSubtitles
         || cmd is .SubtitleSizeUp || cmd is .SubtitleSizeDown
         || player_study_shortcut(cmd)
+        || cmd is .NextChapter || cmd is .PrevChapter || cmd is .ForgetCurrentFile
         || cmd is .SubtitleDelayEarlier || cmd is .SubtitleDelayLater || cmd is .SubtitleDelayReset
 }
 
@@ -123,6 +124,7 @@ priv fn player_replay_from_ended(mut state: PlayerState) -> PlayerStepOutcome {
             state.pending_step_forward_count = 0u64
             state.paused_step_realign_ns = .None
             state.reached_ended = false
+            state.eof_from_seek = false
             .Seek { target_ns: 0i64 }
         }
         .None => .Ok
@@ -135,6 +137,18 @@ priv fn player_begin_replaced_film(
 ) -> PlayerFilm {
     state.wheel_remainder = .None
     state.overlays.close(.DialoguePanel)
+    state.overlays.close(.ConfirmDialog)
+    state.confirm_action = .None
+    if state.overlays.is_open(.ResumePrompt) && !state.resume_prompt_path.eq_bytes(restored.path.view_of()) {
+        state.overlays.close(.ResumePrompt)
+        state.resume_prompt_point = .None
+        state.resume_prompt_path = std.path.OsPath.new()
+        state.resume_prompt_focus_pending = false
+        state.resume_prompt_warning = ""
+    }
+    state.history_play_counted = false
+    state.resume_suppressed = false
+    state.eof_from_seek = false
     let restore_speed = state.study.close_panel()
     if restore_speed { state.speed_milli = 1000 }
     state.study = bobine.playback.StudyState {}
@@ -142,12 +156,14 @@ priv fn player_begin_replaced_film(
     state.dialogue_query_field = ui.TextField {}
     state.dialogue_matches.clear()
     let keep_status: bool = state.pending_audio_fallback
+        || state.overlays.is_open(.ResumePrompt)
     state.pending_audio_fallback = false
     if !keep_status {
         state.transport.live_status = "Playing"
     }
     state.has_film = true
     player_apply_film_metadata(mut state, restored)
+    player_reset_chapters_view(mut state)
     state.reached_ended = false
     state.last_shown_pts_ns = .None
     state.last_shown_end_ns = .None
@@ -181,6 +197,21 @@ priv fn player_process_pending_actions(
     bobine.audio.AudioWake,
     std.sys.HostTelemetry,
 } {
+    if state.overlays.is_open(.ResumePrompt) {
+        state.pending_toggle_pause = false
+        state.pending_pause = false
+        state.pending_resume = false
+        state.pending_seek_abs_ns = .None
+        state.pending_seek_delta_ns = 0i64
+        state.pending_seek_deltas.clear()
+        state.pending_step_forward_count = 0u64
+        if state.pending_mute_toggle {
+            state.pending_mute_toggle = false
+            player_set_volume(mut state, bridge, state.volume.toggle_mute())
+        }
+        player_apply_pending_volume(mut state, bridge)
+        return .Ok
+    }
     if state.pending_toggle_pause {
         state.pending_toggle_pause = false
         if state.session.state is .Ended {
@@ -221,6 +252,10 @@ priv fn player_process_pending_actions(
             let sample_rate: u32 =
                 player_clock_sample_rate(state.last_audio_snapshot, state.clock.sample_rate)
             if state.session.state is .Paused {
+                player_record_resume_snapshot(mut state, state.clock.last_media_ns, true)
+                if !state.resume_suppressed && !state.overlays.is_open(.ResumePrompt) {
+                    player_record_history_snapshot(mut state, state.clock.last_media_ns, false)
+                }
                 let outcome = player_begin_pause_cmd(
                     runner,
                     mut state,
@@ -400,7 +435,9 @@ priv fn player_process_pending_actions(
             state.study.on_user_seek(clamped)
             state.study_cue_end = .None
         }
-        state.transport.live_status = "Seek to ${player_format_time_ns(clamped)}"
+        if !resume_seek {
+            state.transport.live_status = "Seek to ${player_format_time_ns(clamped)}"
+        }
         let _ = player_observe_audio_health(mut state, bridge, now_ns)
         let gen_opt = bobine.playback.begin_seek(mut state.session, clamped)
         match gen_opt {
@@ -410,6 +447,7 @@ priv fn player_process_pending_actions(
                     let _ = state.session.resume()
                 }
                 state.seek_target_ns = clamped
+                state.eof_from_seek = state.duration_ns is .Some(dur) && dur > 0u64 && clamped >= dur.to_i64()
                 if !(state.session.intent is .Pause) {
                     state.pending_step_forward_count = 0u64
                 }

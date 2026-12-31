@@ -123,6 +123,7 @@ priv fn mp4_parse_moov(
         fail .MissingInfo
     }
 
+    let chapter_box: Option<Mp4BoxHeader> = .None
     pos = 0u64
     while pos < raw.len() {
         let hdr = mp4_slice_header(raw, pos, raw.len())?
@@ -133,10 +134,28 @@ priv fn mp4_parse_moov(
             }
             state.trak_count += 1u64
             mp4_parse_trak(mut d, raw, hdr, 2u64, mut state)?
+        } else if hdr.box_type == MP4_UDTA {
+            let charged = d.metadata_charged
+            match (try mp4_scan_udta(mut d, raw, hdr, mut chapter_box)) {
+                .Ok(_) => ()
+                .Err(.InvalidBox) | .Err(.Truncated) => {
+                    chapter_box = .None
+                    d.info.chapters = []
+                    d.metadata_charged = charged
+                }
+                .Err(err) => fail err
+            }
         } else if hdr.box_type != MP4_MVHD {
             mp4_skip_box_or_container(mut d, raw, hdr, 2u64)?
         }
         pos = hdr.end
+    }
+    if chapter_box is .Some(hdr) {
+        let charged = d.metadata_charged
+        if (try mp4_parse_chpl(mut d, raw[hdr.payload_offset..hdr.end])) is .Err(_) {
+            d.info.chapters = []
+            d.metadata_charged = charged
+        }
     }
 }
 

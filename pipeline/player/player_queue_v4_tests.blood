@@ -1,0 +1,369 @@
+namespace bobine.pipeline
+
+priv fn qv4_post_scroll(host: u64, x: f32, y: f32, dy: f32) needs { ui.WindowHost } {
+    player_transport_test_move(host, x, y)
+    let wy: i64 = (0.0f32 - dy * 16.0f32).to_i32().to_i64()
+    assert ui.WindowHost.post_event(host, ui.engine.EV_SCROLL.to_u64(), 0u64, 0i64, wy) == 1u64
+}
+
+priv fn qv4_save_resume_fixture(
+    temp: std.test.TempDir,
+    fixture: str,
+    saved_pos: i64,
+) -> (std.path.OsPath, str, str, bobine.storage.FileIdentity) needs {
+    std.os.Libc, std.sys.Fs, std.sys.Random,
+} fails { std.sys.IoError, bobine.storage.StoreError } {
+    let dir = std.path.OsPath.from_str(temp.path())
+    let profile = temp.join("profile")?
+    let dst = dir.join_str("clip.mp4")
+    std.sys.Fs.write_atomic_os(dst, std.sys.Fs.read(fixture)?)?
+    let st = std.sys.Fs.stat_follow_os(dst)?
+    let id = bobine.storage.FileIdentity { dev: st.dev, ino: st.inode, size: st.len, mtime_ns: st.modified.ns }
+    std.sys.Fs.create_dir_mode(profile, 0o700)?
+    let db = std.path.join(profile, "bobine.sqlite")
+    let store = bobine.storage.BobineStore.open(.Persistent(db.clone()))?
+    let r1 = try store.save_resume_point(dst.view_of(), id, saved_pos, 6_000_000_000i64, 100)
+    let r2 = try store.record_history(dst.view_of(), "clip.mp4", saved_pos, 6_000_000_000i64, 100, true)
+    bobine.storage.BobineStore.close(move store)
+    assert r1.is_ok() && r2.is_ok()
+    (dst, profile, db, id)
+}
+
+test "untimed headless play-to-end with ResumePrompt exits cleanly and preserves resume point" {
+    provide {
+        std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Null,
+        std.tasks.PoolTasks, std.sys.Random.Fixed, std.sys.Clock.Live,
+        bobine.browser.DirReader.Live, bobine.codec.FfmpegRaw,
+        ui.WindowHost, std.sys.HostTelemetry.Live,
+    } {
+        let lib_dir = std.sys.Env.var("BOBINE_FFMPEG_LIB_DIR") ?? ""
+        if lib_dir.is_empty() { return }
+        let saved_pos = 2_093_437_500i64
+        let temp = std.test.TempDir.with_prefix("bobine-qv4-untimed-resume")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let (dst, profile, db, id) = qv4_save_resume_fixture(
+            temp, "fixtures/reference-h264-aac.mp4", saved_pos,
+        )?
+
+        let untimed = run_player_fake_headless(PlayerConfig {
+            path: dst.clone(), config_dir: profile.clone(), data_dir: profile.clone(),
+            ffmpeg_lib_dir: lib_dir.clone(), device: "null", headless: true,
+            play_to_end: true, pause_at_ms: 300u64, pause_ms: 300u64,
+        })?
+        assert untimed.frames_rendered == 0u64
+        assert untimed.active_ms == 0u64
+        assert !untimed.reached_ended
+        assert !untimed.second_open_succeeded
+
+        let check = bobine.storage.BobineStore.open(.Persistent(db))?
+        let rp = try check.load_resume_point(dst.view_of(), id)
+        let hist = try check.list_history(10)
+        bobine.storage.BobineStore.close(move check)
+        assert rp? is .Some(point) && point.position_ns == saved_pos
+        let entries = hist?
+        assert entries.len() == 1 && entries[0].play_count == 1 && entries[0].last_position_ns == saved_pos
+
+        let played = run_player_fake_headless(PlayerConfig {
+            path: dst, config_dir: profile.clone(), data_dir: profile,
+            ffmpeg_lib_dir: lib_dir, device: "null", headless: true,
+            no_resume: true, play_to_end: true, initial_speed_milli: 4000u32,
+        })?
+        assert played.reached_ended
+        assert played.frames_rendered > 0u64
+    }
+}
+
+test "silent video with unanswered ResumePrompt stays paused with zero active time" {
+    provide {
+        std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Null,
+        std.tasks.PoolTasks, std.sys.Random.Fixed, std.sys.Clock.Live,
+        bobine.browser.DirReader.Live, bobine.codec.FfmpegRaw,
+        ui.WindowHost, std.sys.HostTelemetry.Live,
+    } {
+        let lib_dir = std.sys.Env.var("BOBINE_FFMPEG_LIB_DIR") ?? ""
+        if lib_dir.is_empty() { return }
+        let saved_pos = 500_000_000i64
+        let temp = std.test.TempDir.with_prefix("bobine-qv4-silent-resume")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let (dst, profile, db, id) = qv4_save_resume_fixture(
+            temp, "fixtures/silent-h264.mp4", saved_pos,
+        )?
+
+        let timed = run_player_fake_headless(PlayerConfig {
+            path: dst.clone(), config_dir: profile.clone(), data_dir: profile.clone(),
+            ffmpeg_lib_dir: lib_dir.clone(), device: "null", headless: true,
+            exit_at_ms: 400u64,
+        })?
+        assert timed.frames_rendered == 0u64
+        assert timed.active_ms == 0u64
+        assert !timed.reached_ended
+
+        let untimed = run_player_fake_headless(PlayerConfig {
+            path: dst.clone(), config_dir: profile.clone(), data_dir: profile,
+            ffmpeg_lib_dir: lib_dir, device: "null", headless: true,
+            play_to_end: true,
+        })?
+        assert untimed.frames_rendered == 0u64
+        assert untimed.active_ms == 0u64
+        assert !untimed.reached_ended
+
+        let check = bobine.storage.BobineStore.open(.Persistent(db))?
+        defer bobine.storage.BobineStore.close(move check)
+        let rp = check.load_resume_point(dst.view_of(), id)?
+        assert rp is .Some(point) && point.position_ns == saved_pos
+    }
+}
+
+test "MOD_REPEAT Escape is suppressed on playlist-path and after wheel scroll in queue modals" {
+    provide { ui.WindowHost } {
+        let state = qv3_fifty_state()
+        let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+        defer runner.close()
+        player_transport_test_open_runner(mut runner, mut state)
+        let host: u64 = runner.window_handle(.Main)
+
+        // Focus playlist-path and send MOD_REPEAT Escape.
+        let _ = runner.send(mut state, .Main, .ShortcutCommand { id: .OpenQueue }, player_handle_msg)
+        let _ = player_transport_test_turn(mut runner, mut state)
+        player_transport_test_redraw(mut runner, mut state)
+        let field_id = player_queue_modal_id("queue").child("playlist-path")
+        let frect = player_transport_test_rect(mut runner, field_id) ?? ui.Rect.zero()
+        player_transport_test_click_at(mut runner, mut state, frect.x + 8.0, frect.y + 8.0)
+        assert player_transport_test_focus(mut runner) == field_id
+        player_transport_test_key(host, ui.engine.HOST_KEY_ESCAPE, ui.engine.MOD_REPEAT)
+        let _ = player_transport_test_turn(mut runner, mut state)
+        assert state.overlays.topmost() is .Some(.QueuePanel)
+
+        // Wheel-scroll row 0 out of view and send MOD_REPEAT Escape both same-batch and after redraw.
+        for cmd in [bobine.controls.CommandId.OpenQueue, .OpenChapters, .OpenHistory] {
+            let _ = runner.send(mut state, .Main, .ShortcutCommand { id: cmd }, player_handle_msg)
+            let _ = player_transport_test_turn(mut runner, mut state)
+            player_transport_test_redraw(mut runner, mut state)
+            let top = state.overlays.topmost()
+            let list_id = match top {
+                .Some(.QueuePanel) => player_queue_modal_id("queue").child("queue-list")
+                .Some(.ChaptersPanel) => player_queue_modal_id("chapters").child("chapters-list")
+                _ => player_queue_modal_id("history").child("history-list")
+            }
+            let rect = player_transport_test_rect(mut runner, list_id) ?? ui.Rect.zero()
+            assert rect.w > 0.0 && rect.h > 0.0
+            qv4_post_scroll(host, rect.x + 12.0, rect.y + 12.0, 480.0)
+            player_transport_test_key(host, ui.engine.HOST_KEY_ESCAPE, ui.engine.MOD_REPEAT)
+            let _ = player_transport_test_turn(mut runner, mut state)
+            assert state.overlays.topmost() == top
+
+            player_transport_test_redraw(mut runner, mut state)
+            assert player_transport_test_focus(mut runner) == player_overlays_id()
+            player_transport_test_key(host, ui.engine.HOST_KEY_ESCAPE, ui.engine.MOD_REPEAT)
+            let _ = player_transport_test_turn(mut runner, mut state)
+            assert state.overlays.topmost() == top
+        }
+    }
+}
+
+test "deferred modal replay and Escape restore focus to Queue, Chapters, and History" {
+    provide { bobine.browser.DirReader.Memory(bobine.browser.MemoryDirTree { dirs: [] }) } {
+        let probe_slot = std.sync.Shared.new_mutex<PlayerProbeSlot>(PlayerProbeSlot {})
+        let probe_req_ch = std.sync.Channel.new<u8>(1)
+        defer std.sync.Shared.release_mutex<PlayerProbeSlot>(move probe_slot)
+        defer std.sync.Channel.release<u8>(move probe_req_ch)
+
+        let state = qv3_fifty_state()
+        for cmd in [bobine.controls.CommandId.OpenQueue, .OpenChapters, .OpenHistory] {
+            state.overlays.clear()
+            state.pending_modal_ops.push(.RunCommand { cmd })
+            let result = player_step_modal_ops_core(
+                mut state, probe_slot, probe_req_ch, 0, PlayerConfig {}, qv2_noop_clipboard, qv2_noop_click,
+            )
+            let expected = match cmd {
+                .OpenQueue => player_queue_initial_focus_id(state)
+                .OpenChapters => player_chapters_initial_focus_id(state)
+                _ => player_history_initial_focus_id(state)
+            }
+            assert result.focus_target_id == .Some(expected)
+        }
+
+        // Dismissing ConfirmDialog over QueuePanel returns focus to Queue's initial control.
+        state.overlays.clear()
+        let cmds = ui.Cmds.new<PlayerMsg>()
+        player_execute_command(mut state, .OpenQueue, mut cmds)
+        player_open_confirm(mut state, .ClearHistory, "Clear?", "Body", "Clear")
+        state.pending_modal_ops.push(.ModalEscape)
+        let after = player_step_modal_ops_core(
+            mut state, probe_slot, probe_req_ch, 0, PlayerConfig {}, qv2_noop_clipboard, qv2_noop_click,
+        )
+        assert !state.overlays.is_open(.ConfirmDialog)
+        assert state.overlays.topmost() is .Some(.QueuePanel)
+        assert after.focus_target_id == .Some(player_queue_initial_focus_id(state))
+    }
+}
+
+test "keyboard Enter activation from Overflow menu focuses Queue, Chapters, and History" {
+    provide { ui.WindowHost } {
+        let state = qv3_fifty_state()
+        let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+        defer runner.close()
+        player_transport_test_open_runner(mut runner, mut state)
+        let host: u64 = runner.window_handle(.Main)
+
+        for cmd in [bobine.controls.CommandId.OpenQueue, .OpenChapters, .OpenHistory] {
+            state.overlays.clear()
+            state.transport.active_menu = .Overflow
+            state.overlays.open(.Menu)
+            player_transport_test_redraw(mut runner, mut state)
+            let _ = runner.send(
+                mut state,
+                .Main,
+                .FocusNode { id: player_menu_first_item_id(.Overflow, state) },
+                player_handle_msg,
+            )
+            let _ = player_transport_test_turn(mut runner, mut state)
+            let key = match cmd {
+                .OpenQueue => "menu-queue"
+                .OpenChapters => "menu-chapters"
+                _ => "menu-history"
+            }
+            let target_id = if player_menu_compact_rows(state) {
+                player_menu_content_id().child("menu-queue-row").child(key)
+            } else {
+                player_menu_content_id().child(key)
+            }
+            for _ in 0..20u64 {
+                if player_transport_test_focus(mut runner) == target_id { break }
+                player_transport_test_key(host, ui.engine.HOST_KEY_TAB, 0u32)
+                let _ = player_transport_test_turn(mut runner, mut state)
+            }
+            assert player_transport_test_focus(mut runner) == target_id
+            player_transport_test_key(host, ui.engine.HOST_KEY_ENTER, 0u32)
+            let _ = player_transport_test_turn(mut runner, mut state)
+            player_transport_test_redraw(mut runner, mut state)
+            let expected = match cmd {
+                .OpenQueue => player_queue_initial_focus_id(state)
+                .OpenChapters => player_chapters_initial_focus_id(state)
+                _ => player_history_initial_focus_id(state)
+            }
+            assert player_transport_test_focus(mut runner) == expected
+        }
+    }
+}
+
+test "nested series folder discovers and auto-advances to sibling episodes" {
+    provide {
+        std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Null,
+        std.tasks.PoolTasks, std.sys.Random.Fixed, std.sys.Clock.Live,
+        bobine.browser.DirReader.Live, bobine.codec.FfmpegRaw,
+        ui.WindowHost, std.sys.HostTelemetry.Live,
+    } {
+        let lib_dir = std.sys.Env.var("BOBINE_FFMPEG_LIB_DIR") ?? ""
+        if lib_dir.is_empty() { return }
+        let temp = std.test.TempDir.with_prefix("bobine-qv4-nested-series")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let series_str = temp.join("series")?
+        let season_str = std.path.join(series_str, "Season1")
+        let series_dir = std.path.OsPath.from_str(series_str)
+        let season_dir = std.path.OsPath.from_str(season_str)
+        let profile = temp.join("profile")?
+        std.sys.Fs.create_dir_mode(series_str, 0o700)?
+        std.sys.Fs.create_dir_mode(season_str, 0o700)?
+        std.sys.Fs.create_dir_mode(profile, 0o700)?
+        let bytes = std.sys.Fs.read("fixtures/reference-h264-aac.mp4")?
+        let ep9 = season_dir.join_str("ep9.mp4")
+        let ep10 = season_dir.join_str("ep10.mp4")
+        std.sys.Fs.write_atomic_os(ep9, bytes.view_of())?
+        std.sys.Fs.write_atomic_os(ep10, bytes.view_of())?
+
+        let db = std.path.join(profile, "bobine.sqlite")
+        let store = bobine.storage.BobineStore.open(.Persistent(db))?
+        let marked = try store.mark_series_folder(bobine.storage.SeriesPrefs {
+            folder_bytes: series_dir.view_of().to_vec(), auto_advance: true,
+        })
+        bobine.storage.BobineStore.close(move store)
+        assert marked.is_ok()
+
+        let report = run_player_fake_headless(PlayerConfig {
+            path: ep9, config_dir: profile.clone(), data_dir: profile,
+            ffmpeg_lib_dir: lib_dir, device: "null", headless: true,
+            play_to_end: true, initial_speed_milli: 4000u32,
+        })?
+        assert report.second_open_succeeded
+    }
+}
+
+test "first HistoryLoaded moves focus from history-close to first row so Enter opens it" {
+    provide { ui.WindowHost } {
+        let state = player_transport_test_state(false)
+        player_overlay_test_resize(mut state, 960.0, 540.0)
+        let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+        defer runner.close()
+        player_transport_test_open_runner(mut runner, mut state)
+        let host: u64 = runner.window_handle(.Main)
+
+        let _ = runner.send(mut state, .Main, .ShortcutCommand { id: .OpenHistory }, player_handle_msg)
+        let _ = player_transport_test_turn(mut runner, mut state)
+        player_transport_test_redraw(mut runner, mut state)
+        let close_id = player_queue_modal_id("history").child("header").child("history-close")
+        assert player_transport_test_focus(mut runner) == close_id
+
+        player_storage_feedback(mut state, PlayerStorageResult {
+            history: .Some([bobine.storage.HistoryEntry {
+                file_key: std.bytes.of_str("/s/ep-0.mkv"), display_name: "ep-0.mkv",
+                last_position_ns: 0i64, duration_ns: 60_000_000_000i64, play_count: 1, updated_at: 10
+            }])
+        })
+        assert state.history_focus_needs_reconcile
+        player_reconcile_history_focus(mut runner, mut state)
+        player_transport_test_redraw(mut runner, mut state)
+        assert !state.history_focus_needs_reconcile
+        assert player_transport_test_focus(mut runner) == player_history_row_id(0u64)
+
+        player_transport_test_key(host, ui.engine.HOST_KEY_ENTER, 0u32)
+        let _ = player_transport_test_turn(mut runner, mut state)
+        assert state.queue_pending_open is .Some(p) && p.eq_bytes(b"/s/ep-0.mkv")
+        assert !state.overlays.is_open(.HistoryPanel)
+    }
+}
+
+test "replacing a long queue with a shorter playlist resets queue and chapter selection" {
+    let state = qv3_fifty_state(43u64)
+    state.queue_selected = 43u64
+    state.queue_scroll_top = 30u64
+    state.queue_scroll_detached = true
+    state.chapters_selected = 12u64
+    state.chapters_scroll_top = 8u64
+    state.chapters_scroll_detached = true
+
+    let short_path = std.path.OsPath.from_str("/short/one.mkv")
+    let id = bobine.storage.FileIdentity { dev: 1, ino: 2, size: 3, mtime_ns: 4 }
+    let open_id = bobine.playback.begin_open(mut state.session)
+    state.probe_open_id = open_id
+    state.probe_active = true
+    assert player_apply_probe_outcome(mut state, PlayerProbeOutcome {
+        open_id, path: short_path.clone(), interactive: false,
+        from_auto_advance: false, pending_queue_index: .Some(0u64),
+        pending_playlist_items: .Some([bobine.queue.QueueItem.from_path(short_path)]),
+        result: .Ok(queue_test_film(short_path, id)),
+    })
+    assert state.queue_selected == 0u64
+    assert state.queue_scroll_top == 0u64
+    assert !state.queue_scroll_detached
+
+    let next_film = player_begin_replaced_film(mut state, queue_test_film(short_path, id))
+    let _ = next_film
+    assert state.chapters_selected == 0u64
+    assert state.chapters_scroll_top == 0u64
+    assert !state.chapters_scroll_detached
+}
+
+test "replacement open with ResumePrompt preserves Resume status text" {
+    let path = std.path.OsPath.from_str("/show/ep2.mkv")
+    let id = bobine.storage.FileIdentity { dev: 1, ino: 3, size: 9, mtime_ns: 5 }
+    let state = qv2_state_with_film(path, id)
+    state.resume_prompt_path = path.clone()
+    player_open_resume_prompt(mut state, bobine.storage.ResumePoint {
+        position_ns: 9_000_000_000i64, duration_ns: 60_000_000_000i64, updated_at: 10
+    })
+    let expected = state.transport.live_status.clone()
+    assert expected.starts_with("Resume at ")
+    let _ = player_begin_replaced_film(mut state, queue_test_film(path, id))
+    assert state.transport.live_status == expected
+}
