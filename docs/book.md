@@ -450,8 +450,9 @@ never runs a storage query during playback. See
   (`scripts/gen-lossless-fixtures.sh`), and
   `fixtures/{reference-hevc-aac.mkv,reference-vp9-opus.webm,reference-av1-opus.webm,reference-mjpeg-pcm.avi,reference-ffv1-pcm.mkv,reference-stereo.mp3,reference-stereo.ogg,reference-stereo.opus}`
   (`scripts/gen-format-fixtures.sh`): deterministic CC0 test media.
-- `COMPATIBILITY.md`: compatibility ladder, fixture matrix, and measured
-  verification records.
+- `COMPATIBILITY.md`: compatibility ladder, fixture matrix, known gaps, and
+  measured verification records (reproduced by `scripts/verify-compat-matrix.sh`).
+- `docs/dogfooding-log.md`: two-week daily-driver checklist and issue-log template.
 - `*_tests.blood` across all modules: deterministic unit, demux, codec, WSOLA,
   playback, modal replay, transport, `Scene.a11y`, and `ui.Tape` suites.
 - `.github/workflows/ci.yml`: Linux x86_64 check, lint, build, pattern check,
@@ -468,19 +469,23 @@ never runs a storage query during playback. See
   art lifecycle, reusable displayed-frame capture, backward frame stepping,
   live pipeline inspector HUD, and MPRIS2 command dispatch.
 - `pipeline/player/player_fault_privacy_tests.blood`,
+  `player_compat_matrix_tests.blood`, `player_compat_recovery_tests.blood`,
+  `player_first_evening_tests.blood`,
   `player_inspector_step_tests.blood`, `screenshot_toast_tests.blood`,
   `player_stress_tests.blood`, `player_stress_suspend_tests.blood`, and
   `player_stress_cycles_tests.blood`:
   fault-injection (`ENOSPC`, partial and interrupted writes with
   `.tmp`/`.blood-tmp-` cleanup checks, deleted queue items, mismatched file
-  identity, persistent SQLite write failures), write-audited `--private` runs,
+  identity, persistent SQLite write failures), compatibility matrix recovery
+  and non-UTF-8 privacy checks, end-to-end "first evening" acceptance flow,
+  write-audited `--private` runs,
   MPRIS2 metadata/redaction/bounds/sync, deferred cover art upload, VFR backward
   frame stepping, PNG screenshot round-trips, saved-toast trigger/expiry/escape
   paths, inspector snapshot tests, suspend/resume monotonic jump, `player_step`
   rebase/telemetry, ALSA `-ENOSYS` re-prepare, and timeout-retry/cancel tests,
   display-scale/extreme-resize layout checks, repeated mid-playback headphone
   unplug/recovery cycles, and 100 full-session open/close plus rapid
-  replacement cycles (1,521 total tests passing with FFmpeg enabled).
+  replacement cycles (1,537 total tests passing with FFmpeg enabled).
 
 ## Diagnostic commands
 
@@ -524,6 +529,12 @@ Run from the repository root after `blood build`:
 - `./scripts/build-ffmpeg-lgpl.sh`: downloads, builds, and audits pinned
   LGPL FFmpeg `8.0.1` and verifies vendored headers (`--verify-headers`); pass
   `--help` for usage.
+- `./scripts/verify-compat-matrix.sh [--ffmpeg-lib-dir DIR]`: builds a release
+  binary into a temporary directory, checks all media fixtures, generates and
+  verifies the two-hour FLAC streaming/seek/RSS run, exercises truncated input,
+  impossible dimensions, and non-UTF-8 `--private` SQLite integrity, and runs
+  the compatibility, first-evening, fault/privacy, lossless, format, and
+  subtitle Blood suites.
 - `./scripts/bench-bobine.sh [--quick] [--skip-profile] [--ffmpeg-lib-dir DIR]`:
   reproduces the release size, 10,000-cue dialogue search, paired launch/seek,
   60 s paused CPU, sustained 1080p60/4K60, 100 open/close cycle, and
