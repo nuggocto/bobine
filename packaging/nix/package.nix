@@ -520,7 +520,7 @@ let
 in
 stdenv.mkDerivation {
   pname = "bobine";
-  version = "0.0.2";
+  version = "0.0.4";
 
   src = lib.fileset.toSource {
     root = ../..;
@@ -621,7 +621,7 @@ stdenv.mkDerivation {
 
     "$BLOOD_BIN" --frozen pkg fetch
     "$BLOOD_BIN" --frozen pkg lock
-    "$BLOOD_BIN" test
+    BLOOD_JOBS=2 "$BLOOD_BIN" test
     "$BLOOD_BIN" check
     "$BLOOD_BIN" lint
     "$BLOOD_BIN" build

@@ -1,0 +1,249 @@
+namespace bobine.pipeline
+
+priv fn toast_test_seed_frame(mut state: PlayerState) {
+    state.has_film = true
+    state.has_video = true
+    state.display_path = "scene-one.mkv"
+    state.last_shown_pts_ns = .Some(65_000_000_000i64)
+    let frame = insp_make_rgba(8u32, 6u32, 30u8, 120u8, 210u8)
+    player_store_last_frame_rgba(mut state, 8u64, 6u64, frame.view_of())
+}
+
+test "normal screenshot sets resolved path and five-second toast deadline" {
+    provide { ui.WindowHost, std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Live } {
+        std.sys.Fs.make_dir_all("/shots")?
+        let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+        defer runner.close()
+        let state = player_transport_test_state(false)
+        let _ = runner.next(mut state, player_declare_shell, player_draw_window, player_handle_msg)
+        toast_test_seed_frame(mut state)
+        state.screenshot_dir = std.path.OsPath.from_str("/shots")
+
+        let before_ns = player_current_runner_ns(runner)
+        state.pending_take_screenshot = true
+        player_extras_turn(mut runner, mut state)
+        let after_ns = player_current_runner_ns(runner)
+
+        let expected = "/shots/bobine-scene-one-000105.png"
+        assert std.sys.Fs.exists(expected)?
+        assert state.screenshot_toast_path == expected
+        assert state.screenshot_toast_until_ns >= std.u64.saturating_add(before_ns, PLAYER_SCREENSHOT_TOAST_NS)
+        assert state.screenshot_toast_until_ns <= std.u64.saturating_add(after_ns, PLAYER_SCREENSHOT_TOAST_NS)
+        assert state.transport.live_status == "Screenshot saved: $expected"
+
+        // Relative screenshot dirs must resolve to a full path via initial_cwd fallback.
+        state.initial_cwd = std.path.OsPath.from_str("/home/zoe/Pictures")
+        player_show_screenshot_toast(mut state, std.path.OsPath.from_str("sub/clip.png"), 100u64)
+        assert state.screenshot_toast_path == "/home/zoe/Pictures/sub/clip.png"
+        assert state.screenshot_toast_until_ns == 5_000_000_100u64
+
+        // Absolute paths with ./ segments normalize cleanly even when Fs.resolve is unavailable.
+        player_show_screenshot_toast(mut state, std.path.OsPath.from_str("/shots/./sub/../clip.png"), 200u64)
+        assert state.screenshot_toast_path == "/shots/clip.png"
+
+        // Taking a screenshot while a modal (FileBrowser) covers the toast defers the 5s deadline.
+        state.overlays.open(.FileBrowser)
+        state.file_browser.open = true
+        state.pending_take_screenshot = true
+        player_extras_turn(mut runner, mut state)
+        assert !state.screenshot_toast_path.is_empty()
+        assert state.screenshot_toast_until_ns == 0u64
+
+        // Closing the modal arms the full 5-second deadline on the next turn.
+        state.file_browser.open = false
+        state.overlays.close(.FileBrowser)
+        let visible_ns = player_current_runner_ns(runner)
+        player_extras_turn(mut runner, mut state)
+        assert state.screenshot_toast_until_ns >= std.u64.saturating_add(visible_ns, PLAYER_SCREENSHOT_TOAST_NS)
+
+        // Opening an overlay after the toast appears pauses its deadline until dismissal.
+        state.overlays.open(.Menu)
+        player_extras_turn(mut runner, mut state)
+        assert state.screenshot_toast_until_ns == 0u64
+        state.overlays.close(.Menu)
+        let rearm_ns = player_current_runner_ns(runner)
+        player_extras_turn(mut runner, mut state)
+        assert !state.screenshot_toast_path.is_empty()
+        assert state.screenshot_toast_until_ns >= std.u64.saturating_add(rearm_ns, PLAYER_SCREENSHOT_TOAST_NS)
+    }
+
+    // Real filesystem symlinks resolve to the canonical destination path on disk.
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let temp = std.test.TempDir.with_prefix("bobine-toast-link")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let real_dir = temp.join("real")?
+        let link_dir = temp.join("link")?
+        std.sys.Fs.make_dir_all(real_dir)?
+        std.sys.Fs.symlink(real_dir, link_dir)?
+        let shot_path = "${real_dir}/shot.png"
+        std.sys.Fs.write(shot_path, [137u8, 80u8, 78u8, 71u8])?
+        let state = player_transport_test_state(false)
+        let aliased = std.path.OsPath.from_str("${link_dir}/./shot.png")
+        let resolved = player_resolve_toast_path(state, aliased)
+        let expected_real = std.sys.Fs.resolve(shot_path)?
+        assert resolved == expected_real
+    }
+}
+
+test "private screenshot toast waits for confirmation and stays empty on cancel" {
+    provide { ui.WindowHost, std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Live } {
+        std.sys.Fs.make_dir_all("/shots-private")?
+        let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+        defer runner.close()
+        let state = player_transport_test_state(false)
+        let _ = runner.next(mut state, player_declare_shell, player_draw_window, player_handle_msg)
+        toast_test_seed_frame(mut state)
+        state.private_mode = true
+        state.screenshot_dir = std.path.OsPath.from_str("/shots-private")
+
+        state.pending_take_screenshot = true
+        player_extras_turn(mut runner, mut state)
+        assert state.overlays.is_open(.ScreenshotDialog)
+        assert state.screenshot_toast_path.is_empty()
+        assert state.screenshot_toast_until_ns == 0u64
+
+        assert runner.send(mut state, .Main, .ScreenshotCancel, player_handle_msg)
+        assert !state.overlays.is_open(.ScreenshotDialog)
+        assert state.screenshot_toast_path.is_empty()
+        assert state.screenshot_toast_until_ns == 0u64
+
+        state.pending_take_screenshot = true
+        player_extras_turn(mut runner, mut state)
+        let target = state.screenshot_dialog_path.value.clone()
+        let before_ns = player_current_runner_ns(runner)
+        state.pending_screenshot_confirm = true
+        player_extras_turn(mut runner, mut state)
+        let after_ns = player_current_runner_ns(runner)
+
+        assert std.sys.Fs.exists(target)?
+        assert !state.overlays.is_open(.ScreenshotDialog)
+        assert state.screenshot_toast_path == target
+        assert state.screenshot_toast_until_ns >= std.u64.saturating_add(before_ns, PLAYER_SCREENSHOT_TOAST_NS)
+        assert state.screenshot_toast_until_ns <= std.u64.saturating_add(after_ns, PLAYER_SCREENSHOT_TOAST_NS)
+    }
+}
+
+test "screenshot toast expires on turn and clears on dismiss and shutdown" {
+    provide { ui.WindowHost, std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Live, bobine.mpris.MprisNull } {
+        let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+        defer runner.close()
+        let state = player_transport_test_state(false)
+        let _ = runner.next(mut state, player_declare_shell, player_draw_window, player_handle_msg)
+
+        let now_ns = player_current_runner_ns(runner)
+        state.screenshot_toast_path = "/shots/future.png"
+        state.screenshot_toast_until_ns = std.u64.saturating_add(now_ns, PLAYER_SCREENSHOT_TOAST_NS)
+        player_extras_turn(mut runner, mut state)
+        assert state.screenshot_toast_path == "/shots/future.png"
+
+        state.screenshot_toast_until_ns = now_ns
+        state.transport.needs_repaint = false
+        player_extras_turn(mut runner, mut state)
+        assert state.screenshot_toast_path.is_empty()
+        assert state.screenshot_toast_until_ns == 0u64
+        assert state.transport.needs_repaint
+
+        state.screenshot_toast_path = "/shots/dismiss.png"
+        state.screenshot_toast_until_ns = std.u64.saturating_add(now_ns, PLAYER_SCREENSHOT_TOAST_NS)
+        state.transport.needs_repaint = false
+        assert runner.send(mut state, .Main, .DismissScreenshotToast, player_handle_msg)
+        assert state.screenshot_toast_path.is_empty()
+        assert state.screenshot_toast_until_ns == 0u64
+        assert state.transport.needs_repaint
+
+        state.screenshot_toast_path = "/shots/shutdown.png"
+        state.screenshot_toast_until_ns = std.u64.saturating_add(now_ns, PLAYER_SCREENSHOT_TOAST_NS)
+        player_shutdown_extras(mut runner, mut state)
+        assert state.screenshot_toast_path.is_empty()
+        assert state.screenshot_toast_until_ns == 0u64
+    }
+}
+
+test "direct and deferred Escape dismiss screenshot toast before leaving fullscreen" {
+    provide { ui.WindowHost, std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Live } {
+        let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+        defer runner.close()
+        let state = player_transport_test_state(false)
+        let _ = runner.next(mut state, player_declare_shell, player_draw_window, player_handle_msg)
+
+        state.fullscreen = true
+        state.inspector_open = true
+        state.screenshot_toast_path = "/shots/direct.png"
+        state.screenshot_toast_until_ns = std.u64.MAX
+        assert runner.send(mut state, .Main, .Escape, player_handle_msg)
+        assert !state.inspector_open
+        assert state.screenshot_toast_path == "/shots/direct.png"
+        assert state.fullscreen
+
+        assert runner.send(mut state, .Main, .Escape, player_handle_msg)
+        assert state.screenshot_toast_path.is_empty()
+        assert state.screenshot_toast_until_ns == 0u64
+        assert state.fullscreen
+
+        assert runner.send(mut state, .Main, .Escape, player_handle_msg)
+        assert !state.fullscreen
+
+        // Dismissing the toast with Escape must preserve existing transport control focus.
+        state.transport.visible = true
+        let _ = runner.next(mut state, player_declare_shell, player_draw_window, player_handle_msg)
+        let play_id = player_transport_play_id()
+        assert runner.send(mut state, .Main, .FocusNode { id: play_id }, player_handle_msg)
+        let _ = runner.next(mut state, player_declare_shell, player_draw_window, player_handle_msg)
+        state.screenshot_toast_path = "/shots/keep-focus.png"
+        state.screenshot_toast_until_ns = std.u64.MAX
+        assert runner.send(mut state, .Main, .Escape, player_handle_msg)
+        assert state.screenshot_toast_path.is_empty()
+        let probe = player_transport_scene_probe(mut runner)
+        assert probe.2 == play_id
+    }
+
+    provide {
+        bobine.browser.DirReader.Memory(bobine.browser.MemoryDirTree { dirs: [] }),
+    } {
+        let state = player_transport_test_state(false)
+        state.fullscreen = true
+        state.screenshot_toast_path = "/shots/deferred.png"
+        state.screenshot_toast_until_ns = std.u64.MAX
+        state.pending_modal_ops = [.ModalEscape]
+
+        let probe_slot = std.sync.Shared.new_mutex<PlayerProbeSlot>(PlayerProbeSlot {})
+        defer std.sync.Shared.release_mutex<PlayerProbeSlot>(move probe_slot)
+        let probe_req_ch = std.sync.Channel.new<u8>(1u64)
+        defer std.sync.Channel.release<u8>(move probe_req_ch)
+
+        let res = player_step_modal_ops_core(
+            mut state,
+            probe_slot,
+            probe_req_ch,
+            0u64,
+            PlayerConfig {},
+            |move _| PlayerClipboardReply.Read { text: .None },
+            |mut _f, _x, _y, _e| 0u64,
+        )
+        assert state.screenshot_toast_path.is_empty()
+        assert state.screenshot_toast_until_ns == 0u64
+        assert state.fullscreen
+        assert !res.need_toggle_fullscreen
+
+        // Dismissing Shortcuts retargets replay to .Canvas before Escape hits the toast.
+        state.shortcuts_panel_open = true
+        state.shortcuts_committed_open = true
+        state.overlays.open(.Menu)
+        state.screenshot_toast_path = "/shots/canvas-nav.png"
+        state.screenshot_toast_until_ns = std.u64.MAX
+        state.pending_modal_ops = [.ShortcutsDismiss, .ShortcutsNav { op: .Escape }]
+        let res2 = player_step_modal_ops_core(
+            mut state,
+            probe_slot,
+            probe_req_ch,
+            0u64,
+            PlayerConfig {},
+            |move _| PlayerClipboardReply.Read { text: .None },
+            |mut _f, _x, _y, _e| 0u64,
+        )
+        assert state.screenshot_toast_path.is_empty()
+        assert state.screenshot_toast_until_ns == 0u64
+        assert state.fullscreen
+        assert !res2.need_toggle_fullscreen
+    }
+}

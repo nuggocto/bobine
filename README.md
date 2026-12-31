@@ -137,7 +137,9 @@ Press `.` to step forward and `,` to step backward one frame while paused
 starting audio). Take a PNG screenshot from the command palette; normal mode
 saves to a non-clobbering `bobine-<stem>-<HHMMSS>.png` path, while `--private`
 mode opens a confirmation dialog pre-filled with `bobine-screenshot-<HHMMSS>.png`
-and writes nothing until confirmed.
+and writes nothing until confirmed. After a save succeeds, a toast displays the
+resolved full file path without taking playback focus. It clears after 5 seconds,
+on **Dismiss**, or on `Esc` before leaving fullscreen.
 
 Interactive Linux runs expose an MPRIS2 D-Bus interface (`libdbus-1` via
 `dlopen`, advertising `CanRaise = false` and `SupportedUriSchemes = []`) for
@@ -159,7 +161,7 @@ album, artwork URL, and duration.
 - `Ctrl+O`: file browser; `Ctrl+K` or `Ctrl+P`: command palette
 - `Ctrl+,`: keyboard shortcuts editor
 - `Ctrl+Shift+T`: cycle theme; `Ctrl+Shift+M`: toggle reduced motion
-- `Esc`: dismiss the top overlay or inspector, then leave fullscreen
+- `Esc`: dismiss the top overlay, inspector, or screenshot toast, then leave fullscreen
 - `Q`: quit
 
 ## Documentation

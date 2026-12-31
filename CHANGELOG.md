@@ -1,7 +1,57 @@
 # Changelog
 
-All notable changes to Bobine are recorded here. Release versions follow the
-milestones in [PROJECT.md](PROJECT.md).
+All notable changes to Bobine are recorded here.
+
+## `0.0.4` — 2026-12-31
+
+### Added
+
+- Play queues, versioned `.bobine-playlist` loading and saving, MKV/MP4
+  chapters, file-identity-verified resume prompts, playback history, and
+  confirmation dialogs for forgetting files, clearing history, and saving
+  playlists in `--private` mode.
+- Streaming pure-Blood WAV/RF64 and FLAC demuxers and decoders for audio-only
+  playback without FFmpeg.
+- MP3, Ogg Vorbis, Ogg Opus (`pre_skip` and EOS discard padding), AVI
+  (MJPEG/PCM), WebM (VP9, AV1 via `libdav1d`, Opus via `libopus`), HEVC, and
+  pure-Blood FFV1+PCM support.
+- Compact music mode with bounded embedded cover art (up to 512 px), forward
+  and backward frame stepping (`.` / `,`), live Pipeline Inspector HUD, and
+  Linux MPRIS2 D-Bus controls (`libdbus-1` via `dlopen`) with strict
+  `--private` metadata redaction.
+- Non-clobbering PNG screenshot capture with a confirmation dialog in
+  `--private` mode and a saved-screenshot toast showing the resolved full path,
+  auto-dismissing after 5 seconds or immediately on **Dismiss** or `Esc`
+  before leaving fullscreen.
+- Fault-injection tests for `ENOSPC`, partial/interrupted atomic saves, deleted
+  queue items, replaced files, persistent SQLite write failures, and
+  write-audited `--private` runs.
+
+### Fixed
+
+- Widened the silent-playback track-switch window in
+  `pipeline/player/player_lossless_v4_tests.blood` and set `BLOOD_JOBS=2` in
+  `.github/workflows/ci.yml` and `packaging/nix/package.nix` to stop
+  oversubscribed CI runners from starving real-time audio/video sync tests.
+- Consolidated inspector and screenshot-toast `Escape` dismissal across direct
+  and deferred modal paths (`player_dismiss_top_hud`).
+
+## `0.0.3` — 2026-12-30
+
+### Added
+
+- TOML preferences (`prefs.toml`), SQLite storage (`bobine.sqlite`), custom TOML
+  themes with contrast checks, series folder language memory, and `--private`
+  playback with an in-memory store.
+- Pure-Blood SRT, WebVTT, and embedded ASS subtitles with dual rendering,
+  per-track saved delays, sidecar discovery, and bitmap PGS/VobSub detection.
+- Dialogue search panel (`D`), line replay (`R`), loop-twice, A-B repeat,
+  pause-at-cue-end, plain-text copy, and bookmarks.
+
+### Changed
+
+- Upgraded Blood toolchain and locked packages to `0.0.28`, adopting wheel
+  input, `LengthLimit`, and `bsqlite` updates.
 
 ## `0.0.2` (pre-release) — 2026-12-30
 
