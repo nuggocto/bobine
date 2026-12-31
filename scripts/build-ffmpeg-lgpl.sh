@@ -89,7 +89,7 @@ audit_config_mak() {
     [[ "$(abspath "$config_prefix")" == "$expected_prefix" ]] ||
         die "$config_mak PREFIX is $config_prefix, expected $expected_prefix"
 
-    for component in AVCODEC AVUTIL; do
+    for component in AVCODEC AVUTIL VAAPI; do
         grep -Eq "^[[:space:]]*CONFIG_${component}=yes[[:space:]]*$" "$config_mak" ||
             die "$config_mak does not set CONFIG_${component}=yes"
     done
@@ -111,15 +111,27 @@ audit_config_mak() {
 }
 
 audit_external_needed() {
-    local avcodec_path="$1"
+    local host_lib_path="$1"
     local ext_soname="$2"
-    local allowed_ext="libc libm libpthread libdl libgcc_s ld-linux-x86-64"
+    local visited="${3:- }"
+    local is_transitive="${4:-0}"
+    local allowed_ext="libc libm libpthread libdl libgcc_s ld-linux-x86-64 libva libdrm"
+    if (( is_transitive )); then
+        allowed_ext="libc libm libpthread libdl libgcc_s ld-linux-x86-64"
+    fi
     local ext_path=""
     local line
     local needed
     local base
     local needed_entries
     local needed_count=0
+    local children=()
+    local child
+
+    case "$visited" in
+        *" $ext_soname "*) return 0 ;;
+    esac
+    visited="${visited}${ext_soname} "
 
     # Resolve the linked external shared object and confirm it has zero GPL deps.
     if command -v ldd >/dev/null 2>&1; then
@@ -130,11 +142,11 @@ audit_external_needed() {
                     break
                 fi
             fi
-        done < <(ldd "$avcodec_path" 2>/dev/null || true)
+        done < <(ldd "$host_lib_path" 2>/dev/null || true)
     fi
 
     if [[ -z "$ext_path" || "$ext_path" == "not" || ! -e "$ext_path" ]]; then
-        die "could not resolve linked $ext_soname from $avcodec_path for audit"
+        die "could not resolve linked $ext_soname from $host_lib_path for audit"
     fi
 
     needed_entries="$(readelf -d "$ext_path")" || die "readelf failed for $ext_path"
@@ -155,9 +167,15 @@ audit_external_needed() {
             *" $base "*) ;;
             *) die "$ext_soname links a disallowed library: $needed" ;;
         esac
+        if [[ "$is_transitive" -eq 0 && "$base" == "libdrm" ]]; then
+            children+=("$needed")
+        fi
     done <<< "$needed_entries"
 
     (( needed_count > 0 )) || die "$ext_soname has no parsed NEEDED entries"
+    for child in "${children[@]}"; do
+        audit_external_needed "$ext_path" "$child" "$visited" 1
+    done
 }
 
 audit_install() {
@@ -165,14 +183,14 @@ audit_install() {
     local config_mak="$2"
     local libdir="$target_prefix/lib"
     local pc_dir="$libdir/pkgconfig"
-    local allowed="libavutil libdav1d libopus libc libm libpthread libdl"
+    local allowed="libavutil libdav1d libopus libva libva-drm libdrm libc libm libpthread libdl"
     local lib
     local lib_path
     local needed_entries
     local needed_count
     local has_libavutil
-    local dav1d_needed
-    local opus_needed
+    local ext_to_audit
+    local ext_soname
     local line
     local needed
     local base
@@ -194,8 +212,7 @@ audit_install() {
         needed_entries="$(readelf -d "$lib_path")" || die "readelf failed for $lib_path"
         needed_count=0
         has_libavutil=0
-        dav1d_needed=""
-        opus_needed=""
+        ext_to_audit=()
         while IFS= read -r line; do
             [[ "$line" == *"(NEEDED)"* ]] || continue
             if [[ "$line" =~ \(NEEDED\).*Shared[[:space:]]+library:[[:space:]]+\[(.+)\] ]]; then
@@ -212,11 +229,11 @@ audit_install() {
             if [[ -z "$base" || "$base" == "$needed" ]]; then
                 die "$lib links an unexpected library entry: $needed"
             fi
-            if [[ "$base" == "libdav1d" ]]; then
-                dav1d_needed="$needed"
-            elif [[ "$base" == "libopus" ]]; then
-                opus_needed="$needed"
-            fi
+            case "$base" in
+                libdav1d | libopus | libva | libva-drm | libdrm)
+                    ext_to_audit+=("$needed")
+                    ;;
+            esac
             case " $allowed " in
                 *" $base "*) ;;
                 *) die "$lib links a disallowed library: $needed" ;;
@@ -227,12 +244,9 @@ audit_install() {
         if [[ "$lib" == "libavcodec.so" && "$has_libavutil" -ne 1 ]]; then
             die "$lib does not list libavutil.so* in its NEEDED entries"
         fi
-        if [[ "$lib" == "libavcodec.so" && -n "$dav1d_needed" ]]; then
-            audit_external_needed "$lib_path" "$dav1d_needed"
-        fi
-        if [[ "$lib" == "libavcodec.so" && -n "$opus_needed" ]]; then
-            audit_external_needed "$lib_path" "$opus_needed"
-        fi
+        for ext_soname in "${ext_to_audit[@]}"; do
+            audit_external_needed "$lib_path" "$ext_soname"
+        done
     done
 
     for lib in libavcodec libavutil; do
@@ -387,7 +401,9 @@ configure_args=(
     --enable-avutil
     --enable-libdav1d
     --enable-libopus
-    "--enable-decoder=h264,hevc,vp9,libdav1d,mjpeg,aac,mp3,mp3float,vorbis,libopus"
+    --enable-vaapi
+    "--enable-hwaccel=h264_vaapi,hevc_vaapi,vp9_vaapi,av1_vaapi,mjpeg_vaapi"
+    "--enable-decoder=h264,hevc,vp9,av1,libdav1d,mjpeg,aac,mp3,mp3float,vorbis,libopus"
     "--enable-parser=h264,hevc,vp9,av1,mjpeg,aac,mpegaudio,vorbis,opus"
     "--enable-bsf=h264_mp4toannexb,hevc_mp4toannexb,aac_adtstoasc"
     --enable-pic

@@ -136,3 +136,70 @@ test "decode-check reports exact frame counts for Opus, MP3, Vorbis, and 5ms Opu
         }
     }
 }
+
+test "parse_cli parses --hwdec auto|vaapi|off and rejects invalid or misplaced values" {
+    provide { std.sys.Stdio.Null } {
+        let def = parse_cli(cli_args(["film.mkv"])) ?? CliOptions {}
+        assert def.hwdec is .Off
+
+        let auto_opt = parse_cli(cli_args(["film.mkv", "--hwdec", "auto"])) ?? CliOptions {}
+        assert auto_opt.hwdec is .Auto
+
+        let vaapi_opt = parse_cli(cli_args(["film.mkv", "--hwdec", "vaapi"])) ?? CliOptions {}
+        assert vaapi_opt.hwdec is .Vaapi
+
+        let off_opt = parse_cli(cli_args(["--decode-check", "film.mkv", "--hwdec", "off"])) ?? CliOptions {}
+        assert off_opt.mode is .DecodeCheck
+        assert off_opt.hwdec is .Off
+
+        assert parse_cli(cli_args(["film.mkv", "--hwdec"])).is_none()
+        assert parse_cli(cli_args(["film.mkv", "--hwdec", "cuda"])).is_none()
+        assert parse_cli(cli_args(["--pattern-check", "--hwdec", "off"])).is_none()
+    }
+}
+
+test "decode-check prints hwdec and pix_fmt for software and VA-API" {
+    provide {
+        std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture, bobine.codec.FfmpegRaw,
+    } {
+        let env_dir: str = match (try std.os.env("BOBINE_FFMPEG_LIB_DIR")) {
+            .Ok(v) => v
+            .Err(_) => ""
+        }
+        if env_dir.len() == 0u64 {
+            assert env_dir.len() == 0u64
+        } else {
+            let h264 = std.path.OsPath.from_str("fixtures/reference-h264-aac.mkv")
+            std.sys.Stdio.Capture.clear_stdout()
+            std.sys.Stdio.Capture.clear_stderr()
+            assert run_decode_check(h264, env_dir, .Off) == 0u8
+            let sw_out = std.sys.Stdio.Capture.stdout_text()?
+            assert sw_out.contains("hwdec=software")
+            assert sw_out.contains("pix_fmt=yuv420p")
+
+            std.sys.Stdio.Capture.clear_stdout()
+            std.sys.Stdio.Capture.clear_stderr()
+            let vaapi_ok: bool = run_decode_check(h264, env_dir, .Vaapi) == 0u8
+
+            std.sys.Stdio.Capture.clear_stdout()
+            std.sys.Stdio.Capture.clear_stderr()
+            assert run_decode_check(h264, env_dir, .Auto) == 0u8
+            let auto_out = std.sys.Stdio.Capture.stdout_text()?
+            if vaapi_ok {
+                assert auto_out.contains("hwdec=vaapi")
+                assert auto_out.contains("pix_fmt=nv12")
+            } else {
+                assert auto_out.contains("hwdec=software")
+                assert auto_out.contains("pix_fmt=yuv420p")
+            }
+
+            let flac = std.path.OsPath.from_str("fixtures/reference-16bit-stereo.flac")
+            std.sys.Stdio.Capture.clear_stdout()
+            std.sys.Stdio.Capture.clear_stderr()
+            assert run_decode_check(flac, env_dir, .Auto) == 0u8
+            let flac_out = std.sys.Stdio.Capture.stdout_text()?
+            assert !flac_out.contains("hwdec=")
+            assert !flac_out.contains("pix_fmt=")
+        }
+    }
+}

@@ -1,0 +1,244 @@
+namespace bobine.video
+
+@derive(Copy, Eq)
+pub struct Nv12Layout {
+    pub width: u64
+    pub height: u64
+    pub y_stride: u64
+    pub uv_stride: u64
+    pub matrix: ColorMatrix = .Bt709
+    pub range: ColorRange = .Limited
+    pub chroma: ChromaLocation = .Left
+}
+
+pub fn tight_nv12_layout(
+    width: u64,
+    height: u64,
+    matrix: ColorMatrix,
+    range: ColorRange,
+    chroma: ChromaLocation,
+) -> Nv12Layout fails { YuvError } {
+    if width == 0u64 || width > MAX_VIDEO_DIM || height == 0u64 || height > MAX_VIDEO_DIM {
+        fail .InvalidDimensions
+    }
+    let cw: u64 = (width + 1u64) / 2u64
+    Nv12Layout {
+        width,
+        height,
+        y_stride: width,
+        uv_stride: cw * 2u64,
+        matrix,
+        range,
+        chroma,
+    }
+}
+
+pub fn validate_nv12_planes(
+    layout: Nv12Layout,
+    y: [u8],
+    uv: [u8],
+    dst_rgba: [u8],
+) fails { YuvError } {
+    if layout.width == 0u64
+        || layout.width > MAX_VIDEO_DIM
+        || layout.height == 0u64
+        || layout.height > MAX_VIDEO_DIM
+    {
+        fail .InvalidDimensions
+    }
+    let cw: u64 = (layout.width + 1u64) / 2u64
+    let ch: u64 = (layout.height + 1u64) / 2u64
+    let uv_row_len: u64 = cw * 2u64
+    if layout.y_stride < layout.width || layout.uv_stride < uv_row_len {
+        fail .InvalidStride
+    }
+    if !plane_fits(y.len(), layout.height, layout.y_stride, layout.width) {
+        fail .BufferTooSmall
+    }
+    if !plane_fits(uv.len(), ch, layout.uv_stride, uv_row_len) {
+        fail .BufferTooSmall
+    }
+    if dst_rgba.len() < layout.width * layout.height * 4u64 {
+        fail .BufferTooSmall
+    }
+}
+
+// comp is 0 for U and 1 for V within each interleaved UV pair.
+@inline
+priv fn vert_sample_nv12(uv: [u8], row_a: u64, row_b: u64, cx: u64, comp: u64) -> u32 {
+    let off: u64 = cx * 2u64 + comp
+    let a: u32 = uv[row_a + off].to_u32()
+    let b: u32 = uv[row_b + off].to_u32()
+    (3u32 * a + b + 2u32) / 4u32
+}
+
+priv fn sample_chroma_nv12(
+    uv: [u8],
+    row_a: u64,
+    row_b: u64,
+    cw: u64,
+    px: u64,
+    comp: u64,
+    chroma: ChromaLocation,
+) -> u32 {
+    let cx: u64 = px / 2u64
+    if chroma is .Left {
+        if px % 2u64 == 0u64 {
+            return vert_sample_nv12(uv, row_a, row_b, cx, comp)
+        }
+        let next: u64 = std.num.min(cx + 1u64, cw - 1u64)
+        return (
+            vert_sample_nv12(uv, row_a, row_b, cx, comp)
+                + vert_sample_nv12(uv, row_a, row_b, next, comp)
+                + 1u32
+        ) / 2u32
+    }
+    if px == 0u64 {
+        return vert_sample_nv12(uv, row_a, row_b, 0u64, comp)
+    }
+    if px % 2u64 == 0u64 {
+        let prev: u64 = cx - 1u64
+        return (
+            3u32 * vert_sample_nv12(uv, row_a, row_b, cx, comp)
+                + vert_sample_nv12(uv, row_a, row_b, prev, comp)
+                + 2u32
+        ) / 4u32
+    }
+    let next: u64 = std.num.min(cx + 1u64, cw - 1u64)
+    (
+        3u32 * vert_sample_nv12(uv, row_a, row_b, cx, comp)
+            + vert_sample_nv12(uv, row_a, row_b, next, comp)
+            + 2u32
+    ) / 4u32
+}
+
+priv fn nv12_to_rgba8_scalar(
+    layout: Nv12Layout,
+    y: [u8],
+    uv: [u8],
+    mut dst_rgba: [u8],
+) fails { YuvError } {
+    validate_nv12_planes(layout, y, uv, dst_rgba)?
+    let coeff = color_coefficients(layout.matrix, layout.range)
+    let cw: u64 = (layout.width + 1u64) / 2u64
+    let ch: u64 = (layout.height + 1u64) / 2u64
+
+    for py in 0..layout.height {
+        let (cy_a, cy_b) = chroma_row_pair(py, ch)
+        let uv_row_a: u64 = cy_a * layout.uv_stride
+        let uv_row_b: u64 = cy_b * layout.uv_stride
+        let y_row: u64 = py * layout.y_stride
+        let dst_row: u64 = py * layout.width * 4u64
+
+        for px in 0..layout.width {
+            let y_val: u32 = y[y_row + px].to_u32()
+            let u_val: u32 = sample_chroma_nv12(uv, uv_row_a, uv_row_b, cw, px, 0u64, layout.chroma)
+            let v_val: u32 = sample_chroma_nv12(uv, uv_row_a, uv_row_b, cw, px, 1u64, layout.chroma)
+            store_pixel_scalar(mut dst_rgba, dst_row + px * 4u64, y_val, u_val, v_val, coeff)
+        }
+    }
+}
+
+pub fn nv12_to_rgba8_simd(
+    layout: Nv12Layout,
+    y: [u8],
+    uv: [u8],
+    mut dst_rgba: [u8],
+) fails { YuvError } {
+    validate_nv12_planes(layout, y, uv, dst_rgba)?
+    let coeff = color_coefficients(layout.matrix, layout.range)
+    let simd_const = yuv_simd_constants(coeff)
+    let cw: u64 = (layout.width + 1u64) / 2u64
+    let ch: u64 = (layout.height + 1u64) / 2u64
+
+    for py in 0..layout.height {
+        let (cy_a, cy_b) = chroma_row_pair(py, ch)
+        let uv_row_a: u64 = cy_a * layout.uv_stride
+        let uv_row_b: u64 = cy_b * layout.uv_stride
+        let y_row: u64 = py * layout.y_stride
+        let dst_row: u64 = py * layout.width * 4u64
+        let px: u64 = 0u64
+
+        if layout.chroma is .Left {
+            while px + 8u64 <= layout.width && (px / 2u64) + 4u64 < cw {
+                let cx: u64 = px / 2u64
+                let u_vec = left_chroma_octet(
+                    vert_sample_nv12(uv, uv_row_a, uv_row_b, cx, 0u64),
+                    vert_sample_nv12(uv, uv_row_a, uv_row_b, cx + 1u64, 0u64),
+                    vert_sample_nv12(uv, uv_row_a, uv_row_b, cx + 2u64, 0u64),
+                    vert_sample_nv12(uv, uv_row_a, uv_row_b, cx + 3u64, 0u64),
+                    vert_sample_nv12(uv, uv_row_a, uv_row_b, cx + 4u64, 0u64),
+                )
+                let v_vec = left_chroma_octet(
+                    vert_sample_nv12(uv, uv_row_a, uv_row_b, cx, 1u64),
+                    vert_sample_nv12(uv, uv_row_a, uv_row_b, cx + 1u64, 1u64),
+                    vert_sample_nv12(uv, uv_row_a, uv_row_b, cx + 2u64, 1u64),
+                    vert_sample_nv12(uv, uv_row_a, uv_row_b, cx + 3u64, 1u64),
+                    vert_sample_nv12(uv, uv_row_a, uv_row_b, cx + 4u64, 1u64),
+                )
+                simd_convert_store_8(
+                    mut dst_rgba,
+                    dst_row + px * 4u64,
+                    load_y8_f32(y, y_row + px),
+                    u_vec,
+                    v_vec,
+                    simd_const,
+                )
+                px += 8u64
+            }
+        } else {
+            while px < 2u64 && px < layout.width {
+                let y_val: u32 = y[y_row + px].to_u32()
+                let u_val: u32 = sample_chroma_nv12(uv, uv_row_a, uv_row_b, cw, px, 0u64, layout.chroma)
+                let v_val: u32 = sample_chroma_nv12(uv, uv_row_a, uv_row_b, cw, px, 1u64, layout.chroma)
+                store_pixel_scalar(mut dst_rgba, dst_row + px * 4u64, y_val, u_val, v_val, coeff)
+                px += 1u64
+            }
+            while px + 8u64 <= layout.width && (px / 2u64) + 4u64 < cw {
+                let cx: u64 = px / 2u64
+                let u_vec = center_chroma_octet(
+                    vert_sample_nv12(uv, uv_row_a, uv_row_b, cx - 1u64, 0u64),
+                    vert_sample_nv12(uv, uv_row_a, uv_row_b, cx, 0u64),
+                    vert_sample_nv12(uv, uv_row_a, uv_row_b, cx + 1u64, 0u64),
+                    vert_sample_nv12(uv, uv_row_a, uv_row_b, cx + 2u64, 0u64),
+                    vert_sample_nv12(uv, uv_row_a, uv_row_b, cx + 3u64, 0u64),
+                    vert_sample_nv12(uv, uv_row_a, uv_row_b, cx + 4u64, 0u64),
+                )
+                let v_vec = center_chroma_octet(
+                    vert_sample_nv12(uv, uv_row_a, uv_row_b, cx - 1u64, 1u64),
+                    vert_sample_nv12(uv, uv_row_a, uv_row_b, cx, 1u64),
+                    vert_sample_nv12(uv, uv_row_a, uv_row_b, cx + 1u64, 1u64),
+                    vert_sample_nv12(uv, uv_row_a, uv_row_b, cx + 2u64, 1u64),
+                    vert_sample_nv12(uv, uv_row_a, uv_row_b, cx + 3u64, 1u64),
+                    vert_sample_nv12(uv, uv_row_a, uv_row_b, cx + 4u64, 1u64),
+                )
+                simd_convert_store_8(
+                    mut dst_rgba,
+                    dst_row + px * 4u64,
+                    load_y8_f32(y, y_row + px),
+                    u_vec,
+                    v_vec,
+                    simd_const,
+                )
+                px += 8u64
+            }
+        }
+
+        while px < layout.width {
+            let y_val: u32 = y[y_row + px].to_u32()
+            let u_val: u32 = sample_chroma_nv12(uv, uv_row_a, uv_row_b, cw, px, 0u64, layout.chroma)
+            let v_val: u32 = sample_chroma_nv12(uv, uv_row_a, uv_row_b, cw, px, 1u64, layout.chroma)
+            store_pixel_scalar(mut dst_rgba, dst_row + px * 4u64, y_val, u_val, v_val, coeff)
+            px += 1u64
+        }
+    }
+}
+
+pub fn nv12_to_rgba8(
+    layout: Nv12Layout,
+    y: [u8],
+    uv: [u8],
+    mut dst_rgba: [u8],
+) fails { YuvError } {
+    nv12_to_rgba8_simd(layout, y, uv, mut dst_rgba)?
+}

@@ -84,22 +84,104 @@ priv fn player_video_convert_rotated_strip(
             .Err(err) => return .Err(err)
         }
         let row_view: [u8] = row_rgba.view_of()
-        let px: u64 = 0u64
-        while px < w {
-            let (dx, dy): (u64, u64) = match rotation {
-                .Deg0 => (px, py)
-                .Deg90 => (h - 1u64 - py, px)
-                .Deg180 => (w - 1u64 - px, h - 1u64 - py)
-                .Deg270 => (py, w - 1u64 - px)
-            }
-            let src_off: u64 = px * 4u64
-            let dst_off: u64 = (dy * out_w + dx) * 4u64
-            dst_rgba[dst_off] = row_view[src_off]
-            dst_rgba[dst_off + 1u64] = row_view[src_off + 1u64]
-            dst_rgba[dst_off + 2u64] = row_view[src_off + 2u64]
-            dst_rgba[dst_off + 3u64] = row_view[src_off + 3u64]
-            px += 1u64
+        player_write_rotated_row(row_view, py, w, h, out_w, rotation, mut dst_rgba)
+        py += 1u64
+    }
+    .Ok(())
+}
+
+priv fn player_write_rotated_row(
+    row_view: [u8],
+    py: u64,
+    w: u64,
+    h: u64,
+    out_w: u64,
+    rotation: bobine.Rotation,
+    mut dst_rgba: [u8],
+) {
+    let px: u64 = 0u64
+    while px < w {
+        let (dx, dy): (u64, u64) = match rotation {
+            .Deg0 => (px, py)
+            .Deg90 => (h - 1u64 - py, px)
+            .Deg180 => (w - 1u64 - px, h - 1u64 - py)
+            .Deg270 => (py, w - 1u64 - px)
         }
+        let src_off: u64 = px * 4u64
+        let dst_off: u64 = (dy * out_w + dx) * 4u64
+        dst_rgba[dst_off] = row_view[src_off]
+        dst_rgba[dst_off + 1u64] = row_view[src_off + 1u64]
+        dst_rgba[dst_off + 2u64] = row_view[src_off + 2u64]
+        dst_rgba[dst_off + 3u64] = row_view[src_off + 3u64]
+        px += 1u64
+    }
+}
+
+/// Converts one NV12 luma row at a time so rotated high-resolution frames need only row scratch.
+priv fn player_video_convert_rotated_strip_nv12(
+    layout: bobine.video.Nv12Layout,
+    y: [u8],
+    uv: [u8],
+    rotation: bobine.Rotation,
+    mut chroma_uv: Vec<u8>,
+    mut row_rgba: Vec<u8>,
+    mut dst_rgba: [u8],
+) -> Result<(), bobine.video.YuvError> {
+    let w: u64 = layout.width
+    let h: u64 = layout.height
+    if w == 0u64 || h == 0u64 {
+        return .Err(.InvalidDimensions)
+    }
+    let cw: u64 = (w + 1u64) / 2u64
+    let ch: u64 = (h + 1u64) / 2u64
+    let uv_row_len: u64 = cw * 2u64
+    let rgba_len: u64 = w * h * 4u64
+    if dst_rgba.len() < rgba_len {
+        return .Err(.BufferTooSmall)
+    }
+    let row_len: u64 = w * 4u64
+    chroma_uv.resize_u8(uv_row_len, 0u8)
+    row_rgba.resize_u8(row_len, 0u8)
+    let out_w: u64 = match rotation {
+        .Deg90 | .Deg270 => h
+        .Deg0 | .Deg180 => w
+    }
+    let py: u64 = 0u64
+    while py < h {
+        let (ca, cb) = player_video_chroma_pair(py, ch)
+        let uv_a: u64 = ca * layout.uv_stride
+        let uv_b: u64 = cb * layout.uv_stride
+        let i: u64 = 0u64
+        while i < uv_row_len {
+            let a_val: u32 = uv[uv_a + i].to_u32()
+            let b_val: u32 = uv[uv_b + i].to_u32()
+            chroma_uv[i] = ((3u32 * a_val + b_val + 2u32) / 4u32).to_u8()
+            i += 1u64
+        }
+        let row_layout = bobine.video.Nv12Layout {
+            width: w
+            height: 1u64
+            y_stride: w
+            uv_stride: uv_row_len
+            matrix: layout.matrix
+            range: layout.range
+            chroma: layout.chroma
+        }
+        let y_off: u64 = py * layout.y_stride
+        let y_row: [u8] = y[y_off..y_off + w]
+        let convert: Result<(), bobine.video.YuvError> =
+            try bobine.video.nv12_to_rgba8(
+                row_layout,
+                y_row,
+                chroma_uv.view_of(),
+                mut row_rgba.slice_mut(0u64, row_len),
+            )
+        match convert {
+            .Ok(_) => ()
+            .Err(err) => return .Err(err)
+        }
+        let row_view: [u8] = row_rgba.view_of()
+        player_write_rotated_row(row_view, py, w, h, out_w, rotation, mut dst_rgba)
         py += 1u64
     }
     .Ok(())

@@ -457,7 +457,7 @@ never runs a storage query during playback. See
 - `.github/workflows/ci.yml`: Linux x86_64 check, lint, build, pattern check,
   headless tests and playback checks, shellcheck, desktop entry validation, and
   offline `nix build` audit.
-- `docs/decisions/`: accepted architecture decision records (`0001`–`0020`).
+- `docs/decisions/`: accepted architecture decision records (`0001`–`0021`).
 - `media/image_ops.blood`: bounded cover art decoding/resizing (up to 512 px) and
   non-clobbering PNG screenshot encoding/saving via `pkg/image`.
 - `mpris/`: minimal `libdbus-1` `dlopen` adapter (`MprisDbusRaw`), redacted
@@ -474,7 +474,7 @@ never runs a storage query during playback. See
   identity, persistent SQLite write failures), write-audited `--private` runs,
   MPRIS2 metadata/redaction/bounds/sync, deferred cover art upload, VFR backward
   frame stepping, PNG screenshot round-trips, saved-toast trigger/expiry/escape
-  paths, and inspector snapshot tests (1,475 total tests across the repository).
+  paths, and inspector snapshot tests (1,490 total tests across the repository).
 
 ## Diagnostic commands
 
@@ -496,15 +496,20 @@ Run from the repository root after `blood build`:
   resampling, bounded queues, and corrupt-packet recovery.
 - `./bobine --probe-mkv <path>`: validates raw-byte file opening, Matroska
   headers, tracks, cues, and `seek_to(0)`.
-- `./bobine --decode-check <media-file> [--ffmpeg-lib-dir DIR]`: audits
-  the pinned LGPL FFmpeg libraries when needed and decodes all video and audio
-  frames to EOF (pure-Blood FFV1/PCM/FLAC/WAV files require no FFmpeg).
+- `./bobine --decode-check <media-file> [--ffmpeg-lib-dir DIR] [--hwdec auto|vaapi|off]`: audits
+  the pinned LGPL FFmpeg libraries when needed, decodes all video and audio
+  frames to EOF (converting NV12 frames when VA-API is active), defaults to
+  `--hwdec off` (opt in with `--hwdec auto|vaapi`), and for video files prints
+  `hwdec=vaapi|software` and `pix_fmt=nv12|yuv420p` (pure-Blood
+  FFV1/PCM/FLAC/WAV files require no FFmpeg).
 - `./bobine [options] [--] [<media-file> ...]`: opens one or more local media
   files (MKV, WebM, MP4, AVI, WAV, FLAC, MP3, Ogg Vorbis, Ogg Opus) into the
   play queue, or launches bare into the file browser. Pure-Blood WAV, FLAC, and
   Matroska FFV1+PCM files do not require `BOBINE_FFMPEG_LIB_DIR`. Supports
   `--playlist PATH` (versioned `.bobine-playlist`), `--no-resume`,
-  `--auto-advance`, `--device`, `--ffmpeg-lib-dir`, `--volume`, `--mute`,
+  `--auto-advance`, `--device`, `--ffmpeg-lib-dir`, `--hwdec auto|vaapi|off`
+  (defaults to `off`; `auto` and `vaapi` opt into VA-API),
+  `--volume`, `--mute`,
   `--theme dark|light|high-contrast`, `--theme-file PATH`, `--config-dir DIR`,
   `--private`, `--reduced-motion`, `--headless`, `--report`, and scripted
   playback/seek/pause/speed/audio-track/second-open flags (`--` terminates

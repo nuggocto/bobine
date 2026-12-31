@@ -126,6 +126,8 @@ priv struct DecodeCheckVideoStats {
     edit_start_ns: Option<i64> = .None
     edit_end_ns: Option<i64> = .None
     packet_durations: Vec<DecodeCheckPacketDuration> = []
+    hwdec_active: bool = false
+    pix_fmt: bobine.codec.PixelFormat = .Yuv420p
 }
 
 @derive(Copy)
@@ -140,6 +142,7 @@ priv fn decode_check_receive_video(
     mut y: Vec<u8>,
     mut u: Vec<u8>,
     mut v: Vec<u8>,
+    mut rgba: Vec<u8>,
     mut stats: DecodeCheckVideoStats,
 ) -> Result<(), bobine.codec.DecoderError> needs { bobine.codec.VideoDecoder } {
     let running: bool = true
@@ -149,6 +152,21 @@ priv fn decode_check_receive_video(
             try bobine.codec.VideoDecoder.receive(mut y, mut u, mut v)
         match outcome {
             .Ok(.Frame { value: info }) => {
+                stats.hwdec_active = info.hwdec_active
+                stats.pix_fmt = info.pix_fmt
+                if info.pix_fmt is .Nv12 {
+                    let conv = decode_check_convert_nv12(
+                        info,
+                        y.view_of(),
+                        u.view_of(),
+                        mut rgba,
+                    )
+                    if conv is .Err(err) {
+                        failure = .Some(err)
+                        running = false
+                        continue
+                    }
+                }
                 let pts_opt = info.pts_ns
                 let duration_opt: Option<u64> =
                     decode_check_take_video_duration(mut stats, pts_opt)
@@ -251,6 +269,7 @@ priv fn decode_check_send_video(
     mut y: Vec<u8>,
     mut u: Vec<u8>,
     mut v: Vec<u8>,
+    mut rgba: Vec<u8>,
     mut stats: DecodeCheckVideoStats,
 ) -> Result<(), bobine.codec.DecoderError> needs { bobine.codec.VideoDecoder } {
     let accepted: bool = false
@@ -266,7 +285,7 @@ priv fn decode_check_send_video(
             }
             .Ok(.NeedOutput) => {
                 let drained: Result<(), bobine.codec.DecoderError> =
-                    decode_check_receive_video(mut y, mut u, mut v, mut stats)
+                    decode_check_receive_video(mut y, mut u, mut v, mut rgba, mut stats)
                 match drained {
                     .Ok(()) => {}
                     .Err(err) => {
@@ -288,7 +307,7 @@ priv fn decode_check_send_video(
         return .Err(err)
     }
     if accepted {
-        return decode_check_receive_video(mut y, mut u, mut v, mut stats)
+        return decode_check_receive_video(mut y, mut u, mut v, mut rgba, mut stats)
     }
     .Ok(())
 }
@@ -297,6 +316,7 @@ priv fn decode_check_drain_video(
     mut y: Vec<u8>,
     mut u: Vec<u8>,
     mut v: Vec<u8>,
+    mut rgba: Vec<u8>,
     mut stats: DecodeCheckVideoStats,
 ) -> Result<(), bobine.codec.DecoderError> needs { bobine.codec.VideoDecoder } {
     let drained: Result<(), bobine.codec.DecoderError> = try bobine.codec.VideoDecoder.drain()
@@ -308,7 +328,7 @@ priv fn decode_check_drain_video(
             let rounds: u64 = 0u64
             while running && rounds < 1024u64 {
                 let step: Result<(), bobine.codec.DecoderError> =
-                    decode_check_receive_video(mut y, mut u, mut v, mut stats)
+                    decode_check_receive_video(mut y, mut u, mut v, mut rgba, mut stats)
                 match step {
                     .Err(err) => {
                         failure = .Some(err)
@@ -457,59 +477,6 @@ priv fn decode_check_drain_audio(
     }
 }
 
-priv fn decode_check_find_configs(
-    tracks: [bobine.demux.TrackInfo],
-    video_track_number: Option<u64>,
-    audio_track_number: Option<u64>,
-    ffmpeg_lib_dir: str,
-) -> (Option<bobine.codec.VideoDecoderConfig>, Option<(u64, bobine.codec.AudioDecoderConfig, u64)>, Option<i64>, Option<i64>) {
-    let video_cfg: Option<bobine.codec.VideoDecoderConfig> = .None
-    let audio_entry: Option<(u64, bobine.codec.AudioDecoderConfig, u64)> = .None
-    let video_edit_start_ns: Option<i64> = .None
-    let video_edit_end_ns: Option<i64> = .None
-    for track in tracks {
-        if video_track_number is .Some(vnum) && track.track_number == vnum && track.kind is .Video {
-            let vcodec = decode_check_video_codec(track)
-            if !(vcodec is .Unknown) && track.video is .Some(info) {
-                video_edit_start_ns = info.edit_start_ns
-                video_edit_end_ns = info.edit_end_ns
-                video_cfg = .Some(bobine.codec.VideoDecoderConfig {
-                    codec: vcodec
-                    width: info.pixel_width
-                    height: info.pixel_height
-                    timebase_num: 1i32
-                    timebase_den: 1_000_000_000i32
-                    extradata: track.codec_private.clone()
-                    lib_dir: ffmpeg_lib_dir.clone()
-                    container_colour: bobine.demux.ColourInfo {
-                        matrix_coefficients: info.colour.matrix_coefficients
-                        transfer_characteristics: info.colour.transfer_characteristics
-                        primaries: info.colour.primaries
-                        range: info.colour.range
-                        chroma_siting_horz: info.colour.chroma_siting_horz
-                        chroma_siting_vert: info.colour.chroma_siting_vert
-                    }
-                })
-            }
-        }
-        if audio_track_number is .Some(number) && track.track_number == number && track.kind is .Audio {
-            let acodec = decode_check_audio_codec(track)
-            if !(acodec is .Unknown) && track.audio is .Some(info) {
-                audio_entry = .Some((number, bobine.codec.AudioDecoderConfig {
-                    codec: acodec
-                    sample_rate: info.sample_rate.to_u32()
-                    channels: info.channels
-                    timebase_num: 1i32
-                    timebase_den: 1_000_000_000i32
-                    extradata: track.codec_private.clone()
-                    lib_dir: ffmpeg_lib_dir.clone()
-                }, track.codec_delay_ns))
-            }
-        }
-    }
-    (video_cfg, audio_entry, video_edit_start_ns, video_edit_end_ns)
-}
-
 priv fn decode_check_exec(
     mut demuxer: bobine.demux.MediaDemuxer,
     display_path: str,
@@ -561,6 +528,7 @@ priv fn decode_check_exec(
     let y: Vec<u8> = []
     let u: Vec<u8> = []
     let v: Vec<u8> = []
+    let rgba: Vec<u8> = []
     let pcm: Vec<f32> = []
     let video_stats = DecodeCheckVideoStats {
         edit_start_ns: video_edit_start_ns
@@ -596,7 +564,7 @@ priv fn decode_check_exec(
                     )
                     let step: Result<(), bobine.codec.DecoderError> =
                         decode_check_send_video(
-                            packet.data.view_of(), meta, mut y, mut u, mut v, mut video_stats,
+                            packet.data.view_of(), meta, mut y, mut u, mut v, mut rgba, mut video_stats,
                         )
                     if step is .Err(err) {
                         decoder_failure = .Some(err)
@@ -632,7 +600,7 @@ priv fn decode_check_exec(
 
     if has_video {
         let video_drain: Result<(), bobine.codec.DecoderError> =
-            decode_check_drain_video(mut y, mut u, mut v, mut video_stats)
+            decode_check_drain_video(mut y, mut u, mut v, mut rgba, mut video_stats)
         if video_drain is .Err(err) {
             std.sys.Stdio.eprintln("bobine --decode-check: video drain: ${bobine.codec.decoder_error_message(err)}")
             return 1u8
@@ -684,9 +652,16 @@ priv fn decode_check_exec(
         0u64
     }
 
+    let video_hw_suffix: str = if has_video {
+        let hwdec_label: str = decode_check_hwdec_label(video_stats.hwdec_active)
+        let pix_fmt_label: str = decode_check_pix_fmt_label(video_stats.pix_fmt)
+        " hwdec=$hwdec_label pix_fmt=$pix_fmt_label"
+    } else {
+        ""
+    }
     let summary: str = match runtime {
-        .Some(rt) => "decode-check ok: path=$display_path avcodec_version=${rt.avcodec_major}.${rt.avcodec_minor}.${rt.avcodec_micro} avutil_version=${rt.avutil_major}.${rt.avutil_minor}.${rt.avutil_micro} avcodec_path=${rt.avcodec_path} avutil_path=${rt.avutil_path} avcodec_license=\"${rt.avcodec_license}\" video_frames=${video_stats.frames} audio_frames=$audio_frames sample_rate=${audio_stats.sample_rate}"
-        .None => "decode-check ok: path=$display_path decoder=pure-blood video_frames=${video_stats.frames} audio_frames=$audio_frames sample_rate=${audio_stats.sample_rate}"
+        .Some(rt) => "decode-check ok: path=$display_path avcodec_version=${rt.avcodec_major}.${rt.avcodec_minor}.${rt.avcodec_micro} avutil_version=${rt.avutil_major}.${rt.avutil_minor}.${rt.avutil_micro} avcodec_path=${rt.avcodec_path} avutil_path=${rt.avutil_path} avcodec_license=\"${rt.avcodec_license}\" video_frames=${video_stats.frames} audio_frames=$audio_frames sample_rate=${audio_stats.sample_rate}${video_hw_suffix}"
+        .None => "decode-check ok: path=$display_path decoder=pure-blood video_frames=${video_stats.frames} audio_frames=$audio_frames sample_rate=${audio_stats.sample_rate}${video_hw_suffix}"
     }
     if !write_stdout(summary) {
         std.sys.Stdio.eprintln("bobine --decode-check: failed to write the report")
@@ -695,7 +670,11 @@ priv fn decode_check_exec(
     0u8
 }
 
-priv fn run_decode_check(path: std.path.OsPath, ffmpeg_lib_dir: str) -> u8 needs {
+priv fn run_decode_check(
+    path: std.path.OsPath,
+    ffmpeg_lib_dir: str,
+    hwdec: bobine.codec.HwdecMode = .Off,
+) -> u8 needs {
     std.sys.Fs,
     std.sys.Stdio,
     bobine.codec.FfmpegRaw,
@@ -726,7 +705,7 @@ priv fn run_decode_check(path: std.path.OsPath, ffmpeg_lib_dir: str) -> u8 needs
         let primary_audio = bobine.demux.media_primary_audio_track(demuxer)
         let configs = bobine.demux.media_tracks(demuxer)
         let (video_cfg, audio_entry, video_edit_start_ns, video_edit_end_ns) =
-            decode_check_find_configs(configs, primary_video, primary_audio, ffmpeg_lib_dir)
+            decode_check_find_configs(configs, primary_video, primary_audio, ffmpeg_lib_dir, hwdec)
         if video_cfg is .None && audio_entry is .None {
             std.sys.Stdio.eprintln("bobine --decode-check: no supported video or audio track found")
             return 1u8

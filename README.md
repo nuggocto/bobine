@@ -21,7 +21,17 @@ blood build
 ./bobine fixtures/reference-16bit-stereo.flac
 ./bobine --theme light --reduced-motion fixtures/silent-h264.mp4
 ./bobine --ffmpeg-lib-dir "$PWD/build/ffmpeg/lib" -- fixtures/reference-h264-aac.mp4
+./bobine --hwdec auto fixtures/reference-h264-aac.mkv
+./bobine --hwdec off fixtures/reference-h264-aac.mkv
 ```
+
+Hardware video decoding defaults to `--hwdec off` (software YUV420p) while
+per-frame VA-API CPU readback overhead remains unpooled. Pass `--hwdec auto`
+to opt in (VA-API → NV12 when a render node and codec are supported, falling
+back to software YUV420p automatically) or `--hwdec vaapi` to require VA-API.
+Pure-Blood FFV1 ignores `--hwdec`. See
+[decision 0021](docs/decisions/0021-vaapi-nv12-and-gpu-import-evaluation.md)
+for copy accounting and 1080p60/4K60 measurements.
 
 Themes are flat `dark` (deep black and Blood red), `light` (white and Blood red), and WCAG-AAA `high-contrast`. `--headless` runs the player loop offscreen for tests and diagnostics.
 

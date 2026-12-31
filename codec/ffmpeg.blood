@@ -1,125 +1,5 @@
 namespace bobine.codec
 
-priv const FFMPEG_OK: i32 = 0i32
-priv const FFMPEG_AGAIN: i32 = 1i32
-priv const FFMPEG_EOF: i32 = 2i32
-priv const FFMPEG_ERR_NOT_LOADED: i32 = 3i32
-priv const FFMPEG_ERR_LICENSE: i32 = 4i32
-priv const FFMPEG_ERR_VERSION: i32 = 5i32
-priv const FFMPEG_ERR_INVALID: i32 = 6i32
-priv const FFMPEG_ERR_UNSUPPORTED: i32 = 7i32
-priv const FFMPEG_ERR_CORRUPT: i32 = 8i32
-priv const FFMPEG_ERR_BUF_SMALL: i32 = 9i32
-
-priv const FFMPEG_CODEC_H264: u32 = 0u32
-priv const FFMPEG_CODEC_AAC: u32 = 1u32
-priv const FFMPEG_CODEC_HEVC: u32 = 2u32
-priv const FFMPEG_CODEC_VP9: u32 = 3u32
-priv const FFMPEG_CODEC_AV1: u32 = 4u32
-priv const FFMPEG_CODEC_MJPEG: u32 = 5u32
-priv const FFMPEG_CODEC_MP3: u32 = 6u32
-priv const FFMPEG_CODEC_VORBIS: u32 = 7u32
-priv const FFMPEG_CODEC_OPUS: u32 = 8u32
-priv const FFMPEG_INITIAL_STR_CAP: u64 = 512u64
-
-@repr(transparent)
-@derive(Copy)
-pub struct FfmpegHandle {
-    priv raw: u64
-}
-
-@repr(C)
-@derive(abi.C, Copy)
-pub struct FfmpegVideoInfoRaw {
-    pub pts: i64 = 0i64
-    pub width: u32 = 0u32
-    pub height: u32 = 0u32
-    pub y_bytes: u32 = 0u32
-    pub u_bytes: u32 = 0u32
-    pub v_bytes: u32 = 0u32
-    pub has_pts: u8 = 0u8
-    pub matrix: u8 = 0u8
-    pub range: u8 = 0u8
-    pub chroma: u8 = 0u8
-}
-
-@repr(C)
-@derive(abi.C, Copy)
-pub struct FfmpegAudioInfoRaw {
-    pub pts: i64 = 0i64
-    pub sample_rate: u32 = 0u32
-    pub frames: u32 = 0u32
-    pub src_channels: u16 = 0u16
-    pub has_pts: u8 = 0u8
-    pub reserved: u8 = 0u8
-    pub reserved2: u32 = 0u32
-}
-
-@repr(C)
-@derive(abi.C, Copy)
-pub struct FfmpegRuntimeMetaRaw {
-    pub avcodec_version: u32 = 0u32
-    pub avutil_version: u32 = 0u32
-    pub avcodec_path_len: u32 = 0u32
-    pub avutil_path_len: u32 = 0u32
-    pub avcodec_license_len: u32 = 0u32
-    pub avutil_license_len: u32 = 0u32
-}
-
-pub shareable extern service FfmpegRaw {
-    fn probe_runtime(
-        lib_dir: [u8],
-        mut avc_path: [u8],
-        mut avu_path: [u8],
-        mut avc_license: [u8],
-        mut avu_license: [u8],
-        mut meta: FfmpegRuntimeMetaRaw,
-    ) -> i32 = "bobine_ffmpeg_probe_runtime"
-
-    fn open(
-        codec_kind: u32,
-        extradata: [u8],
-        width: u32,
-        height: u32,
-        tb_num: i32,
-        tb_den: i32,
-        sample_rate: u32,
-        channels: u32,
-        lib_dir: [u8],
-        mut status: i32,
-    ) -> Option<FfmpegHandle> = "bobine_ffmpeg_open"
-
-    fn send_packet(
-        handle: FfmpegHandle,
-        data: [u8],
-        pts: i64,
-        dts: i64,
-        has_pts: u8,
-        has_dts: u8,
-        is_keyframe: u8,
-    ) -> i32 = "bobine_ffmpeg_send_packet"
-
-    fn send_drain(handle: FfmpegHandle) -> i32 = "bobine_ffmpeg_send_drain"
-
-    fn receive_video(
-        handle: FfmpegHandle,
-        mut y: [u8],
-        mut u: [u8],
-        mut v: [u8],
-        mut info: FfmpegVideoInfoRaw,
-    ) -> i32 = "bobine_ffmpeg_receive_video"
-
-    fn receive_audio_f32(
-        handle: FfmpegHandle,
-        mut pcm: [f32],
-        mut info: FfmpegAudioInfoRaw,
-    ) -> i32 = "bobine_ffmpeg_receive_audio_f32"
-
-    fn flush(handle: FfmpegHandle) -> i32 = "bobine_ffmpeg_flush"
-
-    fn close(handle: FfmpegHandle) = "bobine_ffmpeg_close"
-}
-
 priv struct FfmpegVideoSession {
     priv handle: Option<FfmpegHandle> = .None
     priv codec: bobine.demux.VideoCodec = .H264
@@ -297,6 +177,13 @@ priv fn video_frame_info_from_raw(
         container,
         raw.height,
     )
+    let pix_fmt: PixelFormat = if raw.pix_fmt == FFMPEG_PIX_FMT_NV12 {
+        .Nv12
+    } else if raw.pix_fmt == FFMPEG_PIX_FMT_YUV420P {
+        .Yuv420p
+    } else {
+        .Yuv420p
+    }
     VideoFrameInfo {
         pts_ns,
         width: raw.width,
@@ -304,6 +191,8 @@ priv fn video_frame_info_from_raw(
         matrix,
         range,
         chroma,
+        pix_fmt,
+        hwdec_active: raw.hwdec_active != 0u8,
     }
 }
 
@@ -328,6 +217,14 @@ priv fn ffmpeg_video_codec_kind(codec: bobine.demux.VideoCodec) -> u32 fails { D
     }
 }
 
+priv fn ffmpeg_hwdec_mode(mode: HwdecMode) -> u32 {
+    match mode {
+        .Off => FFMPEG_HWDEC_OFF
+        .Auto => FFMPEG_HWDEC_AUTO
+        .Vaapi => FFMPEG_HWDEC_VAAPI
+    }
+}
+
 priv fn ffmpeg_audio_codec_kind(codec: bobine.demux.AudioCodec) -> u32 fails { DecoderError } {
     match codec {
         .Aac => FFMPEG_CODEC_AAC
@@ -345,6 +242,7 @@ pub layer VideoDecoder.Ffmpeg: VideoDecoder needs { FfmpegRaw } {
 
     fn open(cfg: VideoDecoderConfig) fails { DecoderError } {
         let codec_kind = ffmpeg_video_codec_kind(cfg.codec)?
+        let hwdec_mode = ffmpeg_hwdec_mode(cfg.hwdec)
         let err_out: Option<DecoderError> = .None
         std.sync.Shared.with_mutex<FfmpegVideoSession, ()>(state, |mut s: FfmpegVideoSession| {
             if s.handle.is_some() {
@@ -359,9 +257,9 @@ pub layer VideoDecoder.Ffmpeg: VideoDecoder needs { FfmpegRaw } {
                 H264ChromaTracker.from_avcc([])
             }
             let status: i32 = 0i32
-            let opened = FfmpegRaw.open(
+            let opened = FfmpegRaw.open_video_ex(
                 codec_kind, extradata, cfg.width, cfg.height,
-                cfg.timebase_num, cfg.timebase_den, 0u32, 0u32, cfg.lib_dir, mut status,
+                cfg.timebase_num, cfg.timebase_den, hwdec_mode, cfg.lib_dir, mut status,
             )
             let handle = match opened {
                 .Some(value) => value,
@@ -467,13 +365,20 @@ pub layer VideoDecoder.Ffmpeg: VideoDecoder needs { FfmpegRaw } {
                 let y_need: u64 = raw.y_bytes.to_u64()
                 let u_need: u64 = raw.u_bytes.to_u64()
                 let v_need: u64 = raw.v_bytes.to_u64()
-                if y_need != w64 * h64 || u_need != cw * ch || v_need != cw * ch {
+                let planes_ok: bool = if raw.pix_fmt == FFMPEG_PIX_FMT_NV12 {
+                    y_need == w64 * h64 && u_need == cw * 2u64 * ch && v_need == 0u64
+                } else {
+                    y_need == w64 * h64 && u_need == cw * ch && v_need == cw * ch
+                }
+                if !planes_ok {
                     err_out = .Some(.Internal)
                     return
                 }
                 y.resize_u8(y_need, 0u8)
                 u.resize_u8(u_need, 0u8)
-                v.resize_u8(v_need, 0u8)
+                if v_need > 0u64 {
+                    v.resize_u8(v_need, 0u8)
+                }
                 let y_new: u64 = y.len()
                 let u_new: u64 = u.len()
                 let v_new: u64 = v.len()
