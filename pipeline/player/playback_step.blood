@@ -78,11 +78,29 @@ priv fn player_rebase_clock_on_gap(
     state.next_frame_deadline_ns = .None
 }
 
+priv fn player_maybe_latch_unknown_eof_from_seek(
+    mut state: PlayerState,
+    snap: PlayerShared,
+) {
+    if state.audio_eof
+        && state.duration_ns is .None
+        && !player_audio_only_silent(state)
+        && state.has_audio
+        && !state.session.audio_silent_fallback
+        && !state.audio_worker_stopped
+        && state.seek_target_this_epoch_ns is .Some(_)
+        && snap.generation == state.session.generation
+        && snap.device_frames_consumed == 0u64
+        && (!state.has_video || (state.video_eof && state.gen_frames_rendered == 0u64)) {
+        state.eof_from_seek = true
+    }
+}
+
 priv fn player_playback_step(
     mut runner: ui.app.Runner<PlayerWinId, PlayerMsg>,
     mut state: PlayerState,
     bridge: std.sync.Shared<std.sync.Mutex<PlayerShared>>,
-    pic_q: BoundedQueue<PlayerPictureItem>,
+    pic_q: Option<BoundedQueue<PlayerPictureItem>>,
     snap: PlayerShared,
 ) -> PlayerStepOutcome needs { ui.WindowHost } {
     if state.overlays.is_open(.ResumePrompt) {
@@ -122,11 +140,13 @@ priv fn player_playback_step(
         player_rebase_clock_on_gap(mut state, snap, rebase_now_ns)
     }
     if state.gen_frames_rendered == 0u64
+        && state.has_video
         && !state.has_audio
         && state.audio_worker_stopped
         && !player_video_has_leading_edit(state)
-        && (state.session.state is .Playing || state.session.state is .Buffering) {
-        let front = peek_player_picture_front(pic_q)
+        && (state.session.state is .Playing || state.session.state is .Buffering)
+        && pic_q is .Some(pq) {
+        let front = peek_player_picture_front(pq)
         match front {
             .Ok(.Picture { pts_ns: first_pts, generation: picture_gen }) => {
                 if picture_gen == state.session.generation
@@ -206,6 +226,7 @@ priv fn player_playback_step(
         state.audio_eof = true
     }
     player_reconcile_audio_eof(mut state, bridge, snap, now_ns)
+    player_maybe_latch_unknown_eof_from_seek(mut state, snap)
 
     let gen: u64 = state.session.generation
     if (state.session.state is .Playing || state.session.state is .Draining)
@@ -260,50 +281,133 @@ priv fn player_playback_step(
     state.clock_anchored = anchored
 
     let media_schedule: i64 = media_ns
-    if state.session.state is .Playing {
-        let front = peek_player_picture_front(pic_q)
-        match front {
-            .Ok(.Eof { generation: eof_generation }) => {
-                if eof_generation == gen {
-                    let eof_result = try_recv_player_picture_eof(pic_q)
-                    match eof_result {
-                        .Ok(consumed_generation) => {
-                            if consumed_generation == gen {
-                                state.video_eof = true
-                                player_maybe_report_eof_input(mut state)
-                            }
-                        }
-                        .Err(_) => ()
-                    }
-                }
+    if player_audio_only_silent(state) {
+        let silent_end_ns: Option<i64> = match state.duration_ns {
+            .Some(dur_u64) => .Some(if dur_u64 > std.i64.MAX.to_u64() {
+                std.i64.MAX
+            } else {
+                dur_u64.to_i64()
+            })
+            .None => if snap.generation == state.session.generation {
+                snap.silent_audio_end_ns
+            } else {
+                .None
             }
-            .Ok(.Picture { pts_ns: pts_ns, generation: pic_generation }) => {
-                if pic_generation == gen && pts_ns <= media_ns {
-                    let present_outcome = player_present_due_picture(
-                        mut runner,
-                        mut state,
-                        bridge,
-                        pic_q,
-                    )
-                    match present_outcome {
-                        .ImageFailed => return .ImageFailed,
-                        .Presented { media_ns: present_media } => {
-                            media_schedule = present_media
-                        }
-                        .Idle => ()
-                    }
-                }
-            }
-            .Err(_) => ()
         }
-        if state.session.state is .Playing {
-            let deadline = player_schedule_frame_deadline(
-                runner,
-                state,
-                pic_q,
-                media_schedule,
-            )
-            state.next_frame_deadline_ns = .Some(deadline)
+        if silent_end_ns is .Some(end_ns) {
+            if state.duration_ns is .None
+                && state.seek_target_this_epoch_ns is .Some(target) {
+                if end_ns <= target {
+                    state.eof_from_seek = true
+                } else {
+                    state.seek_target_this_epoch_ns = .None
+                }
+            }
+            if media_ns >= end_ns {
+                let clk = state.clock
+                clk.anchor_media_ns = end_ns
+                clk.last_media_ns = end_ns
+                clk.anchor_mono_ns = now_ns
+                clk.paused = true
+                state.clock = clk
+                state.session.position_ns = end_ns
+                media_ns = end_ns
+                media_schedule = end_ns
+                state.audio_eof = true
+            }
+        }
+    }
+    let using_audio_worker: bool = state.has_audio
+        && !player_audio_only_silent(state)
+        && !state.session.audio_silent_fallback
+        && !state.audio_worker_stopped
+    let unvalidated_silent_seek: bool = player_audio_only_silent(state)
+        && state.duration_ns is .None
+        && state.seek_target_this_epoch_ns.is_some()
+    // Gate resume and history on real output progress rather than clock estimates or sticky underruns.
+    let has_progress: bool = if unvalidated_silent_seek {
+        false
+    } else if using_audio_worker {
+        (snap.generation == state.session.generation
+            && snap.audio_opened
+            && !snap.device_lost
+            && snap.device_frames_consumed > 0u64)
+            || (state.has_video && state.audio_eof && state.gen_frames_rendered > 0u64)
+    } else {
+        !state.first_frame_hold
+            && (!state.has_video || state.gen_frames_rendered > 0u64 || state.video_eof)
+    }
+    if !state.eof_from_seek
+        && using_audio_worker
+        && snap.generation == state.session.generation
+        && snap.device_frames_consumed > 0u64 {
+        state.seek_target_this_epoch_ns = .None
+    }
+    if !state.eof_from_seek
+        && (state.session.state is .Playing || state.session.state is .Draining)
+        && !state.phase_paused
+        && state.clock_anchored
+        && has_progress
+        && !state.quitting {
+        let played_ns: i64 = std.num.max(0i64, media_ns)
+        state.last_played_resume_ns = .Some(played_ns)
+        if !state.history_play_counted && !state.resume_suppressed {
+            state.history_play_counted = true
+            player_record_history_snapshot(mut state, played_ns, true)
+        }
+        if !(state.video_eof && state.audio_eof) {
+            player_record_resume_snapshot(mut state, played_ns, false)
+        }
+    }
+    if state.session.state is .Playing {
+        if pic_q is .Some(pq) {
+            let front = peek_player_picture_front(pq)
+            match front {
+                .Ok(.Eof { generation: eof_generation }) => {
+                    if eof_generation == gen {
+                        let eof_result = try_recv_player_picture_eof(pq)
+                        match eof_result {
+                            .Ok(consumed_generation) => {
+                                if consumed_generation == gen {
+                                    state.video_eof = true
+                                    player_maybe_latch_unknown_eof_from_seek(mut state, snap)
+                                    player_maybe_report_eof_input(mut state)
+                                }
+                            }
+                            .Err(_) => ()
+                        }
+                    }
+                }
+                .Ok(.Picture { pts_ns: pts_ns, generation: pic_generation }) => {
+                    if pic_generation == gen && pts_ns <= media_ns {
+                        let present_outcome = player_present_due_picture(
+                            mut runner,
+                            mut state,
+                            bridge,
+                            pq,
+                        )
+                        match present_outcome {
+                            .ImageFailed => return .ImageFailed,
+                            .Presented { media_ns: present_media } => {
+                                media_schedule = present_media
+                            }
+                            .Idle => ()
+                        }
+                    }
+                }
+                .Err(_) => ()
+            }
+            if state.session.state is .Playing {
+                let deadline = player_schedule_frame_deadline(
+                    runner,
+                    state,
+                    pq,
+                    media_schedule,
+                )
+                state.next_frame_deadline_ns = .Some(deadline)
+            }
+        } else {
+            player_maybe_report_eof_input(mut state)
         }
     }
     if state.session.state is .Draining {
@@ -361,7 +465,12 @@ priv fn player_terminal_media_ns(state: PlayerState) -> i64 {
 }
 
 priv fn player_draining_last_frame(state: PlayerState) -> bool {
-    state.session.state is .Draining && state.video_eof && (state.audio_eof || !state.has_audio)
+    let audio_done: bool = if player_audio_only_silent(state) {
+        state.audio_eof
+    } else {
+        state.audio_eof || !state.has_audio
+    }
+    state.session.state is .Draining && state.video_eof && audio_done
 }
 
 priv fn player_schedule_study(
@@ -440,11 +549,16 @@ priv fn player_check_drain_end(
             state.clock = clk
             state.session.position_ns = terminal_ns
             state.next_frame_deadline_ns = .None
-            player_clear_resume_on_eof(mut state)
             if !state.eof_from_seek {
-                let _ = player_queue_advance_eof(mut state)
+                if state.last_played_resume_ns.is_some() {
+                    player_clear_resume_on_eof(mut state)
+                }
+                state.last_played_resume_ns = .None
+                if player_queue_advance_eof(mut state) {
+                    state.next_frame_deadline_ns = .Some(player_current_runner_ns(runner))
+                }
+                state.seek_target_this_epoch_ns = .None
             }
-            state.eof_from_seek = false
             if play_to_end && state.queue_pending_open.is_none() {
                 player_begin_close(mut state)
                 state.quitting = true
@@ -468,7 +582,7 @@ priv fn player_step(
     bridge: std.sync.Shared<std.sync.Mutex<PlayerShared>>,
     cmd_ch: std.sync.Channel<PlayerAudioCmd>,
     reply_ch: std.sync.Channel<PlayerAudioReply>,
-    pic_q: BoundedQueue<PlayerPictureItem>,
+    pic_q: Option<BoundedQueue<PlayerPictureItem>>,
     audio_pkt_q: Option<BoundedQueue<PlayerPacket>>,
     film: PlayerFilm,
     cfg: PlayerConfig,
@@ -482,9 +596,6 @@ priv fn player_step(
     let ui_clock = state.clock
     let ui_media_ns: i64 = player_live_media_ns(mut ui_clock, wall_now)
     player_bridge_set_ui_media_ns(bridge, ui_media_ns)
-    if state.session.state is .Playing && !state.phase_paused {
-        player_record_resume_snapshot(mut state, ui_media_ns, false)
-    }
     player_telemetry_accumulate(mut state, wall_now)
     let snap = player_observe_audio_health(mut state, bridge, wall_now)
 
@@ -493,6 +604,20 @@ priv fn player_step(
     }
 
     player_reconcile_audio_eof(mut state, bridge, snap, wall_now)
+
+    if !state.has_video && !state.audio_worker_stopped && !state.session.audio_silent_fallback
+        && snap.generation == state.session.generation
+        && !snap.audio_eof
+        && !state.audio_eof
+        && (snap.device_lost || (snap.audio_done && !snap.audio_eof))
+        && (state.session.state is .Playing
+            || state.session.state is .Draining
+            || state.session.state is .Paused
+            || state.session.state is .Buffering
+            || state.session.state is .Seeking) {
+        state.audio_interrupted = true
+        return .Failed { err: .AudioUnavailable }
+    }
 
     if !state.audio_worker_stopped && !state.session.audio_silent_fallback
         && state.audio_pending is .None

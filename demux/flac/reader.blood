@@ -1,0 +1,439 @@
+namespace bobine.demux
+
+priv const FLAC_READ_BUF_BYTES: u64 = 65_536u64
+priv const FLAC_MAX_FRAME_BYTES: u64 = 1_048_576u64
+priv const FLAC_SEEK_SCAN_BYTES: u64 = 131_072u64
+priv const FLAC_SEEK_MAX_BIN_STEPS: u64 = 32u64
+
+pub struct FlacDemuxer {
+    priv limits: DemuxLimits
+    priv file_len: u64
+    priv info: ContainerInfo
+    priv track: TrackInfo
+    priv stream_info: bobine.codec.FlacStreamInfo
+    priv seek_table: Vec<FlacSeekPoint>
+    priv audio_data_offset: u64
+    priv max_frame_bytes: u64
+    priv buf: std.bytes.Bytes
+    priv io_tmp: std.bytes.Bytes
+    priv buf_file_pos: u64
+    priv buf_pos: u64
+    priv scratch: bobine.codec.FlacScratch
+    priv emitted_end_sample: u64
+    priv expected_next_sample: Option<u64>
+    priv eof: bool
+}
+
+pub fn FlacDemuxer.open(
+    limits: DemuxLimits,
+) -> FlacDemuxer needs { bobine.io.MediaReader } fails { DemuxError } {
+    let file_len: u64 = bobine.io.MediaReader.file_len()
+    let meta = flac_read_all_metadata(limits, file_len)?
+    let si = meta.stream_info
+    let track = TrackInfo {
+        track_number: 1u64
+        kind: .Audio
+        codec_id: .Flac
+        codec_id_str: "flac"
+        audio_codec: .Flac
+        codec_private: meta.stream_info_raw
+        audio: .Some(AudioTrackInfo {
+            sample_rate: si.sample_rate.to_f64()
+            channels: si.channels.to_u32()
+            bit_depth: .Some(si.bits_per_sample.to_u32())
+            timestamp_scale_ns: .Some(1u64)
+        })
+    }
+
+    FlacDemuxer {
+        limits: limits
+        file_len: file_len
+        info: meta.info
+        track: track
+        stream_info: si
+        seek_table: meta.seek_table
+        audio_data_offset: meta.audio_data_offset
+        max_frame_bytes: FLAC_MAX_FRAME_BYTES
+        buf: std.bytes.Bytes.with_capacity(FLAC_READ_BUF_BYTES)
+        io_tmp: std.bytes.Bytes.with_capacity(FLAC_READ_BUF_BYTES)
+        buf_file_pos: meta.audio_data_offset
+        buf_pos: 0u64
+        scratch: bobine.codec.FlacScratch.new()
+        emitted_end_sample: 0u64
+        expected_next_sample: .Some(0u64)
+        eof: meta.audio_data_offset >= file_len && si.total_samples == 0u64
+    }
+}
+
+pub fn FlacDemuxer.info(d: FlacDemuxer) -> ContainerInfo {
+    d.info.clone()
+}
+
+pub fn FlacDemuxer.track(d: FlacDemuxer) -> TrackInfo {
+    d.track.clone()
+}
+
+pub fn FlacDemuxer.eof(d: FlacDemuxer) -> bool {
+    d.eof
+}
+
+pub fn FlacDemuxer.next_packet_bytes(d: FlacDemuxer) -> Option<u64> {
+    if d.eof { .None } else { .None }
+}
+
+priv fn flac_reset_buffer(mut d: FlacDemuxer, file_pos: u64) {
+    d.buf.clear()
+    d.buf_pos = 0u64
+    d.buf_file_pos = file_pos
+    // Keep EOF unset when STREAMINFO promises samples so next_packet reports truncation.
+    d.eof = file_pos >= d.file_len && d.stream_info.total_samples == 0u64
+}
+
+priv fn flac_fill_buffer(
+    mut d: FlacDemuxer,
+    target_avail: u64,
+) -> u64 needs { bobine.io.MediaReader } fails { DemuxError } {
+    if d.buf_pos > 0u64 {
+        d.buf.consume(d.buf_pos)
+        d.buf_file_pos += d.buf_pos
+        d.buf_pos = 0u64
+    }
+    let avail: u64 = d.buf.len()
+    if avail >= target_avail {
+        return avail
+    }
+    let read_off: u64 = d.buf_file_pos + avail
+    if read_off >= d.file_len {
+        return avail
+    }
+    let file_rem: u64 = d.file_len - read_off
+    let need: u64 = target_avail - avail
+    let want: u64 = if need < file_rem { need } else { file_rem }
+    let got: u64 = bobine.io.MediaReader.read_at(read_off, want, mut d.io_tmp) catch {
+        err => fail .Io { err: err },
+    }
+    if got > 0u64 {
+        d.buf.push_bytes(d.io_tmp.view_of()[0u64..got])
+    }
+    d.buf.len()
+}
+
+priv fn flac_lookup_seek_table(table: [FlacSeekPoint], target_sample: u64) -> Option<FlacSeekPoint> {
+    if table.len() == 0u64 {
+        return .None
+    }
+    let lo: u64 = 0u64
+    let hi: u64 = table.len()
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2u64
+        if table[mid].sample_number <= target_sample {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    if lo == 0u64 {
+        .None
+    } else {
+        .Some(table[lo - 1u64])
+    }
+}
+
+priv fn flac_validate_frame_at(
+    mut d: FlacDemuxer,
+    abs_off: u64,
+    initial_raw: [u8],
+) -> Option<u64> needs { bobine.io.MediaReader } fails { DemuxError } {
+    let fast_res: Result<(bobine.codec.FlacFrameHeader, u64), bobine.codec.DecoderError> =
+        try bobine.codec.flac_decode_frame(initial_raw, d.stream_info, mut d.scratch)
+    if fast_res is .Ok((hdr, _)) {
+        return .Some(hdr.sample_number)
+    }
+    if abs_off >= d.file_len {
+        return .None
+    }
+    let file_rem: u64 = d.file_len - abs_off
+    let max_win: u64 = if file_rem < d.max_frame_bytes { file_rem } else { d.max_frame_bytes }
+    if initial_raw.len() >= max_win {
+        return .None
+    }
+    let target: u64 = if initial_raw.len() < FLAC_READ_BUF_BYTES {
+        FLAC_READ_BUF_BYTES * 2u64
+    } else {
+        initial_raw.len() * 2u64
+    }
+    let win = std.bytes.Bytes.new()
+    loop {
+        let want: u64 = if target > max_win { max_win } else { target }
+        let got: u64 = bobine.io.MediaReader.read_at(abs_off, want, mut win) catch {
+            err => fail .Io { err: err },
+        }
+        if got < 6u64 {
+            return .None
+        }
+        let dec_res: Result<(bobine.codec.FlacFrameHeader, u64), bobine.codec.DecoderError> =
+            try bobine.codec.flac_decode_frame(
+                win.view_of()[0u64..got],
+                d.stream_info,
+                mut d.scratch,
+            )
+        if dec_res is .Ok((hdr, _)) {
+            return .Some(hdr.sample_number)
+        }
+        if want >= max_win || got < want {
+            return .None
+        }
+        let next: u64 = target * 2u64
+        target = if next > max_win { max_win } else { next }
+    }
+    .None
+}
+
+priv fn flac_scan_valid_frame_from(
+    mut d: FlacDemuxer,
+    start_off: u64,
+    end_off: u64,
+) -> Option<(u64, u64)> needs { bobine.io.MediaReader } fails { DemuxError } {
+    let clamped_start: u64 = if start_off < d.audio_data_offset {
+        d.audio_data_offset
+    } else {
+        start_off
+    }
+    let clamped_end: u64 = if end_off > d.file_len { d.file_len } else { end_off }
+    if clamped_start >= clamped_end {
+        return .None
+    }
+    let max_hdr_scan: u64 = clamped_end - clamped_start
+    let hdr_scan_cap: u64 = if max_hdr_scan > d.max_frame_bytes {
+        d.max_frame_bytes
+    } else {
+        max_hdr_scan
+    }
+    let scan_end: u64 = clamped_start + hdr_scan_cap
+    let chunk_off: u64 = clamped_start
+    let window = std.bytes.Bytes.new()
+    while chunk_off < scan_end {
+        let hdr_rem: u64 = scan_end - chunk_off
+        let hdr_take: u64 = if hdr_rem > FLAC_SEEK_SCAN_BYTES {
+            FLAC_SEEK_SCAN_BYTES
+        } else {
+            hdr_rem
+        }
+        // Keep reading past scan_end so candidate frames starting before hi retain their footer.
+        let file_rem: u64 = d.file_len - chunk_off
+        let read_len: u64 = if file_rem < FLAC_SEEK_SCAN_BYTES {
+            file_rem
+        } else {
+            FLAC_SEEK_SCAN_BYTES
+        }
+        let got: u64 = bobine.io.MediaReader.read_at(chunk_off, read_len, mut window) catch {
+            err => fail .Io { err: err },
+        }
+        if got < 6u64 {
+            return .None
+        }
+        let raw: [u8] = window.view_of()[0u64..got]
+        let limit_i: u64 = if hdr_take < got { hdr_take } else { got }
+        let i: u64 = 0u64
+        while i < limit_i && i + 6u64 <= got {
+            let sync: u16 = std.bytes.load_u16_be(raw, i)
+            if (sync & 0xFFFEu16) == 0xFFF8u16 {
+                let hdr_res: Result<bobine.codec.FlacFrameHeader, bobine.codec.DecoderError> =
+                    try bobine.codec.flac_parse_frame_header(raw[i..got], d.stream_info)
+                if hdr_res is .Ok(_) {
+                    let abs_off: u64 = chunk_off + i
+                    if flac_validate_frame_at(mut d, abs_off, raw[i..got])? is .Some(fsamp) {
+                        return .Some((abs_off, fsamp))
+                    }
+                }
+            }
+            i += 1u64
+        }
+        if hdr_take <= 15u64 || hdr_take >= hdr_rem {
+            break
+        }
+        chunk_off += hdr_take - 15u64
+    }
+    .None
+}
+
+pub fn FlacDemuxer.seek_to(
+    mut d: FlacDemuxer,
+    target_ns: i64,
+) -> CueEntry needs { bobine.io.MediaReader } fails { DemuxError } {
+    let clamped_ns: u64 = if target_ns <= 0i64 { 0u64 } else { target_ns.to_u64() }
+    let raw_target: u64 = ns_to_samples_checked(clamped_ns, d.stream_info.sample_rate)?
+    let target_sample: u64 = if d.stream_info.total_samples > 0u64
+        && raw_target > d.stream_info.total_samples {
+        d.stream_info.total_samples
+    } else {
+        raw_target
+    }
+
+    let chosen_off: u64 = d.audio_data_offset
+    let chosen_sample: u64 = 0u64
+
+    if target_sample > 0u64 && d.audio_data_offset < d.file_len {
+        let hit_seektable: bool = false
+        if flac_lookup_seek_table(d.seek_table.view_of(), target_sample) is .Some(sp) {
+            let candidate: u64 = std.u64.saturating_add(d.audio_data_offset, sp.stream_offset)
+            if candidate < d.file_len {
+                if flac_scan_valid_frame_from(mut d, candidate, d.file_len)? is .Some((foff, fsamp)) {
+                    if fsamp <= target_sample {
+                        chosen_off = foff
+                        chosen_sample = fsamp
+                        hit_seektable = true
+                    }
+                }
+            }
+        }
+
+        if !hit_seektable {
+            let lo: u64 = d.audio_data_offset
+            let hi: u64 = d.file_len
+            let best_off: u64 = d.audio_data_offset
+            let best_sample: u64 = 0u64
+            let steps: u64 = 0u64
+            while lo < hi && steps < FLAC_SEEK_MAX_BIN_STEPS {
+                steps += 1u64
+                let mid: u64 = lo + (hi - lo) / 2u64
+                let probe = flac_scan_valid_frame_from(mut d, mid, hi)?
+                match probe {
+                    .Some((foff, fsamp)) => {
+                        if fsamp <= target_sample {
+                            if fsamp >= best_sample {
+                                best_off = foff
+                                best_sample = fsamp
+                            }
+                            if fsamp == target_sample || foff + 1u64 >= hi {
+                                break
+                            }
+                            lo = foff + 1u64
+                        } else {
+                            hi = mid
+                        }
+                    }
+                    .None => {
+                        hi = mid
+                    }
+                }
+            }
+            chosen_off = best_off
+            chosen_sample = best_sample
+        }
+    }
+
+    d.emitted_end_sample = chosen_sample
+    d.expected_next_sample = .Some(chosen_sample)
+    flac_reset_buffer(mut d, chosen_off)
+    let time_ns_u64: u64 = samples_to_ns_checked(chosen_sample, d.stream_info.sample_rate)?
+    if time_ns_u64 > std.i64.MAX.to_u64() {
+        fail .TimestampOverflow
+    }
+    CueEntry {
+        time_ticks: chosen_sample
+        time_ns: time_ns_u64.to_i64()
+        track_number: 1u64
+        cluster_pos: chosen_off
+        relative_pos: .None
+    }
+}
+
+pub fn FlacDemuxer.next_packet(
+    mut d: FlacDemuxer,
+) -> Option<DemuxPacket> needs { bobine.io.MediaReader } fails { DemuxError } {
+    if d.eof {
+        return .None
+    }
+    let read_floor: u64 = if d.limits.max_packet_bytes > FLAC_READ_BUF_BYTES {
+        d.limits.max_packet_bytes
+    } else {
+        FLAC_READ_BUF_BYTES
+    }
+    let max_read_window: u64 = if read_floor < d.max_frame_bytes {
+        read_floor
+    } else {
+        d.max_frame_bytes
+    }
+    let window_target: u64 = FLAC_READ_BUF_BYTES
+    loop {
+        let avail: u64 = flac_fill_buffer(mut d, window_target)?
+        if avail == 0u64 {
+            if d.stream_info.total_samples > 0u64
+                && d.emitted_end_sample < d.stream_info.total_samples {
+                fail .Truncated
+            }
+            d.eof = true
+            return .None
+        }
+        let view: [u8] = d.buf.view_of()[d.buf_pos..d.buf.len()]
+        // Decode+CRC16 determines exact frame end, immune to 0xFFF8 inside audio payload.
+        let dec_res: Result<(bobine.codec.FlacFrameHeader, u64), bobine.codec.DecoderError> =
+            try bobine.codec.flac_decode_frame(view, d.stream_info, mut d.scratch)
+        match dec_res {
+            .Ok((hdr, frame_len)) => {
+                if frame_len > d.limits.max_packet_bytes || frame_len > d.max_frame_bytes {
+                    fail .PacketLimitExceeded
+                }
+                if d.expected_next_sample is .Some(expected) && hdr.sample_number != expected {
+                    fail .InvalidElement
+                }
+                let next_end: u64 = std.u64.saturating_add(
+                    hdr.sample_number,
+                    hdr.block_size.to_u64(),
+                )
+                if d.stream_info.total_samples > 0u64
+                    && next_end > d.stream_info.total_samples {
+                    fail .InvalidElement
+                }
+                let pkt_data = std.bytes.Bytes.with_capacity(frame_len)
+                pkt_data.push_bytes(view[0u64..frame_len])
+                d.buf_pos += frame_len
+                d.emitted_end_sample = next_end
+                d.expected_next_sample = .Some(next_end)
+                if d.buf_pos == d.buf.len() && d.buf_file_pos + d.buf.len() >= d.file_len {
+                    if d.stream_info.total_samples == 0u64
+                        || d.emitted_end_sample >= d.stream_info.total_samples {
+                        d.eof = true
+                    }
+                }
+                let pts_u64: u64 = samples_to_ns_checked(hdr.sample_number, hdr.sample_rate)?
+                let dur_u64: u64 = samples_to_ns_checked(hdr.block_size.to_u64(), hdr.sample_rate)?
+                if pts_u64 > std.i64.MAX.to_u64() {
+                    fail .TimestampOverflow
+                }
+                return .Some(DemuxPacket {
+                    track_number: 1u64
+                    pts_ns: .Some(pts_u64.to_i64())
+                    dts_ns: .Some(pts_u64.to_i64())
+                    duration_ns: .Some(dur_u64)
+                    discard_padding_ns: 0i64
+                    keyframe: true
+                    discardable: false
+                    invisible: false
+                    data: pkt_data
+                })
+            }
+            .Err(_) => {
+                let at_file_end: bool = d.buf_file_pos + d.buf.len() >= d.file_len
+                if at_file_end {
+                    fail .InvalidElement
+                }
+                if window_target >= max_read_window {
+                    let hdr_res: Result<bobine.codec.FlacFrameHeader, bobine.codec.DecoderError> =
+                        try bobine.codec.flac_parse_frame_header(view, d.stream_info)
+                    if hdr_res is .Ok(_) {
+                        fail .PacketLimitExceeded
+                    }
+                    fail .InvalidElement
+                }
+                let next_target: u64 = window_target * 2u64
+                window_target = if next_target > max_read_window {
+                    max_read_window
+                } else {
+                    next_target
+                }
+            }
+        }
+    }
+}

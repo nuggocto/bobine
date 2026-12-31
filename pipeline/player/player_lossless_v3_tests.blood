@@ -1,0 +1,591 @@
+namespace bobine.pipeline
+
+priv const LOSSLESS_V3_FLAC_16_STEREO: str = "fixtures/reference-16bit-stereo.flac"
+priv const LOSSLESS_V3_FLAC_16_MONO: str = "fixtures/reference-16bit-mono.flac"
+
+priv fn v3_push_utf8(mut b: std.bytes.Bytes, v: u64) {
+    if v < 0x80u64 {
+        b.push_byte(v.to_u8())
+    } else if v < 0x800u64 {
+        b.push_byte((0xC0u64 | (v >> 6u64)).to_u8())
+        b.push_byte((0x80u64 | (v & 0x3Fu64)).to_u8())
+    } else if v < 0x10_000u64 {
+        b.push_byte((0xE0u64 | (v >> 12u64)).to_u8())
+        b.push_byte((0x80u64 | ((v >> 6u64) & 0x3Fu64)).to_u8())
+        b.push_byte((0x80u64 | (v & 0x3Fu64)).to_u8())
+    } else {
+        b.push_byte((0xF0u64 | (v >> 18u64)).to_u8())
+        b.push_byte((0x80u64 | ((v >> 12u64) & 0x3Fu64)).to_u8())
+        b.push_byte((0x80u64 | ((v >> 6u64) & 0x3Fu64)).to_u8())
+        b.push_byte((0x80u64 | (v & 0x3Fu64)).to_u8())
+    }
+}
+
+priv fn v3_make_streaminfo(
+    min_bs: u16,
+    max_bs: u16,
+    sample_rate: u32,
+    channels: u8,
+    bps: u8,
+    total_samples: u64,
+) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(34u64)
+    b.push_u16_be(min_bs)
+    b.push_u16_be(max_bs)
+    b.push_u24_be(0u32)
+    b.push_u24_be(0u32)
+    let sr: u64 = sample_rate.to_u64()
+    let ch_m1: u64 = (channels - 1u8).to_u64()
+    let bps_m1: u64 = (bps - 1u8).to_u64()
+    b.push_byte(((sr >> 12u64) & 0xFFu64).to_u8())
+    b.push_byte(((sr >> 4u64) & 0xFFu64).to_u8())
+    b.push_byte((((sr & 0x0Fu64) << 4u64) | (ch_m1 << 1u64) | ((bps_m1 >> 4u64) & 1u64)).to_u8())
+    b.push_byte((((bps_m1 & 0x0Fu64) << 4u64) | ((total_samples >> 32u64) & 0x0Fu64)).to_u8())
+    b.push_u32_be((total_samples & 0xFFFFFFFFu64).to_u32())
+    for _i in 0u64..16u64 {
+        b.push_byte(0u8)
+    }
+    b.into_vec()
+}
+
+priv fn v3_make_flac_frame_16m_48k(
+    variable_bs: bool,
+    coded_num: u64,
+    block_size: u64,
+) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(block_size * 2u64 + 32u64)
+    b.push_byte(0xFFu8)
+    b.push_byte(if variable_bs { 0xF9u8 } else { 0xF8u8 })
+    // blocksize code 7 (16-bit bs-1), sample rate 48 kHz (code 10).
+    b.push_byte(0x7Au8)
+    // mono (0x0), 16-bit (code 4 => 0x08): 0x08.
+    b.push_byte(0x08u8)
+    v3_push_utf8(mut b, coded_num)
+    b.push_u16_be((block_size - 1u64).to_u16())
+    b.push_byte(bobine.codec.flac_crc8(b.view_of()))
+    // Verbatim subframe (type 0x01 << 1 = 0x02).
+    b.push_byte(0x02u8)
+    for s in 0u64..block_size {
+        let sample: u16 = ((coded_num * 3u64 + s * 7u64 + 13u64) & 0x7FFFu64).to_u16()
+        b.push_u16_be(sample)
+    }
+    b.push_u16_be(bobine.codec.flac_crc16(b.view_of()))
+    b.into_vec()
+}
+
+priv fn v3_build_flac_file(si: [u8], frames: Vec<Vec<u8>>) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str("fLaC")
+    out.push_byte(0x80u8)
+    out.push_u24_be(si.len().to_u32())
+    out.push_bytes(si)
+    for fr in frames {
+        out.push_bytes(fr.view_of())
+    }
+    out.into_vec()
+}
+
+priv fn v3_flac_set_total_samples(src: [u8], total_samples: u64) -> Vec<u8> {
+    let out = src.to_vec()
+    let si_off: u64 = 8u64
+    let byte13: u8 = out[si_off + 13u64]
+    out[si_off + 13u64] = (byte13 & 0xF0u8) | ((total_samples >> 32u64) & 0x0Fu64).to_u8()
+    let lo: u32 = (total_samples & 0xFFFFFFFFu64).to_u32()
+    out[si_off + 14u64] = ((lo >> 24u32) & 0xFFu32).to_u8()
+    out[si_off + 15u64] = ((lo >> 16u32) & 0xFFu32).to_u8()
+    out[si_off + 16u64] = ((lo >> 8u32) & 0xFFu32).to_u8()
+    out[si_off + 17u64] = (lo & 0xFFu32).to_u8()
+    out
+}
+
+priv fn v3_flac_remove_second_frame(src: [u8]) -> Vec<u8> fails { bobine.demux.DemuxError } {
+    let meta_end: u64 = 4u64
+    let done: bool = false
+    while !done && meta_end + 4u64 <= src.len() {
+        let first_b: u8 = src[meta_end]
+        let blen: u64 = std.bytes.load_u24_be(src, meta_end + 1u64).to_u64()
+        meta_end += 4u64 + blen
+        done = (first_b & 0x80u8) != 0u8
+    }
+    let lengths: Vec<u64> = []
+    provide { bobine.io.MediaReader.Memory(src.to_vec()) } {
+        let d = bobine.demux.FlacDemuxer.open(bobine.demux.DemuxLimits {})?
+        while bobine.demux.FlacDemuxer.next_packet(mut d)? is .Some(pkt) {
+            lengths.push(pkt.data.len())
+        }
+    }
+    if lengths.len() < 3u64 {
+        fail .InvalidElement
+    }
+    let f0_len: u64 = lengths[0u64]
+    let f1_len: u64 = lengths[1u64]
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(src[0u64..meta_end + f0_len])
+    out.push_bytes(src[meta_end + f0_len + f1_len..src.len()])
+    out.into_vec()
+}
+
+@derive(Copy)
+priv struct FailSecondAudioState {
+    opens: u64 = 0u64
+    active: bool = false
+    paused: bool = false
+    sample_rate: u32 = 48_000u32
+    channels: u16 = 2u16
+    frames_written: u64 = 0u64
+    start_ns: u64 = 0u64
+}
+
+priv struct FailSecondRig {
+    state: std.sync.Shared<std.sync.Mutex<FailSecondAudioState>>
+}
+
+priv fn fail_second_rig_take(move rig: FailSecondRig) -> FailSecondRig {
+    let FailSecondRig { state } = move rig
+    FailSecondRig { state: state }
+}
+
+priv fn fail_second_rig_release(move rig: FailSecondRig) {
+    let FailSecondRig { state } = move rig
+    std.sync.Shared.release_mutex<FailSecondAudioState>(move state)
+}
+
+priv layer bobine.audio.AudioOutput.FailSecondOpen(
+    move rig_in: FailSecondRig,
+): bobine.audio.AudioOutput {
+    let rig: FailSecondRig = fail_second_rig_take(move rig_in)
+    defer fail_second_rig_release(move rig)
+
+    fn open(
+        device: str,
+        cfg: bobine.audio.OutputConfig,
+    ) -> bobine.audio.OutputConfig fails { bobine.audio.AudioError } {
+        let _ = device
+        let open_idx: u64 = std.sync.Shared.with_mutex<FailSecondAudioState, u64>(
+            rig.state,
+            |mut st: FailSecondAudioState| -> u64 {
+                let cur: u64 = st.opens
+                st.opens += 1u64
+                cur
+            },
+        )
+        if open_idx >= 1u64 {
+            fail .DeviceLost
+        }
+        let now_ns: u64 = std.perf.now_ns()
+        std.sync.Shared.with_mutex<FailSecondAudioState, ()>(
+            rig.state,
+            |mut st: FailSecondAudioState| {
+                st.active = true
+                st.paused = false
+                st.sample_rate = cfg.sample_rate
+                st.channels = cfg.channels
+                st.frames_written = 0u64
+                st.start_ns = now_ns
+            },
+        )
+        bobine.audio.OutputConfig {
+            sample_rate: cfg.sample_rate
+            channels: cfg.channels
+            format: cfg.format
+            buffer_frames: cfg.buffer_frames
+            period_frames: cfg.period_frames
+            can_pause: true
+        }
+    }
+
+    fn write_f32(samples: [f32]) -> u64 fails { bobine.audio.AudioError } {
+        let ch: u64 = std.sync.Shared.with_mutex<FailSecondAudioState, u64>(
+            rig.state,
+            |mut st: FailSecondAudioState| -> u64 { st.channels.to_u64() },
+        )
+        let n: u64 = if ch == 0u64 { 0u64 } else { samples.len() / ch }
+        std.sync.Shared.with_mutex<FailSecondAudioState, ()>(
+            rig.state,
+            |mut st: FailSecondAudioState| { st.frames_written += n },
+        )
+        n
+    }
+
+    fn wait_ready(timeout_ms: u32) -> bool fails { bobine.audio.AudioError } {
+        let _ = timeout_ms
+        true
+    }
+
+    fn pause() fails { bobine.audio.AudioError } {
+        std.sync.Shared.with_mutex<FailSecondAudioState, ()>(
+            rig.state,
+            |mut st: FailSecondAudioState| { st.paused = true },
+        )
+    }
+
+    fn resume() fails { bobine.audio.AudioError } {
+        std.sync.Shared.with_mutex<FailSecondAudioState, ()>(
+            rig.state,
+            |mut st: FailSecondAudioState| { st.paused = false },
+        )
+    }
+
+    fn drain() fails { bobine.audio.AudioError } {}
+    fn discard() fails { bobine.audio.AudioError } {}
+
+    fn query_position() -> bobine.audio.OutputPosition fails { bobine.audio.AudioError } {
+        let now_ns: u64 = std.perf.now_ns()
+        std.sync.Shared.with_mutex<FailSecondAudioState, bobine.audio.OutputPosition>(
+            rig.state,
+            |mut st: FailSecondAudioState| -> bobine.audio.OutputPosition {
+                let elapsed: u64 = std.u64.saturating_sub(now_ns, st.start_ns)
+                let by_time: u64 = elapsed * st.sample_rate.to_u64() / 1_000_000_000u64
+                let played: u64 = if st.paused {
+                    0u64
+                } else if by_time < st.frames_written {
+                    by_time
+                } else {
+                    st.frames_written
+                }
+                let queued: u64 = std.u64.saturating_sub(st.frames_written, played)
+                bobine.audio.OutputPosition {
+                    frames_written: st.frames_written
+                    frames_played: played
+                    delay_frames: queued
+                    underruns: 0u64
+                }
+            },
+        )
+    }
+
+    fn close() {
+        std.sync.Shared.with_mutex<FailSecondAudioState, ()>(
+            rig.state,
+            |mut st: FailSecondAudioState| { st.active = false },
+        )
+    }
+}
+
+@timeout(ms: 15000)
+test "failed startup with --no-resume preserves saved resume point and history" {
+    provide {
+        std.os.Libc, std.sys.Stdio.Null, std.sys.SystemFs, std.sys.Random.Fixed,
+        std.sys.SystemEnv, std.sys.Clock.Live, ui.WindowHost, std.tasks.PoolTasks,
+        std.sys.HostTelemetry.Live, bobine.codec.FfmpegRaw,
+        bobine.browser.DirReader.Memory(bobine.browser.MemoryDirTree { dirs: [] }),
+    } {
+        let temp = std.test.TempDir.with_prefix("bobine-lossless-v3-startup")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let profile = temp.join("profile")?
+        let flac_path = std.path.OsPath.from_str(LOSSLESS_V3_FLAC_16_STEREO)
+        let cfg = PlayerConfig {
+            path: flac_path.clone()
+            ffmpeg_lib_dir: ""
+            config_dir: profile.clone()
+            data_dir: profile.clone()
+        }
+        let flac = player_probe_film(flac_path, "")?
+        let identity = flac.file_identity
+        let saved_ns: i64 = 700_000_000i64
+        let seed_state = player_transport_test_state(false)
+        let restored = queue_test_restore_worker(mut seed_state, cfg, move flac)
+        let file_key = seed_state.storage_file.clone()
+        player_apply_film_metadata(mut seed_state, restored)
+        player_record_history_snapshot(mut seed_state, saved_ns, true)
+        player_record_resume_snapshot(mut seed_state, saved_ns, true)
+        queue_test_flush_worker(mut seed_state, cfg)
+
+        let wake = bobine.audio.FakeWakeState.new()
+        let wake_out = wake.share()
+        let res: Result<PlayerReport, PlayerError> = provide {
+            bobine.audio.AudioOutput.Fake(move wake_out),
+            bobine.audio.AudioWake.Fake(move wake),
+        } {
+            bobine.audio.FakeAudio.set_realtime_pacing(true)
+            bobine.audio.FakeAudio.inject_device_lost()
+            player_run(PlayerConfig {
+                path: flac_path.clone()
+                ffmpeg_lib_dir: ""
+                config_dir: profile.clone()
+                data_dir: profile.clone()
+                no_resume: true
+                headless: true
+                play_to_end: true
+            })
+        }
+        assert res is .Err(.AudioUnavailable)
+
+        let db_path = std.path.join(profile, "bobine.sqlite")
+        let store = bobine.storage.BobineStore.open(.Persistent(db_path))?
+        defer bobine.storage.BobineStore.close(move store)
+        let .Some(id) = identity else { fail PlayerError.InvalidConfig }
+        let rp = store.load_resume_point(file_key.view_of(), id)?
+        assert rp is .Some(point) && point.position_ns == saved_ns
+        let hist = store.list_history(10)?
+        assert hist.len() == 1u64
+        assert hist[0u64].play_count == 1
+        assert hist[0u64].last_position_ns == saved_ns
+    }
+}
+
+@timeout(ms: 15000)
+test "failed seek reopen after playing saves last played position instead of zero or target" {
+    provide {
+        std.os.Libc, std.sys.Stdio.Null, std.sys.SystemFs, std.sys.Random.Fixed,
+        std.sys.SystemEnv, std.sys.Clock.Live, ui.WindowHost, std.tasks.PoolTasks,
+        std.sys.HostTelemetry.Live, bobine.codec.FfmpegRaw,
+        bobine.browser.DirReader.Memory(bobine.browser.MemoryDirTree { dirs: [] }),
+    } {
+        let temp = std.test.TempDir.with_prefix("bobine-lossless-v3-seekfail")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let profile = temp.join("profile")?
+        let flac_path = std.path.OsPath.from_str(LOSSLESS_V3_FLAC_16_STEREO)
+        let probed = player_probe_film(flac_path, "")?
+        let identity = probed.file_identity
+        let key_state = player_transport_test_state(false)
+        let key_cfg = PlayerConfig {
+            path: flac_path.clone()
+            ffmpeg_lib_dir: ""
+            config_dir: profile.clone()
+            data_dir: profile.clone()
+        }
+        let key_restored = queue_test_restore_worker(mut key_state, key_cfg, move probed)
+        let _ = key_restored
+        let file_key = key_state.storage_file.clone()
+        queue_test_flush_worker(mut key_state, key_cfg)
+
+        let rig = FailSecondRig {
+            state: std.sync.Shared.new_mutex<FailSecondAudioState>(FailSecondAudioState {})
+        }
+        let wake = bobine.audio.FakeWakeState.new()
+        let res: Result<PlayerReport, PlayerError> = provide {
+            bobine.audio.AudioOutput.FailSecondOpen(move rig),
+            bobine.audio.AudioWake.Fake(move wake),
+        } {
+            player_run(PlayerConfig {
+                path: flac_path.clone()
+                ffmpeg_lib_dir: ""
+                config_dir: profile.clone()
+                data_dir: profile.clone()
+                no_resume: true
+                headless: true
+                seek_at_ms: 250u64
+                seek_target_ns: .Some(1_400_000_000i64)
+                duration_ms: 2_000u64
+            })
+        }
+        assert res is .Err(.AudioUnavailable)
+
+        let db_path = std.path.join(profile, "bobine.sqlite")
+        let store = bobine.storage.BobineStore.open(.Persistent(db_path))?
+        defer bobine.storage.BobineStore.close(move store)
+        let .Some(id) = identity else { fail PlayerError.InvalidConfig }
+        let rp = store.load_resume_point(file_key.view_of(), id)?
+        let .Some(point) = rp else { fail PlayerError.InvalidConfig }
+        assert point.position_ns > 0i64
+        assert point.position_ns < 1_300_000_000i64
+        let hist = store.list_history(10)?
+        assert hist.len() == 1u64
+        assert hist[0u64].last_position_ns == point.position_ns
+    }
+}
+
+@timeout(ms: 15000)
+test "unknown-duration FLAC finishes and advances queue in Off (Silent) mode" {
+    provide {
+        std.os.Libc, std.sys.Stdio.Null, std.sys.SystemFs, std.sys.Random.Fixed,
+        std.sys.SystemEnv, std.sys.Clock.Live, ui.WindowHost, std.tasks.PoolTasks,
+        std.sys.HostTelemetry.Live, bobine.codec.FfmpegRaw,
+        bobine.browser.DirReader.Memory(bobine.browser.MemoryDirTree { dirs: [] }),
+    } {
+        let temp = std.test.TempDir.with_prefix("bobine-lossless-v3-unknown")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let bytes = std.sys.Fs.read(LOSSLESS_V3_FLAC_16_STEREO)?
+        let unknown_bytes = v3_flac_set_total_samples(bytes.view_of(), 0u64)
+        let unknown_path: str = temp.join("unknown.flac")?
+        std.sys.Fs.write(unknown_path, unknown_bytes)?
+
+        let profile = temp.join("profile")?
+        let os_unknown = std.path.OsPath.from_str(unknown_path)
+        let os_next = std.path.OsPath.from_str(LOSSLESS_V3_FLAC_16_MONO)
+        let report = run_player_fake_headless(PlayerConfig {
+            path: os_unknown.clone()
+            queue_paths: [os_unknown, os_next]
+            auto_advance: true
+            ffmpeg_lib_dir: ""
+            config_dir: profile.clone()
+            data_dir: profile
+            headless: true
+            play_to_end: true
+            script_audio_track_at_ms: .Some(50u64)
+            script_audio_track_number: .None
+            duration_ms: 2_200u64
+        })?
+        assert report.end_advances == 1u64
+        assert report.second_open_succeeded
+        assert report.display_path.contains("reference-16bit-mono.flac")
+    }
+}
+
+@timeout(ms: 15000)
+test "FLAC with missing interior frame fails player without natural completion" {
+    provide {
+        std.os.Libc, std.sys.Stdio.Null, std.sys.SystemFs, std.sys.Random.Fixed,
+        std.sys.SystemEnv, std.sys.Clock.Live, ui.WindowHost, std.tasks.PoolTasks,
+        std.sys.HostTelemetry.Live, bobine.codec.FfmpegRaw,
+        bobine.browser.DirReader.Memory(bobine.browser.MemoryDirTree { dirs: [] }),
+    } {
+        let temp = std.test.TempDir.with_prefix("bobine-lossless-v3-gap")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let bytes = std.sys.Fs.read(LOSSLESS_V3_FLAC_16_STEREO)?
+        let gapped = v3_flac_remove_second_frame(bytes.view_of())?
+        let gap_path: str = temp.join("gap.flac")?
+        std.sys.Fs.write(gap_path, gapped)?
+
+        let os_gap = std.path.OsPath.from_str(gap_path)
+        let os_next = std.path.OsPath.from_str(LOSSLESS_V3_FLAC_16_MONO)
+        let res: Result<PlayerReport, PlayerError> = run_player_fake_headless(PlayerConfig {
+            path: os_gap.clone()
+            queue_paths: [os_gap, os_next]
+            auto_advance: true
+            ffmpeg_lib_dir: ""
+            private_mode: true
+            headless: true
+            play_to_end: true
+        })
+        assert res is .Err(.Demux { err: .InvalidElement })
+    }
+}
+
+@timeout(ms: 10000)
+test "variable-block FLAC seek to sample 8193 keeps exact first sample and all 8192 remaining frames" {
+    provide {
+        std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Fixed, bobine.codec.FfmpegRaw,
+    } {
+        let temp = std.test.TempDir.with_prefix("bobine-lossless-v3-vbs")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let total: u64 = 4_096u64 + 4_097u64 + 4_096u64 + 4_096u64
+        let si = v3_make_streaminfo(4_096u16, 4_097u16, 48_000u32, 1u8, 16u8, total)
+        let frames: Vec<Vec<u8>> = [
+            v3_make_flac_frame_16m_48k(true, 0u64, 4_096u64),
+            v3_make_flac_frame_16m_48k(true, 4_096u64, 4_097u64),
+            v3_make_flac_frame_16m_48k(true, 8_193u64, 4_096u64),
+            v3_make_flac_frame_16m_48k(true, 12_289u64, 4_096u64),
+        ]
+        let file_bytes = v3_build_flac_file(si.view_of(), frames)
+        let vbs_path: str = temp.join("vbs.flac")?
+        std.sys.Fs.write(vbs_path, file_bytes)?
+
+        let probed = player_probe_film(std.path.OsPath.from_str(vbs_path), "")?
+        assert probed.audio_codec is .Flac
+        assert probed.audio_frame_samples == 0u64
+
+        // Ceiling nanoseconds for sample 8,193 at 48 kHz = 170,687,500 ns exact.
+        let target_ns: i64 = 170_687_500i64
+        let kept_total: u64 = 0u64
+        let expected_first: f32 = 0.0f32
+        let actual_first: f32 = 0.0f32
+        let first_seen: bool = false
+
+        provide { bobine.io.MediaReader.Memory(file_bytes) } {
+            let d = bobine.demux.FlacDemuxer.open(bobine.demux.DemuxLimits {})?
+            let extradata = bobine.demux.FlacDemuxer.track(d).codec_private.clone()
+            let pcm_buf: Vec<f32> = []
+            provide { bobine.codec.AudioDecoder.Flac } {
+                bobine.codec.AudioDecoder.open(bobine.codec.AudioDecoderConfig {
+                    sample_rate: 48_000u32
+                    channels: 1u32
+                    extradata: extradata
+                })?
+                // Capture reference sample 8,193 from sequential decode starting at 0.
+                for idx in 0u64..3u64 {
+                    let .Some(p) = bobine.demux.FlacDemuxer.next_packet(mut d)? else { fail PlayerError.InvalidConfig }
+                    assert bobine.codec.AudioDecoder.send(p.data.view_of(), bobine.codec.PacketMeta { pts_ns: p.pts_ns })? is .Accepted
+                    assert bobine.codec.AudioDecoder.receive(mut pcm_buf)? is .Frame { .. }
+                    if idx == 2u64 {
+                        expected_first = pcm_buf[0u64]
+                    }
+                }
+                bobine.codec.AudioDecoder.discard()?
+
+                let cue = bobine.demux.FlacDemuxer.seek_to(mut d, target_ns)?
+                assert cue.time_ticks == 8_193u64
+                let st = PlayerAudioState {
+                    generation: 1u64
+                    out_rate: 48_000u32
+                    period_frames: 960u64
+                    device_buffer_frames: 4_800u64
+                    can_pause: true
+                    max_queued_frames: 48_000u64
+                    target_ns: target_ns
+                    audio_origin_sample: probed.audio_origin_sample
+                    audio_frame_samples: probed.audio_frame_samples
+                    timestamp_scale_ns: probed.timestamp_scale_ns
+                    ring: player_replay_ring_new(16u64)
+                }
+                while bobine.demux.FlacDemuxer.next_packet(mut d)? is .Some(pkt) {
+                    assert bobine.codec.AudioDecoder.send(pkt.data.view_of(), bobine.codec.PacketMeta { pts_ns: pkt.pts_ns })? is .Accepted
+                    match bobine.codec.AudioDecoder.receive(mut pcm_buf)? {
+                        .Frame { value: info } => {
+                            let raw_sample: i64 = player_signed_ns_to_samples_round(info.pts_ns ?? 0i64, info.sample_rate)
+                            let start_sample: i64 = player_audio_snap_pts_sample(st, raw_sample, info.frames.to_u64(), info.sample_rate)
+                            let tgt_sample: i64 = player_signed_ns_to_samples_round(target_ns, info.sample_rate)
+                            let drop: u64 = if tgt_sample > start_sample {
+                                (tgt_sample - start_sample).to_u64()
+                            } else {
+                                0u64
+                            }
+                            let kept: u64 = info.frames.to_u64() - drop
+                            if !first_seen && kept > 0u64 {
+                                actual_first = pcm_buf[drop]
+                                first_seen = true
+                            }
+                            kept_total += kept
+                        }
+                        _ => fail PlayerError.InvalidConfig,
+                    }
+                }
+                bobine.codec.AudioDecoder.close()
+            }
+        }
+        assert first_seen
+        assert std.f32.to_bits(actual_first) == std.f32.to_bits(expected_first)
+        assert kept_total == 8_192u64
+    }
+}
+
+test "silent audio-only EOF clamps clock and session position to declared duration" {
+    provide { ui.WindowHost } {
+        let state = player_transport_test_state(false)
+        state.has_video = false
+        state.has_audio = false
+        state.active_audio_track = .None
+        state.audio_worker_stopped = true
+        state.video_eof = true
+        state.audio_eof = false
+        state.clock_anchored = true
+        state.last_shown_pts_ns = .None
+        state.last_shown_end_ns = .None
+        state.duration_ns = .Some(1_500_000_000u64)
+
+        let open_id: u64 = bobine.playback.begin_open(mut state.session)
+        assert bobine.playback.probe_succeeded(mut state.session, open_id, 0i64)
+        let gen: u64 = state.session.generation
+        assert bobine.playback.buffering_ready(mut state.session, gen)
+        let now_ns: u64 = std.perf.now_ns()
+        let clk = player_make_media_clock(1_619_000_000i64, now_ns, 48_000u32, .MonotonicFallback)
+        clk.paused = false
+        state.clock = clk
+
+        let bridge = std.sync.Shared.new_mutex<PlayerShared>(PlayerShared {})
+        defer std.sync.Shared.release_mutex<PlayerShared>(move bridge)
+        let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+        defer runner.close()
+
+        let empty_pic: Option<BoundedQueue<PlayerPictureItem>> = .None
+        let step = player_playback_step(mut runner, mut state, bridge, empty_pic, PlayerShared {})
+        player_release_optional_pic_queue(move empty_pic)
+        assert step is .Ok
+        let drain = player_check_drain_end(runner, mut state, false)
+        assert drain is .Ok
+        assert state.reached_ended
+        assert state.clock.last_media_ns == 1_500_000_000i64
+        assert state.session.position_ns == 1_500_000_000i64
+    }
+}

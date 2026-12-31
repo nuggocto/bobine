@@ -1,0 +1,534 @@
+namespace bobine.pipeline
+
+priv struct V4AudioState {
+    opens: u64 = 0u64
+    active: bool = false
+    paused: bool = false
+    sample_rate: u32 = 48_000u32
+    channels: u16 = 2u16
+    frames_written: u64 = 0u64
+    start_ns: u64 = 0u64
+    fail_open_at: Option<u64> = .None
+    fail_write_zero_open_at: Option<u64> = .None
+    write_fail_delay_ms: u64 = 0u64
+    underrun_after_frames: Option<u64> = .None
+    underrun_injected: bool = false
+    hold_zero_played_open0: bool = false
+}
+
+priv struct V4AudioRig {
+    state: std.sync.Shared<std.sync.Mutex<V4AudioState>>
+    delay: std.sync.Shared<std.sync.WaitFlag>
+}
+
+priv fn v4_rig_take(move rig: V4AudioRig) -> V4AudioRig {
+    let V4AudioRig { state, delay } = move rig
+    V4AudioRig { state: state, delay: delay }
+}
+
+priv fn v4_rig_release(move rig: V4AudioRig) {
+    let V4AudioRig { state, delay } = move rig
+    std.sync.Shared.release_mutex<V4AudioState>(move state)
+    std.sync.Shared.release<std.sync.WaitFlag>(move delay)
+}
+
+priv fn v4_rig_new(move cfg: V4AudioState) -> V4AudioRig {
+    V4AudioRig {
+        state: std.sync.Shared.new_mutex<V4AudioState>(move cfg)
+        delay: std.sync.Shared.new<std.sync.WaitFlag>(std.sync.WaitFlag.new())
+    }
+}
+
+priv fn v4_run_player(
+    move rig: V4AudioRig,
+    cfg: PlayerConfig,
+) -> Result<PlayerReport, PlayerError> needs {
+    std.os.Libc, std.sys.Stdio, std.sys.Fs, std.sys.Random,
+    std.sys.Clock, ui.WindowHost, std.tasks.Tasks,
+    std.sys.HostTelemetry, bobine.codec.FfmpegRaw, bobine.browser.DirReader,
+} {
+    let wake = bobine.audio.FakeWakeState.new()
+    provide {
+        bobine.audio.AudioOutput.LosslessV4(move rig),
+        bobine.audio.AudioWake.Fake(move wake),
+    } {
+        player_run(cfg)
+    }
+}
+
+priv layer bobine.audio.AudioOutput.LosslessV4(
+    move rig_in: V4AudioRig,
+): bobine.audio.AudioOutput {
+    let rig: V4AudioRig = v4_rig_take(move rig_in)
+    defer v4_rig_release(move rig)
+
+    fn open(
+        device: str,
+        cfg: bobine.audio.OutputConfig,
+    ) -> bobine.audio.OutputConfig fails { bobine.audio.AudioError } {
+        let _ = device
+        let now_ns: u64 = std.perf.now_ns()
+        let fail_open: bool = std.sync.Shared.with_mutex<V4AudioState, bool>(
+            rig.state,
+            |mut st: V4AudioState| -> bool {
+                let idx: u64 = st.opens
+                st.opens += 1u64
+                if st.fail_open_at is .Some(at) && idx >= at {
+                    return true
+                }
+                st.active = true
+                st.paused = false
+                st.sample_rate = cfg.sample_rate
+                st.channels = cfg.channels
+                st.frames_written = 0u64
+                st.start_ns = now_ns
+                false
+            },
+        )
+        if fail_open {
+            fail .DeviceLost
+        }
+        bobine.audio.OutputConfig {
+            sample_rate: cfg.sample_rate
+            channels: cfg.channels
+            format: cfg.format
+            buffer_frames: cfg.buffer_frames
+            period_frames: cfg.period_frames
+            can_pause: true
+        }
+    }
+
+    fn write_f32(samples: [f32]) -> u64 fails { bobine.audio.AudioError } {
+        let (should_fail, delay_ms, ch) = std.sync.Shared.with_mutex<V4AudioState, (bool, u64, u64)>(
+            rig.state,
+            |mut st: V4AudioState| -> (bool, u64, u64) {
+                let open_idx: u64 = if st.opens == 0u64 { 0u64 } else { st.opens - 1u64 }
+                let fail_here: bool = st.fail_write_zero_open_at is .Some(at) && open_idx >= at
+                (fail_here, st.write_fail_delay_ms, st.channels.to_u64())
+            },
+        )
+        if should_fail {
+            if delay_ms > 0u64 {
+                let _ = rig.delay.with { f => f.wait_timeout(delay_ms * 1_000_000u64) }
+            }
+            fail .DeviceLost
+        }
+        let n: u64 = if ch == 0u64 { 0u64 } else { samples.len() / ch }
+        std.sync.Shared.with_mutex<V4AudioState, ()>(
+            rig.state,
+            |mut st: V4AudioState| { st.frames_written += n },
+        )
+        n
+    }
+
+    fn wait_ready(timeout_ms: u32) -> bool fails { bobine.audio.AudioError } {
+        let _ = timeout_ms
+        true
+    }
+
+    fn pause() fails { bobine.audio.AudioError } {
+        std.sync.Shared.with_mutex<V4AudioState, ()>(
+            rig.state,
+            |mut st: V4AudioState| { st.paused = true },
+        )
+    }
+
+    fn resume() fails { bobine.audio.AudioError } {
+        std.sync.Shared.with_mutex<V4AudioState, ()>(
+            rig.state,
+            |mut st: V4AudioState| { st.paused = false },
+        )
+    }
+
+    fn drain() fails { bobine.audio.AudioError } {}
+    fn discard() fails { bobine.audio.AudioError } {}
+
+    fn query_position() -> bobine.audio.OutputPosition fails { bobine.audio.AudioError } {
+        let now_ns: u64 = std.perf.now_ns()
+        std.sync.Shared.with_mutex<V4AudioState, bobine.audio.OutputPosition>(
+            rig.state,
+            |mut st: V4AudioState| -> bobine.audio.OutputPosition {
+                let open_idx: u64 = if st.opens == 0u64 { 0u64 } else { st.opens - 1u64 }
+                if st.fail_write_zero_open_at is .Some(at) && open_idx >= at {
+                    return bobine.audio.OutputPosition {
+                        frames_written: 0u64
+                        frames_played: 0u64
+                        delay_frames: 0u64
+                        underruns: 0u64
+                    }
+                }
+                let elapsed: u64 = std.u64.saturating_sub(now_ns, st.start_ns)
+                let by_time: u64 = elapsed * st.sample_rate.to_u64() / 1_000_000_000u64
+                let played: u64 = if st.paused || (st.hold_zero_played_open0 && open_idx == 0u64) {
+                    0u64
+                } else if by_time < st.frames_written {
+                    by_time
+                } else {
+                    st.frames_written
+                }
+                if !st.underrun_injected {
+                    if st.underrun_after_frames is .Some(threshold) && played >= threshold {
+                        st.underrun_injected = true
+                    }
+                }
+                let und: u64 = if st.underrun_injected { 1u64 } else { 0u64 }
+                let queued: u64 = std.u64.saturating_sub(st.frames_written, played)
+                bobine.audio.OutputPosition {
+                    frames_written: st.frames_written
+                    frames_played: played
+                    delay_frames: queued
+                    underruns: und
+                }
+            },
+        )
+    }
+
+    fn close() {
+        std.sync.Shared.with_mutex<V4AudioState, ()>(
+            rig.state,
+            |mut st: V4AudioState| { st.active = false },
+        )
+    }
+}
+
+priv fn v4_seed_resume(
+    profile: str,
+    flac_path: std.path.OsPath,
+    saved_ns: i64,
+) -> (std.bytes.Bytes, bobine.storage.FileIdentity) needs {
+    std.os.Libc, std.sys.Stdio, std.sys.Fs, std.sys.Random,
+    std.sys.Clock, std.tasks.Tasks, bobine.codec.FfmpegRaw, bobine.browser.DirReader,
+} fails { PlayerError } {
+    let cfg = PlayerConfig {
+        path: flac_path.clone()
+        ffmpeg_lib_dir: ""
+        config_dir: profile.clone()
+        data_dir: profile.clone()
+    }
+    let flac = player_probe_film(flac_path, "")?
+    let .Some(id) = flac.file_identity else { fail PlayerError.InvalidConfig }
+    let seed_state = player_transport_test_state(false)
+    let restored = queue_test_restore_worker(mut seed_state, cfg, move flac)
+    let key_bytes = std.bytes.Bytes.new()
+    key_bytes.push_bytes(seed_state.storage_file.view_of())
+    player_apply_film_metadata(mut seed_state, restored)
+    player_record_history_snapshot(mut seed_state, saved_ns, true)
+    player_record_resume_snapshot(mut seed_state, saved_ns, true)
+    queue_test_flush_worker(mut seed_state, cfg)
+    (key_bytes, id)
+}
+
+priv fn v4_make_800ms_flac(total_samples: u64) -> Vec<u8> {
+    let si = v3_make_streaminfo(1_536u16, 4_096u16, 48_000u32, 1u8, 16u8, total_samples)
+    let frames: Vec<Vec<u8>> = []
+    let cursor: u64 = 0u64
+    for i in 0u64..10u64 {
+        let bs: u64 = if i == 9u64 { 1_536u64 } else { 4_096u64 }
+        frames.push(v3_make_flac_frame_16m_48k(true, cursor, bs))
+        cursor += bs
+    }
+    v3_build_flac_file(si.view_of(), frames)
+}
+
+@timeout(ms: 15000)
+test "zero-frame device failure on startup preserves saved 950 ms resume point and play count" {
+    provide {
+        std.os.Libc, std.sys.Stdio.Null, std.sys.SystemFs, std.sys.Random.Fixed,
+        std.sys.SystemEnv, std.sys.Clock.Live, ui.WindowHost, std.tasks.PoolTasks,
+        std.sys.HostTelemetry.Live, bobine.codec.FfmpegRaw,
+        bobine.browser.DirReader.Memory(bobine.browser.MemoryDirTree { dirs: [] }),
+    } {
+        let temp = std.test.TempDir.with_prefix("bobine-v4-zero-startup")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let profile = temp.join("profile")?
+        let flac_path = std.path.OsPath.from_str(LOSSLESS_V3_FLAC_16_STEREO)
+        let saved_ns: i64 = 950_000_000i64
+        let (file_key, id) = v4_seed_resume(profile, flac_path, saved_ns)?
+
+        let rig = v4_rig_new(V4AudioState {
+            fail_write_zero_open_at: .Some(0u64)
+            write_fail_delay_ms: 80u64
+        })
+        let wake = bobine.audio.FakeWakeState.new()
+        let res: Result<PlayerReport, PlayerError> = provide {
+            bobine.audio.AudioOutput.LosslessV4(move rig),
+            bobine.audio.AudioWake.Fake(move wake),
+        } {
+            player_run(PlayerConfig {
+                path: flac_path
+                ffmpeg_lib_dir: ""
+                config_dir: profile.clone()
+                data_dir: profile.clone()
+                no_resume: true
+                headless: true
+                play_to_end: true
+            })
+        }
+        assert res is .Err(.AudioUnavailable)
+
+        let store = bobine.storage.BobineStore.open(.Persistent(std.path.join(profile, "bobine.sqlite")))?
+        defer bobine.storage.BobineStore.close(move store)
+        let rp = store.load_resume_point(file_key.view_of(), id)?
+        assert rp is .Some(point) && point.position_ns == saved_ns
+        let hist = store.list_history(10)?
+        assert hist.len() == 1u64
+        assert hist[0u64].play_count == 1
+        assert hist[0u64].last_position_ns == saved_ns
+    }
+}
+
+@timeout(ms: 15000)
+test "zero-frame device failure after seek to 1250 ms preserves saved 950 ms resume point" {
+    provide {
+        std.os.Libc, std.sys.Stdio.Null, std.sys.SystemFs, std.sys.Random.Fixed,
+        std.sys.SystemEnv, std.sys.Clock.Live, ui.WindowHost, std.tasks.PoolTasks,
+        std.sys.HostTelemetry.Live, bobine.codec.FfmpegRaw,
+        bobine.browser.DirReader.Memory(bobine.browser.MemoryDirTree { dirs: [] }),
+    } {
+        let temp = std.test.TempDir.with_prefix("bobine-v4-zero-seek")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let profile = temp.join("profile")?
+        let flac_path = std.path.OsPath.from_str(LOSSLESS_V3_FLAC_16_STEREO)
+        let saved_ns: i64 = 950_000_000i64
+        let (file_key, id) = v4_seed_resume(profile, flac_path, saved_ns)?
+
+        let rig = v4_rig_new(V4AudioState {
+            hold_zero_played_open0: true
+            fail_write_zero_open_at: .Some(1u64)
+            write_fail_delay_ms: 80u64
+        })
+        let wake = bobine.audio.FakeWakeState.new()
+        let res: Result<PlayerReport, PlayerError> = provide {
+            bobine.audio.AudioOutput.LosslessV4(move rig),
+            bobine.audio.AudioWake.Fake(move wake),
+        } {
+            player_run(PlayerConfig {
+                path: flac_path
+                ffmpeg_lib_dir: ""
+                config_dir: profile.clone()
+                data_dir: profile.clone()
+                no_resume: true
+                headless: true
+                seek_at_ms: 40u64
+                seek_target_ns: .Some(1_250_000_000i64)
+                duration_ms: 2_000u64
+            })
+        }
+        assert res is .Err(.AudioUnavailable)
+
+        let store = bobine.storage.BobineStore.open(.Persistent(std.path.join(profile, "bobine.sqlite")))?
+        defer bobine.storage.BobineStore.close(move store)
+        let rp = store.load_resume_point(file_key.view_of(), id)?
+        assert rp is .Some(point) && point.position_ns == saved_ns
+        let hist = store.list_history(10)?
+        assert hist.len() == 1u64
+        assert hist[0u64].play_count == 1
+        assert hist[0u64].last_position_ns == saved_ns
+    }
+}
+
+@timeout(ms: 15000)
+test "recoverable underrun still increments history play count after playing all 38400 frames" {
+    provide {
+        std.os.Libc, std.sys.Stdio.Null, std.sys.SystemFs, std.sys.Random.Fixed,
+        std.sys.SystemEnv, std.sys.Clock.Live, ui.WindowHost, std.tasks.PoolTasks,
+        std.sys.HostTelemetry.Live, bobine.codec.FfmpegRaw,
+        bobine.browser.DirReader.Memory(bobine.browser.MemoryDirTree { dirs: [] }),
+    } {
+        let temp = std.test.TempDir.with_prefix("bobine-v4-underrun")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let profile = temp.join("profile")?
+        let flac_bytes = v4_make_800ms_flac(38_400u64)
+        let flac_file: str = temp.join("tone800.flac")?
+        std.sys.Fs.write(flac_file, flac_bytes)?
+        let flac_path = std.path.OsPath.from_str(flac_file)
+
+        let rig = v4_rig_new(V4AudioState {
+            underrun_after_frames: .Some(1u64)
+        })
+        let wake = bobine.audio.FakeWakeState.new()
+        let report = provide {
+            bobine.audio.AudioOutput.LosslessV4(move rig),
+            bobine.audio.AudioWake.Fake(move wake),
+        } {
+            player_run(PlayerConfig {
+                path: flac_path
+                ffmpeg_lib_dir: ""
+                config_dir: profile.clone()
+                data_dir: profile.clone()
+                no_resume: true
+                headless: true
+                play_to_end: true
+            })?
+        }
+        assert report.reached_ended
+        assert report.device_frames_consumed == 38_400u64
+        assert report.underruns >= 1u64
+
+        let store = bobine.storage.BobineStore.open(.Persistent(std.path.join(profile, "bobine.sqlite")))?
+        defer bobine.storage.BobineStore.close(move store)
+        let hist = store.list_history(10)?
+        assert hist.len() == 1u64
+        assert hist[0u64].play_count == 1
+    }
+}
+
+@timeout(ms: 15000)
+test "seeking 10 s into unknown-duration 800 ms FLAC suppresses queue advance in audible and silent modes" {
+    provide {
+        std.os.Libc, std.sys.Stdio.Null, std.sys.SystemFs, std.sys.Random.Fixed,
+        std.sys.SystemEnv, std.sys.Clock.Live, ui.WindowHost, std.tasks.PoolTasks,
+        std.sys.HostTelemetry.Live, bobine.codec.FfmpegRaw,
+        bobine.browser.DirReader.Memory(bobine.browser.MemoryDirTree { dirs: [] }),
+    } {
+        let temp = std.test.TempDir.with_prefix("bobine-v4-unknown-seek")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let flac_bytes = v4_make_800ms_flac(0u64)
+        let flac_file: str = temp.join("unknown800.flac")?
+        std.sys.Fs.write(flac_file, flac_bytes)?
+        let os_unknown = std.path.OsPath.from_str(flac_file)
+        let os_next = std.path.OsPath.from_str("fixtures/reference-pcm16-stereo.wav")
+
+        // Audible mode: seek forward 10 s must not advance to WAV.
+        let audible = run_player_fake_headless(PlayerConfig {
+            path: os_unknown.clone()
+            queue_paths: [os_unknown.clone(), os_next.clone()]
+            auto_advance: true
+            ffmpeg_lib_dir: ""
+            private_mode: true
+            headless: true
+            play_to_end: true
+            seek_at_ms: 40u64
+            seek_target_ns: .Some(10_000_000_000i64)
+            duration_ms: 2_000u64
+        })?
+        assert audible.reached_ended
+        assert audible.end_advances == 1u64
+        assert !audible.second_open_succeeded
+
+        // Silent mode: switch Off (Silent) then seek forward 10 s must not advance to WAV.
+        let silent = run_player_fake_headless(PlayerConfig {
+            path: os_unknown.clone()
+            queue_paths: [os_unknown.clone(), os_next.clone()]
+            auto_advance: true
+            ffmpeg_lib_dir: ""
+            private_mode: true
+            headless: true
+            play_to_end: true
+            script_audio_track_at_ms: .Some(20u64)
+            script_audio_track_number: .None
+            seek_at_ms: 80u64
+            seek_target_ns: .Some(10_000_000_000i64)
+            duration_ms: 2_000u64
+        })?
+        assert silent.reached_ended
+        assert silent.end_advances == 1u64
+        assert !silent.second_open_succeeded
+
+        let profile = temp.join("profile")?
+        // Control: seeking to 400 ms inside the 800 ms unknown-duration FLAC still advances cleanly.
+        let control = run_player_fake_headless(PlayerConfig {
+            path: os_unknown.clone()
+            queue_paths: [os_unknown, os_next]
+            auto_advance: true
+            ffmpeg_lib_dir: ""
+            config_dir: profile.clone()
+            data_dir: profile
+            no_resume: true
+            headless: true
+            play_to_end: true
+            seek_at_ms: 40u64
+            seek_target_ns: .Some(400_000_000i64)
+            duration_ms: 3_000u64
+        })?
+        assert control.reached_ended
+        assert control.end_advances == 2u64
+        assert control.second_open_succeeded
+        assert control.display_path.contains("reference-pcm16-stereo.wav")
+    }
+}
+
+@timeout(ms: 15000)
+test "FLAC missing initial frame 0 fails headless player without advancing queue" {
+    provide {
+        std.os.Libc, std.sys.Stdio.Null, std.sys.SystemFs, std.sys.Random.Fixed,
+        std.sys.SystemEnv, std.sys.Clock.Live, ui.WindowHost, std.tasks.PoolTasks,
+        std.sys.HostTelemetry.Live, bobine.codec.FfmpegRaw,
+        bobine.browser.DirReader.Memory(bobine.browser.MemoryDirTree { dirs: [] }),
+    } {
+        let temp = std.test.TempDir.with_prefix("bobine-v4-missing-f0")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let si = v3_make_streaminfo(2_400u16, 2_400u16, 48_000u32, 1u8, 16u8, 4_800u64)
+        let frames: Vec<Vec<u8>> = [
+            v3_make_flac_frame_16m_48k(true, 2_400u64, 2_400u64),
+        ]
+        let file_bytes = v3_build_flac_file(si.view_of(), frames)
+        let missing_path: str = temp.join("missing-f0.flac")?
+        std.sys.Fs.write(missing_path, file_bytes)?
+        let os_missing = std.path.OsPath.from_str(missing_path)
+        let os_next = std.path.OsPath.from_str(LOSSLESS_V3_FLAC_16_MONO)
+
+        let res: Result<PlayerReport, PlayerError> = run_player_fake_headless(PlayerConfig {
+            path: os_missing.clone()
+            queue_paths: [os_missing, os_next]
+            auto_advance: true
+            ffmpeg_lib_dir: ""
+            private_mode: true
+            headless: true
+            play_to_end: true
+        })
+        assert res is .Err(.Demux { err: .InvalidElement })
+    }
+}
+
+@timeout(ms: 15000)
+test "switching Off (Silent) then back to Track 1 on failing device persists silent progress" {
+    provide {
+        std.os.Libc, std.sys.Stdio.Null, std.sys.SystemFs, std.sys.Random.Fixed,
+        std.sys.SystemEnv, std.sys.Clock.Live, ui.WindowHost, std.tasks.PoolTasks,
+        std.sys.HostTelemetry.Live, bobine.codec.FfmpegRaw,
+        bobine.browser.DirReader.Memory(bobine.browser.MemoryDirTree { dirs: [] }),
+    } {
+        let temp = std.test.TempDir.with_prefix("bobine-v4-switch-resume")?
+        defer std.test.TempDir.close_quiet(move temp)
+        let profile = temp.join("profile")?
+        let flac_path = std.path.OsPath.from_str(LOSSLESS_V3_FLAC_16_STEREO)
+        let saved_ns: i64 = 950_000_000i64
+        let (file_key, id) = v4_seed_resume(profile, flac_path, saved_ns)?
+
+        let rig = v4_rig_new(V4AudioState {
+            hold_zero_played_open0: true
+            fail_open_at: .Some(1u64)
+        })
+        let wake = bobine.audio.FakeWakeState.new()
+        let res: Result<PlayerReport, PlayerError> = provide {
+            bobine.audio.AudioOutput.LosslessV4(move rig),
+            bobine.audio.AudioWake.Fake(move wake),
+        } {
+            player_run(PlayerConfig {
+                path: flac_path
+                ffmpeg_lib_dir: ""
+                config_dir: profile.clone()
+                data_dir: profile.clone()
+                no_resume: true
+                headless: true
+                script_audio_track_at_ms: .Some(15u64)
+                script_audio_track_number: .None
+                script_second_audio_track_at_ms: .Some(80u64)
+                script_second_audio_track_number: .Some(1u64)
+                duration_ms: 2_000u64
+            })
+        }
+        assert res is .Err(.AudioUnavailable)
+
+        let store = bobine.storage.BobineStore.open(.Persistent(std.path.join(profile, "bobine.sqlite")))?
+        defer bobine.storage.BobineStore.close(move store)
+        let rp = store.load_resume_point(file_key.view_of(), id)?
+        let .Some(point) = rp else { fail PlayerError.InvalidConfig }
+        assert point.position_ns > 0i64
+        assert point.position_ns < 500_000_000i64
+        let hist = store.list_history(10)?
+        assert hist.len() == 1u64
+        assert hist[0u64].last_position_ns == point.position_ns
+    }
+}

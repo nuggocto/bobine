@@ -1,0 +1,581 @@
+namespace bobine.demux
+
+priv const WAV_FOURCC_RIFF: u32 = 0x52494646u32
+priv const WAV_FOURCC_RF64: u32 = 0x52463634u32
+priv const WAV_FOURCC_WAVE: u32 = 0x57415645u32
+priv const WAV_FOURCC_DS64: u32 = 0x64733634u32
+priv const WAV_FOURCC_FMT: u32 = 0x666D7420u32
+priv const WAV_FOURCC_DATA: u32 = 0x64617461u32
+priv const WAV_FOURCC_LIST: u32 = 0x4C495354u32
+priv const WAV_FOURCC_INFO: u32 = 0x494E464Fu32
+priv const WAV_FOURCC_INAM: u32 = 0x494E414Du32
+priv const WAV_FOURCC_IART: u32 = 0x49415254u32
+priv const WAV_FOURCC_IPRD: u32 = 0x49505244u32
+
+priv const WAV_FORMAT_PCM: u16 = 1u16
+priv const WAV_FORMAT_IEEE_FLOAT: u16 = 3u16
+priv const WAV_FORMAT_EXTENSIBLE: u16 = 0xFFFEu16
+
+priv const WAV_MIN_SAMPLE_RATE: u32 = 8_000u32
+priv const WAV_MAX_SAMPLE_RATE: u32 = 384_000u32
+priv const WAV_FRAMES_PER_PACKET: u64 = 4_096u64
+priv const WAV_MAX_CHUNKS: u64 = 4_096u64
+priv const WAV_MAX_FMT_BYTES: u64 = 1_024u64
+priv const WAV_MAX_INFO_BYTES: u64 = 65_536u64
+priv const WAV_MAX_TAG_BYTES: u64 = 4_096u64
+priv const WAV_CODEC_PRIVATE_LEN: u64 = 12u64
+
+pub fn samples_to_ns_checked(samples: u64, sample_rate: u32) -> u64 fails { DemuxError } {
+    if sample_rate == 0u32 {
+        fail .TimestampOverflow
+    }
+    let rate: u64 = sample_rate.to_u64()
+    let prod = std.u64.mul_wide(samples, 1_000_000_000u64)
+    if prod.hi >= rate {
+        fail .TimestampOverflow
+    }
+    let (q, _r) = std.u64.div_rem_wide(prod, rate) catch {
+        _ => fail .TimestampOverflow,
+    }
+    q
+}
+
+pub fn ns_to_samples_checked(ns: u64, sample_rate: u32) -> u64 fails { DemuxError } {
+    if sample_rate == 0u32 {
+        fail .TimestampOverflow
+    }
+    let prod = std.u64.mul_wide(ns, sample_rate.to_u64())
+    let denom: u64 = 1_000_000_000u64
+    if prod.hi >= denom {
+        fail .TimestampOverflow
+    }
+    let (q, _r) = std.u64.div_rem_wide(prod, denom) catch {
+        _ => fail .TimestampOverflow,
+    }
+    q
+}
+
+@derive(Copy, Eq)
+priv struct WavFormatSpec {
+    is_float: bool = false
+    channels: u16 = 0u16
+    sample_rate: u32 = 0u32
+    bits_per_sample: u16 = 0u16
+    valid_bits: u16 = 0u16
+    block_align: u16 = 0u16
+}
+
+@derive(Copy, Eq)
+priv struct WavDs64 {
+    present: bool = false
+    riff_size: u64 = 0u64
+    data_size: u64 = 0u64
+}
+
+pub struct WavDemuxer {
+    priv limits: DemuxLimits
+    priv info: ContainerInfo
+    priv track: TrackInfo
+    priv sample_rate: u32
+    priv block_align: u64
+    priv data_offset: u64
+    priv total_samples: u64
+    priv current_sample: u64
+    priv eof: bool
+}
+
+priv fn wav_read_exact(
+    offset: u64,
+    len: u64,
+    mut buf: std.bytes.Bytes,
+) -> () needs { bobine.io.MediaReader } fails { DemuxError } {
+    bobine.io.read_exact(offset, len, mut buf) catch {
+        bobine.io.MediaIoError.UnexpectedEof => fail .Truncated
+        bobine.io.MediaIoError.OutOfBounds => fail .Truncated
+        err => fail .Io { err: err },
+    }
+}
+
+priv fn wav_checked_add(a: u64, b: u64) -> u64 fails { DemuxError } {
+    std.u64.checked_add(a, b) catch {
+        std.Overflow { .. } => fail .OutOfBounds,
+    }
+}
+
+priv fn wav_guid_is_pcm_or_float(raw: [u8], offset: u64) -> Option<bool> {
+    if offset + 16u64 > raw.len() {
+        return .None
+    }
+    let tail: [u8; 15] = [
+        0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8,
+        0x10u8, 0x00u8,
+        0x80u8, 0x00u8,
+        0x00u8, 0xAAu8, 0x00u8, 0x38u8, 0x9Bu8, 0x71u8,
+    ]
+    for i in 0u64..15u64 {
+        if raw[offset + 1u64 + i] != tail[i] {
+            return .None
+        }
+    }
+    let tag: u8 = raw[offset]
+    if tag == 0x01u8 {
+        .Some(false)
+    } else if tag == 0x03u8 {
+        .Some(true)
+    } else {
+        .None
+    }
+}
+
+priv fn wav_parse_fmt(raw: [u8]) -> WavFormatSpec fails { DemuxError } {
+    if raw.len() < 16u64 {
+        fail .InvalidElement
+    }
+    let format_tag: u16 = std.bytes.load_u16_le(raw, 0u64)
+    let channels: u16 = std.bytes.load_u16_le(raw, 2u64)
+    let sample_rate: u32 = std.bytes.load_u32_le(raw, 4u64)
+    let block_align: u16 = std.bytes.load_u16_le(raw, 12u64)
+    let bits_per_sample: u16 = std.bytes.load_u16_le(raw, 14u64)
+
+    if channels == 0u16 || channels > 2u16 {
+        fail .UnsupportedCodec
+    }
+    if sample_rate < WAV_MIN_SAMPLE_RATE || sample_rate > WAV_MAX_SAMPLE_RATE {
+        fail .UnsupportedCodec
+    }
+
+    let is_float: bool = false
+    let valid_bits: u16 = bits_per_sample
+
+    if format_tag == WAV_FORMAT_PCM {
+        if bits_per_sample != 8u16 && bits_per_sample != 16u16
+            && bits_per_sample != 24u16 && bits_per_sample != 32u16 {
+            fail .UnsupportedCodec
+        }
+        is_float = false
+    } else if format_tag == WAV_FORMAT_IEEE_FLOAT {
+        if bits_per_sample != 32u16 {
+            fail .UnsupportedCodec
+        }
+        is_float = true
+    } else if format_tag == WAV_FORMAT_EXTENSIBLE {
+        if raw.len() < 40u64 {
+            fail .InvalidElement
+        }
+        let cb_size: u16 = std.bytes.load_u16_le(raw, 16u64)
+        if cb_size < 22u16 {
+            fail .InvalidElement
+        }
+        valid_bits = std.bytes.load_u16_le(raw, 18u64)
+        if valid_bits == 0u16 || valid_bits > bits_per_sample {
+            fail .InvalidElement
+        }
+        let sub_float = match wav_guid_is_pcm_or_float(raw, 24u64) {
+            .Some(v) => v
+            .None => fail .UnsupportedCodec,
+        }
+        is_float = sub_float
+        if is_float {
+            if bits_per_sample != 32u16 {
+                fail .UnsupportedCodec
+            }
+        } else if bits_per_sample != 8u16 && bits_per_sample != 16u16
+            && bits_per_sample != 24u16 && bits_per_sample != 32u16 {
+            fail .UnsupportedCodec
+        }
+    } else {
+        fail .UnsupportedCodec
+    }
+
+    let expected_align: u32 = channels.to_u32() * (bits_per_sample.to_u32() / 8u32)
+    if expected_align == 0u32 || block_align.to_u32() != expected_align {
+        fail .InvalidElement
+    }
+
+    WavFormatSpec {
+        is_float: is_float
+        channels: channels
+        sample_rate: sample_rate
+        bits_per_sample: bits_per_sample
+        valid_bits: valid_bits
+        block_align: block_align
+    }
+}
+
+priv fn wav_decode_info_text(raw: [u8]) -> str {
+    let end: u64 = raw.len()
+    while end > 0u64 && raw[end - 1u64] == 0u8 {
+        end -= 1u64
+    }
+    if end == 0u64 {
+        return ""
+    }
+    let slice: [u8] = raw[0u64..end]
+    let decoded: Result<str, std.Malformed> = try std.text.from_utf8_slice(slice)
+    match decoded {
+        .Ok(s) => s.trim()
+        .Err(_) => ""
+    }
+}
+
+priv fn wav_parse_info_list(
+    raw: [u8],
+    mut info: ContainerInfo,
+) {
+    if raw.len() < 4u64 {
+        return
+    }
+    if std.bytes.load_u32_be(raw, 0u64) != WAV_FOURCC_INFO {
+        return
+    }
+    let pos: u64 = 4u64
+    let chunks: u64 = 0u64
+    while pos + 8u64 <= raw.len() && chunks < WAV_MAX_CHUNKS {
+        chunks += 1u64
+        let id: u32 = std.bytes.load_u32_be(raw, pos)
+        let size: u64 = std.bytes.load_u32_le(raw, pos + 4u64).to_u64()
+        let payload_start: u64 = pos + 8u64
+        if size > raw.len() - payload_start {
+            break
+        }
+        let take: u64 = if size > WAV_MAX_TAG_BYTES { WAV_MAX_TAG_BYTES } else { size }
+        if id == WAV_FOURCC_INAM && info.title.is_empty() {
+            info.title = wav_decode_info_text(raw[payload_start..payload_start + take])
+        } else if id == WAV_FOURCC_IART && info.artist.is_empty() {
+            info.artist = wav_decode_info_text(raw[payload_start..payload_start + take])
+        } else if id == WAV_FOURCC_IPRD && info.album.is_empty() {
+            info.album = wav_decode_info_text(raw[payload_start..payload_start + take])
+        }
+        let pad: u64 = size & 1u64
+        let step: u64 = size + pad
+        if step > raw.len() - payload_start {
+            break
+        }
+        pos = payload_start + step
+    }
+}
+
+priv fn wav_parse_ds64(raw: [u8]) -> WavDs64 fails { DemuxError } {
+    if raw.len() < 28u64 {
+        fail .InvalidElement
+    }
+    let riff_size: u64 = std.bytes.load_u64_le(raw, 0u64)
+    let data_size: u64 = std.bytes.load_u64_le(raw, 8u64)
+    let table_len: u64 = std.bytes.load_u32_le(raw, 24u64).to_u64()
+    if table_len > (raw.len() - 28u64) / 12u64 {
+        fail .InvalidElement
+    }
+    WavDs64 {
+        present: true
+        riff_size: riff_size
+        data_size: data_size
+    }
+}
+
+priv fn wav_build_codec_private(spec: WavFormatSpec) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(WAV_CODEC_PRIVATE_LEN)
+    b.push_byte(if spec.is_float { 1u8 } else { 0u8 })
+    b.push_byte(spec.bits_per_sample.to_u8())
+    b.push_u16_le(spec.channels)
+    b.push_u32_le(spec.sample_rate)
+    b.push_u16_le(spec.block_align)
+    b.push_u16_le(spec.valid_bits)
+    b.into_vec()
+}
+
+pub fn WavDemuxer.open(
+    limits: DemuxLimits,
+) -> WavDemuxer needs { bobine.io.MediaReader } fails { DemuxError } {
+    let file_len: u64 = bobine.io.MediaReader.file_len()
+    if file_len < 12u64 {
+        fail .Truncated
+    }
+
+    let hdr = std.bytes.Bytes.with_capacity(12u64)
+    wav_read_exact(0u64, 12u64, mut hdr)?
+    let hraw: [u8] = hdr.view_of()
+    let magic: u32 = std.bytes.load_u32_be(hraw, 0u64)
+    let riff_size_32: u32 = std.bytes.load_u32_le(hraw, 4u64)
+    let form_type: u32 = std.bytes.load_u32_be(hraw, 8u64)
+
+    let is_rf64: bool = magic == WAV_FOURCC_RF64
+    if (magic != WAV_FOURCC_RIFF && !is_rf64) || form_type != WAV_FOURCC_WAVE {
+        fail .UnsupportedDocType
+    }
+
+    let container_end: u64 = if is_rf64 {
+        file_len
+    } else {
+        if riff_size_32 == 0xFFFFFFFFu32 {
+            fail .InvalidElement
+        }
+        let end: u64 = wav_checked_add(8u64, riff_size_32.to_u64())?
+        if end > file_len {
+            fail .Truncated
+        }
+        end
+    }
+
+    let info = ContainerInfo {
+        timestamp_scale_ns: 1u64
+        doc_type: if is_rf64 { "rf64" } else { "wav" }
+    }
+    let ds64 = WavDs64 {}
+    let fmt_opt: Option<WavFormatSpec> = .None
+    let data_offset: u64 = 0u64
+    let data_size: u64 = 0u64
+    let has_data: bool = false
+
+    let chunk_hdr = std.bytes.Bytes.with_capacity(8u64)
+    let scratch = std.bytes.Bytes.new()
+    let pos: u64 = 12u64
+    let chunks_seen: u64 = 0u64
+    let metadata_used: u64 = 0u64
+
+    while pos < container_end {
+        if chunks_seen >= WAV_MAX_CHUNKS {
+            fail .MetadataLimitExceeded
+        }
+        chunks_seen += 1u64
+        if container_end - pos < 8u64 {
+            fail .Truncated
+        }
+        wav_read_exact(pos, 8u64, mut chunk_hdr)?
+        let craw: [u8] = chunk_hdr.view_of()
+        let chunk_id: u32 = std.bytes.load_u32_be(craw, 0u64)
+        let chunk_size_32: u32 = std.bytes.load_u32_le(craw, 4u64)
+        let payload_offset: u64 = wav_checked_add(pos, 8u64)?
+
+        if chunk_id == WAV_FOURCC_DS64 {
+            if !is_rf64 || ds64.present || chunks_seen != 1u64 {
+                fail .InvalidElement
+            }
+            let ds_len: u64 = chunk_size_32.to_u64()
+            if ds_len > WAV_MAX_FMT_BYTES || ds_len > container_end - payload_offset {
+                fail .InvalidElement
+            }
+            let pad: u64 = ds_len & 1u64
+            let step: u64 = wav_checked_add(ds_len, pad)?
+            wav_read_exact(payload_offset, ds_len, mut scratch)?
+            ds64 = wav_parse_ds64(scratch.view_of())?
+            if riff_size_32 == 0xFFFFFFFFu32 {
+                let end64: u64 = wav_checked_add(8u64, ds64.riff_size)?
+                if end64 > file_len {
+                    fail .Truncated
+                }
+                if end64 < payload_offset || wav_checked_add(payload_offset, step)? > end64 {
+                    fail .InvalidElement
+                }
+                container_end = end64
+            }
+            if step > container_end - payload_offset {
+                fail .Truncated
+            }
+            pos = wav_checked_add(payload_offset, step)?
+            continue
+        }
+
+        if is_rf64 && !ds64.present {
+            fail .InvalidElement
+        }
+
+        let chunk_size: u64 = if chunk_id == WAV_FOURCC_DATA
+            && is_rf64
+            && chunk_size_32 == 0xFFFFFFFFu32 {
+            ds64.data_size
+        } else {
+            chunk_size_32.to_u64()
+        }
+
+        if chunk_size > container_end - payload_offset {
+            fail .Truncated
+        }
+
+        if chunk_id == WAV_FOURCC_FMT {
+            if fmt_opt.is_some() {
+                fail .InvalidElement
+            }
+            if chunk_size > WAV_MAX_FMT_BYTES {
+                fail .MetadataLimitExceeded
+            }
+            metadata_used = wav_checked_add(metadata_used, chunk_size)?
+            if metadata_used > limits.max_metadata_bytes {
+                fail .MetadataLimitExceeded
+            }
+            wav_read_exact(payload_offset, chunk_size, mut scratch)?
+            fmt_opt = .Some(wav_parse_fmt(scratch.view_of())?)
+        } else if chunk_id == WAV_FOURCC_DATA {
+            if has_data {
+                fail .InvalidElement
+            }
+            has_data = true
+            data_offset = payload_offset
+            data_size = chunk_size
+        } else if chunk_id == WAV_FOURCC_LIST && chunk_size >= 4u64
+            && chunk_size <= WAV_MAX_INFO_BYTES {
+            let next_meta = std.u64.saturating_add(metadata_used, chunk_size)
+            if next_meta <= limits.max_metadata_bytes {
+                metadata_used = next_meta
+                wav_read_exact(payload_offset, chunk_size, mut scratch)?
+                wav_parse_info_list(scratch.view_of(), mut info)
+            }
+        }
+
+        let pad: u64 = chunk_size & 1u64
+        let step: u64 = wav_checked_add(chunk_size, pad)?
+        let next_pos: u64 = wav_checked_add(payload_offset, step)?
+        // Tolerate missing trailing pad byte on the very last chunk of a file.
+        if next_pos > container_end {
+            if pad == 1u64 && payload_offset + chunk_size == container_end {
+                pos = container_end
+            } else {
+                fail .Truncated
+            }
+        } else {
+            pos = next_pos
+        }
+    }
+
+    let spec = match fmt_opt {
+        .Some(s) => s
+        .None => fail .InvalidElement,
+    }
+    if !has_data {
+        fail .InvalidElement
+    }
+
+    let align: u64 = spec.block_align.to_u64()
+    if data_size % align != 0u64 {
+        fail .Truncated
+    }
+    let total_samples: u64 = data_size / align
+    let duration_ns: u64 = samples_to_ns_checked(total_samples, spec.sample_rate)?
+    info.duration_ns = .Some(duration_ns)
+
+    let track = TrackInfo {
+        track_number: 1u64
+        kind: .Audio
+        codec_id: .Pcm
+        codec_id_str: if spec.is_float { "pcm_f32le" } else { "pcm_le" }
+        audio_codec: .Pcm {
+            bits_per_sample: spec.bits_per_sample
+            is_float: spec.is_float
+        }
+        codec_private: wav_build_codec_private(spec)
+        audio: .Some(AudioTrackInfo {
+            sample_rate: spec.sample_rate.to_f64()
+            channels: spec.channels.to_u32()
+            bit_depth: .Some(spec.valid_bits.to_u32())
+            timestamp_scale_ns: .Some(1u64)
+        })
+    }
+
+    WavDemuxer {
+        limits: limits
+        info: info
+        track: track
+        sample_rate: spec.sample_rate
+        block_align: align
+        data_offset: data_offset
+        total_samples: total_samples
+        current_sample: 0u64
+        eof: total_samples == 0u64
+    }
+}
+
+pub fn WavDemuxer.info(d: WavDemuxer) -> ContainerInfo {
+    d.info.clone()
+}
+
+pub fn WavDemuxer.track(d: WavDemuxer) -> TrackInfo {
+    d.track.clone()
+}
+
+pub fn WavDemuxer.eof(d: WavDemuxer) -> bool {
+    d.eof
+}
+
+pub fn WavDemuxer.next_packet_bytes(d: WavDemuxer) -> Option<u64> {
+    if d.eof || d.current_sample >= d.total_samples {
+        return .None
+    }
+    let remaining: u64 = d.total_samples - d.current_sample
+    let frames: u64 = if remaining > WAV_FRAMES_PER_PACKET {
+        WAV_FRAMES_PER_PACKET
+    } else {
+        remaining
+    }
+    .Some(frames * d.block_align)
+}
+
+pub fn WavDemuxer.seek_to(
+    mut d: WavDemuxer,
+    target_ns: i64,
+) -> CueEntry fails { DemuxError } {
+    let clamped_ns: u64 = if target_ns <= 0i64 { 0u64 } else { target_ns.to_u64() }
+    let raw_sample: u64 = ns_to_samples_checked(clamped_ns, d.sample_rate)?
+    let sample: u64 = if raw_sample > d.total_samples {
+        d.total_samples
+    } else {
+        raw_sample
+    }
+    let pos_bytes: u64 = wav_checked_add(d.data_offset, sample * d.block_align)?
+    let time_ns_u64: u64 = samples_to_ns_checked(sample, d.sample_rate)?
+    if time_ns_u64 > std.i64.MAX.to_u64() {
+        fail .TimestampOverflow
+    }
+    d.current_sample = sample
+    d.eof = sample >= d.total_samples
+    CueEntry {
+        time_ticks: sample
+        time_ns: time_ns_u64.to_i64()
+        track_number: 1u64
+        cluster_pos: pos_bytes
+        relative_pos: .None
+    }
+}
+
+pub fn WavDemuxer.next_packet(
+    mut d: WavDemuxer,
+) -> Option<DemuxPacket> needs { bobine.io.MediaReader } fails { DemuxError } {
+    if d.eof || d.current_sample >= d.total_samples {
+        d.eof = true
+        return .None
+    }
+    let remaining: u64 = d.total_samples - d.current_sample
+    let frames: u64 = if remaining > WAV_FRAMES_PER_PACKET {
+        WAV_FRAMES_PER_PACKET
+    } else {
+        remaining
+    }
+    let byte_len: u64 = frames * d.block_align
+    if byte_len > d.limits.max_packet_bytes {
+        fail .PacketLimitExceeded
+    }
+    let byte_off: u64 = wav_checked_add(d.data_offset, d.current_sample * d.block_align)?
+    let data = std.bytes.Bytes.with_capacity(byte_len)
+    wav_read_exact(byte_off, byte_len, mut data)?
+
+    let pts_ns_u64: u64 = samples_to_ns_checked(d.current_sample, d.sample_rate)?
+    let dur_ns_u64: u64 = samples_to_ns_checked(frames, d.sample_rate)?
+    if pts_ns_u64 > std.i64.MAX.to_u64() {
+        fail .TimestampOverflow
+    }
+    d.current_sample += frames
+    if d.current_sample >= d.total_samples {
+        d.eof = true
+    }
+
+    .Some(DemuxPacket {
+        track_number: 1u64
+        pts_ns: .Some(pts_ns_u64.to_i64())
+        dts_ns: .Some(pts_ns_u64.to_i64())
+        duration_ns: .Some(dur_ns_u64)
+        discard_padding_ns: 0i64
+        keyframe: true
+        discardable: false
+        invisible: false
+        data: data
+    })
+}

@@ -1,0 +1,240 @@
+namespace bobine.codec
+
+priv const PCM_CODEC_PRIVATE_LEN: u64 = 12u64
+
+@derive(Copy, Eq)
+priv struct PcmFormatConfig {
+    is_float: bool = false
+    bits_per_sample: u16 = 0u16
+    channels: u16 = 0u16
+    sample_rate: u32 = 0u32
+    block_align: u16 = 0u16
+}
+
+priv fn pcm_parse_config(extradata: [u8]) -> PcmFormatConfig fails { DecoderError } {
+    if extradata.len() != PCM_CODEC_PRIVATE_LEN {
+        fail .InvalidConfig
+    }
+    let float_flag: u8 = extradata[0u64]
+    if float_flag > 1u8 {
+        fail .InvalidConfig
+    }
+    let is_float: bool = float_flag == 1u8
+    let bits: u16 = extradata[1u64].to_u16()
+    let channels: u16 = std.bytes.load_u16_le(extradata, 2u64)
+    let sample_rate: u32 = std.bytes.load_u32_le(extradata, 4u64)
+    let block_align: u16 = std.bytes.load_u16_le(extradata, 8u64)
+
+    if channels == 0u16 || channels > 2u16 {
+        fail .UnsupportedFormat
+    }
+    if sample_rate < 8_000u32 || sample_rate > 384_000u32 {
+        fail .UnsupportedFormat
+    }
+    if is_float {
+        if bits != 32u16 {
+            fail .UnsupportedFormat
+        }
+    } else if bits != 8u16 && bits != 16u16 && bits != 24u16 && bits != 32u16 {
+        fail .UnsupportedFormat
+    }
+    let expected_align: u16 = channels * (bits / 8u16)
+    if block_align == 0u16 || block_align != expected_align {
+        fail .InvalidConfig
+    }
+
+    PcmFormatConfig {
+        is_float: is_float
+        bits_per_sample: bits
+        channels: channels
+        sample_rate: sample_rate
+        block_align: block_align
+    }
+}
+
+priv fn pcm_read_sample_f32(data: [u8], at: u64, cfg: PcmFormatConfig) -> f32 {
+    if cfg.is_float {
+        std.f32.from_bits(std.bytes.load_u32_le(data, at))
+    } else if cfg.bits_per_sample == 8u16 {
+        (data[at].to_i32() - 128i32).to_f32() * (1.0f32 / 128.0f32)
+    } else if cfg.bits_per_sample == 16u16 {
+        std.bytes.load_i16_le(data, at).to_f32() * (1.0f32 / 32_768.0f32)
+    } else if cfg.bits_per_sample == 24u16 {
+        std.bytes.load_i24_le(data, at).to_f32() * (1.0f32 / 8_388_608.0f32)
+    } else {
+        std.bytes.load_i32_le(data, at).to_f32() * (1.0f32 / 2_147_483_648.0f32)
+    }
+}
+
+priv struct PcmDecoderState {
+    opened: bool = false
+    closed: bool = false
+    draining: bool = false
+    cfg: PcmFormatConfig = PcmFormatConfig {}
+    pending: Vec<f32> = []
+    pending_frames: u32 = 0u32
+    pending_pts_ns: Option<i64> = .None
+}
+
+priv fn pcm_state_new() -> std.sync.Shared<std.sync.Mutex<PcmDecoderState>> {
+    std.sync.Shared.new_mutex<PcmDecoderState>(PcmDecoderState {})
+}
+
+priv fn release_pcm_state(move state: std.sync.Shared<std.sync.Mutex<PcmDecoderState>>) {
+    std.sync.Shared.release_mutex<PcmDecoderState>(move state)
+}
+
+pub layer AudioDecoder.Pcm: AudioDecoder {
+    let state: std.sync.Shared<std.sync.Mutex<PcmDecoderState>> = pcm_state_new()
+    defer release_pcm_state(move state)
+
+    fn open(cfg: AudioDecoderConfig) fails { DecoderError } {
+        let parsed = pcm_parse_config(cfg.extradata.view_of())?
+        std.sync.Shared.with_mutex<PcmDecoderState, ()>(state, |mut st: PcmDecoderState| {
+            st.cfg = parsed
+            st.pending = Vec.with_capacity(8_192u64)
+            st.pending_frames = 0u32
+            st.pending_pts_ns = .None
+            st.draining = false
+            st.closed = false
+            st.opened = true
+        })
+    }
+
+    fn send(data: [u8], meta: PacketMeta) -> SendOutcome fails { DecoderError } {
+        let err_out: Option<DecoderError> = .None
+        let outcome: SendOutcome = .Accepted
+        std.sync.Shared.with_mutex<PcmDecoderState, ()>(state, |mut st: PcmDecoderState| {
+            if st.closed {
+                err_out = .Some(.Closed)
+                return
+            }
+            if !st.opened {
+                err_out = .Some(.InvalidConfig)
+                return
+            }
+            if st.pending_frames > 0u32 {
+                outcome = .NeedOutput
+                return
+            }
+            if st.draining {
+                outcome = .Eof
+                return
+            }
+            let align: u64 = st.cfg.block_align.to_u64()
+            if data.len() == 0u64 || (data.len() % align) != 0u64 {
+                err_out = .Some(.CorruptPacket)
+                return
+            }
+            let frames: u64 = data.len() / align
+            if frames > std.u32.MAX.to_u64() {
+                err_out = .Some(.CorruptPacket)
+                return
+            }
+            let sample_bytes: u64 = (st.cfg.bits_per_sample / 8u16).to_u64()
+            let out_samples: u64 = frames * 2u64
+            st.pending.clear()
+            st.pending.reserve(out_samples)
+
+            if st.cfg.channels == 1u16 {
+                for i in 0u64..frames {
+                    let s: f32 = pcm_read_sample_f32(data, i * sample_bytes, st.cfg)
+                    st.pending.push(s)
+                    st.pending.push(s)
+                }
+            } else {
+                for i in 0u64..frames {
+                    let off: u64 = i * align
+                    let l: f32 = pcm_read_sample_f32(data, off, st.cfg)
+                    let r: f32 = pcm_read_sample_f32(data, off + sample_bytes, st.cfg)
+                    st.pending.push(l)
+                    st.pending.push(r)
+                }
+            }
+            st.pending_frames = frames.to_u32()
+            st.pending_pts_ns = meta.pts_ns
+            outcome = .Accepted
+        })
+        if err_out is .Some(err) {
+            fail err
+        }
+        outcome
+    }
+
+    fn receive(mut pcm: Vec<f32>) -> ReceiveOutcome<AudioFrameInfo> fails { DecoderError } {
+        let err_out: Option<DecoderError> = .None
+        let outcome: ReceiveOutcome<AudioFrameInfo> = .NeedInput
+        std.sync.Shared.with_mutex<PcmDecoderState, ()>(state, |mut st: PcmDecoderState| {
+            if st.closed {
+                err_out = .Some(.Closed)
+                return
+            }
+            if !st.opened {
+                err_out = .Some(.InvalidConfig)
+                return
+            }
+            if st.pending_frames == 0u32 {
+                outcome = if st.draining { .Eof } else { .NeedInput }
+                return
+            }
+            let count: u64 = st.pending_frames.to_u64() * 2u64
+            pcm.clear()
+            pcm.reserve(count)
+            for i in 0u64..count {
+                pcm.push(st.pending[i])
+            }
+            let info = AudioFrameInfo {
+                pts_ns: st.pending_pts_ns
+                sample_rate: st.cfg.sample_rate
+                frames: st.pending_frames
+                src_channels: st.cfg.channels
+            }
+            st.pending_frames = 0u32
+            st.pending_pts_ns = .None
+            outcome = .Frame { value: info }
+        })
+        if err_out is .Some(err) {
+            fail err
+        }
+        outcome
+    }
+
+    fn drain() fails { DecoderError } {
+        let err_out: Option<DecoderError> = .None
+        std.sync.Shared.with_mutex<PcmDecoderState, ()>(state, |mut st: PcmDecoderState| {
+            if st.closed {
+                err_out = .Some(.Closed)
+                return
+            }
+            st.draining = true
+        })
+        if err_out is .Some(err) {
+            fail err
+        }
+    }
+
+    fn discard() fails { DecoderError } {
+        let err_out: Option<DecoderError> = .None
+        std.sync.Shared.with_mutex<PcmDecoderState, ()>(state, |mut st: PcmDecoderState| {
+            if st.closed {
+                err_out = .Some(.Closed)
+                return
+            }
+            st.pending_frames = 0u32
+            st.pending_pts_ns = .None
+            st.draining = false
+        })
+        if err_out is .Some(err) {
+            fail err
+        }
+    }
+
+    fn close() {
+        std.sync.Shared.with_mutex<PcmDecoderState, ()>(state, |mut st: PcmDecoderState| {
+            st.closed = true
+            st.opened = false
+            st.pending_frames = 0u32
+            st.pending.clear()
+        })
+    }
+}

@@ -1,0 +1,113 @@
+namespace bobine.pipeline
+
+priv fn player_audio_worker(
+    move audio_pkt_q: Option<BoundedQueue<PlayerPacket>>,
+    device: str,
+    generation: u64,
+    target_ns: i64,
+    start_paused: bool,
+    audio_codec: bobine.demux.AudioCodec,
+    channels: u32,
+    audio_origin_sample: Option<i64>,
+    audio_frame_samples: u64,
+    edit_start_ns: Option<i64>,
+    timestamp_scale_ns: u64,
+    move extradata: Vec<u8>,
+    move lib_dir: str,
+    cmd_ch: std.sync.Channel<PlayerAudioCmd>,
+    reply_ch: std.sync.Channel<PlayerAudioReply>,
+    move shared: std.sync.Shared<std.sync.Mutex<PlayerShared>>,
+) needs {
+    bobine.audio.AudioOutput,
+    bobine.codec.FfmpegRaw,
+    std.tasks.Tasks,
+} {
+    match audio_codec {
+        .Pcm { .. } => provide { bobine.codec.AudioDecoder.Pcm } {
+            player_audio_worker_inner(
+                move audio_pkt_q, device, generation, target_ns, start_paused,
+                channels, audio_origin_sample, audio_frame_samples, edit_start_ns,
+                timestamp_scale_ns, move extradata, move lib_dir, cmd_ch, reply_ch, move shared,
+            )
+        }
+        .Flac => provide { bobine.codec.AudioDecoder.Flac } {
+            player_audio_worker_inner(
+                move audio_pkt_q, device, generation, target_ns, start_paused,
+                channels, audio_origin_sample, audio_frame_samples, edit_start_ns,
+                timestamp_scale_ns, move extradata, move lib_dir, cmd_ch, reply_ch, move shared,
+            )
+        }
+        _ => provide { bobine.codec.AudioDecoder.Ffmpeg } {
+            player_audio_worker_inner(
+                move audio_pkt_q, device, generation, target_ns, start_paused,
+                channels, audio_origin_sample, audio_frame_samples, edit_start_ns,
+                timestamp_scale_ns, move extradata, move lib_dir, cmd_ch, reply_ch, move shared,
+            )
+        }
+    }
+}
+
+priv fn player_audio_decoder_open(
+    sample_rate: u32,
+    channels: u32,
+    extradata: Vec<u8>,
+    lib_dir: str,
+) -> Result<(), bobine.codec.DecoderError> needs { bobine.codec.AudioDecoder } {
+    let cfg = bobine.codec.AudioDecoderConfig {
+        sample_rate: sample_rate
+        channels: channels
+        timebase_num: 1i32
+        timebase_den: 1_000_000_000i32
+        extradata: extradata.clone()
+        lib_dir: lib_dir.clone()
+    }
+    try bobine.codec.AudioDecoder.open(cfg)
+}
+
+priv fn player_audio_decoder_send(
+    data: [u8],
+    meta: bobine.codec.PacketMeta,
+) -> Result<bobine.codec.SendOutcome, bobine.codec.DecoderError> needs { bobine.codec.AudioDecoder } {
+    try bobine.codec.AudioDecoder.send(data, meta)
+}
+
+priv fn player_audio_decoder_receive(
+    mut pcm: Vec<f32>,
+) -> Result<bobine.codec.ReceiveOutcome<bobine.codec.AudioFrameInfo>, bobine.codec.DecoderError> needs { bobine.codec.AudioDecoder } {
+    try bobine.codec.AudioDecoder.receive(mut pcm)
+}
+
+priv fn player_audio_decoder_drain() -> Result<(), bobine.codec.DecoderError> needs { bobine.codec.AudioDecoder } {
+    try bobine.codec.AudioDecoder.drain()
+}
+
+priv fn player_audio_decoder_close() needs { bobine.codec.AudioDecoder } {
+    bobine.codec.AudioDecoder.close()
+}
+
+priv fn player_audio_note_gap_write(mut st: PlayerAudioState) -> bool {
+    let was_gap_release: bool = st.gap_release_mono_ns != 0u64
+    if was_gap_release {
+        let write_wall: u64 = std.u64.saturating_sub(
+            std.perf.now_ns(),
+            st.gap_release_mono_ns,
+        )
+        let write_media_u: u64 = player_scale_u64_div(
+            write_wall,
+            st.speed_milli.to_u64(),
+            1_000u64,
+            250_000_000u64,
+        )
+        let write_media: i64 = if write_media_u > 250_000_000u64 {
+            250_000_000i64
+        } else {
+            write_media_u.to_i64()
+        }
+        st.gap_debt_ns = std.num.min(
+            250_000_000i64,
+            std.i64.saturating_add(st.gap_debt_ns, write_media),
+        )
+        st.gap_release_mono_ns = 0u64
+    }
+    was_gap_release
+}

@@ -1,0 +1,396 @@
+namespace bobine.demux
+
+priv const FLAC_MAGIC_U32: u32 = 0x664C6143u32
+priv const FLAC_META_STREAMINFO: u8 = 0u8
+priv const FLAC_META_SEEKTABLE: u8 = 3u8
+priv const FLAC_META_VORBIS_COMMENT: u8 = 4u8
+priv const FLAC_META_CUESHEET: u8 = 5u8
+priv const FLAC_META_PICTURE: u8 = 6u8
+
+priv const FLAC_MAX_METADATA_BLOCKS: u64 = 4_096u64
+priv const FLAC_MAX_SEEKPOINTS: u64 = 131_072u64
+priv const FLAC_MAX_VORBIS_COMMENTS: u64 = 4_096u64
+priv const FLAC_MAX_TAG_BYTES: u64 = 8_192u64
+priv const FLAC_MAX_ID3V2_BYTES: u64 = 1_048_576u64
+priv const FLAC_MAX_PICTURE_BLOCK_BYTES: u64 = 8_392_704u64
+priv const FLAC_MAX_CUESHEET_BYTES: u64 = 65_536u64
+
+@derive(Copy, Eq)
+pub struct FlacSeekPoint {
+    pub sample_number: u64
+    pub stream_offset: u64
+    pub frame_samples: u16
+}
+
+priv fn flac_read_exact(
+    offset: u64,
+    len: u64,
+    mut buf: std.bytes.Bytes,
+) -> () needs { bobine.io.MediaReader } fails { DemuxError } {
+    bobine.io.read_exact(offset, len, mut buf) catch {
+        bobine.io.MediaIoError.UnexpectedEof => fail .Truncated
+        bobine.io.MediaIoError.OutOfBounds => fail .Truncated
+        err => fail .Io { err: err },
+    }
+}
+
+priv fn flac_checked_add(a: u64, b: u64) -> u64 fails { DemuxError } {
+    std.u64.checked_add(a, b) catch {
+        std.Overflow { .. } => fail .OutOfBounds,
+    }
+}
+
+pub fn flac_find_magic_offset(file_len: u64) -> u64 needs { bobine.io.MediaReader } fails { DemuxError } {
+    if file_len < 4u64 {
+        fail .Truncated
+    }
+    let want: u64 = if file_len < 10u64 { file_len } else { 10u64 }
+    let head = std.bytes.Bytes.with_capacity(want)
+    flac_read_exact(0u64, want, mut head)?
+    let raw: [u8] = head.view_of()
+    if std.bytes.load_u32_be(raw, 0u64) == FLAC_MAGIC_U32 {
+        return 0u64
+    }
+    if want < 10u64
+        || raw[0u64] != 0x49u8
+        || raw[1u64] != 0x44u8
+        || raw[2u64] != 0x33u8 {
+        fail .UnsupportedDocType
+    }
+    if raw[3u64] == 0xFFu8 || raw[4u64] == 0xFFu8 {
+        fail .UnsupportedDocType
+    }
+    let s0: u8 = raw[6u64]
+    let s1: u8 = raw[7u64]
+    let s2: u8 = raw[8u64]
+    let s3: u8 = raw[9u64]
+    if s0 >= 0x80u8 || s1 >= 0x80u8 || s2 >= 0x80u8 || s3 >= 0x80u8 {
+        fail .UnsupportedDocType
+    }
+    let tag_size: u64 = (s0.to_u64() << 21u64)
+        | (s1.to_u64() << 14u64)
+        | (s2.to_u64() << 7u64)
+        | s3.to_u64()
+    if tag_size > FLAC_MAX_ID3V2_BYTES {
+        fail .UnsupportedDocType
+    }
+    let footer: u64 = if (raw[5u64] & 0x10u8) != 0u8 { 10u64 } else { 0u64 }
+    let flac_off: u64 = flac_checked_add(10u64 + tag_size, footer)?
+    if flac_checked_add(flac_off, 4u64)? > file_len {
+        fail .Truncated
+    }
+    let magic_buf = std.bytes.Bytes.with_capacity(4u64)
+    flac_read_exact(flac_off, 4u64, mut magic_buf)?
+    if std.bytes.load_u32_be(magic_buf.view_of(), 0u64) != FLAC_MAGIC_U32 {
+        fail .UnsupportedDocType
+    }
+    flac_off
+}
+
+priv fn flac_parse_seektable(raw: [u8], max_points: u64) -> Vec<FlacSeekPoint> fails { DemuxError } {
+    if (raw.len() % 18u64) != 0u64 {
+        fail .InvalidElement
+    }
+    let count: u64 = raw.len() / 18u64
+    let cap: u64 = if max_points < FLAC_MAX_SEEKPOINTS { max_points } else { FLAC_MAX_SEEKPOINTS }
+    if count > cap {
+        fail .MetadataLimitExceeded
+    }
+    let out: Vec<FlacSeekPoint> = []
+    let has_prev: bool = false
+    let prev_sample: u64 = 0u64
+    let prev_offset: u64 = 0u64
+    for i in 0u64..count {
+        let off: u64 = i * 18u64
+        let sample_num: u64 = std.bytes.load_u64_be(raw, off)
+        if sample_num == std.u64.MAX {
+            continue
+        }
+        let stream_off: u64 = std.bytes.load_u64_be(raw, off + 8u64)
+        let frame_samples: u16 = std.bytes.load_u16_be(raw, off + 16u64)
+        if has_prev {
+            if sample_num <= prev_sample || stream_off < prev_offset {
+                fail .InvalidElement
+            }
+        }
+        has_prev = true
+        prev_sample = sample_num
+        prev_offset = stream_off
+        out.push(FlacSeekPoint {
+            sample_number: sample_num
+            stream_offset: stream_off
+            frame_samples: frame_samples
+        })
+    }
+    out
+}
+
+priv fn flac_decode_utf8_safe(raw: [u8]) -> str {
+    let take: u64 = if raw.len() > FLAC_MAX_TAG_BYTES { FLAC_MAX_TAG_BYTES } else { raw.len() }
+    let slice: [u8] = raw[0u64..take]
+    let res: Result<str, std.Malformed> = try std.text.from_utf8_slice(slice)
+    match res {
+        .Ok(s) => s
+        .Err(_) => ""
+    }
+}
+
+priv fn flac_parse_vorbis_comment(raw: [u8], mut info: ContainerInfo) {
+    if raw.len() < 8u64 {
+        return
+    }
+    let vendor_len: u64 = std.bytes.load_u32_le(raw, 0u64).to_u64()
+    if vendor_len > raw.len() - 4u64 {
+        return
+    }
+    let pos: u64 = 4u64 + vendor_len
+    if pos + 4u64 > raw.len() {
+        return
+    }
+    let count: u64 = std.bytes.load_u32_le(raw, pos).to_u64()
+    pos += 4u64
+    let limit: u64 = if count > FLAC_MAX_VORBIS_COMMENTS { FLAC_MAX_VORBIS_COMMENTS } else { count }
+    for _i in 0u64..limit {
+        if pos + 4u64 > raw.len() {
+            return
+        }
+        let len: u64 = std.bytes.load_u32_le(raw, pos).to_u64()
+        pos += 4u64
+        if len > raw.len() - pos {
+            return
+        }
+        let entry: [u8] = raw[pos..pos + len]
+        pos += len
+        let eq_pos: Option<u64> = .None
+        for j in 0u64..entry.len() {
+            if entry[j] == 0x3Du8 {
+                eq_pos = .Some(j)
+                break
+            }
+        }
+        let .Some(eq) = eq_pos else { continue }
+        let val_slice: [u8] = entry[eq + 1u64..entry.len()]
+        if std.bytes.eq_ignore_ascii_case(entry, 0u64, eq, "TITLE") && info.title.is_empty() {
+            info.title = flac_decode_utf8_safe(val_slice)
+        } else if std.bytes.eq_ignore_ascii_case(entry, 0u64, eq, "ARTIST") && info.artist.is_empty() {
+            info.artist = flac_decode_utf8_safe(val_slice)
+        } else if std.bytes.eq_ignore_ascii_case(entry, 0u64, eq, "ALBUM") && info.album.is_empty() {
+            info.album = flac_decode_utf8_safe(val_slice)
+        }
+    }
+}
+
+priv fn flac_parse_picture(raw: [u8]) -> Option<(u32, CoverArt)> {
+    if raw.len() < 32u64 {
+        return .None
+    }
+    let pos: u64 = 0u64
+    let pic_type: u32 = std.bytes.load_u32_be(raw, pos)
+    pos += 4u64
+    let mime_len: u64 = std.bytes.load_u32_be(raw, pos).to_u64()
+    pos += 4u64
+    if mime_len > raw.len() - pos || mime_len > 256u64 {
+        return .None
+    }
+    let mime: str = flac_decode_utf8_safe(raw[pos..pos + mime_len])
+    pos += mime_len
+    if pos + 4u64 > raw.len() {
+        return .None
+    }
+    let desc_len: u64 = std.bytes.load_u32_be(raw, pos).to_u64()
+    pos += 4u64
+    if desc_len > raw.len() - pos {
+        return .None
+    }
+    pos += desc_len
+    if pos + 20u64 > raw.len() {
+        return .None
+    }
+    // Skip width, height, depth, and indexed-color count (16 bytes).
+    pos += 16u64
+    let data_len: u64 = std.bytes.load_u32_be(raw, pos).to_u64()
+    pos += 4u64
+    if data_len == 0u64 || data_len > MAX_COVER_ART_BYTES || data_len > raw.len() - pos {
+        return .None
+    }
+    let data: Vec<u8> = Vec.with_capacity(data_len)
+    data.push_bytes(raw[pos..pos + data_len])
+    .Some((pic_type, CoverArt { mime: mime, data: data }))
+}
+
+priv fn flac_parse_cuesheet(raw: [u8], sample_rate: u32) -> Vec<Chapter> {
+    let out: Vec<Chapter> = []
+    if raw.len() < 396u64 {
+        return out
+    }
+    let num_tracks: u64 = raw[395u64].to_u64()
+    if num_tracks > 100u64 {
+        return out
+    }
+    let pos: u64 = 396u64
+    for _t in 0u64..num_tracks {
+        if pos + 36u64 > raw.len() {
+            return out
+        }
+        let track_offset: u64 = std.bytes.load_u64_be(raw, pos)
+        let track_num: u8 = raw[pos + 8u64]
+        let flags: u8 = raw[pos + 21u64]
+        let is_audio: bool = (flags & 0x80u8) == 0u8
+        let num_indices: u64 = raw[pos + 35u64].to_u64()
+        pos += 36u64
+        if num_indices > raw.len() / 12u64 || num_indices * 12u64 > raw.len() - pos {
+            return out
+        }
+        pos += num_indices * 12u64
+        if is_audio && track_num != 170u8 && track_num != 255u8 {
+            let ns_res: Result<u64, DemuxError> = try samples_to_ns_checked(track_offset, sample_rate)
+            if ns_res is .Ok(start_ns_u64) && start_ns_u64 <= std.i64.MAX.to_u64() {
+                out.push(Chapter {
+                    title: "Track ${track_num}"
+                    start_ns: start_ns_u64.to_i64()
+                })
+            }
+        }
+    }
+    finish_chapters(mut out)
+    out
+}
+
+pub struct FlacMetadata {
+    pub stream_info: bobine.codec.FlacStreamInfo
+    pub stream_info_raw: Vec<u8>
+    pub info: ContainerInfo
+    pub seek_table: Vec<FlacSeekPoint>
+    pub audio_data_offset: u64
+}
+
+pub fn flac_read_all_metadata(
+    limits: DemuxLimits,
+    file_len: u64,
+) -> FlacMetadata needs { bobine.io.MediaReader } fails { DemuxError } {
+    let magic_off: u64 = flac_find_magic_offset(file_len)?
+    let pos: u64 = flac_checked_add(magic_off, 4u64)?
+    let header_buf = std.bytes.Bytes.with_capacity(4u64)
+    let block_buf = std.bytes.Bytes.new()
+
+    let info = ContainerInfo {
+        timestamp_scale_ns: 1u64
+        doc_type: "flac"
+    }
+    let seek_table: Vec<FlacSeekPoint> = []
+    let stream_info_opt: Option<bobine.codec.FlacStreamInfo> = .None
+    let stream_info_raw: Vec<u8> = []
+    let has_front_cover: bool = false
+    let metadata_used: u64 = 0u64
+    let blocks_seen: u64 = 0u64
+    let done: bool = false
+
+    while !done {
+        if blocks_seen >= FLAC_MAX_METADATA_BLOCKS {
+            fail .MetadataLimitExceeded
+        }
+        if flac_checked_add(pos, 4u64)? > file_len {
+            fail .Truncated
+        }
+        flac_read_exact(pos, 4u64, mut header_buf)?
+        let hraw: [u8] = header_buf.view_of()
+        let first: u8 = hraw[0u64]
+        let is_last: bool = (first & 0x80u8) != 0u8
+        let block_type: u8 = first & 0x7Fu8
+        let block_len: u64 = std.bytes.load_u24_be(hraw, 1u64).to_u64()
+        let payload_off: u64 = flac_checked_add(pos, 4u64)?
+        let next_pos: u64 = flac_checked_add(payload_off, block_len)?
+        if next_pos > file_len {
+            fail .Truncated
+        }
+
+        if block_type == 127u8 {
+            fail .InvalidElement
+        }
+        if blocks_seen == 0u64 {
+            if block_type != FLAC_META_STREAMINFO || block_len != bobine.codec.FLAC_STREAMINFO_LEN {
+                fail .InvalidElement
+            }
+            metadata_used = flac_checked_add(metadata_used, block_len)?
+            if metadata_used > limits.max_metadata_bytes {
+                fail .MetadataLimitExceeded
+            }
+            flac_read_exact(payload_off, block_len, mut block_buf)?
+            let parsed = bobine.codec.flac_parse_streaminfo(block_buf.view_of()) catch {
+                bobine.codec.DecoderError.UnsupportedFormat => fail .UnsupportedCodec
+                _ => fail .InvalidElement,
+            }
+            stream_info_opt = .Some(parsed)
+            stream_info_raw = block_buf.view_of().to_vec()
+        } else if block_type == FLAC_META_STREAMINFO {
+            fail .InvalidElement
+        } else if block_type == FLAC_META_SEEKTABLE {
+            metadata_used = flac_checked_add(metadata_used, block_len)?
+            if metadata_used > limits.max_metadata_bytes {
+                fail .MetadataLimitExceeded
+            }
+            flac_read_exact(payload_off, block_len, mut block_buf)?
+            seek_table = flac_parse_seektable(block_buf.view_of(), limits.max_cues)?
+        } else if block_type == FLAC_META_VORBIS_COMMENT {
+            let capped: u64 = if block_len > 262_144u64 { 0u64 } else { block_len }
+            if capped > 0u64 {
+                let next_meta = std.u64.saturating_add(metadata_used, capped)
+                if next_meta <= limits.max_metadata_bytes {
+                    metadata_used = next_meta
+                    flac_read_exact(payload_off, capped, mut block_buf)?
+                    flac_parse_vorbis_comment(block_buf.view_of(), mut info)
+                }
+            }
+        } else if block_type == FLAC_META_CUESHEET && block_len <= FLAC_MAX_CUESHEET_BYTES {
+            if stream_info_opt is .Some(si) {
+                let next_meta = std.u64.saturating_add(metadata_used, block_len)
+                if next_meta <= limits.max_metadata_bytes {
+                    metadata_used = next_meta
+                    flac_read_exact(payload_off, block_len, mut block_buf)?
+                    let chapters = flac_parse_cuesheet(block_buf.view_of(), si.sample_rate)
+                    if chapters.len() > 0u64 && info.chapters.len() == 0u64 {
+                        info.chapters = chapters
+                    }
+                }
+            }
+        } else if block_type == FLAC_META_PICTURE && !has_front_cover {
+            // Skip oversized pictures without failing audio open.
+            if block_len <= FLAC_MAX_PICTURE_BLOCK_BYTES {
+                let next_meta = std.u64.saturating_add(metadata_used, block_len)
+                if next_meta <= limits.max_metadata_bytes {
+                    metadata_used = next_meta
+                    flac_read_exact(payload_off, block_len, mut block_buf)?
+                    if flac_parse_picture(block_buf.view_of()) is .Some((pic_type, art)) {
+                        if pic_type == 3u32 {
+                            info.cover_art = .Some(art)
+                            has_front_cover = true
+                        } else if info.cover_art.is_none() {
+                            info.cover_art = .Some(art)
+                        }
+                    }
+                }
+            }
+        }
+
+        blocks_seen += 1u64
+        pos = next_pos
+        done = is_last
+    }
+
+    let stream_info = match stream_info_opt {
+        .Some(si) => si
+        .None => fail .InvalidElement,
+    }
+    if stream_info.total_samples > 0u64 {
+        let dur_ns: u64 = samples_to_ns_checked(stream_info.total_samples, stream_info.sample_rate)?
+        info.duration_ns = .Some(dur_ns)
+    }
+
+    FlacMetadata {
+        stream_info: stream_info
+        stream_info_raw: stream_info_raw
+        info: info
+        seek_table: seek_table
+        audio_data_offset: pos
+    }
+}
