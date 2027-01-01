@@ -422,8 +422,10 @@ never runs a storage query during playback. See
   - `transport_state.blood`, `transport_wire.blood`, `transport_input.blood`,
     `transport_view.blood`, and `menus_view.blood`: pure transport visibility
     and formatting state, 3-second pointer-idle auto-hide, `View.on_drag` seek
-    scrubber and volume slider, Audio Tracks / Playback Speed / Overflow menus,
-    repeat-key suppression, and semantic accessibility; see decision `0012`.
+    scrubber (with coalesced ~30 Hz silent video preview epochs, paused audio
+    during drag, and clean commit/cancel restoration) and volume slider, Audio
+    Tracks / Playback Speed / Overflow menus, repeat-key suppression, and
+    semantic accessibility; see decision `0012`.
   - `queue_view.blood` and `queue_wire.blood`: Resume prompt, confirmation
     dialogs, Queue / Chapters / History modals, chapter stepping, and playlist
     load/save wiring; see decision `0017`.
@@ -475,6 +477,7 @@ never runs a storage query during playback. See
 - `pipeline/player/player_fault_privacy_tests.blood`,
   `player_compat_matrix_tests.blood`, `player_compat_recovery_tests.blood`,
   `player_first_evening_tests.blood`, `rgba_pool_tests.blood`,
+  `player_scrub_preview_tests.blood`, `player_scrub_preview_edge_tests.blood`,
   `player_inspector_step_tests.blood`, `screenshot_toast_tests.blood`,
   `player_stress_tests.blood`, `player_stress_suspend_tests.blood`, and
   `player_stress_cycles_tests.blood`:
@@ -490,7 +493,7 @@ never runs a storage query during playback. See
   rebase/telemetry, ALSA `-ENOSYS` re-prepare, and timeout-retry/cancel tests,
   display-scale/extreme-resize layout checks, repeated mid-playback headphone
   unplug/recovery cycles, and 100 full-session open/close plus rapid
-  replacement cycles (1,536 total tests passing with FFmpeg enabled).
+  replacement cycles (1,543 total tests passing with FFmpeg enabled).
 
 ## Diagnostic commands
 

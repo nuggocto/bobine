@@ -1,0 +1,578 @@
+namespace bobine.pipeline
+
+priv fn scrub_edge_run_audio_cancel_and_commit(
+    mut runner: ui.app.Runner<PlayerWinId, PlayerMsg>,
+    mut state: PlayerState,
+    bridge: std.sync.Shared<std.sync.Mutex<PlayerShared>>,
+    film: PlayerFilm,
+    cfg: PlayerConfig,
+    no_pool: Option<PlayerRgbaPool>,
+) -> (u64, u64, u64, u8, Option<i64>) needs {
+    ui.WindowHost,
+    bobine.audio.AudioWake,
+    bobine.audio.AudioOutput,
+    std.sys.Fs,
+    bobine.codec.FfmpegRaw,
+    std.tasks.Tasks,
+    std.sys.HostTelemetry,
+} {
+    player_bridge_reset_epoch(bridge, false, state.speed_milli)
+    let now_ns = std.perf.now_ns()
+    let rate: u32 = if film.audio_sample_rate > 0u32 { film.audio_sample_rate } else { 48_000u32 }
+    let clk = player_make_media_clock(0i64, now_ns, rate, .AudioMaster)
+    clk.paused = true
+    clk.rate_milli = state.speed_milli
+    state.clock = clk
+    state.video_eof = true
+    state.audio_eof = false
+    state.has_audio = true
+    state.audio_worker_stopped = false
+    state.audio_pending = .WaitOpen
+    state.audio_pending_deadline_ns = std.u64.saturating_add(now_ns, PLAYER_AUDIO_REPLY_TIMEOUT_NS)
+    state.audio_pending_retry_ns = .Some(player_current_runner_ns(runner))
+    let .Ok(audio_q) = player_audio_packet_queue() else {
+        assert false
+        return (0u64, 0u64, 0u64, 0u8, .None)
+    }
+    let audio_pkt_q: Option<BoundedQueue<PlayerPacket>> = .Some(audio_q)
+    let cmd_ch = std.sync.Channel.new<PlayerAudioCmd>(16u64)
+    let reply_ch = std.sync.Channel.new<PlayerAudioReply>(16u64)
+    let demux_wake: Option<PlayerDemuxWake> = .Some(player_demux_wake_new())
+    let generation = state.session.generation
+    let phase: u8 = 0u8
+    let frames_before_pause: u64 = 0u64
+    let frames_at_resume: u64 = 0u64
+    let gen_after_resume: u64 = 0u64
+    let saw_seek: Option<i64> = .None
+
+    scope {
+        let audio_task = fork {
+            let lb = bridge.share()
+            let lq = player_share_optional_queue(audio_pkt_q)
+            player_audio_worker(
+                move lq, cfg.device.clone(), generation, 0i64, false,
+                film.audio_codec, film.audio_channels, film.audio_origin_sample,
+                film.audio_frame_samples, film.audio_edit_start_ns, film.timestamp_scale_ns,
+                film.audio_extradata.clone(), cfg.ffmpeg_lib_dir.clone(), cmd_ch, reply_ch,
+                move lb, 0u64,
+            )
+        }
+        let demux_task = fork {
+            let lb = bridge.share()
+            let lvq: Option<BoundedQueue<PlayerPacket>> = .None
+            let laq = player_share_optional_queue(audio_pkt_q)
+            let ldw = player_demux_wake_share_opt(demux_wake)
+            player_demux_worker(
+                film.path.clone(), generation, 0i64, film.audio_seek_preroll_ns,
+                film.video_track, film.audio_track, false, true,
+                false, move lvq, move laq, move lb, move ldw,
+            )
+        }
+        let deadline = std.u64.saturating_add(std.perf.now_ns(), 8_000u64 * 1_000_000u64)
+        let no_pic_q: Option<BoundedQueue<PlayerPictureItem>> = .None
+        defer player_release_optional_pic_queue(move no_pic_q)
+        loop {
+            let step = player_step(
+                mut runner, mut state, bridge, cmd_ch, reply_ch,
+                no_pic_q, audio_pkt_q, film, cfg, no_pool, demux_wake,
+            )
+            if step is .Seek { target_ns } {
+                saw_seek = .Some(target_ns)
+                break
+            }
+            assert !(step is .Failed { .. }) && !(step is .Quit)
+            let snap = player_bridge_snapshot(bridge)
+            if phase == 0u8 && snap.audio_opened && state.audio_started && snap.frames_played > 0u64 {
+                frames_before_pause = snap.frames_played
+                scrub_test_send(mut state, .TransportScrubStart { ratio: 0.50f32 })
+                phase = 1u8
+            } else if phase == 1u8 && state.transport.scrub_audio_paused && snap.audio_paused {
+                frames_at_resume = snap.frames_played
+                scrub_test_send(mut state, .TransportScrubCancel)
+                phase = 2u8
+            } else if phase == 2u8 && !state.transport.scrub_audio_paused && !snap.audio_paused && snap.frames_played > frames_at_resume {
+                gen_after_resume = state.session.generation
+                scrub_test_send(mut state, .TransportScrubStart { ratio: 0.30f32 })
+                phase = 3u8
+            } else if phase == 3u8 && state.transport.scrub_audio_paused && snap.audio_paused {
+                scrub_test_send(mut state, .TransportScrubEnd { ratio: 0.50f32, x: 0.0f32, y: 0.0f32 })
+                phase = 4u8
+            }
+            assert std.perf.now_ns() < deadline
+            let _ = try std.tasks.sleep(std.time.millis(2i64))
+        }
+        player_bridge_set_stop(bridge, true, demux_wake)
+        player_bridge_set_audio_stop(bridge)
+        player_bridge_set_demux_paused(bridge, false, demux_wake)
+        player_bridge_set_paused_stepping(bridge, false, audio_pkt_q)
+        player_close_optional_queue(audio_pkt_q)
+        std.sync.Channel.close(cmd_ch)
+        bobine.audio.AudioWake.interrupt()
+        std.tasks.Task.cancel(move audio_task)
+        std.tasks.Task.cancel(move demux_task)
+    }
+    player_demux_wake_release_opt(move demux_wake)
+    player_release_optional_queue(move audio_pkt_q)
+    std.sync.Channel.release<PlayerAudioCmd>(move cmd_ch)
+    std.sync.Channel.release<PlayerAudioReply>(move reply_ch)
+    (generation, gen_after_resume, frames_before_pause, phase, saw_seek)
+}
+
+@timeout(ms: 20000)
+test "live audio-only scrub pauses and resumes same audio worker on cancel and commits on release" {
+    let wake = bobine.audio.FakeWakeState.new()
+    let wake_out = wake.share()
+    provide {
+        std.os.Libc, std.sys.Stdio.Null, std.sys.SystemFs,
+        std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Fixed,
+        ui.WindowHost, std.tasks.PoolTasks, std.sys.HostTelemetry.Live,
+        bobine.codec.FfmpegRaw,
+        bobine.audio.AudioOutput.Fake(move wake_out),
+        bobine.audio.AudioWake.Fake(move wake),
+    } {
+        let env_dir = player_test_env_lib_dir()
+        if env_dir.len() == 0u64 { return }
+        bobine.audio.FakeAudio.set_realtime_pacing(true)
+        let cfg = PlayerConfig {
+            path: std.path.OsPath.from_str(PLAYER_SCRUB_AUDIO_FIXTURE)
+            ffmpeg_lib_dir: env_dir
+            headless: true
+        }
+        let .Ok(film) = player_probe_film(cfg.path, cfg.ffmpeg_lib_dir, .None, .None, cfg.hwdec) else {
+            assert false
+            return
+        }
+        assert !film.has_video && film.has_audio
+        let state = scrub_test_make_state(film, cfg)
+        let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+        defer runner.close()
+        runner.wake_now()
+        assert player_runner_next(mut runner, mut state, player_draw_window)
+        let bridge = std.sync.Shared.new_mutex<PlayerShared>(PlayerShared { speed_milli: cfg.initial_speed_milli })
+        defer std.sync.Shared.release_mutex<PlayerShared>(move bridge)
+        let no_pool: Option<PlayerRgbaPool> = .None
+        defer player_rgba_pool_release_opt(move no_pool)
+
+        let (generation, gen_after_resume, frames_before_pause, phase, saw_seek) =
+            scrub_edge_run_audio_cancel_and_commit(mut runner, mut state, bridge, film, cfg, no_pool)
+        assert frames_before_pause > 0u64
+        assert gen_after_resume == generation
+        assert state.session.generation == generation + 1u64
+        assert phase == 4u8
+        let .Some(audio_target) = saw_seek else {
+            assert false
+            return
+        }
+        assert audio_target > 0i64
+        assert state.session.intent is .Play
+        let r_end = scrub_test_run_epoch(
+            mut runner, mut state, bridge, film, cfg, audio_target, false, false, no_pool, 5_000u64,
+            .UntilCommittedPlaying { min_seeks: 1u64 },
+        )
+        assert r_end is .ConditionMet
+    }
+}
+
+priv fn scrub_edge_state(playing: bool) -> PlayerState {
+    let state = player_transport_test_state(false)
+    state.duration_ns = .Some(10_000_000_000u64)
+    state.has_video = true
+    state.has_audio = true
+    state.available_audio_tracks = [
+        PlayerAudioTrackInfo { track_number: 1u64, language: "eng", sample_rate: 48_000u32, channels: 2u16, codec_private: [] },
+        PlayerAudioTrackInfo { track_number: 2u64, language: "fra", sample_rate: 48_000u32, channels: 2u16, codec_private: [] },
+    ]
+    state.active_audio_track = .Some(1u64)
+    if playing {
+        let _ = state.session.resume()
+    } else {
+        let _ = bobine.playback.PlaybackSession.pause(mut state.session)
+    }
+    state
+}
+
+priv fn scrub_edge_step_pending(
+    runner: ui.app.Runner<PlayerWinId, PlayerMsg>,
+    mut state: PlayerState,
+) -> PlayerStepOutcome needs { bobine.audio.AudioWake, std.sys.HostTelemetry } {
+    let bridge = std.sync.Shared.new_mutex<PlayerShared>(PlayerShared {})
+    let cmd_ch = std.sync.Channel.new<PlayerAudioCmd>(4u64)
+    let no_q: Option<BoundedQueue<PlayerPacket>> = .None
+    let outcome = player_process_pending_actions(runner, mut state, bridge, cmd_ch, no_q)
+    player_release_optional_queue(move no_q)
+    std.sync.Channel.release<PlayerAudioCmd>(move cmd_ch)
+    std.sync.Shared.release_mutex<PlayerShared>(move bridge)
+    outcome
+}
+
+test "scrub conflicts with toggle pause seeks audio track modal and same turn toggle" {
+    let wake = bobine.audio.FakeWakeState.new()
+    provide {
+        ui.WindowHost, std.sys.HostTelemetry.Live, bobine.audio.AudioWake.Fake(move wake),
+    } {
+        let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+        defer runner.close()
+
+        // Space (pending_toggle_pause) during active preview re-attaches audio paused.
+        let s_space = scrub_edge_state(true)
+        s_space.transport.scrubbing = true
+        s_space.transport.scrub_resume_on_end = true
+        s_space.transport.scrub_preview_ns = .Some(4_000_000_000i64)
+        s_space.scrub_preview_epoch = true
+        scrub_test_send(mut s_space, .TogglePause)
+        let o_space = scrub_edge_step_pending(runner, mut s_space)
+        assert o_space is .Seek { target_ns } && target_ns == 4_000_000_000i64
+        assert !s_space.scrub_preview_epoch && !s_space.transport.scrubbing
+        assert s_space.session.intent is .Pause && s_space.phase_paused
+
+        // Right relative seek during active preview preserves resume intent and clears preview.
+        let s_right = scrub_edge_state(true)
+        s_right.transport.scrubbing = true
+        s_right.transport.scrub_resume_on_end = true
+        s_right.transport.scrub_preview_ns = .Some(3_000_000_000i64)
+        s_right.scrub_preview_epoch = true
+        s_right.clock.last_media_ns = 3_000_000_000i64
+        s_right.clock.paused = true
+        s_right.session.position_ns = 3_000_000_000i64
+        scrub_test_send(mut s_right, .SeekForward)
+        let o_right = scrub_edge_step_pending(runner, mut s_right)
+        assert o_right is .Seek { target_ns } && target_ns == 8_000_000_000i64
+        assert !s_right.scrub_preview_epoch && s_right.session.intent is .Play
+
+        // Home (TransportSeekRatio) during active preview preserves resume intent.
+        let s_home = scrub_edge_state(true)
+        s_home.transport.scrubbing = true
+        s_home.transport.scrub_resume_on_end = true
+        s_home.scrub_preview_epoch = true
+        scrub_test_send(mut s_home, .TransportSeekRatio { ratio: 0.0f32 })
+        let o_home = scrub_edge_step_pending(runner, mut s_home)
+        assert o_home is .Seek { target_ns } && target_ns == 0i64
+        assert !s_home.scrub_preview_epoch && s_home.session.intent is .Play
+
+        // A (NextAudioTrack) during active preview preserves resume intent and clears preview.
+        let s_audio = scrub_edge_state(true)
+        s_audio.transport.scrubbing = true
+        s_audio.transport.scrub_resume_on_end = true
+        s_audio.scrub_preview_epoch = true
+        s_audio.clock.last_media_ns = 2_000_000_000i64
+        s_audio.clock.paused = true
+        s_audio.session.position_ns = 2_000_000_000i64
+        scrub_test_send(mut s_audio, .NextAudioTrack)
+        let o_audio = scrub_edge_step_pending(runner, mut s_audio)
+        assert o_audio is .Seek { target_ns } && target_ns == 2_000_000_000i64
+        assert !s_audio.scrub_preview_epoch && s_audio.session.intent is .Play
+        assert s_audio.active_audio_track == .Some(2u64)
+
+        // ConfirmDialog cancels active preview and queues restore seek.
+        let s_modal = scrub_edge_state(true)
+        s_modal.transport.scrubbing = true
+        s_modal.transport.scrub_resume_on_end = true
+        s_modal.transport.scrub_restore_ns = .Some(1_500_000_000i64)
+        s_modal.scrub_preview_epoch = true
+        player_open_confirm(mut s_modal, .ClearHistory, "Clear?", "Body", "Clear")
+        assert !s_modal.transport.scrubbing && !s_modal.scrub_preview_epoch
+        assert s_modal.pending_seek_abs_ns == .Some(1_500_000_000i64)
+        assert s_modal.pending_seek_resume
+
+        // Same-turn Space + TransportScrubStart preserves paused intent.
+        let s_same = scrub_edge_state(true)
+        scrub_test_send(mut s_same, .TogglePause)
+        scrub_test_send(mut s_same, .TransportScrubStart { ratio: 0.50f32 })
+        assert s_same.transport.scrubbing
+        assert !s_same.transport.scrub_resume_on_end
+        assert !s_same.pending_toggle_pause && !s_same.pending_pause && !s_same.pending_resume
+        let o_same = scrub_edge_step_pending(runner, mut s_same)
+        assert o_same is .Seek && s_same.transport.scrubbing && s_same.scrub_preview_epoch
+
+        // Compact music mode skips video preview epochs and uses audio-only pause.
+        let s_music = scrub_edge_state(true)
+        s_music.compact_music_mode = true
+        s_music.transport.scrubbing = true
+        s_music.transport.scrub_preview_ns = .Some(5_000_000_000i64)
+        let o_music = scrub_edge_step_pending(runner, mut s_music)
+        assert o_music is .Ok
+        assert !s_music.scrub_preview_epoch && s_music.transport.scrub_audio_paused
+    }
+}
+
+test "scrub preview does not overwrite seek telemetry and empty preview EOF clears stale frame" {
+    let wake = bobine.audio.FakeWakeState.new()
+    provide {
+        ui.WindowHost, std.sys.HostTelemetry.Live, bobine.audio.AudioWake.Fake(move wake),
+    } {
+        let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+        defer runner.close()
+        runner.wake_now()
+        let s_tel = scrub_edge_state(true)
+        assert player_runner_next(mut runner, mut s_tel, player_draw_window)
+        let _ = bobine.playback.begin_seek(mut s_tel.session, 2_000_000_000i64)
+        player_note_seek_dispatched(mut s_tel, std.perf.now_ns())
+        s_tel.transport.scrubbing = true
+        s_tel.transport.scrub_preview_ns = .Some(4_000_000_000i64)
+        let o_tel = scrub_edge_step_pending(runner, mut s_tel)
+        assert o_tel is .Seek && s_tel.scrub_preview_epoch
+        assert s_tel.seek_dispatch_mono_ns.is_none()
+        assert !s_tel.pending_seek_draw && s_tel.pending_seek_draw_pts_ns.is_none()
+        player_note_frame_rendered(mut s_tel, .Some(4_000_000_000i64))
+        assert !s_tel.pending_seek_draw
+        assert s_tel.last_seek_us.is_none() && s_tel.last_seek_pts_ns.is_none()
+
+        // Empty preview EOF clears stale frame_id and last_shown_pts_ns.
+        let s_eof = scrub_edge_state(true)
+        let no_pool: Option<PlayerRgbaPool> = .None
+        defer player_rgba_pool_release_opt(move no_pool)
+        let dummy: Vec<u8> = [0u8, 0u8, 0u8, 255u8]
+        assert player_upload_picture(mut runner, mut s_eof, 1u64, 1u64, move dummy, no_pool)
+        assert !s_eof.frame_id.is_none()
+        s_eof.last_shown_pts_ns = .Some(1_000_000_000i64)
+        s_eof.last_shown_end_ns = .Some(1_033_000_000i64)
+        let gen = bobine.playback.begin_seek(mut s_eof.session, 9_500_000_000i64) ?? 0u64
+        let _ = bobine.playback.PlaybackSession.pause(mut s_eof.session)
+        s_eof.scrub_preview_epoch = true
+        s_eof.first_picture_after_seek = true
+        s_eof.paused_target_pending = true
+        s_eof.paused_target_deadline_ns = std.u64.saturating_add(std.perf.now_ns(), 1_000_000_000u64)
+        s_eof.transport.scrubbing = true
+        s_eof.transport.scrub_preview_ns = .Some(9_800_000_000i64)
+        s_eof.transport.scrub_preview_sent_ns = .Some(9_500_000_000i64)
+        let .Ok(pq) = player_picture_queue(4u64, 1024u64, 4u64) else {
+            assert false
+            return
+        }
+        let _ = pq.try_send(.Eof { generation: gen }, 0u64)
+        let pic_q: Option<BoundedQueue<PlayerPictureItem>> = .Some(pq)
+        let bridge = std.sync.Shared.new_mutex<PlayerShared>(PlayerShared {})
+        let out = player_paused_target_tick(mut runner, mut s_eof, bridge, pic_q, no_pool)
+        player_release_optional_pic_queue(move pic_q)
+        std.sync.Shared.release_mutex<PlayerShared>(move bridge)
+        assert out is .Ok
+        assert s_eof.frame_id.is_none()
+        assert s_eof.last_shown_pts_ns.is_none()
+        assert s_eof.last_shown_end_ns.is_none()
+        assert !s_eof.paused_target_pending
+        assert s_eof.transport.scrub_preview_wake_ns.is_some()
+    }
+}
+
+test "scrub edge fixes cover same-turn release, 100% track switch, noop audio resume, MPRIS seek, and cancel status" {
+    let wake = bobine.audio.FakeWakeState.new()
+    provide {
+        ui.WindowHost, std.sys.HostTelemetry.Live, bobine.audio.AudioWake.Fake(move wake),
+    } {
+        let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+        defer runner.close()
+
+        // 1. Switching audio tracks at 100% preview sets eof_from_seek so queue does not advance.
+        let s_eof_tr = scrub_edge_state(true)
+        s_eof_tr.transport.scrubbing = true
+        s_eof_tr.transport.scrub_resume_on_end = true
+        s_eof_tr.scrub_preview_epoch = true
+        s_eof_tr.clock.last_media_ns = 10_000_000_000i64
+        s_eof_tr.clock.paused = true
+        s_eof_tr.session.position_ns = 10_000_000_000i64
+        scrub_test_send(mut s_eof_tr, .NextAudioTrack)
+        let o_eof_tr = scrub_edge_step_pending(runner, mut s_eof_tr)
+        assert o_eof_tr is .Seek { target_ns } && target_ns == 10_000_000_000i64
+        assert s_eof_tr.eof_from_seek && !s_eof_tr.scrub_preview_epoch && s_eof_tr.session.intent is .Play
+
+        // 2. No-op audio track switch during audio-paused scrub resumes in the same pass.
+        let s_noop = scrub_edge_state(false)
+        s_noop.available_audio_tracks = [
+            PlayerAudioTrackInfo { track_number: 1u64, language: "eng", sample_rate: 48_000u32, channels: 2u16, codec_private: [] },
+        ]
+        let _ = bobine.playback.PlaybackSession.pause(mut s_noop.session)
+        s_noop.phase_paused = true
+        s_noop.transport.scrubbing = true
+        s_noop.transport.scrub_audio_paused = true
+        s_noop.transport.scrub_resume_on_end = true
+        scrub_test_send(mut s_noop, .NextAudioTrack)
+        let o_noop = scrub_edge_step_pending(runner, mut s_noop)
+        assert o_noop is .Ok
+        assert !s_noop.transport.scrubbing && !s_noop.transport.scrub_audio_paused
+        assert s_noop.session.state is .Playing && !s_noop.pending_resume
+
+        // 3a. Same-turn Space + full drag (Start + End) keeps paused intent.
+        let s_full = scrub_edge_state(true)
+        scrub_test_send(mut s_full, .TogglePause)
+        scrub_test_send(mut s_full, .TransportScrubStart { ratio: 0.25f32 })
+        scrub_test_send(mut s_full, .TransportScrubEnd { ratio: 0.75f32, x: 0.0f32, y: 0.0f32 })
+        assert s_full.pending_seek_paused && !s_full.pending_seek_resume
+        let o_full = scrub_edge_step_pending(runner, mut s_full)
+        assert o_full is .Seek { target_ns } && target_ns == 7_500_000_000i64
+        assert s_full.session.intent is .Pause
+
+        // 3b. Same-turn Space during active preview + release pauses playback.
+        let s_mid = scrub_edge_state(true)
+        s_mid.transport.scrubbing = true
+        s_mid.transport.scrub_resume_on_end = true
+        s_mid.scrub_preview_epoch = true
+        scrub_test_send(mut s_mid, .TogglePause)
+        scrub_test_send(mut s_mid, .TransportScrubEnd { ratio: 0.25f32, x: 0.0f32, y: 0.0f32 })
+        assert s_mid.pending_seek_paused && !s_mid.pending_seek_resume
+        let o_mid = scrub_edge_step_pending(runner, mut s_mid)
+        assert o_mid is .Seek { target_ns } && target_ns == 2_500_000_000i64
+        assert s_mid.session.intent is .Pause && !s_mid.scrub_preview_epoch
+
+        // 4. MPRIS seek past EOF during playing preview does not pause next queue item.
+        let s_mpris = scrub_edge_state(true)
+        let _ = bobine.playback.PlaybackSession.pause(mut s_mpris.session)
+        s_mpris.phase_paused = true
+        s_mpris.transport.scrubbing = true
+        s_mpris.transport.scrub_resume_on_end = true
+        s_mpris.scrub_preview_epoch = true
+        s_mpris.clock.last_media_ns = 9_000_000_000i64
+        s_mpris.queue.items = [
+            bobine.queue.QueueItem.from_path(std.path.OsPath.from_str("a.mkv")),
+            bobine.queue.QueueItem.from_path(std.path.OsPath.from_str("b.mkv")),
+        ]
+        s_mpris.queue.current = .Some(0u64)
+        player_mpris_dispatch_cmd(mut runner, mut s_mpris, .Seek { offset_us: 2_000_000i64 })
+        assert !s_mpris.pending_replace_paused
+        assert !s_mpris.transport.scrubbing && !s_mpris.scrub_preview_epoch
+
+        // 5. Audio-only scrub cancel preserves pre-scrub live_status, and Space while paused sets Paused.
+        let s_stat = scrub_edge_state(false)
+        let _ = bobine.playback.PlaybackSession.pause(mut s_stat.session)
+        s_stat.phase_paused = true
+        s_stat.transport.live_status = "Volume 65%"
+        s_stat.transport.scrubbing = true
+        s_stat.transport.scrub_audio_paused = true
+        s_stat.transport.scrub_resume_on_end = true
+        scrub_test_send(mut s_stat, .TransportScrubCancel)
+        let o_stat = scrub_edge_step_pending(runner, mut s_stat)
+        assert o_stat is .Ok && s_stat.session.state is .Playing
+        assert s_stat.transport.live_status == "Volume 65%"
+
+        let s_sp = scrub_edge_state(false)
+        let _ = bobine.playback.PlaybackSession.pause(mut s_sp.session)
+        s_sp.phase_paused = true
+        s_sp.transport.scrubbing = true
+        s_sp.transport.scrub_audio_paused = true
+        s_sp.transport.scrub_resume_on_end = true
+        scrub_test_send(mut s_sp, .TogglePause)
+        let o_sp = scrub_edge_step_pending(runner, mut s_sp)
+        assert o_sp is .Ok && s_sp.session.state is .Paused
+        assert s_sp.transport.live_status == "Paused"
+
+        // 6. Release followed by Space or MPRIS Pause in one turn pauses and announces Paused.
+        let s_rel_sp = scrub_edge_state(true)
+        scrub_test_send(mut s_rel_sp, .TransportScrubStart { ratio: 0.25f32 })
+        scrub_test_send(mut s_rel_sp, .TransportScrubEnd { ratio: 0.50f32, x: 0.0f32, y: 0.0f32 })
+        scrub_test_send(mut s_rel_sp, .TogglePause)
+        let o_rel_sp = scrub_edge_step_pending(runner, mut s_rel_sp)
+        assert o_rel_sp is .Seek { target_ns } && target_ns == 5_000_000_000i64
+        assert s_rel_sp.session.intent is .Pause && s_rel_sp.transport.live_status == "Paused"
+
+        let s_rel_mp = scrub_edge_state(true)
+        scrub_test_send(mut s_rel_mp, .TransportScrubStart { ratio: 0.25f32 })
+        scrub_test_send(mut s_rel_mp, .TransportScrubEnd { ratio: 0.50f32, x: 0.0f32, y: 0.0f32 })
+        player_mpris_dispatch_cmd(mut runner, mut s_rel_mp, .Pause)
+        let o_rel_mp = scrub_edge_step_pending(runner, mut s_rel_mp)
+        assert o_rel_mp is .Seek { target_ns } && target_ns == 5_000_000_000i64
+        assert s_rel_mp.session.intent is .Pause && s_rel_mp.transport.live_status == "Paused"
+
+        // 6b. Release paused scrub followed by MPRIS Play resumes playback.
+        let s_rel_play = scrub_edge_state(false)
+        s_rel_play.phase_paused = true
+        scrub_test_send(mut s_rel_play, .TransportScrubStart { ratio: 0.25f32 })
+        scrub_test_send(mut s_rel_play, .TransportScrubEnd { ratio: 0.50f32, x: 0.0f32, y: 0.0f32 })
+        player_mpris_dispatch_cmd(mut runner, mut s_rel_play, .Play)
+        let o_rel_play = scrub_edge_step_pending(runner, mut s_rel_play)
+        assert o_rel_play is .Seek { target_ns } && target_ns == 5_000_000_000i64
+        assert s_rel_play.session.intent is .Play
+
+        // 7. Release followed by Home (TransportSeekRatio) in one turn keeps playing intent.
+        let s_rel_home = scrub_edge_state(true)
+        let _ = bobine.playback.PlaybackSession.pause(mut s_rel_home.session)
+        s_rel_home.phase_paused = true
+        s_rel_home.transport.scrubbing = true
+        s_rel_home.transport.scrub_resume_on_end = true
+        s_rel_home.scrub_preview_epoch = true
+        scrub_test_send(mut s_rel_home, .TransportScrubEnd { ratio: 0.50f32, x: 0.0f32, y: 0.0f32 })
+        scrub_test_send(mut s_rel_home, .TransportSeekRatio { ratio: 0.0f32 })
+        let o_rel_home = scrub_edge_step_pending(runner, mut s_rel_home)
+        assert o_rel_home is .Seek { target_ns } && target_ns == 0i64
+        assert s_rel_home.session.intent is .Play && !s_rel_home.scrub_preview_epoch
+
+        // 8. Space followed by cancel announces Paused for both audio-paused and video preview drags.
+        let s_sp_can = scrub_edge_state(false)
+        let _ = bobine.playback.PlaybackSession.pause(mut s_sp_can.session)
+        s_sp_can.phase_paused = true
+        s_sp_can.transport.scrubbing = true
+        s_sp_can.transport.scrub_audio_paused = true
+        s_sp_can.transport.scrub_resume_on_end = true
+        scrub_test_send(mut s_sp_can, .TogglePause)
+        scrub_test_send(mut s_sp_can, .TransportScrubCancel)
+        assert s_sp_can.transport.live_status == "Paused"
+
+        let s_vp_can = scrub_edge_state(true)
+        let _ = bobine.playback.PlaybackSession.pause(mut s_vp_can.session)
+        s_vp_can.phase_paused = true
+        s_vp_can.transport.scrubbing = true
+        s_vp_can.transport.scrub_resume_on_end = true
+        s_vp_can.scrub_preview_epoch = true
+        scrub_test_send(mut s_vp_can, .TogglePause)
+        scrub_test_send(mut s_vp_can, .TransportScrubCancel)
+        assert s_vp_can.transport.live_status == "Paused" && s_vp_can.pending_seek_paused
+
+        // 8b. Audio cancel + TogglePause + MPRIS Play clears pending_resume_preserve_status.
+        let s_st_clr = scrub_edge_state(false)
+        let _ = bobine.playback.PlaybackSession.pause(mut s_st_clr.session)
+        s_st_clr.phase_paused = true
+        s_st_clr.transport.scrubbing = true
+        s_st_clr.transport.scrub_audio_paused = true
+        s_st_clr.transport.scrub_resume_on_end = true
+        scrub_test_send(mut s_st_clr, .TransportScrubCancel)
+        scrub_test_send(mut s_st_clr, .TogglePause)
+        player_mpris_dispatch_cmd(mut runner, mut s_st_clr, .Play)
+        let o_st_clr = scrub_edge_step_pending(runner, mut s_st_clr)
+        assert o_st_clr is .Ok && s_st_clr.session.state is .Playing
+        assert s_st_clr.transport.live_status == "Playing"
+
+        // 9. Track switch preserves already-latched eof_from_seek when duration_ns is None or terminal < dur.
+        let s_lat = scrub_edge_state(true)
+        s_lat.duration_ns = .None
+        s_lat.eof_from_seek = true
+        s_lat.clock.last_media_ns = 3_000_000_000i64
+        s_lat.session.position_ns = 3_000_000_000i64
+        scrub_test_send(mut s_lat, .NextAudioTrack)
+        let o_lat = scrub_edge_step_pending(runner, mut s_lat)
+        assert o_lat is .Seek && s_lat.eof_from_seek
+
+        // 10. Release + PlayPause + MPRIS Seek past last item stays stopped at 0.
+        let s_eof_stop = scrub_edge_state(true)
+        s_eof_stop.clock.last_media_ns = 9_000_000_000i64
+        scrub_test_send(mut s_eof_stop, .TransportScrubStart { ratio: 0.25f32 })
+        scrub_test_send(mut s_eof_stop, .TransportScrubEnd { ratio: 0.50f32, x: 0.0f32, y: 0.0f32 })
+        player_mpris_dispatch_cmd(mut runner, mut s_eof_stop, .PlayPause)
+        player_mpris_dispatch_cmd(mut runner, mut s_eof_stop, .Seek { offset_us: 2_000_000i64 })
+        let o_eof_stop = scrub_edge_step_pending(runner, mut s_eof_stop)
+        assert o_eof_stop is .Seek { target_ns } && target_ns == 0i64
+        assert s_eof_stop.session.intent is .Pause && s_eof_stop.mpris_stopped
+
+        // 11. Space after releasing a stopped scrub clears mpris_stopped when resuming.
+        let s_unstop = scrub_edge_state(false)
+        s_unstop.mpris_stopped = true
+        s_unstop.phase_paused = true
+        scrub_test_send(mut s_unstop, .TransportScrubStart { ratio: 0.25f32 })
+        scrub_test_send(mut s_unstop, .TransportScrubEnd { ratio: 0.50f32, x: 0.0f32, y: 0.0f32 })
+        scrub_test_send(mut s_unstop, .TogglePause)
+        let o_unstop = scrub_edge_step_pending(runner, mut s_unstop)
+        assert o_unstop is .Seek { target_ns } && target_ns == 5_000_000_000i64
+        assert s_unstop.session.intent is .Play && !s_unstop.mpris_stopped
+
+        // 12. Explicit MPRIS Play after cancelling a paused video preview announces Playing.
+        let s_can_play = scrub_edge_state(false)
+        s_can_play.phase_paused = true
+        s_can_play.transport.live_status = "Paused"
+        s_can_play.transport.scrubbing = true
+        s_can_play.transport.scrub_resume_on_end = false
+        s_can_play.transport.scrub_restore_ns = .Some(2_000_000_000i64)
+        s_can_play.scrub_preview_epoch = true
+        scrub_test_send(mut s_can_play, .TransportScrubCancel)
+        player_mpris_dispatch_cmd(mut runner, mut s_can_play, .Play)
+        let o_can_play = scrub_edge_step_pending(runner, mut s_can_play)
+        assert o_can_play is .Seek { target_ns } && target_ns == 2_000_000_000i64
+        assert s_can_play.session.intent is .Play && s_can_play.transport.live_status == "Playing"
+    }
+}

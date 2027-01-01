@@ -1,0 +1,675 @@
+namespace bobine.pipeline
+
+priv const PLAYER_SCRUB_VIDEO_FIXTURE: str = "fixtures/reference-h264-aac.mkv"
+priv const PLAYER_SCRUB_AUDIO_FIXTURE: str = "fixtures/reference-16bit-stereo.flac"
+
+@derive(Copy, Eq)
+priv enum ScrubTestResult {
+    ConditionMet
+    Seek { target_ns: i64 }
+    Failed { err: PlayerError }
+}
+
+priv fn scrub_test_make_state(
+    film: PlayerFilm,
+    cfg: PlayerConfig,
+) -> PlayerState needs { std.sys.HostTelemetry } {
+    let session = bobine.playback.PlaybackSession.new()
+    let open_id = bobine.playback.begin_open(mut session)
+    assert bobine.playback.probe_succeeded(mut session, open_id, 0i64)
+    let baseline = std.sys.HostTelemetry.sample()
+    let now_wall: u64 = std.perf.now_ns()
+    let rate: u32 = if film.has_audio && film.audio_sample_rate > 0u32 {
+        film.audio_sample_rate
+    } else {
+        48_000u32
+    }
+    let clk = player_make_media_clock(0i64, now_wall, rate, .AudioMaster)
+    clk.rate_milli = cfg.initial_speed_milli
+    let vp_w: f32 = if film.has_video && film.width > 0u64 { film.width.to_f32() } else { 960.0f32 }
+    let vp_h: f32 = if film.has_video && film.height > 0u64 { film.height.to_f32() } else { 540.0f32 }
+    let state = PlayerState {
+        session: session
+        clock: clk
+        open_id: open_id
+        film_path: film.path.clone()
+        overlays: bobine.controls.OverlayStack.new()
+        file_browser: bobine.browser.FileBrowserState.new(std.path.OsPath.from_str("."))
+        speed_milli: cfg.initial_speed_milli
+        vp_w: vp_w
+        vp_h: vp_h
+        scale: 1.0f32
+        last_cpu_ns: baseline.proc_cpu_ns
+        last_wall_ns: now_wall
+        launch_mono_ns: now_wall
+        has_film: true
+    }
+    player_apply_film_metadata(mut state, film)
+    state
+}
+
+@derive(Copy, Eq)
+priv enum ScrubTestMode {
+    UntilPlayingWithAudio
+    UntilFirstSeek
+    UntilPreviewLanded
+    UntilCommittedPlaying { min_seeks: u64 }
+    UntilCommittedPaused { min_seeks: u64 }
+    UntilAudioPaused
+    UntilAudioResumed
+}
+
+priv fn scrub_test_done(mode: ScrubTestMode, state: PlayerState, snap: PlayerShared) -> bool {
+    match mode {
+        .UntilPlayingWithAudio => {
+            if state.has_video {
+                state.audio_started
+                    && !state.audio_worker_stopped
+                    && state.gen_frames_rendered > 0u64
+                    && snap.device_frames_consumed > 0u64
+            } else {
+                state.audio_started
+                    && state.session.state is .Playing
+                    && snap.device_frames_consumed > 0u64
+            }
+        }
+        .UntilFirstSeek => false
+        .UntilPreviewLanded => !state.paused_target_pending && state.last_shown_pts_ns is .Some(_)
+        .UntilCommittedPlaying { min_seeks } => {
+            state.seeks_completed >= min_seeks
+                && !state.audio_worker_stopped
+                && state.session.state is .Playing
+                && snap.device_frames_consumed > 0u64
+        }
+        .UntilCommittedPaused { min_seeks } => {
+            !state.paused_target_pending
+                && state.seeks_completed >= min_seeks
+                && !state.audio_worker_stopped
+                && state.session.state is .Paused
+                && snap.audio_paused
+        }
+        .UntilAudioPaused => {
+            state.transport.scrub_audio_paused
+                && state.session.state is .Paused
+                && snap.audio_paused
+        }
+        .UntilAudioResumed => {
+            !state.transport.scrub_audio_paused
+                && state.session.state is .Playing
+                && !snap.audio_paused
+        }
+    }
+}
+
+priv fn scrub_test_run_epoch(
+    mut runner: ui.app.Runner<PlayerWinId, PlayerMsg>,
+    mut state: PlayerState,
+    bridge: std.sync.Shared<std.sync.Mutex<PlayerShared>>,
+    film: PlayerFilm,
+    cfg: PlayerConfig,
+    target_ns: i64,
+    start_paused: bool,
+    force_silent: bool,
+    rgba_pool: Option<PlayerRgbaPool>,
+    max_ms: u64,
+    mode: ScrubTestMode,
+) -> ScrubTestResult needs {
+    ui.WindowHost,
+    bobine.audio.AudioWake,
+    bobine.audio.AudioOutput,
+    std.sys.Fs,
+    bobine.codec.FfmpegRaw,
+    std.tasks.Tasks,
+    std.sys.HostTelemetry,
+} {
+    player_bridge_reset_epoch(bridge, start_paused, state.speed_milli)
+    let now_ns: u64 = std.perf.now_ns()
+    let use_audio_worker: bool =
+        film.has_audio
+        && film.active_audio_track is .Some(_)
+        && !force_silent
+        && !state.session.audio_silent_fallback
+
+    state.video_eof = !film.has_video
+    state.audio_eof = !film.has_audio
+    state.audio_final_media_ns = .None
+    state.reached_ended = false
+    state.audio_started = false
+    state.clock_anchored = false
+    player_set_phase_paused(mut state, start_paused, now_ns)
+    state.audio_pending = .None
+    state.audio_pending_deadline_ns = 0u64
+    state.audio_pending_retry_ns = .None
+    state.paused_target_pending = false
+    state.paused_target_deadline_ns = 0u64
+    state.paused_target_retry_ns = .None
+    state.pending_speed_change = .None
+    state.next_frame_deadline_ns = .None
+    state.last_shown_end_ns = .None
+    state.first_frame_hold = false
+    state.audio_gen_device_frames_seen = 0u64
+    state.audio_gen_underruns_seen = 0u64
+    state.seen_audio_underruns = 0u64
+    state.seen_underrun_epoch = 0u64
+    state.last_audio_snapshot = PlayerShared {}
+    state.last_gap_rebase_epoch = 0u64
+    state.audio_anchor_ns = .None
+    state.audio_frames_played = 0u64
+    state.last_shown_pts_ns = .None
+    state.gen_frames_rendered = 0u64
+    state.has_audio = film.has_audio && film.active_audio_track is .Some(_)
+    state.seek_target_ns = target_ns
+    state.seek_start_paused = start_paused
+    state.first_picture_after_seek = state.session.state is .Seeking
+    state.audio_worker_stopped = !use_audio_worker
+    state.audio_eof = if !film.has_video && film.active_audio_track is .None { false } else { !use_audio_worker }
+
+    if use_audio_worker {
+        let rate: u32 = if film.audio_sample_rate > 0u32 { film.audio_sample_rate } else { 48_000u32 }
+        let clk = player_make_media_clock(target_ns, now_ns, rate, .AudioMaster)
+        clk.paused = true
+        clk.rate_milli = state.speed_milli
+        state.clock = clk
+        state.audio_pending = .WaitOpen
+        state.audio_pending_deadline_ns = std.u64.saturating_add(now_ns, PLAYER_AUDIO_REPLY_TIMEOUT_NS)
+        state.audio_pending_retry_ns = .Some(player_current_runner_ns(runner))
+    } else {
+        let clk = player_make_media_clock(target_ns, now_ns, 48_000u32, .MonotonicFallback)
+        clk.paused = start_paused
+        clk.rate_milli = state.speed_milli
+        state.clock = clk
+        state.audio_started = true
+        if state.session.state is .Buffering {
+            let gen = state.session.generation
+            let _ = bobine.playback.buffering_ready(mut state.session, gen)
+            player_prepare_silent_buffering_open(runner, mut state, bridge, start_paused, film.has_video, false)
+        } else if state.session.state is .Seeking {
+            player_apply_silent_seek(mut state, target_ns, now_ns)
+            state.clock_anchored = true
+            if state.session.intent is .Play || !film.has_video {
+                let gen = state.session.generation
+                if bobine.playback.complete_seek(mut state.session, gen, target_ns) {
+                    player_note_seek_completed(mut state, target_ns)
+                }
+            } else {
+                state.paused_target_pending = true
+                state.paused_target_deadline_ns = std.u64.saturating_add(now_ns, PLAYER_TARGET_PICTURE_TIMEOUT_NS)
+                state.paused_target_retry_ns = .Some(player_current_runner_ns(runner))
+            }
+        }
+    }
+
+    let video_pkt_q: Option<BoundedQueue<PlayerPacket>> = if film.has_video {
+        match player_video_packet_queue(use_audio_worker) {
+            .Ok(q) => .Some(q)
+            .Err(_) => return .Failed { err: .InvalidConfig }
+        }
+    } else {
+        .None
+    }
+    let audio_pkt_q: Option<BoundedQueue<PlayerPacket>> = if use_audio_worker {
+        match player_audio_packet_queue() {
+            .Ok(q) => .Some(q)
+            .Err(_) => {
+                player_release_optional_queue(move video_pkt_q)
+                return .Failed { err: .InvalidConfig }
+            }
+        }
+    } else {
+        .None
+    }
+    let pic_q: Option<BoundedQueue<PlayerPictureItem>> = if film.has_video {
+        let .Some((pic_items, pic_bytes, pool_cap)) = player_video_buffer_budget(
+            film.width, film.height, !(film.rotation is .Deg0), film.video_codec is .Ffv1,
+        ) else {
+            player_release_optional_queue(move video_pkt_q)
+            player_release_optional_queue(move audio_pkt_q)
+            return .Failed { err: .InvalidConfig }
+        }
+        player_rgba_pool_set_cap_opt(rgba_pool, pool_cap)
+        match player_picture_queue(pic_items, pic_bytes, film.width * film.height * 4u64) {
+            .Ok(q) => .Some(q)
+            .Err(_) => {
+                player_release_optional_queue(move video_pkt_q)
+                player_release_optional_queue(move audio_pkt_q)
+                return .Failed { err: .InvalidConfig }
+            }
+        }
+    } else {
+        .None
+    }
+
+    let cmd_ch = std.sync.Channel.new<PlayerAudioCmd>(16u64)
+    let reply_ch = std.sync.Channel.new<PlayerAudioReply>(16u64)
+    let demux_wake: Option<PlayerDemuxWake> = .Some(player_demux_wake_new())
+    let generation = state.session.generation
+    let result: ScrubTestResult = .Failed { err: .Aborted }
+
+    scope {
+        let audio_start_paused: bool = start_paused || (film.has_video && state.session.state is .Seeking)
+        let audio_task: Option<std.tasks.Task<(), std.tasks.NoError>> = if use_audio_worker {
+            .Some(fork {
+                let lb = bridge.share()
+                let lq = player_share_optional_queue(audio_pkt_q)
+                player_audio_worker(
+                    move lq, cfg.device.clone(), generation, target_ns, audio_start_paused,
+                    film.audio_codec, film.audio_channels, film.audio_origin_sample,
+                    film.audio_frame_samples, film.audio_edit_start_ns, film.timestamp_scale_ns,
+                    film.audio_extradata.clone(), cfg.ffmpeg_lib_dir.clone(), cmd_ch, reply_ch,
+                    move lb, 0u64,
+                )
+            })
+        } else {
+            .None
+        }
+        let demux_task = fork {
+            let lb = bridge.share()
+            let lvq = player_share_optional_queue(video_pkt_q)
+            let laq = player_share_optional_queue(audio_pkt_q)
+            let ldw = player_demux_wake_share_opt(demux_wake)
+            player_demux_worker(
+                film.path.clone(), generation, target_ns, film.audio_seek_preroll_ns,
+                film.video_track, film.audio_track, film.has_video, use_audio_worker,
+                start_paused, move lvq, move laq, move lb, move ldw,
+            )
+        }
+        let video_task: Option<std.tasks.Task<(), std.tasks.NoError>> =
+            if video_pkt_q is .Some(_) && pic_q is .Some(_) {
+                .Some(fork {
+                    let lb = bridge.share()
+                    let lvq = player_share_optional_queue(video_pkt_q)
+                    let lpq = player_share_optional_pic_queue(pic_q)
+                    let lpool = player_rgba_pool_share_opt(rgba_pool)
+                    match (move lvq, move lpq) {
+                        (.Some(vq), .Some(pq)) => {
+                            let args = player_make_video_args(
+                                film, cfg, generation, target_ns, use_audio_worker,
+                                move vq, move pq, move lpool, move lb,
+                            )
+                            player_video_worker(move args)
+                        }
+                        (vr, pr) => {
+                            player_release_optional_queue(move vr)
+                            player_release_optional_pic_queue(move pr)
+                            player_rgba_pool_release_opt(move lpool)
+                            std.sync.Shared.release_mutex<PlayerShared>(move lb)
+                        }
+                    }
+                })
+            } else {
+                .None
+            }
+
+        let deadline = std.u64.saturating_add(std.perf.now_ns(), max_ms * 1_000_000u64)
+        loop {
+            let step = player_step(
+                mut runner, mut state, bridge, cmd_ch, reply_ch,
+                pic_q, audio_pkt_q, film, cfg, rgba_pool, demux_wake,
+            )
+            match step {
+                .Seek { target_ns: next_target } => {
+                    result = .Seek { target_ns: next_target }
+                    break
+                }
+                .Failed { err } => {
+                    result = .Failed { err: err }
+                    break
+                }
+                .Quit => {
+                    result = .Failed { err: .Aborted }
+                    break
+                }
+                .ImageFailed => {
+                    result = .Failed { err: .ImageUploadFailed }
+                    break
+                }
+                _ => ()
+            }
+            let snap = player_bridge_snapshot(bridge)
+            if scrub_test_done(mode, state, snap) {
+                result = .ConditionMet
+                break
+            }
+            if std.perf.now_ns() >= deadline {
+                result = .Failed { err: .SeekTimedOut }
+                break
+            }
+            let _ = try std.tasks.sleep(std.time.millis(2i64))
+        }
+
+        player_bridge_set_stop(bridge, true, demux_wake)
+        player_bridge_set_audio_stop(bridge)
+        player_bridge_set_demux_paused(bridge, false, demux_wake)
+        player_bridge_set_paused_stepping(bridge, false, audio_pkt_q)
+        player_close_optional_queue(video_pkt_q)
+        player_close_optional_pic_queue(pic_q)
+        player_close_optional_queue(audio_pkt_q)
+        std.sync.Channel.close(cmd_ch)
+        bobine.audio.AudioWake.interrupt()
+        player_cancel_task(move audio_task)
+        std.tasks.Task.cancel(move demux_task)
+        player_cancel_task(move video_task)
+    }
+
+    player_demux_wake_release_opt(move demux_wake)
+    player_release_optional_queue(move video_pkt_q)
+    player_release_optional_pic_queue(move pic_q)
+    player_release_optional_queue(move audio_pkt_q)
+    std.sync.Channel.release<PlayerAudioCmd>(move cmd_ch)
+    std.sync.Channel.release<PlayerAudioReply>(move reply_ch)
+    result
+}
+
+priv fn scrub_test_wait_preview_wake(
+    mut runner: ui.app.Runner<PlayerWinId, PlayerMsg>,
+    mut state: PlayerState,
+) needs { ui.WindowHost, std.tasks.Tasks } {
+    let wake_limit = std.u64.saturating_add(std.perf.now_ns(), 1_000_000_000u64)
+    while state.transport.scrub_preview_wake_ns.is_some() {
+        assert player_runner_next(mut runner, mut state, player_draw_window)
+        assert std.perf.now_ns() < wake_limit
+        if state.transport.scrub_preview_wake_ns.is_some() {
+            let _ = try std.tasks.sleep(std.time.millis(2i64))
+        }
+    }
+}
+
+priv fn scrub_test_send(
+    mut state: PlayerState,
+    move msg: PlayerMsg,
+) {
+    let cmds = ui.Cmds.new<PlayerMsg>()
+    player_handle_msg(mut state, move msg, mut cmds)
+}
+
+test "scrub preview target clamps to exact duration and safety invariant restores silent epoch" {
+    assert player_scrub_preview_target_ns(10_000_000_000i64, .Some(10_000_000_000u64)) == 10_000_000_000i64
+    assert player_scrub_preview_target_ns(12_000_000_000i64, .Some(10_000_000_000u64)) == 10_000_000_000i64
+    assert player_scrub_preview_target_ns(50_000_000i64, .Some(50_000_000u64)) == 50_000_000i64
+    assert player_scrub_preview_target_ns(1_000i64, .Some(0u64)) == 0i64
+    assert player_scrub_preview_target_ns(-500i64, .Some(5_000_000_000u64)) == 0i64
+    assert player_scrub_preview_target_ns(2_000_000_000i64, .None) == 2_000_000_000i64
+
+    let wake = bobine.audio.FakeWakeState.new()
+    provide {
+        ui.WindowHost, std.sys.HostTelemetry.Live, bobine.audio.AudioWake.Fake(move wake),
+    } {
+        let state = player_transport_test_state(false)
+        let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+        defer runner.close()
+        let bridge = std.sync.Shared.new_mutex<PlayerShared>(PlayerShared {})
+        let cmd_ch = std.sync.Channel.new<PlayerAudioCmd>(4u64)
+
+        state.transport.scrubbing = false
+        state.scrub_preview_epoch = true
+        state.transport.scrub_restore_ns = .Some(3_000_000_000i64)
+        state.transport.scrub_resume_on_end = true
+        state.pending_seek_abs_ns = .None
+        state.pending_seek_delta_ns = 0i64
+        state.pending_seek_deltas.clear()
+        let no_q: Option<BoundedQueue<PlayerPacket>> = .None
+        let outcome = player_process_pending_actions(runner, mut state, bridge, cmd_ch, no_q)
+        player_release_optional_queue(move no_q)
+        std.sync.Channel.release<PlayerAudioCmd>(move cmd_ch)
+        std.sync.Shared.release_mutex<PlayerShared>(move bridge)
+        assert outcome is .Seek { target_ns } && target_ns == 3_000_000_000i64
+        assert !state.scrub_preview_epoch
+        assert !state.pending_seek_resume
+        assert state.session.intent is .Play
+        assert !state.phase_paused
+    }
+}
+
+@timeout(ms: 25000)
+test "live scrub preview coalesces moves silently and commits cleanly from playing and paused" {
+    let wake = bobine.audio.FakeWakeState.new()
+    let wake_out = wake.share()
+    provide {
+        std.os.Libc, std.sys.Stdio.Null, std.sys.SystemFs,
+        std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Fixed,
+        ui.WindowHost, std.tasks.PoolTasks, std.sys.HostTelemetry.Live,
+        bobine.codec.FfmpegRaw,
+        bobine.audio.AudioOutput.Fake(move wake_out),
+        bobine.audio.AudioWake.Fake(move wake),
+    } {
+        let env_dir = player_test_env_lib_dir()
+        if env_dir.len() == 0u64 { return }
+        bobine.audio.FakeAudio.set_realtime_pacing(true)
+        let cfg = PlayerConfig {
+            path: std.path.OsPath.from_str(PLAYER_SCRUB_VIDEO_FIXTURE)
+            ffmpeg_lib_dir: env_dir
+            headless: true
+        }
+        let .Ok(film) = player_probe_film(cfg.path, cfg.ffmpeg_lib_dir, .None, .None, cfg.hwdec) else {
+            assert false
+            return
+        }
+        let state = scrub_test_make_state(film, cfg)
+        let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+        defer runner.close()
+        runner.wake_now()
+        assert player_runner_next(mut runner, mut state, player_draw_window)
+        let bridge = std.sync.Shared.new_mutex<PlayerShared>(PlayerShared { speed_milli: cfg.initial_speed_milli })
+        defer std.sync.Shared.release_mutex<PlayerShared>(move bridge)
+        let rgba_pool: Option<PlayerRgbaPool> = .Some(player_rgba_pool_new())
+        defer player_rgba_pool_release_opt(move rgba_pool)
+
+        // Play until both video and audio are actively outputting.
+        let r0 = scrub_test_run_epoch(
+            mut runner, mut state, bridge, film, cfg, 0i64, false, false, rgba_pool, 5_000u64,
+            .UntilPlayingWithAudio,
+        )
+        assert r0 is .ConditionMet
+
+        // Start scrubbing and queue multiple rapid moves; only the first dispatches immediately.
+        scrub_test_send(mut state, .TransportScrubStart { ratio: 0.25f32 })
+        let r1 = scrub_test_run_epoch(
+            mut runner, mut state, bridge, film, cfg, 0i64, false, false, rgba_pool, 2_000u64,
+            .UntilFirstSeek,
+        )
+        let .Seek { target_ns: t1 } = r1 else {
+            assert false
+            return
+        }
+        assert t1 >= 2_400_000_000i64 && t1 <= 2_600_000_000i64
+        assert state.scrub_preview_epoch
+        assert state.seeks_completed == 0u64
+
+        scrub_test_send(mut state, .TransportScrubMove { ratio: 0.40f32, x: 0.0f32, y: 0.0f32 })
+        scrub_test_send(mut state, .TransportScrubMove { ratio: 0.55f32, x: 0.0f32, y: 0.0f32 })
+        scrub_test_send(mut state, .TransportScrubMove { ratio: 0.70f32, x: 0.0f32, y: 0.0f32 })
+
+        // First preview epoch renders silently at ~2.5s and arms wake for latest target (0.70).
+        let r2 = scrub_test_run_epoch(
+            mut runner, mut state, bridge, film, cfg, t1, true, true, rgba_pool, 4_000u64,
+            .UntilPreviewLanded,
+        )
+        assert r2 is .ConditionMet
+        assert state.audio_worker_stopped && state.scrub_preview_epoch
+        assert state.seeks_completed == 0u64
+        let .Some(p1) = state.last_shown_pts_ns else {
+            assert false
+            return
+        }
+        assert p1 >= 2_000_000_000i64 && p1 <= 3_000_000_000i64
+        let .Some(wake_deadline) = state.transport.scrub_preview_wake_ns else {
+            assert false
+            return
+        }
+        assert wake_deadline >= player_current_runner_ns(runner)
+
+        // Drive the real shell timer ("player-scrub-preview") so FrameTick clears wake_ns.
+        scrub_test_wait_preview_wake(mut runner, mut state)
+        assert state.transport.scrub_preview_wake_ns.is_none()
+
+        // Coalesced move dispatches 0.70 silently once the shell timer fired.
+        let r3 = scrub_test_run_epoch(
+            mut runner, mut state, bridge, film, cfg, p1, true, true, rgba_pool, 2_000u64,
+            .UntilFirstSeek,
+        )
+        let .Seek { target_ns: t2 } = r3 else {
+            assert false
+            return
+        }
+        assert t2 >= 6_900_000_000i64 && t2 <= 7_100_000_000i64
+        assert state.scrub_preview_epoch && state.seeks_completed == 0u64
+
+        let r4 = scrub_test_run_epoch(
+            mut runner, mut state, bridge, film, cfg, t2, true, true, rgba_pool, 4_000u64,
+            .UntilPreviewLanded,
+        )
+        assert r4 is .ConditionMet
+        assert state.audio_worker_stopped && state.scrub_preview_epoch
+        assert state.seeks_completed == 0u64
+        let .Some(p2) = state.last_shown_pts_ns else {
+            assert false
+            return
+        }
+        assert p2 >= 6_500_000_000i64 && p2 <= 7_500_000_000i64
+
+        // Commit release from playing resumes playback with audio re-attached.
+        scrub_test_send(mut state, .TransportScrubEnd { ratio: 0.35f32, x: 0.0f32, y: 0.0f32 })
+        let r5 = scrub_test_run_epoch(
+            mut runner, mut state, bridge, film, cfg, p2, true, true, rgba_pool, 2_000u64,
+            .UntilFirstSeek,
+        )
+        let .Seek { target_ns: tc } = r5 else {
+            assert false
+            return
+        }
+        assert tc >= 3_400_000_000i64 && tc <= 3_600_000_000i64
+        assert !state.scrub_preview_epoch
+        assert state.session.intent is .Play
+        let r6 = scrub_test_run_epoch(
+            mut runner, mut state, bridge, film, cfg, tc, false, false, rgba_pool, 5_000u64,
+            .UntilCommittedPlaying { min_seeks: 1u64 },
+        )
+        assert r6 is .ConditionMet
+
+        // Now pause, scrub, and commit: stays paused with audio worker attached.
+        let _ = bobine.playback.PlaybackSession.pause(mut state.session)
+        state.phase_paused = true
+        scrub_test_send(mut state, .TransportScrubStart { ratio: 0.60f32 })
+        let r7 = scrub_test_run_epoch(
+            mut runner, mut state, bridge, film, cfg, tc, true, false, rgba_pool, 2_000u64,
+            .UntilFirstSeek,
+        )
+        let .Seek { target_ns: tp } = r7 else {
+            assert false
+            return
+        }
+        assert state.scrub_preview_epoch
+        let r8 = scrub_test_run_epoch(
+            mut runner, mut state, bridge, film, cfg, tp, true, true, rgba_pool, 4_000u64,
+            .UntilPreviewLanded,
+        )
+        assert r8 is .ConditionMet
+        scrub_test_send(mut state, .TransportScrubEnd { ratio: 0.50f32, x: 0.0f32, y: 0.0f32 })
+        let r9 = scrub_test_run_epoch(
+            mut runner, mut state, bridge, film, cfg, tp, true, true, rgba_pool, 2_000u64,
+            .UntilFirstSeek,
+        )
+        let .Seek { target_ns: tpc } = r9 else {
+            assert false
+            return
+        }
+        assert !state.scrub_preview_epoch && state.session.intent is .Pause
+        let r10 = scrub_test_run_epoch(
+            mut runner, mut state, bridge, film, cfg, tpc, true, false, rgba_pool, 5_000u64,
+            .UntilCommittedPaused { min_seeks: 2u64 },
+        )
+        assert r10 is .ConditionMet
+        player_rgba_pool_clear_opt(rgba_pool)
+    }
+}
+
+@timeout(ms: 20000)
+test "live scrub cancel restores pre-scrub position and study replay and drag to 100 percent hits final frame" {
+    let wake = bobine.audio.FakeWakeState.new()
+    let wake_out = wake.share()
+    provide {
+        std.os.Libc, std.sys.Stdio.Null, std.sys.SystemFs,
+        std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Fixed,
+        ui.WindowHost, std.tasks.PoolTasks, std.sys.HostTelemetry.Live,
+        bobine.codec.FfmpegRaw,
+        bobine.audio.AudioOutput.Fake(move wake_out),
+        bobine.audio.AudioWake.Fake(move wake),
+    } {
+        let env_dir = player_test_env_lib_dir()
+        if env_dir.len() == 0u64 { return }
+        bobine.audio.FakeAudio.set_realtime_pacing(true)
+        let cfg = PlayerConfig {
+            path: std.path.OsPath.from_str("fixtures/reference-h264-aac.mp4")
+            ffmpeg_lib_dir: env_dir
+            headless: true
+        }
+        let .Ok(film) = player_probe_film(cfg.path, cfg.ffmpeg_lib_dir, .None, .None, cfg.hwdec) else {
+            assert false
+            return
+        }
+        let state = scrub_test_make_state(film, cfg)
+        let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+        defer runner.close()
+        runner.wake_now()
+        assert player_runner_next(mut runner, mut state, player_draw_window)
+        let bridge = std.sync.Shared.new_mutex<PlayerShared>(PlayerShared { speed_milli: cfg.initial_speed_milli })
+        defer std.sync.Shared.release_mutex<PlayerShared>(move bridge)
+        let rgba_pool: Option<PlayerRgbaPool> = .Some(player_rgba_pool_new())
+        defer player_rgba_pool_release_opt(move rgba_pool)
+
+        let r0 = scrub_test_run_epoch(
+            mut runner, mut state, bridge, film, cfg, 0i64, false, false, rgba_pool, 5_000u64,
+            .UntilPlayingWithAudio,
+        )
+        assert r0 is .ConditionMet
+
+        let expected_restore = player_transport_clamp_position_ns(
+            player_transport_base_position_ns(state),
+            state.duration_ns,
+        )
+        let replay_cue: Option<(u64, i64)> = .Some((7u64, 4_000_000_000i64))
+        state.study.replay_end = replay_cue
+        state.transport.live_status = "Playing"
+
+        // Drag to 100%: lands on exact final frame without clamping away from EOF.
+        scrub_test_send(mut state, .TransportScrubStart { ratio: 1.0f32 })
+        let r1 = scrub_test_run_epoch(
+            mut runner, mut state, bridge, film, cfg, 0i64, false, false, rgba_pool, 2_000u64,
+            .UntilFirstSeek,
+        )
+        let .Seek { target_ns: end_target } = r1 else {
+            assert false
+            return
+        }
+        let dur_i64 = (state.duration_ns ?? 0u64).to_i64()
+        assert end_target == dur_i64
+        let r2 = scrub_test_run_epoch(
+            mut runner, mut state, bridge, film, cfg, end_target, true, true, rgba_pool, 5_000u64,
+            .UntilPreviewLanded,
+        )
+        assert r2 is .ConditionMet
+        assert state.scrub_preview_epoch && state.audio_worker_stopped
+        assert state.last_shown_pts_ns == .Some(5_966_666_667i64)
+
+        // Cancel restores exact pre-scrub position, study replay, live_status, and playing intent.
+        scrub_test_send(mut state, .TransportScrubCancel)
+        let r3 = scrub_test_run_epoch(
+            mut runner, mut state, bridge, film, cfg, end_target, true, true, rgba_pool, 2_000u64,
+            .UntilFirstSeek,
+        )
+        let .Seek { target_ns: restore_target } = r3 else {
+            assert false
+            return
+        }
+        assert restore_target == expected_restore
+        assert state.study.replay_end == replay_cue
+        assert state.transport.live_status == "Playing"
+        assert !state.scrub_preview_epoch && state.session.intent is .Play
+        let r4 = scrub_test_run_epoch(
+            mut runner, mut state, bridge, film, cfg, restore_target, false, false, rgba_pool, 5_000u64,
+            .UntilCommittedPlaying { min_seeks: 1u64 },
+        )
+        assert r4 is .ConditionMet
+        player_rgba_pool_clear_opt(rgba_pool)
+    }
+}

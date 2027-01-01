@@ -487,9 +487,11 @@ Headless tests in `mpris/mpris_tests.blood`, `media/image_ops_tests.blood`,
 `pipeline/player/player_compat_matrix_tests.blood`,
 `pipeline/player/player_compat_recovery_tests.blood`,
 `pipeline/player/player_first_evening_tests.blood`,
-`pipeline/player/rgba_pool_tests.blood`, and
+`pipeline/player/rgba_pool_tests.blood`,
+`pipeline/player/player_scrub_preview_tests.blood`,
+`pipeline/player/player_scrub_preview_edge_tests.blood`, and
 `pipeline/player/player_vaapi_tests.blood` pass alongside the full
-1,536-test suite:
+1,543-test suite:
 
 | Check | Result |
 | --- | --- |
@@ -550,9 +552,9 @@ the two-week daily-driver run.
 ## Blood 0.0.30 test results
 
 With `BOBINE_FFMPEG_LIB_DIR=/tmp/bobine-ffmpeg-lgpl-prefix/lib`,
-`BLOOD_JOBS=1 blood test` reported:
+`BLOOD_JOBS=2 blood test` reported:
 
 - Default VA-API host (`--hwdec off` default, opt-in `--hwdec auto`/`vaapi`):
-  full run passed `1536/1536` (`listed=0 picked=1536 executed=1536 passed=1536 failed=0 skipped=0 refused=0`).
+  full run passed `1543/1543` (`listed=0 picked=1543 executed=1543 passed=1543 failed=0 skipped=0 refused=0`).
 - Software fallback (`BOBINE_VAAPI_DEVICE=/dev/null`):
   historical Blood `0.0.28` full run passed `1490/1490` (`past_gap.duration_ms` restored to `800` ms).
