@@ -111,7 +111,7 @@ physical headphone-jack unplug/replug, or live desktop dogfooding.
   and VA-API uses unpooled per-frame CPU readback (`--hwdec off` remains the
   default; see [decision 0021](docs/decisions/0021-vaapi-nv12-and-gpu-import-evaluation.md)).
 - **Binary size:** the `--opt 3 --lto thin` release binary is `12.60 MiB`
-  (`13,210,544 B`), above the `10 MiB` binary-plus-assets target (`+2.60 MiB`).
+  (`13,210,352 B`), above the `10 MiB` binary-plus-assets target (`+2.60 MiB`).
 - **Physical two-week dogfooding pending:** live daily-driver use on desktop
   hardware (including physical lid-close suspend/resume and headphone-jack
   unplug/replug) has not started yet. Track it in
@@ -422,18 +422,7 @@ Headless `ui.app.Runner` tests in
 `pipeline/player/transport_state_tests.blood`,
 `pipeline/player/player_idle_tests.blood`,
 `pipeline/player/player_transport_tests.blood`,
-`pipeline/player/player_transport_v1_tests.blood`,
-`pipeline/player/player_transport_v1b_tests.blood`,
-`pipeline/player/player_transport_v2_tests.blood`,
-`pipeline/player/player_transport_v3_tests.blood`,
-`pipeline/player/player_transport_v4_tests.blood`,
-`pipeline/player/player_transport_v5_tests.blood`,
-`pipeline/player/player_transport_v6_tests.blood`,
-`pipeline/player/player_transport_v7_tests.blood`,
-`pipeline/player/player_transport_v8_tests.blood`,
-`pipeline/player/player_transport_v9_tests.blood`,
-`pipeline/player/player_transport_v10_tests.blood`,
-`pipeline/player/player_transport_v11_tests.blood`, and scene/a11y tests in
+`pipeline/player/player_transport_v{1,1b,2..11}_tests.blood`, and scene/a11y tests in
 `pipeline/player/player_a11y_tape_tests.blood` passed with Blood `0.0.30`:
 
 | Area | Verified behavior |
@@ -499,7 +488,7 @@ Headless tests in `mpris/mpris_tests.blood`, `media/image_ops_tests.blood`,
 `pipeline/player/player_compat_recovery_tests.blood`,
 `pipeline/player/player_first_evening_tests.blood`, and
 `pipeline/player/player_vaapi_tests.blood` pass alongside the full
-1,537-test suite:
+1,531-test suite:
 
 | Check | Result |
 | --- | --- |
@@ -564,6 +553,6 @@ With `BOBINE_FFMPEG_LIB_DIR=/tmp/bobine-ffmpeg-lgpl-prefix/lib`,
 `BLOOD_JOBS=2 blood test` reported:
 
 - Default VA-API host (`--hwdec off` default, opt-in `--hwdec auto`/`vaapi`):
-  full run passed `1537/1537` (`listed=0 picked=1537 executed=1537 passed=1537 failed=0 skipped=0 refused=0`).
+  full run passed `1531/1531` (`listed=0 picked=1531 executed=1531 passed=1531 failed=0 skipped=0 refused=0`).
 - Software fallback (`BOBINE_VAAPI_DEVICE=/dev/null`):
   historical Blood `0.0.28` full run passed `1490/1490` (`past_gap.duration_ms` restored to `800` ms).

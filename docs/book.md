@@ -98,7 +98,8 @@ point.
   seeking, and Opus `pre_skip` plus EOS end-trimming; see decisions `0018` and `0019`.
 - `codec/{decoder,audio_trim,h264_chroma,fake_decoders,pcm,flac,flac_lpc,ffv1_decoder,ffmpeg}.blood` and
   `codec/ffmpeg/codec_ffmpeg.{c,h}`: decoder error/outcome types, H.264
-  AVCC chroma tracking, zero-allocation stereo audio trimming, deterministic
+  AVCC chroma tracking, audio priming/padding trim accounting and video color
+  resolution, deterministic
   fake decoders for tests, pure-Blood PCM/FLAC `AudioDecoder` and FFV1
   `VideoDecoder` layers, and the explicit-path LGPL FFmpeg `dlopen` adapter
   supporting H.264, HEVC, VP9, AV1 (`libdav1d`), MJPEG, AAC, MP3, Vorbis, and
@@ -124,8 +125,8 @@ point.
   machine.
 - `sync/{signal,metrics,runner}.blood`: generated 60 fps sync test signal,
   40 ms sync verdict metrics, and live synchronized runner; see decision `0002`.
-- `pipeline/{queue,queue_channels,ffv1_demo}.blood`: bounded packet, picture,
-  and PCM queues with byte ceilings, interruptible close, and the FFV1 demo
+- `pipeline/{queue,queue_channels,ffv1_demo}.blood`: bounded packet and
+  picture queues with byte ceilings, interruptible close, and the FFV1 demo
   pipeline; see decision `0004`.
 
 ### Browser, controls, and themes
@@ -485,7 +486,7 @@ never runs a storage query during playback. See
   rebase/telemetry, ALSA `-ENOSYS` re-prepare, and timeout-retry/cancel tests,
   display-scale/extreme-resize layout checks, repeated mid-playback headphone
   unplug/recovery cycles, and 100 full-session open/close plus rapid
-  replacement cycles (1,537 total tests passing with FFmpeg enabled).
+  replacement cycles (1,531 total tests passing with FFmpeg enabled).
 
 ## Diagnostic commands
 

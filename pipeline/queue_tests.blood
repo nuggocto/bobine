@@ -34,15 +34,69 @@ priv fn picture_config_rejected(max_bytes: u64) -> bool {
     }
 }
 
-priv fn pcm_config_rejected(sample_rate: u32, channels: u16) -> bool {
-    let outcome = try pcm_queue(sample_rate, channels)
-    match outcome {
-        .Ok(q) => {
-            BoundedQueue.release(move q)
-            false
+priv fn queue_wait_for_blocked<T: std.Portable + std.Storable>(
+    q: BoundedQueue<T>,
+    want_sender: bool,
+    timeout_ms: u32,
+) -> bool {
+    let timeout_ns: u64 = timeout_ms.to_u64() * 1_000_000u64
+    let deadline: u64 = std.u64.saturating_add(std.perf.now_ns(), timeout_ns)
+    let found: bool = false
+    let polling: bool = true
+
+    while polling {
+        let flag_opt: Option<std.sync.Shared<std.sync.WaitFlag>> =
+            std.sync.Shared.with_mutex<QueueInner<T>, Option<std.sync.Shared<std.sync.WaitFlag>>>(
+                q.state,
+                |mut st: QueueInner<T>| -> Option<std.sync.Shared<std.sync.WaitFlag>> {
+                    let waiting: u64 = if want_sender { st.send_waiters } else { st.recv_waiters }
+                    let full: bool = st.len >= st.max_items || st.cur_bytes >= st.max_bytes
+                    // A stale waiter count must not report blocked while the queue has room or items.
+                    let blocked: bool = waiting > 0u64
+                        && if want_sender { full } else { st.len == 0u64 }
+                    if blocked {
+                        found = true
+                        return .None
+                    }
+                    if st.closed {
+                        return .None
+                    }
+                    .Some(st.waiter_changed.share())
+                },
+            )
+
+        match move flag_opt {
+            .None => {
+                polling = false
+            }
+            .Some(flag) => {
+                let now: u64 = std.perf.now_ns()
+                if now >= deadline {
+                    std.sync.Shared.release<std.sync.WaitFlag>(move flag)
+                    polling = false
+                } else {
+                    let remaining: u64 = deadline - now
+                    let _ = flag.with { f => f.wait_timeout(remaining) }
+                    std.sync.Shared.release<std.sync.WaitFlag>(move flag)
+                }
+            }
         }
-        .Err(.InvalidCapacity) => true
     }
+    found
+}
+
+priv fn wait_for_blocked_sender<T: std.Portable + std.Storable>(
+    q: BoundedQueue<T>,
+    timeout_ms: u32,
+) -> bool {
+    queue_wait_for_blocked(q, true, timeout_ms)
+}
+
+priv fn wait_for_blocked_receiver<T: std.Portable + std.Storable>(
+    q: BoundedQueue<T>,
+    timeout_ms: u32,
+) -> bool {
+    queue_wait_for_blocked(q, false, timeout_ms)
 }
 
 priv fn sample_packet(generation: u64, frame_index: u64) -> CompressedPacket {
@@ -73,15 +127,6 @@ priv fn sample_picture(generation: u64, frame_index: u64) -> ReadyPicture {
         width: 2u64
         height: 2u64
         rgba: Vec.filled(16u64, fill)
-    }
-}
-
-priv fn sample_pcm_chunk(sample_rate: u32, start_frame: u64, frames: u64) -> PcmChunk {
-    PcmChunk {
-        generation: 1u64
-        start_frame: start_frame
-        sample_rate: sample_rate
-        samples: Vec.filled(frames * 2u64, 0.0f32)
     }
 }
 
@@ -143,8 +188,6 @@ test "bounded queue enforces count byte and preset limits" {
     assert config_rejected(10u64, 100u64, 101u64)
     assert !config_rejected(64u64, 64u64, 64u64)
     assert picture_config_rejected(0u64)
-    assert pcm_config_rejected(0u32, 2u16)
-    assert pcm_config_rejected(48_000u32, 0u16)
 
     let packets = packet_queue()?
     defer BoundedQueue.release(move packets)
@@ -230,27 +273,8 @@ test "bounded queue enforces count byte and preset limits" {
     let extra_picture = sample_picture(2u64, 3u64)
     assert pictures.try_send(move extra_picture, 16u64) is .Err(.Full)
     assert pictures.stats().items == 3u64
-
-    let pcm = pcm_queue(48_000u32, 2u16)?
-    defer BoundedQueue.release(move pcm)
-    let pcm_stats = pcm.stats()
-    assert MAX_QUEUED_PCM_MS == 250u64
-    let pcm_frames: u64 = (48_000u64 * MAX_QUEUED_PCM_MS) / 1_000u64
-    assert pcm_frames == 12_000u64
-    let pcm_bytes: u64 = pcm_frames * 2u64 * 4u64
-    assert pcm_bytes == 96_000u64
-    assert pcm_stats.max_bytes == pcm_bytes
-    let full_chunk = sample_pcm_chunk(48_000u32, 0u64, pcm_frames)
-    assert pcm.try_send(move full_chunk, pcm_bytes) is .Ok(_)
-    let extra_chunk = sample_pcm_chunk(48_000u32, pcm_frames, 1u64)
-    assert pcm.try_send(move extra_chunk, 8u64) is .Err(.Full)
-    let pcm_full_stats = pcm.stats()
-    assert pcm_full_stats.items == 1u64
-    assert pcm_full_stats.bytes == 96_000u64
-
-    let mono_pcm = pcm_queue(44_100u32, 1u16)?
-    defer BoundedQueue.release(move mono_pcm)
-    assert mono_pcm.stats().max_bytes == 44_100u64
+    assert player_max_queued_frames(48_000u32) == 12_000u64
+    assert player_max_queued_frames(44_100u32) == 11_025u64
 }
 
 @timeout(ms: 3000)
