@@ -133,11 +133,6 @@ priv fn player_audio_worker_inner(
             st.stop = true
             break
         }
-        let (want_speed, want_seq, _applied_seq) = player_bridge_speed_request(shared)
-        if want_seq > st.applied_speed_seq
-            && player_audio_pending_frames(st) == 0u64 {
-            player_audio_apply_speed(mut st, want_speed, want_seq, shared)
-        }
 
         let draining_cmds: bool = true
         while draining_cmds && !st.stop {
@@ -154,8 +149,15 @@ priv fn player_audio_worker_inner(
                 }
             }
         }
-        if st.stop {
+        // Check bridge after draining cmd_ch so a consumed .Wake cannot precede a 200 ms park.
+        if st.stop || player_bridge_want_stop(shared) || player_bridge_audio_stop(shared) {
+            st.stop = true
             break
+        }
+        let (want_speed, want_seq, _applied_seq) = player_bridge_speed_request(shared)
+        if want_seq > st.applied_speed_seq
+            && player_audio_pending_frames(st) == 0u64 {
+            player_audio_apply_speed(mut st, want_speed, want_seq, shared)
         }
 
         if !st.started || st.paused {
@@ -245,7 +247,11 @@ priv fn player_audio_worker_inner(
                     }
                 }
             } else {
-                let wait_ns: u64 = player_audio_wait_ns(st)
+                let wait_ns: u64 = if st.paused {
+                    200_000_000u64
+                } else {
+                    player_audio_wait_ns(st)
+                }
                 match cmd_ch.recv_timeout(wait_ns) {
                     .Ok(cmd) => player_audio_handle_cmd(mut st, shared, reply_ch, cmd_ch, cmd),
                     .Err(.Closed) => {

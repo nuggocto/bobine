@@ -43,6 +43,7 @@ priv fn player_note_audio_underruns(mut state: PlayerState, underruns: u64) {
 priv fn player_fail_audio_startup(
     mut state: PlayerState,
     bridge: std.sync.Shared<std.sync.Mutex<PlayerShared>>,
+    cmd_ch: std.sync.Channel<PlayerAudioCmd>,
     audio_pkt_q: Option<BoundedQueue<PlayerPacket>>,
     err: PlayerError,
     now_ns: u64,
@@ -59,6 +60,7 @@ priv fn player_fail_audio_startup(
         state.audio_eof = true
         state.session.audio_silent_fallback = true
         player_bridge_set_audio_stop(bridge)
+        player_wake_audio_worker(cmd_ch)
         player_close_optional_queue(audio_pkt_q)
         bobine.audio.AudioWake.interrupt()
         player_apply_silent_seek(mut state, state.seek_target_ns, now_ns)
@@ -87,6 +89,7 @@ priv fn player_fail_audio_startup(
             player_set_phase_paused(mut state, false, now_ns)
             state.session.audio_silent_fallback = true
             player_bridge_set_audio_stop(bridge)
+            player_wake_audio_worker(cmd_ch)
             player_close_optional_queue(audio_pkt_q)
             bobine.audio.AudioWake.interrupt()
             let clk = state.clock
@@ -110,6 +113,7 @@ priv fn player_fail_audio_startup(
         }
     } else {
         player_enter_silent_fallback(mut state, bridge, audio_pkt_q, now_ns)
+        player_wake_audio_worker(cmd_ch)
         if state.session.state is .Paused {
             let clk = state.clock
             let pres: Result<(), bobine.playback.ClockError> =
@@ -167,6 +171,7 @@ priv fn player_begin_pause_cmd(
             return .Failed { err: .AudioUnavailable }
         }
         player_enter_silent_fallback(mut state, bridge, audio_pkt_q, now_ns)
+        player_wake_audio_worker(cmd_ch)
     }
     let clk = state.clock
     let pres: Result<(), bobine.playback.ClockError> =
@@ -206,6 +211,7 @@ priv fn player_begin_resume_cmd(
                 return .Failed { err: .AudioUnavailable }
             }
             player_enter_silent_fallback(mut state, bridge, audio_pkt_q, now_ns)
+            player_wake_audio_worker(cmd_ch)
         }
         let clk = state.clock
         let res: Result<(), bobine.playback.ClockError> =
@@ -243,6 +249,7 @@ priv fn player_begin_resume_cmd(
             return .Failed { err: .AudioUnavailable }
         }
         player_enter_silent_fallback(mut state, bridge, audio_pkt_q, now_ns)
+        player_wake_audio_worker(cmd_ch)
     }
     let clk = state.clock
     let res: Result<(), bobine.playback.ClockError> =
@@ -428,6 +435,7 @@ priv fn player_handle_pause_failure(
     runner: ui.app.Runner<PlayerWinId, PlayerMsg>,
     mut state: PlayerState,
     bridge: std.sync.Shared<std.sync.Mutex<PlayerShared>>,
+    cmd_ch: std.sync.Channel<PlayerAudioCmd>,
     audio_pkt_q: Option<BoundedQueue<PlayerPacket>>,
 ) -> PlayerStepOutcome needs { bobine.audio.AudioWake, std.sys.HostTelemetry } {
     let _ = runner
@@ -436,6 +444,7 @@ priv fn player_handle_pause_failure(
         return player_fail_audio_startup(
             mut state,
             bridge,
+            cmd_ch,
             audio_pkt_q,
             .AudioUnavailable,
             now_ns,
@@ -449,6 +458,7 @@ priv fn player_handle_pause_failure(
         return .Failed { err: .AudioUnavailable }
     }
     player_enter_silent_fallback(mut state, bridge, audio_pkt_q, now_ns)
+    player_wake_audio_worker(cmd_ch)
     if state.session.state is .Paused {
         let clk = state.clock
         let pres: Result<(), bobine.playback.ClockError> =
@@ -469,6 +479,7 @@ priv fn player_handle_resume_failure(
     runner: ui.app.Runner<PlayerWinId, PlayerMsg>,
     mut state: PlayerState,
     bridge: std.sync.Shared<std.sync.Mutex<PlayerShared>>,
+    cmd_ch: std.sync.Channel<PlayerAudioCmd>,
     audio_pkt_q: Option<BoundedQueue<PlayerPacket>>,
 ) -> PlayerStepOutcome needs { bobine.audio.AudioWake, std.sys.HostTelemetry } {
     let _ = runner
@@ -481,6 +492,7 @@ priv fn player_handle_resume_failure(
         return .Failed { err: .AudioUnavailable }
     }
     player_enter_silent_fallback(mut state, bridge, audio_pkt_q, now_ns)
+    player_wake_audio_worker(cmd_ch)
     let clk = state.clock
     if state.session.state is .Paused {
         let pres: Result<(), bobine.playback.ClockError> =

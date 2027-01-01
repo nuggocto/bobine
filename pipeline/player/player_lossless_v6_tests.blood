@@ -134,7 +134,11 @@ test "TogglePause before consumed frames preserves seeded resume and avoids doub
             last_update_mono_ns: now_ns
         }
         let empty_pic: Option<BoundedQueue<PlayerPictureItem>> = .None
-        let _ = player_playback_step(mut runner, mut state, bridge, empty_pic, snap)
+        let no_pool: Option<PlayerRgbaPool> = .None
+        let no_wake: Option<PlayerDemuxWake> = .None
+        let _ = player_playback_step(mut runner, mut state, bridge, empty_pic, snap, no_pool, no_wake)
+        player_demux_wake_release_opt(move no_wake)
+        player_rgba_pool_release_opt(move no_pool)
         player_release_optional_pic_queue(move empty_pic)
         player_release_optional_queue(move empty_q)
         std.sync.Channel.release(move cmd_ch)
@@ -326,13 +330,16 @@ test "unknown-duration silent FLAC seek past end does not persist seek target as
         let bridge = std.sync.Shared.new_mutex<PlayerShared>(snap_wait.clone())
         defer std.sync.Shared.release_mutex<PlayerShared>(move bridge)
         let empty_pic: Option<BoundedQueue<PlayerPictureItem>> = .None
-        let _ = player_playback_step(mut runner, mut state, bridge, empty_pic, snap_wait)
+        let no_pool: Option<PlayerRgbaPool> = .None
+        let no_wake: Option<PlayerDemuxWake> = .None
+        defer player_demux_wake_release_opt(move no_wake)
+        let _ = player_playback_step(mut runner, mut state, bridge, empty_pic, snap_wait, no_pool, no_wake)
         assert state.last_played_resume_ns.is_none()
         assert state.storage_commands.is_empty()
 
         // Once end_ns <= target arrives, eof_from_seek latches without saving 360 s.
         let snap_past = PlayerShared { generation: gen, silent_audio_end_ns: .Some(240_000_000_000i64) }
-        let _ = player_playback_step(mut runner, mut state, bridge, empty_pic, snap_past)
+        let _ = player_playback_step(mut runner, mut state, bridge, empty_pic, snap_past, no_pool, no_wake)
         assert state.eof_from_seek
         assert state.last_played_resume_ns.is_none()
         assert state.storage_commands.is_empty()
@@ -347,7 +354,8 @@ test "unknown-duration silent FLAC seek past end does not persist seek target as
         valid.clock = vclk
         let vgen: u64 = valid.session.generation
         let snap_ok = PlayerShared { generation: vgen, silent_audio_end_ns: .Some(240_000_000_000i64) }
-        let _ = player_playback_step(mut runner, mut valid, bridge, empty_pic, snap_ok)
+        let _ = player_playback_step(mut runner, mut valid, bridge, empty_pic, snap_ok, no_pool, no_wake)
+        player_rgba_pool_release_opt(move no_pool)
         player_release_optional_pic_queue(move empty_pic)
         assert valid.seek_target_this_epoch_ns.is_none()
         assert valid.last_played_resume_ns is .Some(p)
@@ -395,15 +403,19 @@ test "video-only tail past shorter audio records resume and increments play coun
         let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
         defer runner.close()
         let empty_pic: Option<BoundedQueue<PlayerPictureItem>> = .None
+        let no_pool: Option<PlayerRgbaPool> = .None
+        let no_wake: Option<PlayerDemuxWake> = .None
+        defer player_demux_wake_release_opt(move no_wake)
 
         // No rendered video frame and no consumed audio frames -> no progress yet.
-        let _ = player_playback_step(mut runner, mut state, bridge, empty_pic, snap)
+        let _ = player_playback_step(mut runner, mut state, bridge, empty_pic, snap, no_pool, no_wake)
         assert state.last_played_resume_ns.is_none()
         assert !state.history_play_counted
 
         // Once video renders a frame in the audio-free tail, progress and play count record.
         state.gen_frames_rendered = 1u64
-        let _ = player_playback_step(mut runner, mut state, bridge, empty_pic, snap)
+        let _ = player_playback_step(mut runner, mut state, bridge, empty_pic, snap, no_pool, no_wake)
+        player_rgba_pool_release_opt(move no_pool)
         player_release_optional_pic_queue(move empty_pic)
         assert state.last_played_resume_ns is .Some(p) && p >= 6_000_000_000i64
         assert state.history_play_counted
@@ -450,13 +462,16 @@ test "startup silent fallback anchors clock so history and periodic resume run" 
         })
         defer std.sync.Shared.release_mutex<PlayerShared>(move buf_bridge)
         let empty_q1: Option<BoundedQueue<PlayerPacket>> = .None
+        let cmd_ch1 = std.sync.Channel.new<PlayerAudioCmd>(8u64)
         let wake1 = bobine.audio.FakeWakeState.new()
         provide { bobine.audio.AudioWake.Fake(move wake1), std.sys.HostTelemetry.Live } {
             let res = player_fail_audio_startup(
-                mut buf_state, buf_bridge, empty_q1, .AudioUnavailable, now_ns,
+                mut buf_state, buf_bridge, cmd_ch1, empty_q1, .AudioUnavailable, now_ns,
             )
             assert res is .Ok
         }
+        std.sync.Channel.close(cmd_ch1)
+        std.sync.Channel.release<PlayerAudioCmd>(move cmd_ch1)
         player_release_optional_queue(move empty_q1)
         assert buf_state.clock_anchored
         assert buf_state.session.audio_silent_fallback
@@ -465,7 +480,11 @@ test "startup silent fallback anchors clock so history and periodic resume run" 
         buf_state.clock = bclk
         buf_state.gen_frames_rendered = 1u64
         let empty_pic1: Option<BoundedQueue<PlayerPictureItem>> = .None
-        let _ = player_playback_step(mut runner, mut buf_state, buf_bridge, empty_pic1, PlayerShared {})
+        let no_pool1: Option<PlayerRgbaPool> = .None
+        let no_wake1: Option<PlayerDemuxWake> = .None
+        let _ = player_playback_step(mut runner, mut buf_state, buf_bridge, empty_pic1, PlayerShared {}, no_pool1, no_wake1)
+        player_demux_wake_release_opt(move no_wake1)
+        player_rgba_pool_release_opt(move no_pool1)
         player_release_optional_pic_queue(move empty_pic1)
         assert buf_state.history_play_counted
         assert v6_has_resume_edit(buf_state.storage_commands.view_of(), 6_000_000_000i64)
@@ -490,7 +509,11 @@ test "startup silent fallback anchors clock so history and periodic resume run" 
         fb_state.clock = fclk
         fb_state.gen_frames_rendered = 1u64
         let empty_pic2: Option<BoundedQueue<PlayerPictureItem>> = .None
-        let _ = player_playback_step(mut runner, mut fb_state, fb_bridge, empty_pic2, PlayerShared {})
+        let no_pool2: Option<PlayerRgbaPool> = .None
+        let no_wake2: Option<PlayerDemuxWake> = .None
+        let _ = player_playback_step(mut runner, mut fb_state, fb_bridge, empty_pic2, PlayerShared {}, no_pool2, no_wake2)
+        player_demux_wake_release_opt(move no_wake2)
+        player_rgba_pool_release_opt(move no_pool2)
         player_release_optional_pic_queue(move empty_pic2)
         assert fb_state.history_play_counted
         assert v6_has_resume_edit(fb_state.storage_commands.view_of(), 6_000_000_000i64)
@@ -564,7 +587,11 @@ test "seek to known EOF excludes progress recording on silent FLAC, WAV, and vid
         })
         defer std.sync.Shared.release_mutex<PlayerShared>(move sbridge)
         let empty_pic1: Option<BoundedQueue<PlayerPictureItem>> = .None
-        let _ = player_playback_step(mut runner, mut sflac, sbridge, empty_pic1, PlayerShared {})
+        let no_pool1: Option<PlayerRgbaPool> = .None
+        let no_wake1: Option<PlayerDemuxWake> = .None
+        let _ = player_playback_step(mut runner, mut sflac, sbridge, empty_pic1, PlayerShared {}, no_pool1, no_wake1)
+        player_demux_wake_release_opt(move no_wake1)
+        player_rgba_pool_release_opt(move no_pool1)
         player_release_optional_pic_queue(move empty_pic1)
         assert !sflac.history_play_counted
         assert sflac.last_played_resume_ns == .Some(810_000_000i64)
@@ -583,7 +610,11 @@ test "seek to known EOF excludes progress recording on silent FLAC, WAV, and vid
         })
         defer std.sync.Shared.release_mutex<PlayerShared>(move vbridge)
         let empty_pic2: Option<BoundedQueue<PlayerPictureItem>> = .None
-        let _ = player_playback_step(mut runner, mut vid, vbridge, empty_pic2, PlayerShared {})
+        let no_pool2: Option<PlayerRgbaPool> = .None
+        let no_wake2: Option<PlayerDemuxWake> = .None
+        let _ = player_playback_step(mut runner, mut vid, vbridge, empty_pic2, PlayerShared {}, no_pool2, no_wake2)
+        player_demux_wake_release_opt(move no_wake2)
+        player_rgba_pool_release_opt(move no_pool2)
         player_release_optional_pic_queue(move empty_pic2)
         assert !vid.history_play_counted
         assert vid.last_played_resume_ns.is_none()

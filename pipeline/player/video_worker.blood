@@ -21,6 +21,7 @@ priv struct PlayerVideoArgs {
     has_audio: bool
     video_pkt_q: BoundedQueue<PlayerPacket>
     pic_q: BoundedQueue<PlayerPictureItem>
+    rgba_pool: Option<PlayerRgbaPool> = .None
     shared: std.sync.Shared<std.sync.Mutex<PlayerShared>>
 }
 
@@ -55,6 +56,8 @@ priv struct PlayerVideoDecodeState {
     strip_u: Vec<u8> = []
     strip_v: Vec<u8> = []
     strip_rgba: Vec<u8> = []
+    rgba_pool: Option<PlayerRgbaPool> = .None
+    pool_cap: u64 = std.u64.MAX
 }
 
 @derive(Copy, Eq)
@@ -76,14 +79,21 @@ priv fn player_video_push_picture_with_duration(
 ) -> bool {
     let w: u64 = if info.width > 0u32 { info.width.to_u64() } else { vs.width }
     let h: u64 = if info.height > 0u32 { info.height.to_u64() } else { vs.height }
-    if w != vs.width || h != vs.height
-        || player_picture_queue_capacity(w, h, !(vs.rotation is .Deg0), vs.codec is .Ffv1) is .None {
+    let budget = player_video_buffer_budget(w, h, !(vs.rotation is .Deg0), vs.codec is .Ffv1)
+    if w != vs.width || h != vs.height || budget is .None {
         player_bridge_fatal(shared, .Decoder { err: .UnsupportedFormat })
         return false
     }
+    if budget is .Some((_, _, pool_cap)) && pool_cap != vs.pool_cap {
+        vs.pool_cap = pool_cap
+        player_rgba_pool_set_cap_opt(vs.rgba_pool, pool_cap)
+    }
     let (out_w, out_h) = bobine.video.rotated_dims(w, h, vs.rotation)
     let rgba_len: u64 = w * h * 4u64
-    let rgba: Vec<u8> = Vec.filled(rgba_len, 0u8)
+    let rgba: Vec<u8> = match vs.rgba_pool {
+        .Some(pool) => player_rgba_pool_acquire(pool, rgba_len)
+        .None => Vec.filled(rgba_len, 0u8)
+    }
     let y_src: [u8] = if use_hold { vs.y_a.view_of() } else { vs.y_b.view_of() }
     let u_src: [u8] = if use_hold { vs.u_a.view_of() } else { vs.u_b.view_of() }
     let v_src: [u8] = if use_hold { vs.v_a.view_of() } else { vs.v_b.view_of() }
@@ -93,6 +103,7 @@ priv fn player_video_push_picture_with_duration(
         player_video_convert_yuv420p_frame(mut vs, info, w, h, y_src, u_src, v_src, mut rgba)
     }
     if !conv_ok {
+        player_rgba_pool_recycle_opt(vs.rgba_pool, move rgba, rgba_len)
         player_bridge_fatal(shared, .Decoder { err: .Internal })
         return false
     }
@@ -105,7 +116,7 @@ priv fn player_video_push_picture_with_duration(
         height: out_h
         rgba: rgba
     }
-    match pic_q.send(move item, rgba_len) {
+    match player_pic_q_send_pooled(pic_q, move item, rgba_len, vs.rgba_pool) {
         .Ok(_) => true
         .Err(.Closed) => false
         .Err(.Full) => true
@@ -485,6 +496,7 @@ priv fn player_video_worker_inner(move args: PlayerVideoArgs) needs {
         has_audio: has_audio,
         video_pkt_q: video_pkt_q,
         pic_q: pic_q,
+        rgba_pool: rgba_pool,
         shared: shared,
     } = move args
 
@@ -512,6 +524,7 @@ priv fn player_video_worker_inner(move args: PlayerVideoArgs) needs {
         rotation: rotation
         edit_start_ns: edit_start_ns
         edit_end_ns: edit_end_ns
+        rgba_pool: rgba_pool
     }
     let decoder_opened: bool = false
     let running: bool = !player_bridge_want_stop(shared)
@@ -630,6 +643,7 @@ priv fn player_video_worker_inner(move args: PlayerVideoArgs) needs {
     })
     BoundedQueue.release(move video_pkt_q)
     BoundedQueue.release(move pic_q)
+    player_rgba_pool_release_opt(move vs.rgba_pool)
     std.sync.Shared.release_mutex<PlayerShared>(move shared)
 }
 
@@ -652,6 +666,7 @@ priv fn player_video_worker(move args: PlayerVideoArgs) needs {
             })
             BoundedQueue.release(move args.video_pkt_q)
             BoundedQueue.release(move args.pic_q)
+            player_rgba_pool_release_opt(move args.rgba_pool)
             std.sync.Shared.release_mutex<PlayerShared>(move args.shared)
         }
     }

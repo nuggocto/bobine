@@ -11,15 +11,14 @@ priv fn player_yuv420p_bytes(width: u64, height: u64) -> Option<u64> {
     .Some(luma + 2u64 * cw * ch)
 }
 
-/// Keeps two worker YUV buffers, RGBA buffers, rotation scratch, optional FFV1 decode scratch, and queued pictures under the memory ceiling.
-priv fn player_picture_queue_capacity(
+/// Splits remaining video memory headroom between queued pictures and the RGBA recycle pool.
+priv fn player_video_buffer_budget(
     width: u64,
     height: u64,
     rotated: bool,
     is_ffv1: bool = false,
-) -> Option<(u64, u64)> {
-    let yuv_opt = player_yuv420p_bytes(width, height)
-    let yuv_bytes: u64 = match yuv_opt {
+) -> Option<(u64, u64, u64)> {
+    let yuv_bytes: u64 = match player_yuv420p_bytes(width, height) {
         .Some(value) => value
         .None => return .None
     }
@@ -45,12 +44,36 @@ priv fn player_picture_queue_capacity(
     if fixed_bytes > PLAYER_MAX_VIDEO_MEMORY_BYTES {
         return .None
     }
-    let remaining: u64 = PLAYER_MAX_VIDEO_MEMORY_BYTES - fixed_bytes
-    let max_items: u64 = std.num.min(MAX_READY_PICTURES, remaining / rgba_bytes)
-    if max_items < 1u64 {
+    let total_slots: u64 = (PLAYER_MAX_VIDEO_MEMORY_BYTES - fixed_bytes) / rgba_bytes
+    if total_slots < 1u64 {
         return .None
     }
-    .Some((max_items, max_items * rgba_bytes))
+    let (pic_items, pool_cap): (u64, u64) = if total_slots == 1u64 {
+        (1u64, 0u64)
+    } else if total_slots == 2u64 {
+        (1u64, 1u64)
+    } else if total_slots == 3u64 {
+        (2u64, 1u64)
+    } else if total_slots == 4u64 {
+        // Reserve two pool slots so late-frame drop bursts never exceed 256 MiB at DCI 4K.
+        (2u64, 2u64)
+    } else {
+        let q: u64 = std.num.min(MAX_READY_PICTURES, total_slots - 2u64)
+        (q, std.num.min(PLAYER_RGBA_POOL_CAP, total_slots - q))
+    }
+    .Some((pic_items, pic_items * rgba_bytes, pool_cap))
+}
+
+priv fn player_picture_queue_capacity(
+    width: u64,
+    height: u64,
+    rotated: bool,
+    is_ffv1: bool = false,
+) -> Option<(u64, u64)> {
+    match player_video_buffer_budget(width, height, rotated, is_ffv1) {
+        .Some((pic_items, pic_bytes, _)) => .Some((pic_items, pic_bytes))
+        .None => .None
+    }
 }
 
 priv fn player_video_packet_queue(has_audio: bool) -> Result<BoundedQueue<PlayerPacket>, QueueConfigError> {
@@ -222,10 +245,11 @@ priv fn player_bridge_audio_stop(bridge: std.sync.Shared<std.sync.Mutex<PlayerSh
     })
 }
 
-priv fn player_bridge_set_stop(bridge: std.sync.Shared<std.sync.Mutex<PlayerShared>>, stop: bool) {
-    std.sync.Shared.with_mutex<PlayerShared, ()>(bridge, |mut b: PlayerShared| {
-        b.want_stop = stop
+priv fn player_bridge_set_stop(bridge: std.sync.Shared<std.sync.Mutex<PlayerShared>>, stop: bool, demux_wake: Option<PlayerDemuxWake>) {
+    let wake: bool = std.sync.Shared.with_mutex<PlayerShared, bool>(bridge, |mut b: PlayerShared| -> bool {
+        let was = b.want_stop; b.want_stop = stop; !was && stop
     })
+    if wake { player_demux_wake_notify(demux_wake) }
 }
 
 priv fn player_bridge_set_audio_stop(bridge: std.sync.Shared<std.sync.Mutex<PlayerShared>>) {
@@ -234,13 +258,11 @@ priv fn player_bridge_set_audio_stop(bridge: std.sync.Shared<std.sync.Mutex<Play
     })
 }
 
-priv fn player_bridge_set_demux_paused(
-    bridge: std.sync.Shared<std.sync.Mutex<PlayerShared>>,
-    paused: bool,
-) {
-    std.sync.Shared.with_mutex<PlayerShared, ()>(bridge, |mut b: PlayerShared| {
-        b.demux_paused = paused
+priv fn player_bridge_set_demux_paused(bridge: std.sync.Shared<std.sync.Mutex<PlayerShared>>, paused: bool, demux_wake: Option<PlayerDemuxWake>) {
+    let wake: bool = std.sync.Shared.with_mutex<PlayerShared, bool>(bridge, |mut b: PlayerShared| -> bool {
+        let was = b.demux_paused; b.demux_paused = paused; was && !paused
     })
+    if wake { player_demux_wake_notify(demux_wake) }
 }
 
 priv fn player_bridge_demux_paused(bridge: std.sync.Shared<std.sync.Mutex<PlayerShared>>) -> bool {

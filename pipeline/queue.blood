@@ -6,7 +6,7 @@ pub const MAX_SINGLE_PACKET_BYTES: u64 = 33_554_432
 pub const MAX_READY_PICTURES: u64 = 3
 pub const MAX_QUEUED_PCM_MS: u64 = 250
 
-priv const QUEUE_WAIT_SLICE_NS: u64 = 50_000_000
+priv const QUEUE_WAIT_SLICE_NS: u64 = 200_000_000
 
 pub struct CompressedPacket {
     pub generation: u64
@@ -434,11 +434,13 @@ priv fn peek_player_picture_front(
     )
 }
 
-priv fn try_recv_due_player_picture(
+priv fn try_recv_due_player_picture_pooled(
     q: BoundedQueue<PlayerPictureItem>,
     media_ns: i64,
+    pool_opt: Option<PlayerRgbaPool>,
 ) -> Result<(PlayerPictureItem, u64), QueueRecvError> {
-    std.sync.Shared.with_mutex<
+    let recycle_bufs: Vec<Vec<u8>> = []
+    let result = std.sync.Shared.with_mutex<
         QueueInner<PlayerPictureItem>,
         Result<(PlayerPictureItem, u64), QueueRecvError>,
     >(
@@ -465,8 +467,14 @@ priv fn try_recv_due_player_picture(
                         if next_pts > media_ns {
                             scanning = false
                         } else {
-                            // Drop the older due buffer before popping the newer one.
-                            chosen = .None
+                            // Recycle superseded buffers outside the queue mutex to avoid lock nesting.
+                            if pool_opt is .Some(_) {
+                                if std.mem.take(mut chosen) is .Some(.Picture { rgba, .. }) {
+                                    recycle_bufs.push(move rgba)
+                                }
+                            } else {
+                                chosen = .None
+                            }
                             match move queue_pop_locked(mut st) {
                                 .Some(next) => {
                                     dropped += 1u64
@@ -487,6 +495,18 @@ priv fn try_recv_due_player_picture(
             }
         },
     )
+    if pool_opt is .Some(pool) {
+        while true {
+            match move recycle_bufs.try_pop() {
+                .Some(buf) => {
+                    let expected: u64 = buf.len()
+                    player_rgba_pool_recycle(pool, move buf, expected)
+                }
+                .None => break
+            }
+        }
+    }
+    result
 }
 
 /// Consumes a front EOF marker only after every preceding picture was popped or presented.

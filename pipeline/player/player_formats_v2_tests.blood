@@ -557,6 +557,7 @@ priv fn fmt_v2_seek_remaining_frames(
                     .None,
                     move local_audio_q,
                     move local_bridge,
+                    .None,
                 )
             }
             let _ = cmd_ch.try_send(.Start { seq: 1u64, generation: 1u64 })
@@ -574,28 +575,19 @@ priv fn fmt_v2_seek_remaining_frames(
 }
 
 test "player picture queue capacity enforces video ceiling for FFV1" {
-    let small = player_picture_queue_capacity(320u64, 180u64, false, true)
-    assert match small {
-        .Some(pair) => pair.0 == 3u64
-        .None => false
-    }
-    let hd = player_picture_queue_capacity(1920u64, 1080u64, false, true)
-    assert match hd {
-        .Some(pair) => pair.0 >= 1u64
-            && player_test_picture_memory(1920u64, 1080u64, false, pair.1)
-                + (player_yuv420p_bytes(1920u64, 1080u64) ?? 0u64) <= PLAYER_MAX_VIDEO_MEMORY_BYTES
-        .None => false
-    }
-    let uhd = player_picture_queue_capacity(3840u64, 2160u64, false, true)
-    assert match uhd {
-        .Some(pair) => pair.0 >= 1u64
-            && player_test_picture_memory(3840u64, 2160u64, false, pair.1)
-                + (player_yuv420p_bytes(3840u64, 2160u64) ?? 0u64) <= PLAYER_MAX_VIDEO_MEMORY_BYTES
-        .None => false
+    assert player_video_buffer_budget(320u64, 180u64, false, true) is .Some((3u64, _, 4u64))
+    for dim in [(1920u64, 1080u64), (3840u64, 2160u64)] {
+        let rgba_bytes = dim.0 * dim.1 * 4u64
+        let yuv_bytes = player_yuv420p_bytes(dim.0, dim.1) ?? 0u64
+        assert match player_video_buffer_budget(dim.0, dim.1, false, true) {
+            .Some((q, bytes, cap)) => q >= 1u64 && bytes == q * rgba_bytes
+                && player_test_picture_memory(dim.0, dim.1, false, bytes + cap * rgba_bytes) + yuv_bytes <= PLAYER_MAX_VIDEO_MEMORY_BYTES
+            .None => false
+        }
     }
     // At 4096x4096, 3 YUV (72 MiB) + 2 RGBA (128 MiB) + 1 queue slot (64 MiB) = 264 MiB > 256 MiB.
-    assert player_picture_queue_capacity(4096u64, 4096u64, false, true) is .None
-    assert player_picture_queue_capacity(4096u64, 4096u64, true, true) is .None
+    assert player_video_buffer_budget(4096u64, 4096u64, false, true) is .None
+    assert player_video_buffer_budget(4096u64, 4096u64, true, true) is .None
 }
 
 @timeout(ms: 25000)
