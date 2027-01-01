@@ -133,7 +133,9 @@ priv fn player_finish_paused_target(
     state.paused_target_retry_ns = .None
     state.first_picture_after_seek = false
     let finish_now_ns: u64 = std.perf.now_ns()
-    if !state.pending_seek_draw && state.seek_dispatch_mono_ns is .Some(dispatch_ns) {
+    if !state.scrub_preview_epoch
+        && !state.pending_seek_draw
+        && state.seek_dispatch_mono_ns is .Some(dispatch_ns) {
         if player_shows_video_frame(state) {
             state.last_seek_us = .Some(std.u64.saturating_sub(finish_now_ns, dispatch_ns) / 1_000u64)
             state.last_seek_pts_ns = state.last_shown_pts_ns
@@ -149,7 +151,8 @@ priv fn player_finish_paused_target(
     if state.session.state is .Seeking {
         let gen: u64 = state.session.generation
         let target: i64 = state.seek_target_ns
-        if bobine.playback.complete_seek(mut state.session, gen, target) {
+        if bobine.playback.complete_seek(mut state.session, gen, target)
+            && !state.scrub_preview_epoch {
             player_note_seek_completed(mut state, target)
         }
         let now_ns: u64 = finish_now_ns
@@ -175,6 +178,31 @@ priv fn player_finish_paused_target(
     }
 }
 
+priv fn player_arm_next_scrub_preview(
+    runner: ui.app.Runner<PlayerWinId, PlayerMsg>,
+    mut state: PlayerState,
+) {
+    if !state.transport.scrubbing || !state.has_video || state.compact_music_mode {
+        return
+    }
+    let .Some(raw_preview_ns) = state.transport.scrub_preview_ns else {
+        return
+    }
+    let next_target = player_scrub_preview_target_ns(raw_preview_ns, state.duration_ns)
+    if state.transport.scrub_preview_sent_ns == .Some(next_target) {
+        state.transport.scrub_preview_wake_ns = .None
+        return
+    }
+    let now_mono: u64 = std.perf.now_ns()
+    let runner_now: u64 = player_current_runner_ns(runner)
+    let deadline: u64 = if now_mono >= state.transport.scrub_preview_next_mono_ns {
+        runner_now
+    } else {
+        std.u64.saturating_add(runner_now, state.transport.scrub_preview_next_mono_ns - now_mono)
+    }
+    state.transport.scrub_preview_wake_ns = .Some(deadline)
+}
+
 priv fn player_paused_target_tick(
     mut runner: ui.app.Runner<PlayerWinId, PlayerMsg>,
     mut state: PlayerState,
@@ -195,6 +223,7 @@ priv fn player_paused_target_tick(
     }
     if player_paused_before_video_edit(state) {
         player_complete_paused_blank_seek(mut runner, mut state, bridge, rgba_pool)
+        player_arm_next_scrub_preview(runner, mut state)
         if state.session.state is .Playing {
             state.next_frame_deadline_ns = .Some(player_current_runner_ns(runner))
         } else if state.session.state is .Paused
@@ -249,6 +278,7 @@ priv fn player_paused_target_tick(
                                         shown_duration,
                                     )
                                     player_finish_paused_target(mut state, bridge)
+                                    player_arm_next_scrub_preview(runner, mut state)
                                     if state.session.state is .Playing {
                                         state.next_frame_deadline_ns =
                                             .Some(player_current_runner_ns(runner))
@@ -268,8 +298,15 @@ priv fn player_paused_target_tick(
             }
         }
         .Ok(.Eof { generation: eof_gen }) => {
-            if eof_gen == state.session.generation && state.session.intent is .Play {
+            if eof_gen == state.session.generation
+                && (state.session.intent is .Play || state.scrub_preview_epoch) {
+                if state.scrub_preview_epoch && state.first_picture_after_seek {
+                    player_clear_presented_frame(mut runner, mut state, rgba_pool)
+                    state.last_shown_pts_ns = .None
+                    state.last_shown_end_ns = .None
+                }
                 player_finish_paused_target(mut state, bridge)
+                player_arm_next_scrub_preview(runner, mut state)
                 if state.session.state is .Playing {
                     state.next_frame_deadline_ns = .Some(player_current_runner_ns(runner))
                 } else if state.session.state is .Paused

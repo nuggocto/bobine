@@ -325,6 +325,7 @@ priv fn player_step_frame_back(mut state: PlayerState) {
     let target_ns: i64 = best_prev ?? (cur_ns - 1i64)
     state.pending_step_forward_count = 0u64
     state.pending_resume = false
+    state.pending_resume_preserve_status = false
     state.pending_pause = true
     state.pending_seek_paused = true
     let _ = bobine.playback.PlaybackSession.pause(mut state.session)
@@ -335,6 +336,7 @@ priv fn player_step_frame_back(mut state: PlayerState) {
 }
 
 priv fn player_toggle_compact_music(mut state: PlayerState) {
+    player_clear_pointer_drags(mut state)
     state.compact_music_mode = !state.compact_music_mode
     state.transport.live_status = if state.compact_music_mode {
         "Compact music mode on"
@@ -539,6 +541,10 @@ priv fn player_mpris_dispatch_cmd(
                 state.pending_toggle_pause = false
                 state.pending_pause = false
                 state.pending_resume = true
+                state.pending_resume_preserve_status = false
+                if state.paused_step_back_before_ns.is_none() {
+                    state.pending_seek_paused = false
+                }
                 state.pending_step_forward_count = 0u64
             }
         }
@@ -546,6 +552,7 @@ priv fn player_mpris_dispatch_cmd(
             if state.has_film && !blocked_by_resume {
                 state.pending_toggle_pause = false
                 state.pending_resume = false
+                state.pending_resume_preserve_status = false
                 state.pending_pause = true
             }
         }
@@ -557,6 +564,10 @@ priv fn player_mpris_dispatch_cmd(
                     state.pending_toggle_pause = false
                     state.pending_pause = false
                     state.pending_resume = true
+                    state.pending_resume_preserve_status = false
+                    if state.paused_step_back_before_ns.is_none() {
+                        state.pending_seek_paused = false
+                    }
                     state.pending_step_forward_count = 0u64
                 } else {
                     player_toggle_pause_pending(mut state)
@@ -568,6 +579,7 @@ priv fn player_mpris_dispatch_cmd(
                 state.mpris_stopped = true
                 state.pending_toggle_pause = false
                 state.pending_resume = false
+                state.pending_resume_preserve_status = false
                 state.pending_pause = true
                 state.pending_seek_paused = true
                 player_queue_absolute_seek(mut state, 0i64)
@@ -575,25 +587,19 @@ priv fn player_mpris_dispatch_cmd(
         }
         .Next => {
             if !blocked_by_resume {
-                let will_stay_paused: bool = state.phase_paused
-                    || state.session.state is .Paused
-                    || state.mpris_stopped
-                    || state.pending_pause
-                if state.queue.peek_next_index().is_some() && will_stay_paused {
+                if state.queue.peek_next_index().is_some() && player_scrub_will_stay_paused(state) {
                     state.pending_replace_paused = true
                 }
+                player_cancel_scrub(mut state)
                 player_queue_command(mut state, .NextQueueItem)
             }
         }
         .Previous => {
             if !blocked_by_resume {
-                let will_stay_paused: bool = state.phase_paused
-                    || state.session.state is .Paused
-                    || state.mpris_stopped
-                    || state.pending_pause
-                if state.queue.peek_prev_index().is_some() && will_stay_paused {
+                if state.queue.peek_prev_index().is_some() && player_scrub_will_stay_paused(state) {
                     state.pending_replace_paused = true
                 }
+                player_cancel_scrub(mut state)
                 player_queue_command(mut state, .PrevQueueItem)
             }
         }
@@ -605,15 +611,18 @@ priv fn player_mpris_dispatch_cmd(
                     player_queue_absolute_seek(mut state, 0i64)
                 } else if state.duration_ns is .Some(dur) && target_us.to_u64() >= dur / 1_000u64 {
                     if state.queue.peek_next_index().is_some() {
-                        if state.phase_paused
-                            || state.session.state is .Paused
-                            || state.mpris_stopped
-                            || state.pending_pause {
+                        if player_scrub_will_stay_paused(state) {
                             state.pending_replace_paused = true
                         }
+                        player_cancel_scrub(mut state)
                         player_queue_command(mut state, .NextQueueItem)
                     } else {
                         state.mpris_stopped = true
+                        state.pending_toggle_pause = false
+                        state.pending_resume = false
+                        state.pending_resume_preserve_status = false
+                        state.pending_pause = true
+                        state.pending_seek_resume = false
                         state.pending_seek_paused = true
                         player_queue_absolute_seek(mut state, 0i64)
                     }

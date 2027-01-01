@@ -104,8 +104,13 @@ priv fn player_toggle_pause_pending(mut state: PlayerState) {
     if state.pending_pause {
         state.pending_pause = false
         state.pending_resume = true
+        state.pending_resume_preserve_status = false
+        if state.paused_step_back_before_ns.is_none() {
+            state.pending_seek_paused = false
+        }
     } else if state.pending_resume {
         state.pending_resume = false
+        state.pending_resume_preserve_status = false
         state.pending_pause = true
     } else {
         state.pending_toggle_pause = !state.pending_toggle_pause
@@ -162,8 +167,7 @@ priv fn player_open_transport_menu(mut state: PlayerState, menu: PlayerTransport
 priv fn player_close_transport_menu(mut state: PlayerState) {
     let had_menu: bool = !(state.transport.active_menu is .None)
     state.transport.active_menu = .None
-    state.transport.scrubbing = false
-    state.transport.scrub_preview_ns = .None
+    player_cancel_scrub(mut state)
     state.transport.volume_dragging = false
     let pointer_over_bar: bool = state.transport.pointer_inside
         && state.transport.visible
@@ -187,6 +191,7 @@ priv fn player_queue_absolute_seek(mut state: PlayerState, target_ns: i64) {
     state.pending_seek_abs_ns = .Some(clamped)
     state.pending_seek_delta_ns = 0i64
     state.pending_seek_deltas.clear()
+    state.pending_seek_preserve_study = false
     state.transport.live_status = "Seek to ${player_format_time_ns(clamped)}"
 }
 
@@ -195,6 +200,7 @@ priv fn player_queue_relative_seek(mut state: PlayerState, delta_ns: i64) {
         player_queue_absolute_seek(mut state, std.i64.saturating_add(abs_ns, delta_ns))
     } else {
         state.pending_step_forward_count = 0u64
+        state.pending_seek_preserve_study = false
         state.pending_seek_delta_ns = std.i64.saturating_add(
             state.pending_seek_delta_ns,
             delta_ns,
@@ -400,8 +406,7 @@ priv fn player_handle_transport_msg(
         }
         .TransportScrubStart { ratio } => {
             if !player_has_seekable_duration(state.duration_ns) {
-                state.transport.scrubbing = false
-                state.transport.scrub_preview_ns = .None
+                player_cancel_scrub(mut state)
                 return
             }
             if player_transport_menu_only_blocking(state) {
@@ -411,6 +416,19 @@ priv fn player_handle_transport_msg(
             if player_transport_blocked_by_modal(state) || !state.has_film {
                 return
             }
+            if !state.scrub_preview_epoch && !state.transport.scrub_audio_paused {
+                state.transport.scrub_resume_on_end = player_scrub_was_playing(state)
+                state.transport.scrub_restore_ns = .Some(player_transport_base_position_ns(state))
+                state.transport.scrub_audio_paused = false
+            }
+            // Consume same-turn play/pause toggles so they do not cancel the new scrub.
+            state.pending_toggle_pause = false
+            state.pending_pause = false
+            state.pending_resume = false
+            state.pending_resume_preserve_status = false
+            state.transport.scrub_preview_sent_ns = .None
+            state.transport.scrub_preview_next_mono_ns = 0u64
+            state.transport.scrub_preview_wake_ns = .None
             state.transport.scrubbing = true
             state.transport.visible = true
             state.transport.hide_deadline_ns = .None
@@ -420,8 +438,7 @@ priv fn player_handle_transport_msg(
         }
         .TransportScrubMove { ratio, x: _, y: _ } => {
             if !player_has_seekable_duration(state.duration_ns) {
-                state.transport.scrubbing = false
-                state.transport.scrub_preview_ns = .None
+                player_cancel_scrub(mut state)
                 return
             }
             if state.transport.scrubbing
@@ -433,46 +450,71 @@ priv fn player_handle_transport_msg(
                     player_scrub_ratio_to_ns(ratio, state.duration_ns),
                 )
             } else {
-                state.transport.scrubbing = false
-                state.transport.scrub_preview_ns = .None
+                player_cancel_scrub(mut state)
             }
         }
         .TransportScrubEnd { ratio, x, y } => {
             player_transport_track_drag_pointer(mut state, x, y)
             if !player_has_seekable_duration(state.duration_ns) {
-                state.transport.scrubbing = false
-                state.transport.scrub_preview_ns = .None
+                player_cancel_scrub(mut state)
                 return
             }
             let commit: bool = state.transport.scrubbing
                 && state.has_film
                 && !player_transport_blocked_by_modal(state)
             let target: i64 = player_scrub_ratio_to_ns(ratio, state.duration_ns)
-            state.transport.scrubbing = false
-            state.transport.scrub_preview_ns = .None
+            let resume_on_end: bool = player_scrub_effective_resume(state, state.transport.scrub_resume_on_end)
+            let had_active_scrub: bool = state.scrub_preview_epoch || state.transport.scrub_audio_paused
             if commit {
+                state.pending_toggle_pause = false
+                state.pending_pause = false
+                state.pending_resume = false
+                state.pending_resume_preserve_status = false
+                player_clear_scrub_fields(mut state)
+                state.scrub_preview_epoch = false
                 player_queue_absolute_seek(mut state, target)
+                state.pending_seek_resume = resume_on_end
+                state.pending_seek_paused = !resume_on_end
+            } else if had_active_scrub {
+                player_cancel_scrub(mut state)
+            } else {
+                player_clear_scrub_fields(mut state)
             }
         }
         .TransportScrubCancel => {
-            state.transport.scrubbing = false
-            state.transport.scrub_preview_ns = .None
+            player_cancel_scrub(mut state)
             state.transport.pointer_hovered = false
         }
         .TransportScrubActivate => ()
         .TransportSeekRatio { ratio } => {
             if !player_has_seekable_duration(state.duration_ns) {
-                state.transport.scrubbing = false
-                state.transport.scrub_preview_ns = .None
+                player_cancel_scrub(mut state)
                 return
             }
             if player_transport_blocked_by_modal(state) || !state.has_film {
                 return
             }
             let target: i64 = player_scrub_ratio_to_ns(ratio, state.duration_ns)
-            state.transport.scrubbing = false
-            state.transport.scrub_preview_ns = .None
+            let was_scrub: bool = state.transport.scrubbing
+                || state.scrub_preview_epoch
+                || state.transport.scrub_audio_paused
+            let prev_seek_resume: bool = state.pending_seek_resume
+            let prev_seek_paused: bool = state.pending_seek_paused
+            let resume_on_end: bool = player_scrub_effective_resume(state, state.transport.scrub_resume_on_end)
+            player_clear_scrub_fields(mut state)
+            state.scrub_preview_epoch = false
             player_queue_absolute_seek(mut state, target)
+            if was_scrub {
+                state.pending_toggle_pause = false
+                state.pending_pause = false
+                state.pending_resume = false
+                state.pending_resume_preserve_status = false
+                state.pending_seek_resume = resume_on_end
+                state.pending_seek_paused = !resume_on_end
+            } else {
+                state.pending_seek_resume = prev_seek_resume
+                state.pending_seek_paused = prev_seek_paused
+            }
         }
         .TransportSetVolume { percent } => {
             if player_transport_blocked_by_modal(state) {

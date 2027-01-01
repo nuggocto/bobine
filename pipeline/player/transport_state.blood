@@ -2,6 +2,8 @@ namespace bobine.pipeline
 
 priv const PLAYER_TRANSPORT_HIDE_DELAY_NS: u64 = 3_000_000_000u64
 
+priv const PLAYER_SCRUB_PREVIEW_MIN_INTERVAL_NS: u64 = 33_000_000u64
+
 priv const PLAYER_SPEED_MENU_PRESETS: [u32; 9] = [
     250u32,
     500u32,
@@ -34,6 +36,12 @@ priv struct PlayerTransportState {
     reveal_focus_pending: bool = false
     scrubbing: bool = false
     scrub_preview_ns: Option<i64> = .None
+    scrub_resume_on_end: bool = false
+    scrub_preview_sent_ns: Option<i64> = .None
+    scrub_preview_next_mono_ns: u64 = 0u64
+    scrub_preview_wake_ns: Option<u64> = .None
+    scrub_restore_ns: Option<i64> = .None
+    scrub_audio_paused: bool = false
     volume_dragging: bool = false
     active_menu: PlayerTransportMenu = .None
     menu_session_id: u64 = 0
@@ -355,6 +363,114 @@ priv fn player_scrub_ratio_to_ns(ratio: f32, duration_ns: Option<u64>) -> i64 {
     scaled.to_i64()
 }
 
+priv fn player_scrub_preview_target_ns(preview_ns: i64, duration_ns: Option<u64>) -> i64 {
+    player_transport_clamp_position_ns(preview_ns, duration_ns)
+}
+
+priv fn player_clear_scrub_fields(mut state: PlayerState) {
+    state.transport.scrubbing = false
+    state.transport.scrub_preview_ns = .None
+    state.transport.scrub_preview_sent_ns = .None
+    state.transport.scrub_preview_next_mono_ns = 0u64
+    state.transport.scrub_preview_wake_ns = .None
+    state.transport.scrub_restore_ns = .None
+    state.transport.scrub_resume_on_end = false
+    state.transport.scrub_audio_paused = false
+}
+
+priv fn player_scrub_was_playing(state: PlayerState) -> bool {
+    let base: bool = if state.pending_pause {
+        false
+    } else if state.pending_resume || state.pending_seek_resume {
+        true
+    } else {
+        match state.session.state {
+            .Paused => false
+            .Playing | .Draining | .Ended => true
+            _ => state.session.intent is .Play
+        }
+    }
+    if state.pending_toggle_pause {
+        if state.session.state is .Ended { true } else { !base }
+    } else {
+        base
+    }
+}
+
+priv fn player_scrub_effective_resume(state: PlayerState, base_resume_on_end: bool) -> bool {
+    let base: bool = if state.pending_pause {
+        false
+    } else if state.pending_resume {
+        true
+    } else {
+        base_resume_on_end
+    }
+    if state.pending_toggle_pause { !base } else { base }
+}
+
+priv fn player_scrub_will_stay_paused(state: PlayerState) -> bool {
+    if state.transport.scrubbing || state.scrub_preview_epoch || state.transport.scrub_audio_paused {
+        return !player_scrub_effective_resume(state, state.transport.scrub_resume_on_end)
+    }
+    state.phase_paused || state.session.state is .Paused || state.mpris_stopped || state.pending_pause
+}
+
+priv fn player_queue_scrub_restore_seek(mut state: PlayerState) {
+    let restore_ns: i64 = state.transport.scrub_restore_ns ?? state.session.position_ns
+    let resume_on_end: bool = state.transport.scrub_resume_on_end
+    let clamped = player_transport_clamp_position_ns(restore_ns, state.duration_ns)
+    player_clear_scrub_fields(mut state)
+    state.scrub_preview_epoch = false
+    state.pending_seek_abs_ns = .Some(clamped)
+    state.pending_seek_delta_ns = 0i64
+    state.pending_seek_deltas.clear()
+    state.pending_step_forward_count = 0u64
+    state.pending_seek_preserve_study = true
+    state.pending_seek_resume = resume_on_end
+    state.pending_seek_paused = !resume_on_end
+}
+
+priv fn player_cancel_scrub(mut state: PlayerState) {
+    let had_preview: bool = state.scrub_preview_epoch
+    let had_audio_pause: bool = state.transport.scrub_audio_paused
+    let was_scrubbing: bool = state.transport.scrubbing
+    let had_toggle_or_pause: bool = state.pending_toggle_pause || state.pending_pause
+    let resume_on_end: bool = player_scrub_effective_resume(state, state.transport.scrub_resume_on_end)
+    if was_scrubbing || had_preview || had_audio_pause {
+        state.pending_toggle_pause = false
+        state.pending_pause = false
+        state.pending_resume = false
+        state.pending_resume_preserve_status = false
+    }
+    if had_preview {
+        state.transport.scrub_resume_on_end = resume_on_end
+        player_queue_scrub_restore_seek(mut state)
+        if !resume_on_end && had_toggle_or_pause {
+            state.transport.live_status = "Paused"
+        }
+        return
+    }
+    player_clear_scrub_fields(mut state)
+    if had_audio_pause {
+        if resume_on_end {
+            state.pending_resume = true
+            state.pending_pause = false
+            state.pending_resume_preserve_status = true
+        } else if had_toggle_or_pause {
+            state.transport.live_status = "Paused"
+        }
+    } else if was_scrubbing {
+        let cur_paused: bool = state.session.state is .Paused
+            || ((state.session.state is .Buffering || state.session.state is .Seeking)
+                && state.session.intent is .Pause)
+        if !resume_on_end && !cur_paused && !(state.session.state is .Ended) {
+            state.pending_pause = true
+        } else if resume_on_end && cur_paused {
+            state.pending_resume = true
+        }
+    }
+}
+
 priv fn player_scrub_ns_to_ratio(pos_ns: i64, duration_ns: Option<u64>) -> f32 {
     let duration: u64 = match duration_ns {
         .Some(value) => value
@@ -408,6 +524,7 @@ priv fn player_step_frame_pending(mut state: PlayerState) {
     if player_transport_effective_playing(state) {
         state.pending_pause = true
         state.pending_resume = false
+        state.pending_resume_preserve_status = false
         state.pending_toggle_pause = false
         state.transport.live_status = "Paused"
     }
