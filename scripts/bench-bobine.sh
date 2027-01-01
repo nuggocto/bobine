@@ -119,7 +119,7 @@ else
     printf 'mpv=not installed (skipped)\n'
 fi
 if [[ $HAVE_VLC -eq 1 ]]; then
-    printf 'vlc=%s\n' "$(vlc --version | head -n 1)"
+    printf 'vlc=%s\n' "$(vlc --version 2>/dev/null | head -n 1)"
 else
     printf 'vlc=not installed (skipped)\n'
 fi
@@ -256,6 +256,7 @@ python3 - "$BOBINE_BIN" "$CLIP_1080" "$CLIP_4K" "$WORKDIR" "$PAIRS" "$PAUSED_SEC
 import json
 import os
 import re
+import select
 import socket
 import statistics
 import subprocess
@@ -391,15 +392,155 @@ def measure_mpv_launch(clip, hwdec_arg):
         stop_and_reap(p)
         cleanup_files([sock_path, err_path])
 
-def measure_vlc_launch(clip):
-    cmd = [
-        "vlc", "--intf", "dummy", "--no-video-title-show",
-        "--vout=dummy", "--aout=dummy", "--run-time=1", "--play-and-exit", clip,
+def vlc_base_cmd(hw_arg):
+    return [
+        "vlc",
+        "--ignore-config",
+        "--no-media-library",
+        "--no-metadata-network-access",
+        "--no-video-title-show",
+        "--vout=dummy",
+        "--aout=dummy",
+        f"--avcodec-hw={hw_arg}",
     ]
-    rc, exit_ms, rss_mib, _, err = run_capture(cmd)
-    if rc != 0:
-        raise RuntimeError(f"vlc launch failed rc={rc}: {err.strip()}")
-    return exit_ms, rss_mib
+
+def vlc_check_error_line(line):
+    if "Codec not supported" in line or "could not decode" in line or "unknown option" in line:
+        raise RuntimeError(f"vlc decode/config error: {line.strip()}")
+
+def vlc_read_until(pipe, buf, substr, timeout_s, hw_state):
+    deadline = time.monotonic() + timeout_s
+    while True:
+        while b"\n" in buf:
+            line_b, buf = buf.split(b"\n", 1)
+            line = line_b.decode("utf-8", "replace")
+            vlc_check_error_line(line)
+            if "for hardware decoding" in line:
+                hw_state["active"] = "vaapi"
+            if substr in line:
+                return line.strip(), buf
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise RuntimeError(f"vlc timed out waiting for {substr!r}")
+        ready, _, _ = select.select([pipe], [], [], min(0.1, remaining))
+        if not ready:
+            continue
+        chunk = os.read(pipe.fileno(), 4096)
+        if not chunk:
+            raise RuntimeError(f"vlc stderr closed before {substr!r}")
+        buf += chunk
+
+def format_decoder_counts(counts):
+    if not counts:
+        return "unknown"
+    return ", ".join(f"{k} x{counts[k]}" for k in sorted(counts))
+
+def vlc_consume_buf(buf, hw_state, flush=False):
+    while b"\n" in buf:
+        line_b, buf = buf.split(b"\n", 1)
+        line = line_b.decode("utf-8", "replace")
+        vlc_check_error_line(line)
+        if "for hardware decoding" in line:
+            hw_state["active"] = "vaapi"
+    if flush and buf:
+        line = buf.decode("utf-8", "replace")
+        vlc_check_error_line(line)
+        if "for hardware decoding" in line:
+            hw_state["active"] = "vaapi"
+        buf = b""
+    return buf
+
+def measure_vlc_launch(clip, hw_arg):
+    cmd = vlc_base_cmd(hw_arg) + [
+        "--intf", "dummy", "--run-time=1", "--play-and-exit", "-vv", clip,
+    ]
+    p = None
+    stderr_pipe = None
+    first_ms = None
+    hw_state = {"active": "software"}
+    buf = b""
+    t0 = time.monotonic_ns()
+    try:
+        p = subprocess.Popen(
+            cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE
+        )
+        stderr_pipe = p.stderr
+        _, buf = vlc_read_until(stderr_pipe, buf, "Received first picture", 10.0, hw_state)
+        first_ms = (time.monotonic_ns() - t0) / 1e6
+        # Process already-buffered lines, drain stderr to EOF, and reap within the deadline.
+        buf = vlc_consume_buf(buf, hw_state, flush=False)
+        deadline = time.monotonic() + 10.0
+        stderr_eof = False
+        reaped = None
+        while True:
+            if not stderr_eof:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise RuntimeError("vlc timed out draining stderr")
+                ready, _, _ = select.select([stderr_pipe], [], [], min(0.1, remaining))
+                if ready:
+                    chunk = os.read(stderr_pipe.fileno(), 4096)
+                    if not chunk:
+                        stderr_eof = True
+                        buf = vlc_consume_buf(buf, hw_state, flush=True)
+                    else:
+                        buf += chunk
+                        buf = vlc_consume_buf(buf, hw_state, flush=False)
+            if reaped is None:
+                wpid, wstatus, wrusage = os.wait4(p.pid, os.WNOHANG)
+                if wpid == p.pid:
+                    reaped = (wstatus, wrusage)
+                    p = None
+            if stderr_eof and reaped is not None:
+                break
+            if stderr_eof and reaped is None:
+                if time.monotonic() >= deadline:
+                    raise RuntimeError("vlc timed out waiting for process exit")
+                time.sleep(0.01)
+        status, rusage = reaped
+        exit_ms = (time.monotonic_ns() - t0) / 1e6
+        rc = os.waitstatus_to_exitcode(status)
+        if rc != 0:
+            raise RuntimeError(f"vlc launch failed rc={rc}")
+        return first_ms, exit_ms, rusage.ru_maxrss / 1024.0, hw_state["active"]
+    finally:
+        if stderr_pipe is not None:
+            try:
+                stderr_pipe.close()
+            except OSError:
+                pass
+        stop_and_reap(p)
+
+def measure_vlc_warm_seek(clip, hw_arg, target_sec=5):
+    cmd = vlc_base_cmd(hw_arg) + [
+        "--intf", "oldrc", "--rc-fake-tty", "-vv", clip,
+    ]
+    p = None
+    hw_state = {"active": "software"}
+    buf = b""
+    try:
+        p = subprocess.Popen(
+            cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE
+        )
+        _, buf = vlc_read_until(p.stderr, buf, "Received first picture", 10.0, hw_state)
+        _, buf = vlc_read_until(p.stderr, buf, "Decoder wait done", 5.0, hw_state)
+        # Warm one seek to 2 s.
+        p.stdin.write(b"seek 2\n")
+        p.stdin.flush()
+        _, buf = vlc_read_until(p.stderr, buf, "Decoder wait done", 5.0, hw_state)
+        t0 = time.monotonic_ns()
+        p.stdin.write(f"seek {int(target_sec)}\n".encode("ascii"))
+        p.stdin.flush()
+        _, buf = vlc_read_until(p.stderr, buf, "Decoder wait done", 5.0, hw_state)
+        seek_ms = (time.monotonic_ns() - t0) / 1e6
+        try:
+            p.stdin.write(b"quit\n")
+            p.stdin.flush()
+        except OSError:
+            pass
+        return seek_ms, hw_state["active"]
+    finally:
+        stop_and_reap(p)
 
 def mpv_ipc_connect(sock_path, timeout_s=5.0):
     deadline = time.monotonic() + timeout_s
@@ -588,6 +729,11 @@ def measure_paused_cpu(label, cmd, settle_s, measure_s):
             pass
         stop_and_reap(p)
         p = None
+        with open(err_path, "r", encoding="utf-8", errors="replace") as f:
+            err_text = f.read()
+        if label == "vlc":
+            for line in err_text.splitlines():
+                vlc_check_error_line(line)
         with open(out_path, "r", encoding="utf-8", errors="replace") as f:
             out = f.read()
         return pct, wall_s, cpu_s, rss_mib, out
@@ -622,72 +768,85 @@ if have_mpv:
     measure_mpv_launch(clip_1080, "no")
     measure_mpv_launch(clip_1080, "vaapi")
 if have_vlc:
-    measure_vlc_launch(clip_1080)
+    measure_vlc_launch(clip_1080, "none")
+    measure_vlc_launch(clip_1080, "vaapi")
 
-for label, b_hw, m_hw in [("software", "off", "no"), ("vaapi", "auto", "vaapi")]:
+for label, b_hw, m_hw, v_hw in [("software", "off", "no", "none"), ("vaapi", "auto", "vaapi", "vaapi")]:
     print(f"\n--- Launch to first frame ({label}, 1080p60 indexed MKV, {pairs} alternating pairs) ---")
     b_first = []
     b_exit = []
-    b_dec = "unknown"
+    b_decs = {}
     m_first = []
     m_exit = []
+    v_first = []
+    v_exit = []
+    v_decs = {}
     for i in range(pairs):
-        if i % 2 == 0:
-            bf, be, _, b_dec = measure_bobine_launch(clip_1080, b_hw)
-            b_first.append(bf)
-            b_exit.append(be)
-            if have_mpv:
+        order = ["bobine", "mpv", "vlc"]
+        rot = i % 3
+        order = order[rot:] + order[:rot]
+        for player in order:
+            if player == "bobine":
+                bf, be, _, b_dec = measure_bobine_launch(clip_1080, b_hw)
+                b_first.append(bf)
+                b_exit.append(be)
+                b_decs[b_dec] = b_decs.get(b_dec, 0) + 1
+            elif player == "mpv" and have_mpv:
                 mf, me, _ = measure_mpv_launch(clip_1080, m_hw)
                 m_first.append(mf)
                 m_exit.append(me)
-        else:
-            if have_mpv:
-                mf, me, _ = measure_mpv_launch(clip_1080, m_hw)
-                m_first.append(mf)
-                m_exit.append(me)
-            bf, be, _, b_dec = measure_bobine_launch(clip_1080, b_hw)
-            b_first.append(bf)
-            b_exit.append(be)
-    print(f"bobine_headless ({b_dec}) first_frame_us: {stats_str(b_first)}")
-    print(f"bobine_headless ({b_dec}) process_exit (duration_ms=1500): {stats_str(b_exit)}")
+            elif player == "vlc" and have_vlc:
+                vf, ve, _, v_dec = measure_vlc_launch(clip_1080, v_hw)
+                v_first.append(vf)
+                v_exit.append(ve)
+                v_decs[v_dec] = v_decs.get(v_dec, 0) + 1
+    b_dec_summary = format_decoder_counts(b_decs)
+    v_dec_summary = format_decoder_counts(v_decs)
+    print(f"bobine_headless ({b_dec_summary}) first_frame_us: {stats_str(b_first)}")
+    print(f"bobine_headless ({b_dec_summary}) process_exit (duration_ms=1500): {stats_str(b_exit)}")
     if have_mpv:
         print(f"mpv_null ({m_hw}) first_frame: {stats_str(m_first)}")
         print(f"mpv_null ({m_hw}) process_exit: {stats_str(m_exit)}")
-    if have_vlc and label == "software":
-        v_exits = [measure_vlc_launch(clip_1080)[0] for _ in range(pairs)]
-        print(f"vlc_dummy process_exit (run-time=1): {stats_str(v_exits)}")
-    elif not have_vlc:
+    if have_vlc:
+        print(f"vlc_dummy ({v_hw} -> {v_dec_summary}) first_frame: {stats_str(v_first)}")
+        print(f"vlc_dummy ({v_hw} -> {v_dec_summary}) process_exit (run-time=1): {stats_str(v_exit)}")
+    else:
         print("vlc: not installed (skipped)")
 
-    print(f"\n--- Warm seek ({label}, 1080p60 indexed MKV, {pairs} alternating pairs at 5.45 s) ---")
+    print(f"\n--- Warm seek ({label}, 1080p60 indexed MKV, {pairs} alternating pairs at 5.45 s; VLC oldrc integer 5 s) ---")
     b_seeks = []
     b_seek_ok = 0
     b_seek_pts = set()
-    b_seek_dec = "unknown"
+    b_seek_decs = {}
     m_seeks = []
-    m_hw_actual = "unknown"
+    m_seek_decs = {}
+    v_seeks = []
+    v_seek_decs = {}
     for i in range(pairs):
-        if i % 2 == 0:
-            sres = measure_bobine_seek(clip_1080, b_hw)
-            b_seeks.append(sres["seek_ms"])
-            b_seek_ok += sres["seeks_completed"]
-            b_seek_pts.add(sres["seek_pts_ns"])
-            b_seek_dec = sres["decoder"]
-            if have_mpv:
+        order = ["bobine", "mpv", "vlc"]
+        rot = i % 3
+        order = order[rot:] + order[:rot]
+        for player in order:
+            if player == "bobine":
+                sres = measure_bobine_seek(clip_1080, b_hw)
+                b_seeks.append(sres["seek_ms"])
+                b_seek_ok += sres["seeks_completed"]
+                b_seek_pts.add(sres["seek_pts_ns"])
+                dec = sres["decoder"]
+                b_seek_decs[dec] = b_seek_decs.get(dec, 0) + 1
+            elif player == "mpv" and have_mpv:
                 ms, m_hw_actual = measure_mpv_warm_seek(clip_1080, m_hw, 1, 5.45)
                 m_seeks.extend(ms)
-        else:
-            if have_mpv:
-                ms, m_hw_actual = measure_mpv_warm_seek(clip_1080, m_hw, 1, 5.45)
-                m_seeks.extend(ms)
-            sres = measure_bobine_seek(clip_1080, b_hw)
-            b_seeks.append(sres["seek_ms"])
-            b_seek_ok += sres["seeks_completed"]
-            b_seek_pts.add(sres["seek_pts_ns"])
-            b_seek_dec = sres["decoder"]
-    print(f"bobine_headless ({b_seek_dec}) seek_complete_us: {stats_str(b_seeks)} seeks_completed={b_seek_ok}/{pairs} seek_frame_pts_range=({min(b_seek_pts)}..{max(b_seek_pts)})")
+                m_seek_decs[m_hw_actual] = m_seek_decs.get(m_hw_actual, 0) + 1
+            elif player == "vlc" and have_vlc:
+                vs, v_seek_dec = measure_vlc_warm_seek(clip_1080, v_hw, 5)
+                v_seeks.append(vs)
+                v_seek_decs[v_seek_dec] = v_seek_decs.get(v_seek_dec, 0) + 1
+    print(f"bobine_headless ({format_decoder_counts(b_seek_decs)}) seek_complete_us: {stats_str(b_seeks)} seeks_completed={b_seek_ok}/{pairs} seek_frame_pts_range=({min(b_seek_pts)}..{max(b_seek_pts)})")
     if have_mpv:
-        print(f"mpv_null_ipc (hwdec-current={m_hw_actual}) warm_seek (5.45s): {stats_str(m_seeks)}")
+        print(f"mpv_null_ipc (hwdec-current={format_decoder_counts(m_seek_decs)}) warm_seek (5.45s): {stats_str(m_seeks)}")
+    if have_vlc:
+        print(f"vlc_oldrc ({v_hw} -> {format_decoder_counts(v_seek_decs)}) warm_seek (5s): {stats_str(v_seeks)}")
 
 print(f"\n--- Paused CPU ({paused_secs}s steady window; Bobine keeps transport controls visible while paused) ---")
 b_pause_cmd = bobine_cmd(
@@ -710,10 +869,7 @@ if have_mpv:
     print(f"mpv_null (software): cpu={m_pct:.3f}% (cpu_s={m_cs:.3f} wall_s={m_ws:.2f}) peak_rss={m_rss:.2f}MiB")
 
 if have_vlc:
-    vlc_pause_cmd = [
-        "vlc", "--intf", "dummy", "--no-video-title-show",
-        "--vout=dummy", "--aout=dummy", "--start-paused", clip_1080,
-    ]
+    vlc_pause_cmd = vlc_base_cmd("none") + ["--intf", "dummy", "--start-paused", clip_1080]
     v_pct, v_ws, v_cs, v_rss, _ = measure_paused_cpu("vlc", vlc_pause_cmd, 1.5, paused_secs)
     print(f"vlc_dummy (software): cpu={v_pct:.3f}% (cpu_s={v_cs:.3f} wall_s={v_ws:.2f}) peak_rss={v_rss:.2f}MiB")
 else:

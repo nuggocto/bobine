@@ -102,11 +102,9 @@ physical headphone-jack unplug/replug, or live desktop dogfooding.
   cannot be hidden in fullscreen, shell-owned chords (`Ctrl+Q`, bare `F11`,
   `Ctrl+Super+F`) are intercepted before app dispatch, and printable `EV_TEXT`
   events drop repeat metadata.
-- **Uninstalled comparison player:** `vlc` is not installed on this host, so
-  paired benchmarks in [docs/benchmarks.md](docs/benchmarks.md) compare Bobine
-  only against `mpv`.
 - **Cold page-cache launches:** root `drop_caches` is unavailable in this
-  unprivileged environment, so launch timings reflect warm userspace cache.
+  unprivileged environment, so launch timings in [docs/benchmarks.md](docs/benchmarks.md)
+  (comparing Bobine against `mpv` and `vlc`) reflect warm userspace cache.
 - **4K60 and VA-API readback:** 4K60 software decoding runs single-threaded,
   and VA-API uses unpooled per-frame CPU readback (`--hwdec off` remains the
   default; see [decision 0021](docs/decisions/0021-vaapi-nv12-and-gpu-import-evaluation.md)).
@@ -505,10 +503,9 @@ Headless tests in `mpris/mpris_tests.blood`, `media/image_ops_tests.blood`,
 
 See [docs/benchmarks.md](docs/benchmarks.md) for the full allocation profile
 (`blood profile --alloc --heap-live`), 10,000-cue dialogue search timings,
-binary/library sizes, paired Bobine vs `mpv` runs (`vlc` is not installed on
-this machine), 60-second paused CPU (`0.417%`), sustained 1080p60/4K60 runs,
-and 100-cycle open/close stability results reproduced by
-`scripts/bench-bobine.sh`.
+binary/library sizes, paired Bobine vs `mpv` vs `vlc` runs, 60-second paused
+CPU (`0.467%`), sustained 1080p60/4K60 runs, and 100-cycle open/close stability
+results reproduced by `scripts/bench-bobine.sh`.
 
 Measured on `shrek` (Arch Linux `7.3.10-arch1-1` x86_64, Intel Core Ultra 9
 288V, Intel Graphics LNL on Mesa `26.3.3-arch1.1`, Hyprland Wayland +

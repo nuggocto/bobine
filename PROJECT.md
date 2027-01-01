@@ -717,7 +717,7 @@ private sessions leave saved state unchanged.
 - [x] Evaluate VA-API and software fallback. Add NV12 conversion tests
       if that path needs CPU conversion. Document copies and measure
       whether GPU import is worth maintaining.
-- [ ] Run the allocation tests and [[#Benchmark recipe]] against mpv
+- [x] Run the allocation tests and [[#Benchmark recipe]] against mpv
       and VLC. Publish the machine configuration and observed results.
 - [x] Stress-test suspend/resume, display switches, headphone unplugs,
       and repeated open/close cycles.
