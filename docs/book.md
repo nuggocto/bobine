@@ -1,20 +1,20 @@
 # Bobine engineering book
 
-Bobine is an offline desktop media player written in Blood `0.0.28`. The
+Bobine is an offline desktop media player written in Blood `0.0.30`. The
 product specification and acceptance criteria live in [PROJECT.md](../PROJECT.md).
 This book covers setup, architecture, and daily commands as the codebase stands
 today.
 
 ## Toolchain and host setup
 
-Bobine pins Blood `0.0.28` in `package.blood` (`toolchain: "0.0.28"`), separate
+Bobine pins Blood `0.0.30` in `package.blood` (`toolchain: "0.0.30"`), separate
 from Bobine's own package version (`0.0.4`).
 
 ### Linux x86_64 prerequisites
 
 Building and running the desktop window requires:
 
-- Blood `0.0.28` with its matching `std-store`
+- Blood `0.0.30` with its matching `std-store`
 - Clang 19+ (`23.1.7` on the reference host)
 - `wgpu-native` v29 in the host layout expected by `pkg/ui`:
   - `/usr/local/include/webgpu/webgpu.h`
@@ -36,8 +36,8 @@ cache in a fixed-output derivation, and compiles the default FFmpeg library
 path into the binary without adding FFmpeg `NEEDED` entries; see decision
 `0007`.
 
-Bobine targets Blood `0.0.28` (`refs/tags/v0.0.28`, commit
-`c3b7430d145ebedb7248e0b92a86780d14c8c211`). Linux host limitations that keep
+Bobine targets Blood `0.0.30` (`refs/tags/v0.0.30`, commit
+`c28f09053cb2fdabfd3bd6ee6aa8222ad3614309`). Linux host limitations that keep
 parts of the UI contract from reaching live desktop sessions are tracked in
 [docs/linux-host-gaps.md](linux-host-gaps.md).
 
@@ -61,7 +61,7 @@ point.
 
 ### Entry point, CLI, and desktop integration
 
-- `package.blood` / `package.lock`: manifest and pinned Blood `v0.0.28`
+- `package.blood` / `package.lock`: manifest and pinned Blood `v0.0.30`
   dependencies (`abi`, `audio`, `bsqlite`, `ffv1`, `fuzzy`, `image`, `toml`, `ui`, `ui.app`, `ui.doc`,
   `ui.tokens`) plus the ALSA, FFmpeg, and `mpris_dbus.c` C shims.
 - `main.blood` and `cli/{options,parse,decode_check,decode_check_video,pattern_check}.blood`:
@@ -551,7 +551,7 @@ Bobine declares semantic labels, roles, slider range marks and textual values,
 radio/switch states, headings, and a polite `transport-live` region verified
 without a display via `Scene.a11y`, `FakeShell`, `OutlineText`, and `ui.Tape`.
 
-Blood `0.0.28` still disables the Linux AT-SPI bridge and lacks OS file
+Blood `0.0.30` still disables the Linux AT-SPI bridge and lacks OS file
 drag-and-drop and a hidden pointer cursor. The shell intercepts `Ctrl+Q`,
 bare `F11` and `Ctrl+Super+F`. Printable text events lose repeat information.
 See [docs/linux-host-gaps.md](linux-host-gaps.md) and decision `0012`.

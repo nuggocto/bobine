@@ -29,8 +29,8 @@
   bloodCpu ? "x86-64-v3",
 }:
 let
-  bloodVersion = "0.0.28";
-  bloodHash = "sha256-ZyL0jsBAcBdZXAU5aCB3EyOFYHcQ8WV+N2aISmSDNls=";
+  bloodVersion = "0.0.30";
+  bloodHash = "sha256-Y0cJpd89zqC2kirW1IxCbP6SmH8UV8ShPmeKtJFc8as=";
 
   ffmpegVersion = "8.0.1";
   ffmpegHash = "sha256-Be4LAxGbRcC9tN9lS5aALpCeCnUvcuT+N5T0hyKeWkE=";
@@ -425,7 +425,7 @@ let
 
     outputHashMode = "recursive";
     outputHashAlgo = "sha256";
-    outputHash = "sha256-2uCbkM2JbpCi2gSAPhthiBDyqMO6rj4kQMqsyd4TKOY=";
+    outputHash = "sha256-JVWHDviufxmxWitj/pEV5/nWW7Na8y1eQDuW70xFzuM=";
 
     dontConfigure = true;
     dontBuild = true;
