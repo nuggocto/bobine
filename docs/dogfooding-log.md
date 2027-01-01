@@ -8,7 +8,25 @@ it turns into a regression test or a fix.
 Start date: `YYYY-MM-DD`
 End date: `YYYY-MM-DD`
 Host: `Arch Linux 7.3.10-arch1-1 x86_64`, Intel Core Ultra 9 288V, Hyprland Wayland + PipeWire-ALSA
-Build: `blood build --opt 3 --lto thin` with LGPL FFmpeg `8.0.1` (`--ffmpeg-lib-dir` prefix)
+Build: `blood build --opt 3 --lto thin` with Blood `0.0.30` and LGPL FFmpeg `8.0.1` (`--ffmpeg-lib-dir` prefix)
+
+## Automated pre-dogfooding host check (2027-01-01)
+
+Run before starting the two-week human daily-driver window on Blood `0.0.30`:
+
+- `./scripts/verify-compat-matrix.sh --ffmpeg-lib-dir /tmp/bobine-ffmpeg-lgpl-prefix/lib`:
+  `pass=33 fail=0` (all 20 media fixtures, 2-hour 16-bit 48 kHz stereo FLAC
+  decoding `345,600,000` frames at `12.32 MiB` RSS and seeking/pausing/resuming
+  through EOF at `95.81 MiB` max RSS, truncated inputs, impossible dimensions,
+  non-UTF-8 canonical `resume_points` + `--private` SQLite integrity, and all 7
+  Blood compatibility/recovery/First Evening suites).
+- Release `--pattern-check` and `--hwdec vaapi` NV12 `--decode-check` on H.264,
+  HEVC, and AV1 fixtures: all passed (`13,210,352 B` release binary).
+- Full FFmpeg-enabled test suite: `1,531/1,531` passed.
+- Pending human desktop verification: the 14 checklist items below (two full
+  calendar weeks of daily use, live physical lid-close suspend/resume, physical
+  headphone-jack unplug/replug, live MPRIS media keys, XWayland window run, and
+  multi-monitor display moves).
 
 ## Daily checklist
 

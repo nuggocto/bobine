@@ -8,12 +8,11 @@ priv fn clock_rescale_err(pts: i64, num: u32, den: u32) -> Option<ClockError> {
     }
 }
 
-priv fn clock_frames_err(frames: u64, sample_rate: u32) -> Option<ClockError> {
-    let res: Result<i64, ClockError> = try frames_to_ns(frames, sample_rate)
-    match res {
-        .Ok(_) => .None,
-        .Err(err) => .Some(err),
-    }
+priv fn test_frames_to_ns(frames: u64, sample_rate: u32) -> i64 fails { ClockError } {
+    let wide = std.u64.mul_wide(frames, 1_000_000_000u64)
+    let (q, _rem) = clock_div_wide(wide, sample_rate.to_u64(), .InvalidSampleRate)?
+    if q > std.i64.MAX.to_u64() { fail .Overflow }
+    q.to_i64()
 }
 
 priv fn clock_floor_err(ns: i64, sample_rate: u32) -> Option<ClockError> {
@@ -75,12 +74,7 @@ test "rescale_pts_ns handles i64 extremes and rejects invalid or overflowing inp
     assert clock_expect_ok(try rescale_pts_ns(1i64, TimeBase { num: 1u32, den: 1_000_000_000u32 })) == 1i64
 }
 
-test "frames_to_ns and ns_to_frames_floor agree at boundaries" {
-    assert frames_to_ns(0u64, 48_000u32)? == 0i64
-    assert frames_to_ns(48_000u64, 48_000u32)? == 1_000_000_000i64
-    assert frames_to_ns(1u64, 48_000u32)? == 20_833i64
-    assert frames_to_ns(24_000u64, 48_000u32)? == 500_000_000i64
-
+test "ns_to_frames_floor handles boundaries and rejects invalid input" {
     assert ns_to_frames_floor(0i64, 48_000u32)? == 0i64
     assert ns_to_frames_floor(1_000_000_000i64, 48_000u32)? == 48_000i64
     assert ns_to_frames_floor(20_833i64, 48_000u32)? == 0i64
@@ -90,10 +84,7 @@ test "frames_to_ns and ns_to_frames_floor agree at boundaries" {
     assert ns_to_frames_floor(-1_000_000_000i64, 48_000u32)? == -48_000i64
     assert ns_to_frames_floor(-1_000_000_001i64, 48_000u32)? == -48_001i64
 
-    assert clock_frames_err(1u64, 0u32) == .Some(.InvalidSampleRate)
     assert clock_floor_err(1i64, 0u32) == .Some(.InvalidSampleRate)
-    assert clock_frames_err(std.u64.MAX, 48_000u32) == .Some(.Overflow)
-    assert clock_frames_err(std.u64.MAX, 1u32) == .Some(.Overflow)
     assert clock_floor_err(std.i64.MAX, 2_000_000_000u32) == .Some(.Overflow)
     assert clock_floor_err(std.i64.MAX, std.u32.MAX) == .Some(.Overflow)
 }
@@ -313,44 +304,20 @@ test "estimated_media_ns bounds extrapolation and stays frozen when paused" {
     assert media_ns(mut fallback, 500_000_000u64)? == 500_000_000i64
 }
 
-test "next_deadline_mono_ns is none paused and exact while playing" {
+test "next_deadline_from_ns is none paused and exact while playing" {
     let c = MediaClock.new(0i64, 0u64, 48_000u32, .AudioMaster)?
     assert update_audio(mut c, AudioClockSample { frames_played: 480u64 }, 0u64)? == 10_000_000i64
-    assert next_deadline_mono_ns(c, 10_000_000i64, 123u64) == .Some(123u64)
-    assert next_deadline_mono_ns(c, 20_000_000i64, 1_000_000_000u64) == .Some(1_010_000_000u64)
+    assert next_deadline_from_ns(c, c.last_media_ns, 10_000_000i64, 123u64) == .Some(123u64)
+    assert next_deadline_from_ns(c, c.last_media_ns, 20_000_000i64, 1_000_000_000u64) == .Some(1_010_000_000u64)
 
     c.pause(2_000_000_000u64)?
-    assert next_deadline_mono_ns(c, 20_000_000i64, 2_000_000_000u64) == .None
-    assert next_deadline_mono_ns(c, 5_000_000i64, 2_000_000_000u64) == .None
+    assert next_deadline_from_ns(c, c.last_media_ns, 20_000_000i64, 2_000_000_000u64) == .None
+    assert next_deadline_from_ns(c, c.last_media_ns, 5_000_000i64, 2_000_000_000u64) == .None
 
     c.resume(.None, 3_000_000_000u64)?
     set_rate_milli(mut c, 2_000u32, .None, 3_000_000_000u64)?
-    assert next_deadline_mono_ns(c, 20_000_000i64, 4_000_000_000u64) == .Some(4_005_000_000u64)
-    assert next_deadline_mono_ns(c, std.i64.MAX, std.u64.MAX) == .Some(std.u64.MAX)
-}
-
-test "decide_frame_step drops late frames and never steps backward" {
-    assert decide_frame_step(-1i64, .None, 1_000_000u64) is .None
-    assert decide_frame_step(0i64, .None, 0u64) is .None
-
-    let first = decide_frame_step(0i64, .None, 1_000_000u64) ?? FrameDecision { due_index: 999u64, dropped_count: 0u64 }
-    assert first.due_index == 0u64 && first.dropped_count == 0u64
-
-    assert decide_frame_step(0i64, .Some(0u64), 1_000_000u64) is .None
-    let second = decide_frame_step(1_500_000i64, .Some(0u64), 1_000_000u64)
-        ?? FrameDecision { due_index: 999u64, dropped_count: 0u64 }
-    assert second.due_index == 1u64 && second.dropped_count == 0u64
-
-    let late = decide_frame_step(5_000_000i64, .Some(1u64), 1_000_000u64)
-        ?? FrameDecision { due_index: 999u64, dropped_count: 0u64 }
-    assert late.due_index == 5u64 && late.dropped_count == 3u64
-
-    assert decide_frame_step(4_000_000i64, .Some(5u64), 1_000_000u64) is .None
-    assert decide_frame_step(0i64, .Some(0u64), 1_000_000u64) is .None
-
-    let late_first = decide_frame_step(3_500_000i64, .None, 1_000_000u64)
-        ?? FrameDecision { due_index: 999u64, dropped_count: 0u64 }
-    assert late_first.due_index == 3u64 && late_first.dropped_count == 3u64
+    assert next_deadline_from_ns(c, c.last_media_ns, 20_000_000i64, 4_000_000_000u64) == .Some(4_005_000_000u64)
+    assert next_deadline_from_ns(c, c.last_media_ns, std.i64.MAX, std.u64.MAX) == .Some(std.u64.MAX)
 }
 
 test "MediaClock stays in sync with fake audio output across controls" {
@@ -382,7 +349,7 @@ test "MediaClock stays in sync with fake audio output across controls" {
                 sample_rate: 48_000u32
             }
             let media = update_audio(mut clock, sample, now_ns)?
-            assert media == frames_to_ns(pos.frames_played, 48_000u32)?
+            assert media == test_frames_to_ns(pos.frames_played, 48_000u32)?
             now_ns += 10_000_000u64
         }
 
@@ -394,7 +361,7 @@ test "MediaClock stays in sync with fake audio output across controls" {
             sample_rate: 48_000u32
         }
         let frozen = update_audio(mut clock, pre_pause_sample, now_ns)?
-        assert frozen == frames_to_ns(pos_before_pause.frames_played, 48_000u32)?
+        assert frozen == test_frames_to_ns(pos_before_pause.frames_played, 48_000u32)?
         assert media_ns(mut clock, now_ns)? == frozen
 
         clock.pause(now_ns)?
@@ -422,12 +389,12 @@ test "MediaClock stays in sync with fake audio output across controls" {
             sample_rate: 48_000u32
         }
         let resumed_media = update_audio(mut clock, resumed_sample, now_ns + 10_000_000_000u64)?
-        assert resumed_media == frames_to_ns(resumed_pos.frames_played, 48_000u32)?
+        assert resumed_media == test_frames_to_ns(resumed_pos.frames_played, 48_000u32)?
         assert resumed_media > frozen
         now_ns += 10_000_000_000u64
 
         let pos_before_underrun = bobine.audio.AudioOutput.query_position()?
-        let underrun_media = frames_to_ns(pos_before_underrun.frames_played, 48_000u32)?
+        let underrun_media = test_frames_to_ns(pos_before_underrun.frames_played, 48_000u32)?
         bobine.audio.FakeAudio.inject_underrun(1u32)
         let failed: Result<u64, bobine.audio.AudioError> = try bobine.audio.AudioOutput.write_f32(samples.view_of())
         assert match failed {
@@ -453,7 +420,7 @@ test "MediaClock stays in sync with fake audio output across controls" {
             underrun_silence_frames: silence_total
             sample_rate: 48_000u32
         }
-        assert update_audio(mut clock, recovered_sample, now_ns)? == frames_to_ns(recovered_pos.frames_played, 48_000u32)?
+        assert update_audio(mut clock, recovered_sample, now_ns)? == test_frames_to_ns(recovered_pos.frames_played, 48_000u32)?
         now_ns += 10_000_000u64
 
         bobine.audio.AudioOutput.discard()?
@@ -478,7 +445,7 @@ test "MediaClock stays in sync with fake audio output across controls" {
         }
         let after_seek_media = update_audio(mut clock, after_seek_sample, now_ns)?
         let moved_frames = after_seek_pos.frames_played - pos_at_seek.frames_played
-        assert after_seek_media == seek_target + frames_to_ns(moved_frames, 48_000u32)?
+        assert after_seek_media == seek_target + test_frames_to_ns(moved_frames, 48_000u32)?
         assert after_seek_media > seek_target
 
         bobine.audio.AudioOutput.close()

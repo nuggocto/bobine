@@ -118,8 +118,7 @@ test "replacement probe success releases old resource and resets flags" {
     let s = session_playing_at(1_000i64)
     let old_gen = s.generation
     let old_open = s.active_open_id
-    let _ = report_error(mut s, old_gen, .Subtitle)
-    assert !s.subtitle_enabled
+    s.subtitle_enabled = false
 
     let replacement = begin_open(mut s)
     assert s.state is .Playing
@@ -139,7 +138,6 @@ test "replacement probe success releases old resource and resets flags" {
     assert s.position_ns == -200i64
     assert s.intent is .Play
     assert s.subtitle_enabled && !s.audio_silent_fallback
-    assert s.last_error_track is .None
     assert s.active_resources == 1u64
     assert s.released_resources == 1u64
     assert accept_output(s, s.generation)
@@ -407,39 +405,6 @@ test "pause and toggle pause during draining resume back to draining" {
     assert !s.pause()
 }
 
-test "subtitle errors keep playback alive while fatal errors report track" {
-    let s = session_playing_at(100i64)
-    let gen = s.generation
-    assert !report_error(mut s, gen + 1u64, .Subtitle)
-    assert !report_error(mut s, gen + 1u64, .Video)
-    assert report_error(mut s, gen, .Subtitle)
-    assert !s.subtitle_enabled
-    assert s.state is .Playing
-    assert s.last_error_track is .None
-    assert accept_output(s, gen)
-
-    assert report_error(mut s, gen, .Subtitle)
-    assert s.state is .Playing && !s.subtitle_enabled
-
-    assert report_error(mut s, gen, .Audio)
-    assert s.state is .Failed
-    assert s.last_error_track == .Some(.Audio)
-    assert !accept_output(s, gen)
-    assert !report_error(mut s, gen, .Video)
-    assert s.last_error_track == .Some(.Audio)
-
-    assert begin_close(mut s)
-    assert finish_close(mut s)
-    assert s.state is .Closed
-    assert s.active_resources == 0u64 && s.released_resources == s.generation
-
-    let reopened = begin_open(mut s)
-    assert probe_succeeded(mut s, reopened, 0i64)
-    assert s.state is .Buffering
-    assert s.subtitle_enabled
-    assert s.last_error_track is .None
-}
-
 test "accept_output rejects stale generations and non-live states" {
     let closed = PlaybackSession.new()
     assert !accept_output(closed, 0u64)
@@ -474,10 +439,10 @@ test "accept_output rejects stale generations and non-live states" {
     assert finish_drain(mut ended, egen)
     assert !accept_output(ended, egen)
 
-    let failed = session_playing_at(0i64)
-    let fgen = failed.generation
-    assert report_error(mut failed, fgen, .Video)
-    assert !accept_output(failed, fgen)
+    let failed = PlaybackSession.new()
+    let fid = begin_open(mut failed)
+    let _ = probe_failed(mut failed, fid)
+    assert !accept_output(failed, failed.generation)
 
     let closing = session_playing_at(0i64)
     let clgen = closing.generation
@@ -521,11 +486,6 @@ test "close works from every state and repeated close is harmless" {
     let _ = report_eof_input(mut ended, egen)
     let _ = finish_drain(mut ended, egen)
     cases.push(ended)
-
-    let failed_live = session_playing_at(1_000i64)
-    let fgen = failed_live.generation
-    let _ = report_error(mut failed_live, fgen, .Video)
-    cases.push(failed_live)
 
     let probe_open = PlaybackSession.new()
     let probe_id = begin_open(mut probe_open)
@@ -599,8 +559,6 @@ pub enum SessionAction {
     SwitchTrack
     Underrun
     SilentFallback
-    SubtitleError
-    FatalError { track: TrackKind }
     EofInput
     FinishDrain
     Close

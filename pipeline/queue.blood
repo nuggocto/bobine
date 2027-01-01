@@ -7,7 +7,6 @@ pub const MAX_READY_PICTURES: u64 = 3
 pub const MAX_QUEUED_PCM_MS: u64 = 250
 
 priv const QUEUE_WAIT_SLICE_NS: u64 = 50_000_000
-priv const PCM_CHANNEL_BYTES: u64 = 4
 
 pub struct CompressedPacket {
     pub generation: u64
@@ -23,13 +22,6 @@ pub struct ReadyPicture {
     pub width: u64
     pub height: u64
     pub rgba: Vec<u8>
-}
-
-pub struct PcmChunk {
-    pub generation: u64
-    pub start_frame: u64
-    pub sample_rate: u32
-    pub samples: Vec<f32>
 }
 
 pub enum PlayerPictureItem {
@@ -604,69 +596,4 @@ pub fn BoundedQueue.stats<T: std.Portable + std.Storable>(q: BoundedQueue<T>) ->
             }
         },
     )
-}
-
-priv fn queue_wait_for_blocked<T: std.Portable + std.Storable>(
-    q: BoundedQueue<T>,
-    want_sender: bool,
-    timeout_ms: u32,
-) -> bool {
-    let timeout_ns: u64 = timeout_ms.to_u64() * 1_000_000u64
-    let deadline: u64 = std.u64.saturating_add(std.perf.now_ns(), timeout_ns)
-    let found: bool = false
-    let polling: bool = true
-
-    while polling {
-        let flag_opt: Option<std.sync.Shared<std.sync.WaitFlag>> =
-            std.sync.Shared.with_mutex<QueueInner<T>, Option<std.sync.Shared<std.sync.WaitFlag>>>(
-                q.state,
-                |mut st: QueueInner<T>| -> Option<std.sync.Shared<std.sync.WaitFlag>> {
-                    let waiting: u64 = if want_sender { st.send_waiters } else { st.recv_waiters }
-                    let full: bool = st.len >= st.max_items || st.cur_bytes >= st.max_bytes
-                    // A stale waiter count must not report blocked while the queue has room or items.
-                    let blocked: bool = waiting > 0u64
-                        && if want_sender { full } else { st.len == 0u64 }
-                    if blocked {
-                        found = true
-                        return .None
-                    }
-                    if st.closed {
-                        return .None
-                    }
-                    .Some(st.waiter_changed.share())
-                },
-            )
-
-        match move flag_opt {
-            .None => {
-                polling = false
-            }
-            .Some(flag) => {
-                let now: u64 = std.perf.now_ns()
-                if now >= deadline {
-                    std.sync.Shared.release<std.sync.WaitFlag>(move flag)
-                    polling = false
-                } else {
-                    let remaining: u64 = deadline - now
-                    let _ = flag.with { f => f.wait_timeout(remaining) }
-                    std.sync.Shared.release<std.sync.WaitFlag>(move flag)
-                }
-            }
-        }
-    }
-    found
-}
-
-priv fn wait_for_blocked_sender<T: std.Portable + std.Storable>(
-    q: BoundedQueue<T>,
-    timeout_ms: u32,
-) -> bool {
-    queue_wait_for_blocked(q, true, timeout_ms)
-}
-
-priv fn wait_for_blocked_receiver<T: std.Portable + std.Storable>(
-    q: BoundedQueue<T>,
-    timeout_ms: u32,
-) -> bool {
-    queue_wait_for_blocked(q, false, timeout_ms)
 }
