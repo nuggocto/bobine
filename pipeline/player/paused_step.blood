@@ -3,10 +3,16 @@ namespace bobine.pipeline
 priv fn player_bridge_set_paused_stepping(
     bridge: std.sync.Shared<std.sync.Mutex<PlayerShared>>,
     stepping: bool,
+    audio_pkt_q: Option<BoundedQueue<PlayerPacket>>,
 ) {
-    std.sync.Shared.with_mutex<PlayerShared, ()>(bridge, |mut b: PlayerShared| {
+    let turned_on: bool = std.sync.Shared.with_mutex<PlayerShared, bool>(bridge, |mut b: PlayerShared| -> bool {
+        let was = b.paused_stepping
         b.paused_stepping = stepping
+        !was && stepping
     })
+    if turned_on {
+        player_queue_wake_senders(audio_pkt_q)
+    }
 }
 
 priv fn player_bridge_is_paused_stepping(
@@ -111,9 +117,10 @@ priv fn player_complete_paused_blank_seek(
     mut runner: ui.app.Runner<PlayerWinId, PlayerMsg>,
     mut state: PlayerState,
     bridge: std.sync.Shared<std.sync.Mutex<PlayerShared>>,
+    rgba_pool: Option<PlayerRgbaPool>,
 ) needs { ui.WindowHost, std.sys.HostTelemetry } {
     player_bridge_mark_paused_target_delivered(bridge)
-    player_clear_presented_frame(mut runner, mut state)
+    player_clear_presented_frame(mut runner, mut state, rgba_pool)
     player_finish_paused_target(mut state, bridge)
 }
 
@@ -173,6 +180,7 @@ priv fn player_paused_target_tick(
     mut state: PlayerState,
     bridge: std.sync.Shared<std.sync.Mutex<PlayerShared>>,
     pic_q: Option<BoundedQueue<PlayerPictureItem>>,
+    rgba_pool: Option<PlayerRgbaPool>,
 ) -> PlayerStepOutcome needs { ui.WindowHost, std.sys.HostTelemetry } {
     state.next_frame_deadline_ns = .None
     if state.session.state is .Seeking {
@@ -186,7 +194,7 @@ priv fn player_paused_target_tick(
         return .Ok
     }
     if player_paused_before_video_edit(state) {
-        player_complete_paused_blank_seek(mut runner, mut state, bridge)
+        player_complete_paused_blank_seek(mut runner, mut state, bridge, rgba_pool)
         if state.session.state is .Playing {
             state.next_frame_deadline_ns = .Some(player_current_runner_ns(runner))
         } else if state.session.state is .Paused
@@ -197,7 +205,7 @@ priv fn player_paused_target_tick(
     }
     let .Some(pq) = pic_q else { return .Ok }
     if state.paused_step_back_before_ns is .Some(before_ns) {
-        return player_paused_step_back_tick(mut runner, mut state, bridge, pic_q, before_ns)
+        return player_paused_step_back_tick(mut runner, mut state, bridge, pic_q, before_ns, rgba_pool)
     }
     let front = peek_player_picture_front(pq)
     match front {
@@ -214,7 +222,7 @@ priv fn player_paused_target_tick(
                     }
                 } else {
                     let media_pop: i64 = std.num.max(state.seek_target_ns, pts_ns)
-                    let pop_result = try_recv_due_player_picture(pq, media_pop)
+                    let pop_result = try_recv_due_player_picture_pooled(pq, media_pop, rgba_pool)
                     match pop_result {
                         .Ok(entry) => {
                             let (item, dropped) = entry
@@ -227,7 +235,8 @@ priv fn player_paused_target_tick(
                                         mut state,
                                         width,
                                         height,
-                                        rgba,
+                                        move rgba,
+                                        rgba_pool,
                                     ) {
                                         state.paused_target_pending = false
                                         state.paused_target_retry_ns = .None
@@ -291,6 +300,7 @@ priv fn player_paused_step_back_tick(
     bridge: std.sync.Shared<std.sync.Mutex<PlayerShared>>,
     pic_q: Option<BoundedQueue<PlayerPictureItem>>,
     before_ns: i64,
+    rgba_pool: Option<PlayerRgbaPool>,
 ) -> PlayerStepOutcome needs { ui.WindowHost, std.sys.HostTelemetry } {
     let .Some(pq) = pic_q else { return .Ok }
     let last_pts: Option<i64> = .None
@@ -309,14 +319,20 @@ priv fn player_paused_step_back_tick(
                     saw_boundary = true
                     break
                 }
-                match try_recv_due_player_picture(pq, pts_ns) {
+                // Release the previous frame before popping the next so 4096x4096 buffers never overlap.
+                if !last_rgba.is_empty() {
+                    let prev_rgba = std.mem.replace(mut last_rgba, [])
+                    let prev_len: u64 = prev_rgba.len()
+                    player_rgba_pool_recycle_opt(rgba_pool, move prev_rgba, prev_len)
+                }
+                match try_recv_due_player_picture_pooled(pq, pts_ns, rgba_pool) {
                     .Ok((.Picture { pts_ns: p, duration_ns: d, width: w, height: h, rgba, .. }, dropped)) => {
                         state.frames_dropped = std.u64.saturating_add(state.frames_dropped, dropped)
+                        last_rgba = move rgba
                         last_pts = .Some(p)
                         last_dur = d
                         last_w = w
                         last_h = h
-                        last_rgba = rgba
                     }
                     _ => break
                 }
@@ -331,7 +347,7 @@ priv fn player_paused_step_back_tick(
         }
     }
     if last_pts is .Some(shown_pts) {
-        if !player_upload_picture(mut runner, mut state, last_w, last_h, last_rgba) {
+        if !player_upload_picture(mut runner, mut state, last_w, last_h, move last_rgba, rgba_pool) {
             state.paused_target_pending = false
             state.paused_target_retry_ns = .None
             state.paused_step_back_before_ns = .None
@@ -361,6 +377,8 @@ priv fn player_paused_step_back_tick(
         ))
         return .Ok
     }
+    let rem_len: u64 = last_rgba.len()
+    player_rgba_pool_recycle_opt(rgba_pool, move last_rgba, rem_len)
     if saw_boundary {
         state.paused_step_back_before_ns = .None
         if state.gen_frames_rendered > 0u64 {
@@ -370,7 +388,7 @@ priv fn player_paused_step_back_tick(
             player_finish_paused_target(mut state, bridge)
             return .Ok
         }
-        return player_paused_target_tick(mut runner, mut state, bridge, pic_q)
+        return player_paused_target_tick(mut runner, mut state, bridge, pic_q, rgba_pool)
     }
     let now_ns: u64 = std.perf.now_ns()
     if now_ns >= state.paused_target_deadline_ns {
@@ -391,16 +409,18 @@ priv fn player_paused_step_tick(
     mut state: PlayerState,
     bridge: std.sync.Shared<std.sync.Mutex<PlayerShared>>,
     pic_q: Option<BoundedQueue<PlayerPictureItem>>,
+    rgba_pool: Option<PlayerRgbaPool>,
+    demux_wake: Option<PlayerDemuxWake>,
 ) -> PlayerStepOutcome needs { ui.WindowHost, std.sys.HostTelemetry } {
     state.next_frame_deadline_ns = .None
     if !state.has_video {
         state.pending_step_forward_count = 0u64
-        player_bridge_set_demux_paused(bridge, true)
+        player_bridge_set_demux_paused(bridge, true, demux_wake)
         return .Ok
     }
     let .Some(pq) = pic_q else {
         state.pending_step_forward_count = 0u64
-        player_bridge_set_demux_paused(bridge, true)
+        player_bridge_set_demux_paused(bridge, true, demux_wake)
         return .Ok
     }
     let front = peek_player_picture_front(pq)
@@ -429,14 +449,11 @@ priv fn player_paused_step_tick(
                 }
             }
         }
-        player_bridge_set_demux_paused(
-            bridge,
-            state.pending_step_forward_count == 0u64,
-        )
+        player_bridge_set_demux_paused(bridge, state.pending_step_forward_count == 0u64, demux_wake)
         return .Ok
     }
-    player_bridge_set_demux_paused(bridge, false)
-    let step_outcome = player_step_paused_frame(mut runner, mut state, pq)
+    player_bridge_set_demux_paused(bridge, false, demux_wake)
+    let step_outcome = player_step_paused_frame(mut runner, mut state, pq, rgba_pool)
     match step_outcome {
         .ImageFailed => return .ImageFailed,
         .Stepped => {
@@ -459,9 +476,6 @@ priv fn player_paused_step_tick(
             state.pending_step_forward_count = 0u64
         }
     }
-    player_bridge_set_demux_paused(
-        bridge,
-        state.pending_step_forward_count == 0u64,
-    )
+    player_bridge_set_demux_paused(bridge, state.pending_step_forward_count == 0u64, demux_wake)
     .Ok
 }

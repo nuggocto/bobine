@@ -102,6 +102,8 @@ priv fn player_playback_step(
     bridge: std.sync.Shared<std.sync.Mutex<PlayerShared>>,
     pic_q: Option<BoundedQueue<PlayerPictureItem>>,
     snap: PlayerShared,
+    rgba_pool: Option<PlayerRgbaPool>,
+    demux_wake: Option<PlayerDemuxWake>,
 ) -> PlayerStepOutcome needs { ui.WindowHost, std.sys.HostTelemetry } {
     if state.overlays.is_open(.ResumePrompt) {
         state.next_frame_deadline_ns = .None
@@ -111,7 +113,7 @@ priv fn player_playback_step(
         && state.audio_pending is .None
         && !state.paused_target_pending
         && state.session.state is .Paused {
-        return player_paused_step_tick(mut runner, mut state, bridge, pic_q)
+        return player_paused_step_tick(mut runner, mut state, bridge, pic_q, rgba_pool, demux_wake)
     }
 
     if state.paused_target_pending
@@ -127,7 +129,7 @@ priv fn player_playback_step(
             state.next_frame_deadline_ns = .Some(player_current_runner_ns(runner))
             return .Ok
         }
-        return player_paused_target_tick(mut runner, mut state, bridge, pic_q)
+        return player_paused_target_tick(mut runner, mut state, bridge, pic_q, rgba_pool)
     }
 
     if !(state.audio_pending is .None) {
@@ -387,6 +389,7 @@ priv fn player_playback_step(
                             mut state,
                             bridge,
                             pq,
+                            rgba_pool,
                         )
                         match present_outcome {
                             .ImageFailed => return .ImageFailed,
@@ -588,6 +591,8 @@ priv fn player_step(
     audio_pkt_q: Option<BoundedQueue<PlayerPacket>>,
     film: PlayerFilm,
     cfg: PlayerConfig,
+    rgba_pool: Option<PlayerRgbaPool>,
+    demux_wake: Option<PlayerDemuxWake>,
 ) -> PlayerStepOutcome needs {
     ui.WindowHost,
     bobine.audio.AudioWake,
@@ -637,6 +642,7 @@ priv fn player_step(
             || state.session.state is .Draining
             || state.session.state is .Paused) {
         player_enter_silent_fallback(mut state, bridge, audio_pkt_q, wall_now)
+        player_wake_audio_worker(cmd_ch)
         if state.session.state is .Paused {
             let clk = state.clock
             let pres: Result<(), bobine.playback.ClockError> =
@@ -661,12 +667,12 @@ priv fn player_step(
     match pending_outcome {
         .Ok => ()
         .Seek { target_ns } => {
-            player_bridge_set_paused_stepping(bridge, false)
+            player_bridge_set_paused_stepping(bridge, false, audio_pkt_q)
             return .Seek { target_ns: target_ns }
         }
         .Failed { err } => return .Failed { err: err },
         .Quit => {
-            player_bridge_set_paused_stepping(bridge, false)
+            player_bridge_set_paused_stepping(bridge, false, audio_pkt_q)
             return .Quit
         }
         .ImageFailed => return .ImageFailed,
@@ -686,7 +692,7 @@ priv fn player_step(
             .Ok => ()
             .Failed { err } => return .Failed { err: err },
             .Seek { target_ns } => {
-                player_bridge_set_paused_stepping(bridge, false)
+                player_bridge_set_paused_stepping(bridge, false, audio_pkt_q)
                 return .Seek { target_ns: target_ns }
             }
             .Quit => return .Quit,
@@ -708,7 +714,7 @@ priv fn player_step(
             .Ok => ()
             .Failed { err } => return .Failed { err: err },
             .Seek { target_ns } => {
-                player_bridge_set_paused_stepping(bridge, false)
+                player_bridge_set_paused_stepping(bridge, false, audio_pkt_q)
                 return .Seek { target_ns: target_ns }
             }
             .Quit => return .Quit,
@@ -722,13 +728,7 @@ priv fn player_step(
         return .Failed { err: fatal_err }
     }
 
-    let playback_outcome = player_playback_step(
-        mut runner,
-        mut state,
-        bridge,
-        pic_q,
-        snap_after,
-    )
+    let playback_outcome = player_playback_step(mut runner, mut state, bridge, pic_q, snap_after, rgba_pool, demux_wake)
     match playback_outcome {
         .Ok => ()
         .Failed { err } => return .Failed { err: err },
@@ -765,7 +765,7 @@ priv fn player_step(
         && state.session.state is .Paused
         && (state.pending_step_forward_count > 0u64
             || state.paused_step_realign_ns is .Some(_))
-    player_bridge_set_paused_stepping(bridge, paused_stepping)
-    player_bridge_set_demux_paused(bridge, should_pause_demux)
+    player_bridge_set_paused_stepping(bridge, paused_stepping, audio_pkt_q)
+    player_bridge_set_demux_paused(bridge, should_pause_demux, demux_wake)
     .Ok
 }

@@ -105,11 +105,13 @@ physical headphone-jack unplug/replug, or live desktop dogfooding.
 - **Cold page-cache launches:** root `drop_caches` is unavailable in this
   unprivileged environment, so launch timings in [docs/benchmarks.md](docs/benchmarks.md)
   (comparing Bobine against `mpv` and `vlc`) reflect warm userspace cache.
-- **4K60 and VA-API readback:** 4K60 software decoding runs single-threaded,
-  and VA-API uses unpooled per-frame CPU readback (`--hwdec off` remains the
-  default; see [decision 0021](docs/decisions/0021-vaapi-nv12-and-gpu-import-evaluation.md)).
-- **Binary size:** the `--opt 3 --lto thin` release binary is `12.60 MiB`
-  (`13,210,352 B`), above the `10 MiB` binary-plus-assets target (`+2.60 MiB`).
+- **VA-API readback:** default `--hwdec off` software decoding sustains
+  real-time 1080p60 and 4K60 (`within 40 ms`, 0 dropped frames) via pure-Blood
+  AVX2 SIMD conversion and bounded RGBA8 buffer recycling, while opt-in VA-API
+  still pays CPU readback cost on 4K60 (~29.2 fps) and warm seeks (`278.34 ms`;
+  see [decision 0021](docs/decisions/0021-vaapi-nv12-and-gpu-import-evaluation.md)).
+- **Binary size:** the `--opt 3 --lto thin` release binary is `12.62 MiB`
+  (`13,234,480 B`), above the `10 MiB` binary-plus-assets target (`+2.62 MiB`).
 - **Physical two-week dogfooding pending:** live daily-driver use on desktop
   hardware (including physical lid-close suspend/resume and headphone-jack
   unplug/replug) has not started yet. Track it in
@@ -484,9 +486,10 @@ Headless tests in `mpris/mpris_tests.blood`, `media/image_ops_tests.blood`,
 `pipeline/player/player_fault_privacy_tests.blood`,
 `pipeline/player/player_compat_matrix_tests.blood`,
 `pipeline/player/player_compat_recovery_tests.blood`,
-`pipeline/player/player_first_evening_tests.blood`, and
+`pipeline/player/player_first_evening_tests.blood`,
+`pipeline/player/rgba_pool_tests.blood`, and
 `pipeline/player/player_vaapi_tests.blood` pass alongside the full
-1,531-test suite:
+1,536-test suite:
 
 | Check | Result |
 | --- | --- |
@@ -504,7 +507,7 @@ Headless tests in `mpris/mpris_tests.blood`, `media/image_ops_tests.blood`,
 See [docs/benchmarks.md](docs/benchmarks.md) for the full allocation profile
 (`blood profile --alloc --heap-live`), 10,000-cue dialogue search timings,
 binary/library sizes, paired Bobine vs `mpv` vs `vlc` runs, 60-second paused
-CPU (`0.467%`), sustained 1080p60/4K60 runs, and 100-cycle open/close stability
+CPU (`0.117%`), sustained 1080p60/4K60 runs, and 100-cycle open/close stability
 results reproduced by `scripts/bench-bobine.sh`.
 
 Measured on `shrek` (Arch Linux `7.3.10-arch1-1` x86_64, Intel Core Ultra 9
@@ -547,9 +550,9 @@ the two-week daily-driver run.
 ## Blood 0.0.30 test results
 
 With `BOBINE_FFMPEG_LIB_DIR=/tmp/bobine-ffmpeg-lgpl-prefix/lib`,
-`BLOOD_JOBS=2 blood test` reported:
+`BLOOD_JOBS=1 blood test` reported:
 
 - Default VA-API host (`--hwdec off` default, opt-in `--hwdec auto`/`vaapi`):
-  full run passed `1531/1531` (`listed=0 picked=1531 executed=1531 passed=1531 failed=0 skipped=0 refused=0`).
+  full run passed `1536/1536` (`listed=0 picked=1536 executed=1536 passed=1536 failed=0 skipped=0 refused=0`).
 - Software fallback (`BOBINE_VAAPI_DEVICE=/dev/null`):
   historical Blood `0.0.28` full run passed `1490/1490` (`past_gap.duration_ms` restored to `800` ms).

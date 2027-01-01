@@ -151,6 +151,24 @@ pub fn nv12_to_rgba8_simd(
     let cw: u64 = (layout.width + 1u64) / 2u64
     let ch: u64 = (layout.height + 1u64) / 2u64
 
+    // Deinterleave U/V and gather horizontal filter pairs in a single vpshufb.
+    let idx_left_u = std.simd.u8x16.from_array([
+        0u8, 0u8, 0u8, 2u8, 2u8, 2u8, 2u8, 4u8,
+        4u8, 4u8, 4u8, 6u8, 6u8, 6u8, 6u8, 8u8,
+    ])
+    let idx_left_v = std.simd.u8x16.from_array([
+        1u8, 1u8, 1u8, 3u8, 3u8, 3u8, 3u8, 5u8,
+        5u8, 5u8, 5u8, 7u8, 7u8, 7u8, 7u8, 9u8,
+    ])
+    let idx_center_u = std.simd.u8x16.from_array([
+        2u8, 0u8, 2u8, 4u8, 4u8, 2u8, 4u8, 6u8,
+        6u8, 4u8, 6u8, 8u8, 8u8, 6u8, 8u8, 10u8,
+    ])
+    let idx_center_v = std.simd.u8x16.from_array([
+        3u8, 1u8, 3u8, 5u8, 5u8, 3u8, 5u8, 7u8,
+        7u8, 5u8, 7u8, 9u8, 9u8, 7u8, 9u8, 11u8,
+    ])
+
     for py in 0..layout.height {
         let (cy_a, cy_b) = chroma_row_pair(py, ch)
         let uv_row_a: u64 = cy_a * layout.uv_stride
@@ -160,28 +178,44 @@ pub fn nv12_to_rgba8_simd(
         let px: u64 = 0u64
 
         if layout.chroma is .Left {
-            while px + 8u64 <= layout.width && (px / 2u64) + 4u64 < cw {
+            while px + 16u64 <= layout.width && (px / 2u64) + 12u64 <= cw {
                 let cx: u64 = px / 2u64
-                let u_vec = left_chroma_octet(
-                    vert_sample_nv12(uv, uv_row_a, uv_row_b, cx, 0u64),
-                    vert_sample_nv12(uv, uv_row_a, uv_row_b, cx + 1u64, 0u64),
-                    vert_sample_nv12(uv, uv_row_a, uv_row_b, cx + 2u64, 0u64),
-                    vert_sample_nv12(uv, uv_row_a, uv_row_b, cx + 3u64, 0u64),
-                    vert_sample_nv12(uv, uv_row_a, uv_row_b, cx + 4u64, 0u64),
-                )
-                let v_vec = left_chroma_octet(
-                    vert_sample_nv12(uv, uv_row_a, uv_row_b, cx, 1u64),
-                    vert_sample_nv12(uv, uv_row_a, uv_row_b, cx + 1u64, 1u64),
-                    vert_sample_nv12(uv, uv_row_a, uv_row_b, cx + 2u64, 1u64),
-                    vert_sample_nv12(uv, uv_row_a, uv_row_b, cx + 3u64, 1u64),
-                    vert_sample_nv12(uv, uv_row_a, uv_row_b, cx + 4u64, 1u64),
-                )
+                let uv_off: u64 = cx * 2u64
+                let y_bytes = std.simd.u8x16.load(y, y_row + px)
+                let uva0 = std.simd.u8x16.load(uv, uv_row_a + uv_off)
+                let uvb0 = std.simd.u8x16.load(uv, uv_row_b + uv_off)
+                let uva1 = std.simd.u8x16.load(uv, uv_row_a + uv_off + 8u64)
+                let uvb1 = std.simd.u8x16.load(uv, uv_row_b + uv_off + 8u64)
                 simd_convert_store_8(
                     mut dst_rgba,
                     dst_row + px * 4u64,
-                    load_y8_f32(y, y_row + px),
-                    u_vec,
-                    v_vec,
+                    y_u8x16_to_f32x8(y_bytes, simd_const.idx_y_lo),
+                    chroma_left_f32x8(uva0, uvb0, idx_left_u, simd_const),
+                    chroma_left_f32x8(uva0, uvb0, idx_left_v, simd_const),
+                    simd_const,
+                )
+                simd_convert_store_8(
+                    mut dst_rgba,
+                    dst_row + (px + 8u64) * 4u64,
+                    y_u8x16_to_f32x8(y_bytes, simd_const.idx_y_hi),
+                    chroma_left_f32x8(uva1, uvb1, idx_left_u, simd_const),
+                    chroma_left_f32x8(uva1, uvb1, idx_left_v, simd_const),
+                    simd_const,
+                )
+                px += 16u64
+            }
+            while px + 8u64 <= layout.width && (px / 2u64) + 4u64 < cw {
+                let cx: u64 = px / 2u64
+                let uv_off: u64 = cx * 2u64
+                let y_bytes = std.simd.u8x16.load_tail(y, y_row + px, 0u8)
+                let uva = std.simd.u8x16.load_tail(uv, uv_row_a + uv_off, 0u8)
+                let uvb = std.simd.u8x16.load_tail(uv, uv_row_b + uv_off, 0u8)
+                simd_convert_store_8(
+                    mut dst_rgba,
+                    dst_row + px * 4u64,
+                    y_u8x16_to_f32x8(y_bytes, simd_const.idx_y_lo),
+                    chroma_left_f32x8(uva, uvb, idx_left_u, simd_const),
+                    chroma_left_f32x8(uva, uvb, idx_left_v, simd_const),
                     simd_const,
                 )
                 px += 8u64
@@ -194,30 +228,44 @@ pub fn nv12_to_rgba8_simd(
                 store_pixel_scalar(mut dst_rgba, dst_row + px * 4u64, y_val, u_val, v_val, coeff)
                 px += 1u64
             }
-            while px + 8u64 <= layout.width && (px / 2u64) + 4u64 < cw {
+            while px + 16u64 <= layout.width && (px / 2u64) + 11u64 <= cw {
                 let cx: u64 = px / 2u64
-                let u_vec = center_chroma_octet(
-                    vert_sample_nv12(uv, uv_row_a, uv_row_b, cx - 1u64, 0u64),
-                    vert_sample_nv12(uv, uv_row_a, uv_row_b, cx, 0u64),
-                    vert_sample_nv12(uv, uv_row_a, uv_row_b, cx + 1u64, 0u64),
-                    vert_sample_nv12(uv, uv_row_a, uv_row_b, cx + 2u64, 0u64),
-                    vert_sample_nv12(uv, uv_row_a, uv_row_b, cx + 3u64, 0u64),
-                    vert_sample_nv12(uv, uv_row_a, uv_row_b, cx + 4u64, 0u64),
-                )
-                let v_vec = center_chroma_octet(
-                    vert_sample_nv12(uv, uv_row_a, uv_row_b, cx - 1u64, 1u64),
-                    vert_sample_nv12(uv, uv_row_a, uv_row_b, cx, 1u64),
-                    vert_sample_nv12(uv, uv_row_a, uv_row_b, cx + 1u64, 1u64),
-                    vert_sample_nv12(uv, uv_row_a, uv_row_b, cx + 2u64, 1u64),
-                    vert_sample_nv12(uv, uv_row_a, uv_row_b, cx + 3u64, 1u64),
-                    vert_sample_nv12(uv, uv_row_a, uv_row_b, cx + 4u64, 1u64),
-                )
+                let uv_off: u64 = (cx - 1u64) * 2u64
+                let y_bytes = std.simd.u8x16.load(y, y_row + px)
+                let uva0 = std.simd.u8x16.load(uv, uv_row_a + uv_off)
+                let uvb0 = std.simd.u8x16.load(uv, uv_row_b + uv_off)
+                let uva1 = std.simd.u8x16.load(uv, uv_row_a + uv_off + 8u64)
+                let uvb1 = std.simd.u8x16.load(uv, uv_row_b + uv_off + 8u64)
                 simd_convert_store_8(
                     mut dst_rgba,
                     dst_row + px * 4u64,
-                    load_y8_f32(y, y_row + px),
-                    u_vec,
-                    v_vec,
+                    y_u8x16_to_f32x8(y_bytes, simd_const.idx_y_lo),
+                    chroma_center_f32x8(uva0, uvb0, idx_center_u, simd_const),
+                    chroma_center_f32x8(uva0, uvb0, idx_center_v, simd_const),
+                    simd_const,
+                )
+                simd_convert_store_8(
+                    mut dst_rgba,
+                    dst_row + (px + 8u64) * 4u64,
+                    y_u8x16_to_f32x8(y_bytes, simd_const.idx_y_hi),
+                    chroma_center_f32x8(uva1, uvb1, idx_center_u, simd_const),
+                    chroma_center_f32x8(uva1, uvb1, idx_center_v, simd_const),
+                    simd_const,
+                )
+                px += 16u64
+            }
+            while px + 8u64 <= layout.width && (px / 2u64) + 4u64 < cw {
+                let cx: u64 = px / 2u64
+                let uv_off: u64 = (cx - 1u64) * 2u64
+                let y_bytes = std.simd.u8x16.load_tail(y, y_row + px, 0u8)
+                let uva = std.simd.u8x16.load_tail(uv, uv_row_a + uv_off, 0u8)
+                let uvb = std.simd.u8x16.load_tail(uv, uv_row_b + uv_off, 0u8)
+                simd_convert_store_8(
+                    mut dst_rgba,
+                    dst_row + px * 4u64,
+                    y_u8x16_to_f32x8(y_bytes, simd_const.idx_y_lo),
+                    chroma_center_f32x8(uva, uvb, idx_center_u, simd_const),
+                    chroma_center_f32x8(uva, uvb, idx_center_v, simd_const),
                     simd_const,
                 )
                 px += 8u64

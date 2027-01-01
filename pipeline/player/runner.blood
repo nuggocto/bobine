@@ -21,6 +21,7 @@ priv fn player_epoch(
     target_ns: i64,
     start_paused: bool,
     force_silent: bool,
+    rgba_pool: Option<PlayerRgbaPool>,
 ) -> PlayerLoopOutcome needs {
     ui.WindowHost,
     bobine.audio.AudioWake,
@@ -78,7 +79,7 @@ priv fn player_epoch(
     state.seek_start_paused = start_paused
     state.first_picture_after_seek = state.session.state is .Seeking
     if !film.has_video || player_target_before_video_edit(state, target_ns) {
-        player_clear_presented_frame(mut runner, mut state)
+        player_clear_presented_frame(mut runner, mut state, rgba_pool)
     }
     state.audio_worker_stopped = !use_audio_worker
     let audio_only_silent: bool = !film.has_video && film.active_audio_track is .None
@@ -160,13 +161,10 @@ priv fn player_epoch(
         .None
     }
     let pic_q: Option<BoundedQueue<PlayerPictureItem>> = if film.has_video {
-        let pic_capacity = player_picture_queue_capacity(
-            film.width,
-            film.height,
-            !(film.rotation is .Deg0),
-            film.video_codec is .Ffv1,
+        let budget = player_video_buffer_budget(
+            film.width, film.height, !(film.rotation is .Deg0), film.video_codec is .Ffv1,
         )
-        let (pic_items, pic_bytes) = match pic_capacity {
+        let (pic_items, pic_bytes, pool_cap) = match budget {
             .Some(value) => value
             .None => {
                 player_release_optional_queue(move video_pkt_q)
@@ -174,6 +172,7 @@ priv fn player_epoch(
                 return .Failed { err: .InvalidConfig }
             }
         }
+        player_rgba_pool_set_cap_opt(rgba_pool, pool_cap)
         let rgba_bytes: u64 = film.width * film.height * 4u64
         match player_picture_queue(pic_items, pic_bytes, rgba_bytes) {
             .Ok(value) => .Some(value)
@@ -184,11 +183,13 @@ priv fn player_epoch(
             }
         }
     } else {
+        player_rgba_pool_set_cap_opt(rgba_pool, 0u64)
         .None
     }
 
     let cmd_ch = std.sync.Channel.new<PlayerAudioCmd>(16u64)
     let reply_ch = std.sync.Channel.new<PlayerAudioReply>(16u64)
+    let demux_wake: Option<PlayerDemuxWake> = .Some(player_demux_wake_new())
     let generation: u64 = state.session.generation
     let outcome: PlayerLoopOutcome = .Quit
 
@@ -233,19 +234,12 @@ priv fn player_epoch(
             let local_bridge = bridge.share();
             let local_video_q = player_share_optional_queue(video_pkt_q);
             let local_audio_q = player_share_optional_queue(audio_pkt_q);
+            let local_demux_wake: Option<PlayerDemuxWake> = player_demux_wake_share_opt(demux_wake);
             player_demux_worker(
-                film.path.clone(),
-                generation,
-                target_ns,
-                film.audio_seek_preroll_ns,
-                film.video_track,
-                film.audio_track,
-                film.has_video,
-                use_audio_worker,
-                start_paused,
-                move local_video_q,
-                move local_audio_q,
-                move local_bridge,
+                film.path.clone(), generation, target_ns, film.audio_seek_preroll_ns,
+                film.video_track, film.audio_track, film.has_video, use_audio_worker,
+                start_paused, move local_video_q, move local_audio_q, move local_bridge,
+                move local_demux_wake,
             )
         }
 
@@ -255,36 +249,20 @@ priv fn player_epoch(
                     let local_bridge = bridge.share();
                     let local_video_opt = player_share_optional_queue(video_pkt_q);
                     let local_pic_opt = player_share_optional_pic_queue(pic_q);
+                    let local_pool_opt: Option<PlayerRgbaPool> =
+                        player_rgba_pool_share_opt(rgba_pool);
                     match (move local_video_opt, move local_pic_opt) {
                         (.Some(local_video_q), .Some(local_pic_q)) => {
-                            let args = PlayerVideoArgs {
-                                codec: film.video_codec
-                                width: film.width
-                                height: film.height
-                                extradata: film.video_extradata.clone()
-                                lib_dir: cfg.ffmpeg_lib_dir.clone()
-                                hwdec: cfg.hwdec
-                                colour_matrix: film.video_colour.matrix_coefficients
-                                colour_transfer: film.video_colour.transfer_characteristics
-                                colour_primaries: film.video_colour.primaries
-                                colour_range: film.video_colour.range
-                                colour_chroma_horz: film.video_colour.chroma_siting_horz
-                                colour_chroma_vert: film.video_colour.chroma_siting_vert
-                                generation: generation
-                                target_ns: target_ns
-                                rotation: film.rotation
-                                edit_start_ns: film.video_edit_start_ns
-                                edit_end_ns: film.video_edit_end_ns
-                                has_audio: use_audio_worker
-                                video_pkt_q: local_video_q
-                                pic_q: local_pic_q
-                                shared: local_bridge
-                            }
+                            let args = player_make_video_args(
+                                film, cfg, generation, target_ns, use_audio_worker,
+                                move local_video_q, move local_pic_q, move local_pool_opt, move local_bridge,
+                            )
                             player_video_worker(move args)
                         }
                         (vq_rem, pq_rem) => {
                             player_release_optional_queue(move vq_rem)
                             player_release_optional_pic_queue(move pq_rem)
+                            player_rgba_pool_release_opt(move local_pool_opt)
                             std.sync.Shared.release_mutex<PlayerShared>(move local_bridge)
                         }
                     }
@@ -294,28 +272,18 @@ priv fn player_epoch(
             }
 
         outcome = player_event_loop(
-            storage,
-            mut runner,
-            mut state,
-            bridge,
-            probe_slot,
-            probe_req_ch,
-            cmd_ch,
-            reply_ch,
-            pic_q,
-            audio_pkt_q,
-            film,
-            cfg,
+            storage, mut runner, mut state, bridge, probe_slot, probe_req_ch,
+            cmd_ch, reply_ch, pic_q, audio_pkt_q, film, cfg, rgba_pool, demux_wake,
         )
 
         let end_now: u64 = std.perf.now_ns()
         let _ = player_observe_audio_health(mut state, bridge, end_now)
         player_telemetry_accumulate(mut state, end_now)
 
-        player_bridge_set_stop(bridge, true)
+        player_bridge_set_stop(bridge, true, demux_wake)
         player_bridge_set_audio_stop(bridge)
-        player_bridge_set_demux_paused(bridge, false)
-        player_bridge_set_paused_stepping(bridge, false)
+        player_bridge_set_demux_paused(bridge, false, demux_wake)
+        player_bridge_set_paused_stepping(bridge, false, audio_pkt_q)
         player_close_optional_queue(video_pkt_q)
         player_close_optional_pic_queue(pic_q)
         player_close_optional_queue(audio_pkt_q)
@@ -327,6 +295,7 @@ priv fn player_epoch(
         player_cancel_task(move video_task)
     }
 
+    player_demux_wake_release_opt(move demux_wake)
     player_release_optional_queue(move video_pkt_q)
     player_release_optional_pic_queue(move pic_q)
     player_release_optional_queue(move audio_pkt_q)
@@ -348,6 +317,8 @@ priv fn player_event_loop(
     audio_pkt_q: Option<BoundedQueue<PlayerPacket>>,
     film: PlayerFilm,
     cfg: PlayerConfig,
+    rgba_pool: Option<PlayerRgbaPool>,
+    demux_wake: Option<PlayerDemuxWake>,
 ) -> PlayerLoopOutcome needs {
     ui.WindowHost,
     bobine.audio.AudioWake,
@@ -436,15 +407,8 @@ priv fn player_event_loop(
             break
         }
         let step = player_step(
-            mut runner,
-            mut state,
-            bridge,
-            cmd_ch,
-            reply_ch,
-            pic_q,
-            audio_pkt_q,
-            film,
-            cfg,
+            mut runner, mut state, bridge, cmd_ch, reply_ch,
+            pic_q, audio_pkt_q, film, cfg, rgba_pool, demux_wake,
         )
         player_mpris_sync_state(runner, mut state, cfg)
         match step {
@@ -636,6 +600,7 @@ priv fn player_run_ui(
     let loop_outcome: PlayerLoopOutcome = .Quit
     let probe_slot = std.sync.Shared.new_mutex<PlayerProbeSlot>(PlayerProbeSlot {})
     let probe_req_ch = std.sync.Channel.new<u8>(1u64)
+    let rgba_pool: Option<PlayerRgbaPool> = .Some(player_rgba_pool_new())
 
     scope {
         let probe_task: Option<std.tasks.Task<(), std.tasks.NoError>> = .Some(fork {
@@ -656,6 +621,7 @@ priv fn player_run_ui(
                     pending_target,
                     pending_start_paused,
                     pending_silent,
+                    rgba_pool,
                 ),
                 .None => player_idle_epoch(
                     storage,
@@ -716,6 +682,7 @@ priv fn player_run_ui(
                             state.resume_prompt_warning = ""
                             state.overlays.close(.ResumePrompt)
                             state.resume_suppressed = false
+                            player_rgba_pool_clear_opt(rgba_pool)
                             let restored = player_restore_film(mut state, storage, move new_film, false)
                             let next_film = player_begin_replaced_film(mut state, move restored)
                             let rep_paused = state.pending_replace_paused
@@ -767,6 +734,8 @@ priv fn player_run_ui(
         let _ = bobine.playback.finish_close(mut state.session)
     }
     runner.close()
+    player_rgba_pool_clear_opt(rgba_pool)
+    player_rgba_pool_release_opt(move rgba_pool)
     std.sync.Shared.release_mutex<PlayerShared>(move bridge)
 
     match loop_error {

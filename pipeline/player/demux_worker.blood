@@ -139,7 +139,7 @@ priv fn player_demux_send_audio_mkv_seek(
                     && video_empty {
                     player_bridge_note_seek_audio_unblock(shared)
                 }
-                player_sleep_ns(PLAYER_DEMUX_PAUSED_SLICE_NS)
+                player_sleep_ns(PLAYER_DEMUX_BACKPRESSURE_SLICE_NS)
             }
         }
     }
@@ -159,6 +159,7 @@ priv fn player_demux_worker(
     move video_pkt_q: Option<BoundedQueue<PlayerPacket>>,
     move audio_pkt_q: Option<BoundedQueue<PlayerPacket>>,
     move shared: std.sync.Shared<std.sync.Mutex<PlayerShared>>,
+    move demux_wake: Option<PlayerDemuxWake>,
 ) needs { std.sys.Fs, std.tasks.Tasks } {
     if has_audio {
         while !player_bridge_audio_init_done(shared) && !player_bridge_want_stop(shared) {
@@ -271,7 +272,11 @@ priv fn player_demux_worker(
                             while running && !player_bridge_want_stop(shared) {
                                 let skip_yield: bool = false
                                 if player_bridge_demux_paused(shared) {
-                                    player_sleep_ns(PLAYER_DEMUX_PAUSED_SLICE_NS)
+                                    player_demux_wake_wait_paused(
+                                        shared,
+                                        demux_wake,
+                                        PLAYER_DEMUX_PAUSED_SLICE_NS,
+                                    )
                                 } else {
                                     if video_eof_pending {
                                         match player_demux_try_send_video_eof(
@@ -330,7 +335,7 @@ priv fn player_demux_worker(
                                         // Do not block on a full audio queue before pending video EOF is delivered.
                                         if video_eof_pending && has_audio && audio_active
                                             && !audio_eof_sent && !audio_can_fit && !paused_shed_now {
-                                            player_sleep_ns(PLAYER_DEMUX_PAUSED_SLICE_NS)
+                                            player_sleep_ns(PLAYER_DEMUX_BACKPRESSURE_SLICE_NS)
                                             continue
                                         }
                                         let prefer_video: bool = has_video && has_audio && audio_active
@@ -426,7 +431,7 @@ priv fn player_demux_worker(
                                                     }
                                                     if running && (!video_eof_sent || need_audio_eof)
                                                         && !made_progress {
-                                                        player_sleep_ns(PLAYER_DEMUX_PAUSED_SLICE_NS)
+                                                        player_sleep_ns(PLAYER_DEMUX_BACKPRESSURE_SLICE_NS)
                                                     }
                                                 }
                                                 running = false
@@ -625,5 +630,6 @@ priv fn player_demux_worker(
     })
     player_release_optional_queue(move video_pkt_q)
     player_release_optional_queue(move audio_pkt_q)
+    player_demux_wake_release_opt(move demux_wake)
     std.sync.Shared.release_mutex<PlayerShared>(move shared)
 }

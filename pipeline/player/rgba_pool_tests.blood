@@ -1,0 +1,319 @@
+namespace bobine.pipeline
+
+priv fn player_rgba_pool_len_for_test(pool: PlayerRgbaPool) -> u64 {
+    std.sync.Shared.with_mutex<PlayerRgbaPoolInner, u64>(
+        pool.state,
+        |mut inner: PlayerRgbaPoolInner| -> u64 { inner.buffers.len() },
+    )
+}
+
+test "rgba pool reuses buffers, enforces cap, trims on set_cap, and drops mismatches" {
+    let pool = player_rgba_pool_new(2u64)
+    defer player_rgba_pool_release(move pool)
+
+    let a = player_rgba_pool_acquire(pool, 64u64)
+    a[0] = 42u8
+    let b = player_rgba_pool_acquire(pool, 64u64)
+    b[0] = 77u8
+    let c = player_rgba_pool_acquire(pool, 64u64)
+    c[0] = 99u8
+
+    player_rgba_pool_recycle(pool, move a, 64u64)
+    player_rgba_pool_recycle(pool, move b, 64u64)
+    player_rgba_pool_recycle(pool, move c, 64u64)
+    assert player_rgba_pool_len_for_test(pool) == 2u64
+
+    let reused = player_rgba_pool_acquire(pool, 64u64)
+    assert reused[0] == 77u8
+    assert player_rgba_pool_len_for_test(pool) == 1u64
+
+    player_rgba_pool_recycle(pool, move reused, 64u64)
+    assert player_rgba_pool_len_for_test(pool) == 2u64
+
+    // Shrinking cap trims excess buffers immediately; zero cap drops recycled buffers.
+    player_rgba_pool_set_cap(pool, 1u64)
+    assert player_rgba_pool_len_for_test(pool) == 1u64
+    player_rgba_pool_set_cap(pool, 0u64)
+    assert player_rgba_pool_len_for_test(pool) == 0u64
+    let d = player_rgba_pool_acquire(pool, 64u64)
+    player_rgba_pool_recycle(pool, move d, 64u64)
+    assert player_rgba_pool_len_for_test(pool) == 0u64
+
+    // Mismatched-size buffers are dropped when acquiring a new size.
+    player_rgba_pool_set_cap(pool, 2u64)
+    let small = Vec.filled(32u64, 5u8)
+    player_rgba_pool_recycle(pool, move small, 32u64)
+    assert player_rgba_pool_len_for_test(pool) == 1u64
+    let fresh = player_rgba_pool_acquire(pool, 64u64)
+    assert fresh.len() == 64u64 && fresh[0] == 0u8
+    assert player_rgba_pool_len_for_test(pool) == 0u64
+
+    player_rgba_pool_recycle(pool, move fresh, 64u64)
+    player_rgba_pool_clear(pool)
+    assert player_rgba_pool_len_for_test(pool) == 0u64
+}
+
+test "video buffer budget includes rgba pool inside the 256 MiB ceiling" {
+    let cases = [
+        (320u64, 180u64, false, false),
+        (1920u64, 1080u64, false, false),
+        (3840u64, 2160u64, false, false),
+        (3840u64, 2160u64, true, false),
+        (3840u64, 2160u64, false, true),
+        (3840u64, 2160u64, true, true),
+        (4096u64, 2160u64, false, false),
+        (4096u64, 2160u64, false, true),
+        (4096u64, 2400u64, false, false),
+        (4096u64, 4096u64, false, false),
+        (4096u64, 4096u64, true, false),
+    ]
+    for case in cases {
+        let (w, h, rotated, is_ffv1) = case
+        let rgba_bytes = w * h * 4u64
+        let yuv_bytes = player_yuv420p_bytes(w, h) ?? 0u64
+        let extra_ffv1 = if is_ffv1 { yuv_bytes } else { 0u64 }
+        assert match player_video_buffer_budget(w, h, rotated, is_ffv1) {
+            .Some((pic_q, pic_bytes, pool_cap)) =>
+                pic_q >= 1u64
+                && pool_cap >= pic_q - 1u64
+                && pic_bytes == pic_q * rgba_bytes
+                && player_test_picture_memory(w, h, rotated, pic_bytes + pool_cap * rgba_bytes) + extra_ffv1
+                    <= PLAYER_MAX_VIDEO_MEMORY_BYTES
+            .None => false
+        }
+    }
+    assert player_video_buffer_budget(3840u64, 2160u64, false, false) is .Some((2u64, _, 1u64))
+    assert player_video_buffer_budget(3840u64, 2160u64, true, false) is .Some((1u64, _, 1u64))
+    assert player_video_buffer_budget(3840u64, 2160u64, false, true) is .Some((1u64, _, 1u64))
+    assert player_video_buffer_budget(4096u64, 2160u64, false, false) is .Some((2u64, _, 2u64))
+    assert player_video_buffer_budget(4096u64, 2160u64, false, true) is .Some((2u64, _, 2u64))
+    assert player_video_buffer_budget(4096u64, 2400u64, false, false) is .Some((2u64, _, 2u64))
+    assert player_video_buffer_budget(4096u64, 4096u64, false, false) is .Some((1u64, _, 0u64))
+}
+
+@timeout(ms: 5000)
+test "paused stepping wakes blocked audio packet queue sender immediately" {
+    provide { std.tasks.PoolTasks } {
+        let q = BoundedQueue.new<PlayerPacket>(1u64, 1024u64, 1024u64)?
+        let bridge = std.sync.Shared.new_mutex<PlayerShared>(PlayerShared {})
+        let first = PlayerPacket.Packet {
+            generation: 1u64
+            pts_ns: .Some(0i64)
+            duration_ns: .None
+            discard_padding_ns: 0i64
+            keyframe: true
+            invisible: false
+            data: [1u8]
+        }
+        assert q.try_send(move first, 1u64).is_ok()
+        let q_opt: Option<BoundedQueue<PlayerPacket>> = .Some(q)
+
+        let elapsed_ns: u64 = 0u64
+        scope {
+            let sender = fork {
+                let local_q: Option<BoundedQueue<PlayerPacket>> = player_share_optional_queue(q_opt);
+                let local_bridge = bridge.share();
+                let second = PlayerPacket.Packet {
+                    generation: 1u64
+                    pts_ns: .Some(1i64)
+                    duration_ns: .None
+                    discard_padding_ns: 0i64
+                    keyframe: false
+                    invisible: false
+                    data: [2u8]
+                };
+                let t0 = std.perf.now_ns();
+                let res = send_player_audio_packet(local_q, move second, 1u64, local_bridge);
+                assert res.is_ok();
+                let dt = std.u64.saturating_sub(std.perf.now_ns(), t0);
+                player_release_optional_queue(move local_q);
+                std.sync.Shared.release_mutex<PlayerShared>(move local_bridge);
+                dt
+            }
+            player_sleep_ns(10_000_000u64)
+            player_bridge_set_paused_stepping(bridge, true, q_opt)
+            elapsed_ns = match sender.join() {
+                .Ok(dt) => dt
+                .Err(_) => std.u64.MAX
+            }
+        }
+        player_release_optional_queue(move q_opt)
+        std.sync.Shared.release_mutex<PlayerShared>(move bridge)
+        assert elapsed_ns < 60_000_000u64
+    }
+}
+
+@timeout(ms: 5000)
+test "audio cmd wake breaks paused audio worker immediately for speed change and silent fallback" {
+    let wake = bobine.audio.FakeWakeState.new()
+    let wake_output = wake.share()
+    provide {
+        std.tasks.PoolTasks,
+        ui.WindowHost,
+        std.sys.HostTelemetry.Live,
+        bobine.audio.AudioOutput.Fake(move wake_output),
+        bobine.audio.AudioWake.Fake(move wake),
+        bobine.codec.AudioDecoder.Pcm,
+    } {
+        bobine.audio.FakeAudio.set_realtime_pacing(false)
+        let runner = ui.app.Runner.open_headless<PlayerWinId, PlayerMsg>(.Scale1x)
+        defer runner.close()
+
+        let audio_q = BoundedQueue.new<PlayerPacket>(4u64, 1024u64, 1024u64)?
+        let cmd_ch = std.sync.Channel.new<PlayerAudioCmd>(16u64)
+        let reply_ch = std.sync.Channel.new<PlayerAudioReply>(16u64)
+        assert audio_q.try_send(PlayerPacket.Eof { generation: 1u64 }, 0u64).is_ok()
+        let audio_q_opt: Option<BoundedQueue<PlayerPacket>> = .Some(audio_q)
+        let bridge = std.sync.Shared.new_mutex<PlayerShared>(PlayerShared {})
+        let pcm_extra: Vec<u8> = [0u8, 16u8, 2u8, 0u8, 0x80u8, 0xBBu8, 0u8, 0u8, 4u8, 0u8, 0u8, 0u8]
+
+        let state = PlayerState {
+            session: bobine.playback.PlaybackSession.new()
+            clock: player_make_media_clock(0i64, 0u64, 48_000u32, .AudioMaster)
+            has_video: true
+            has_audio: true
+            speed_milli: 1000u32
+        }
+        state.session.generation = 1u64
+        state.session.state = .Paused
+
+        let speed_wait_ns: u64 = std.u64.MAX
+        let stop_wait_ns: u64 = std.u64.MAX
+        scope {
+            let worker = fork {
+                let local_q: Option<BoundedQueue<PlayerPacket>> = player_share_optional_queue(audio_q_opt);
+                let local_bridge = bridge.share();
+                player_audio_worker_inner(
+                    move local_q,
+                    "fake",
+                    1u64,
+                    0i64,
+                    true,
+                    .Pcm { bits_per_sample: 16u16, is_float: false },
+                    2u32,
+                    .None,
+                    0u64,
+                    .None,
+                    1u64,
+                    pcm_extra.clone(),
+                    "",
+                    cmd_ch,
+                    reply_ch,
+                    move local_bridge,
+                )
+            }
+            // Wait until EOF finishes preroll so the worker parks in its 200 ms paused recv_timeout.
+            assert reply_ch.recv_timeout(1_000_000_000u64) is .Ok(.Opened { .. })
+            let ready_deadline: u64 = std.u64.saturating_add(std.perf.now_ns(), 1_000_000_000u64)
+            while !player_bridge_snapshot(bridge).start_anchor_known
+                && std.perf.now_ns() < ready_deadline {
+                player_sleep_ns(1_000_000u64)
+            }
+            assert player_bridge_snapshot(bridge).start_anchor_known
+            player_sleep_ns(15_000_000u64)
+
+            // Production speed change while paused must wake and apply immediately.
+            state.pending_speed_milli = .Some(1500u32)
+            let t0: u64 = std.perf.now_ns()
+            let _ = player_process_pending_actions(runner, mut state, bridge, cmd_ch, audio_q_opt)
+            let speed_deadline: u64 = std.u64.saturating_add(t0, 300_000_000u64)
+            while player_bridge_snapshot(bridge).speed_applied_seq < 1u64
+                && std.perf.now_ns() < speed_deadline {
+                player_sleep_ns(1_000_000u64)
+            }
+            speed_wait_ns = std.u64.saturating_sub(std.perf.now_ns(), t0)
+            assert player_bridge_snapshot(bridge).speed_applied_seq >= 1u64
+
+            // Back-to-back Pause + immediate speed request exercises the drain-loop .Wake window.
+            let _ = cmd_ch.try_send(.Pause { seq: 1u64 })
+            assert reply_ch.recv_timeout(1_000_000_000u64) is .Ok(.Paused { seq: 1u64, .. })
+            state.pending_speed_milli = .Some(1250u32)
+            let t_b2b: u64 = std.perf.now_ns()
+            let _ = player_process_pending_actions(runner, mut state, bridge, cmd_ch, audio_q_opt)
+            let b2b_deadline: u64 = std.u64.saturating_add(t_b2b, 300_000_000u64)
+            while player_bridge_snapshot(bridge).speed_applied_seq < 2u64
+                && std.perf.now_ns() < b2b_deadline {
+                player_sleep_ns(1_000_000u64)
+            }
+            assert std.u64.saturating_sub(std.perf.now_ns(), t_b2b) < 80_000_000u64
+            assert player_bridge_snapshot(bridge).speed_applied_seq >= 2u64
+
+            player_sleep_ns(15_000_000u64)
+
+            // Production pause-failure fallback must wake and stop the paused worker immediately.
+            let t1: u64 = std.perf.now_ns()
+            let _ = player_handle_pause_failure(runner, mut state, bridge, cmd_ch, audio_q_opt)
+            let _ = worker.join()
+            stop_wait_ns = std.u64.saturating_sub(std.perf.now_ns(), t1)
+        }
+        let final_snap = player_bridge_snapshot(bridge)
+        assert final_snap.audio_stop
+        assert final_snap.audio_done
+        assert state.session.audio_silent_fallback
+        assert speed_wait_ns < 80_000_000u64
+        assert stop_wait_ns < 80_000_000u64
+
+        std.sync.Channel.close(cmd_ch)
+        std.sync.Channel.release<PlayerAudioCmd>(move cmd_ch)
+        std.sync.Channel.close(reply_ch)
+        std.sync.Channel.release<PlayerAudioReply>(move reply_ch)
+        player_release_optional_queue(move audio_q_opt)
+        std.sync.Shared.release_mutex<PlayerShared>(move bridge)
+    }
+}
+
+@timeout(ms: 5000)
+test "demux wake unblocks paused demuxer immediately on unpause and stop" {
+    provide { std.tasks.PoolTasks } {
+        let bridge = std.sync.Shared.new_mutex<PlayerShared>(PlayerShared { demux_paused: true })
+        let wake = player_demux_wake_new()
+        let wake_opt: Option<PlayerDemuxWake> = .Some(player_demux_wake_share(wake))
+
+        let unpause_ns: u64 = 0u64
+        scope {
+            let waiter = fork {
+                let local_bridge = bridge.share();
+                let local_wake: Option<PlayerDemuxWake> = .Some(player_demux_wake_share(wake));
+                let t0 = std.perf.now_ns();
+                player_demux_wake_wait_paused(local_bridge, local_wake, PLAYER_DEMUX_PAUSED_SLICE_NS);
+                let dt = std.u64.saturating_sub(std.perf.now_ns(), t0);
+                player_demux_wake_release_opt(move local_wake);
+                std.sync.Shared.release_mutex<PlayerShared>(move local_bridge);
+                dt
+            }
+            player_sleep_ns(10_000_000u64)
+            player_bridge_set_demux_paused(bridge, false, wake_opt)
+            unpause_ns = match waiter.join() {
+                .Ok(dt) => dt
+                .Err(_) => std.u64.MAX
+            }
+        }
+        assert unpause_ns < 35_000_000u64
+
+        player_bridge_set_demux_paused(bridge, true, wake_opt)
+        let stop_ns: u64 = 0u64
+        scope {
+            let waiter = fork {
+                let local_bridge = bridge.share();
+                let local_wake: Option<PlayerDemuxWake> = .Some(player_demux_wake_share(wake));
+                let t0 = std.perf.now_ns();
+                player_demux_wake_wait_paused(local_bridge, local_wake, PLAYER_DEMUX_PAUSED_SLICE_NS);
+                let dt = std.u64.saturating_sub(std.perf.now_ns(), t0);
+                player_demux_wake_release_opt(move local_wake);
+                std.sync.Shared.release_mutex<PlayerShared>(move local_bridge);
+                dt
+            }
+            player_sleep_ns(10_000_000u64)
+            player_bridge_set_stop(bridge, true, wake_opt)
+            stop_ns = match waiter.join() {
+                .Ok(dt) => dt
+                .Err(_) => std.u64.MAX
+            }
+        }
+        assert stop_ns < 35_000_000u64
+
+        player_demux_wake_release_opt(move wake_opt)
+        player_demux_wake_release(move wake)
+        std.sync.Shared.release_mutex<PlayerShared>(move bridge)
+    }
+}

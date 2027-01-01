@@ -109,9 +109,10 @@ point.
 
 - `fit.blood` and `pattern.blood`: zero-allocation aspect-ratio fit (SAR and
   rotation) and RGBA8 diagnostic test patterns.
-- `video/{ffv1,yuv,rotate}.blood`: FFV1 v3 4:2:0 encode/decode wrappers, Q16
-  scalar reference and `f32x8` SIMD BT.601/BT.709 YUV420p-to-RGBA8 converters,
-  and upright 0/90/180/270-degree RGBA8 rotation; see decision `0003`.
+- `video/{ffv1,yuv,nv12,rotate}.blood`: FFV1 v3 4:2:0 encode/decode wrappers,
+  Q16 scalar reference and AVX2 `u8x16`/`i16x16`/`f32x8`/`i32x8` SIMD
+  BT.601/BT.709 YUV420p-to-RGBA8 and NV12-to-RGBA8 converters, and upright
+  0/90/180/270-degree RGBA8 rotation; see decisions `0003` and `0021`.
 - `audio/{output,alsa,volume}.blood` and `audio/alsa/audio_alsa.{c,h}`:
   `AudioOutput` service, deterministic and real-time-paced fake output layers,
   narrow ALSA C23 shim with `eventfd` wait cancellation, squared-percent volume
@@ -465,13 +466,15 @@ never runs a storage query during playback. See
 - `mpris/`: minimal `libdbus-1` `dlopen` adapter (`MprisDbusRaw`), redacted
   snapshot builder (`MprisPrivacy`), and `MprisBackend` service (`Dbus`, `Fake`,
   `Null`) for Linux MPRIS2 media keys and playback status.
-- `pipeline/player/extras_wire.blood`, `inspector.blood`, `inspector_view.blood`,
-  `screenshot_dialog_view.blood`: runtime wiring for compact music mode, cover
-  art lifecycle, reusable displayed-frame capture, backward frame stepping,
-  live pipeline inspector HUD, and MPRIS2 command dispatch.
+- `pipeline/player/extras_wire.blood`, `rgba_pool.blood`, `demux_wake.blood`,
+  `inspector.blood`, `inspector_view.blood`, `screenshot_dialog_view.blood`:
+  runtime wiring for compact music mode, cover art lifecycle, bounded RGBA8
+  buffer recycling with zero-copy displayed-frame swap (budgeted inside the
+  256 MiB video memory ceiling), wake-backed paused demux/audio waits, backward
+  frame stepping, live pipeline inspector HUD, and MPRIS2 command dispatch.
 - `pipeline/player/player_fault_privacy_tests.blood`,
   `player_compat_matrix_tests.blood`, `player_compat_recovery_tests.blood`,
-  `player_first_evening_tests.blood`,
+  `player_first_evening_tests.blood`, `rgba_pool_tests.blood`,
   `player_inspector_step_tests.blood`, `screenshot_toast_tests.blood`,
   `player_stress_tests.blood`, `player_stress_suspend_tests.blood`, and
   `player_stress_cycles_tests.blood`:
@@ -479,14 +482,15 @@ never runs a storage query during playback. See
   `.tmp`/`.blood-tmp-` cleanup checks, deleted queue items, mismatched file
   identity, persistent SQLite write failures), compatibility matrix recovery
   and non-UTF-8 privacy checks, end-to-end "first evening" acceptance flow,
-  write-audited `--private` runs,
+  RGBA8 pool/memory-ceiling and paused wakeup checks, write-audited `--private`
+  runs,
   MPRIS2 metadata/redaction/bounds/sync, deferred cover art upload, VFR backward
   frame stepping, PNG screenshot round-trips, saved-toast trigger/expiry/escape
   paths, inspector snapshot tests, suspend/resume monotonic jump, `player_step`
   rebase/telemetry, ALSA `-ENOSYS` re-prepare, and timeout-retry/cancel tests,
   display-scale/extreme-resize layout checks, repeated mid-playback headphone
   unplug/recovery cycles, and 100 full-session open/close plus rapid
-  replacement cycles (1,531 total tests passing with FFmpeg enabled).
+  replacement cycles (1,536 total tests passing with FFmpeg enabled).
 
 ## Diagnostic commands
 

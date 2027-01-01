@@ -1,0 +1,108 @@
+namespace bobine.pipeline
+
+priv struct PlayerDemuxWakeInner {
+    seq: u64 = 0u64
+    flag: std.sync.Shared<std.sync.WaitFlag>
+}
+
+priv struct PlayerDemuxWake {
+    state: std.sync.Shared<std.sync.Mutex<PlayerDemuxWakeInner>>
+}
+
+priv fn player_demux_wake_new() -> PlayerDemuxWake {
+    let inner = PlayerDemuxWakeInner {
+        seq: 0u64
+        flag: std.sync.Shared.new<std.sync.WaitFlag>(std.sync.WaitFlag.new())
+    }
+    PlayerDemuxWake {
+        state: std.sync.Shared.new_mutex<PlayerDemuxWakeInner>(inner)
+    }
+}
+
+priv fn player_demux_wake_share(wake: PlayerDemuxWake) -> PlayerDemuxWake {
+    PlayerDemuxWake { state: wake.state.share() }
+}
+
+priv fn player_demux_wake_share_opt(wake_opt: Option<PlayerDemuxWake>) -> Option<PlayerDemuxWake> {
+    match wake_opt {
+        .Some(wake) => .Some(player_demux_wake_share(wake))
+        .None => .None
+    }
+}
+
+priv fn player_demux_wake_release(move wake: PlayerDemuxWake) {
+    let PlayerDemuxWake { state } = move wake
+    std.sync.Shared.release_mutex_with<PlayerDemuxWakeInner>(
+        move state,
+        |move inner: PlayerDemuxWakeInner| {
+            let PlayerDemuxWakeInner { flag, .. } = move inner
+            std.sync.Shared.release<std.sync.WaitFlag>(move flag)
+        },
+    )
+}
+
+priv fn player_demux_wake_release_opt(move wake_opt: Option<PlayerDemuxWake>) {
+    match move wake_opt {
+        .Some(wake) => player_demux_wake_release(move wake)
+        .None => ()
+    }
+}
+
+// Swap the WaitFlag under its own mutex and notify outside so lock order never nests with PlayerShared.
+priv fn player_demux_wake_notify(wake_opt: Option<PlayerDemuxWake>) {
+    let .Some(wake) = wake_opt else { return }
+    let old_flag: std.sync.Shared<std.sync.WaitFlag> = std.sync.Shared.with_mutex<
+        PlayerDemuxWakeInner,
+        std.sync.Shared<std.sync.WaitFlag>,
+    >(
+        wake.state,
+        |mut inner: PlayerDemuxWakeInner| -> std.sync.Shared<std.sync.WaitFlag> {
+            inner.seq += 1u64
+            let next_flag = std.sync.Shared.new<std.sync.WaitFlag>(std.sync.WaitFlag.new())
+            std.mem.replace(mut inner.flag, move next_flag)
+        },
+    )
+    old_flag.with { f => f.notify_all() }
+    std.sync.Shared.release<std.sync.WaitFlag>(move old_flag)
+}
+
+// Re-checks seq after checking PlayerShared so an unpause between the two locks cannot miss a wakeup.
+priv fn player_demux_wake_wait_paused(
+    bridge: std.sync.Shared<std.sync.Mutex<PlayerShared>>,
+    wake_opt: Option<PlayerDemuxWake>,
+    timeout_ns: u64,
+) needs { std.tasks.Tasks } {
+    let .Some(wake) = wake_opt else {
+        player_sleep_ns(timeout_ns)
+        return
+    }
+    let (seen_seq, flag) = std.sync.Shared.with_mutex<
+        PlayerDemuxWakeInner,
+        (u64, std.sync.Shared<std.sync.WaitFlag>),
+    >(
+        wake.state,
+        |mut inner: PlayerDemuxWakeInner| -> (u64, std.sync.Shared<std.sync.WaitFlag>) {
+            (inner.seq, inner.flag.share())
+        },
+    )
+    let still_paused: bool = std.sync.Shared.with_mutex<PlayerShared, bool>(
+        bridge,
+        |mut b: PlayerShared| -> bool {
+            b.demux_paused && !b.want_stop
+        },
+    )
+    if !still_paused {
+        std.sync.Shared.release<std.sync.WaitFlag>(move flag)
+        return
+    }
+    let seq_matches: bool = std.sync.Shared.with_mutex<PlayerDemuxWakeInner, bool>(
+        wake.state,
+        |mut inner: PlayerDemuxWakeInner| -> bool {
+            inner.seq == seen_seq
+        },
+    )
+    if seq_matches {
+        let _ = flag.with { f => f.wait_timeout(timeout_ns) }
+    }
+    std.sync.Shared.release<std.sync.WaitFlag>(move flag)
+}

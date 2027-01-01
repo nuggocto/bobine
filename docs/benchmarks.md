@@ -16,7 +16,7 @@ instrumented allocation profile.
 
 | Field | Value |
 | --- | --- |
-| Commit / branch | `528fb4880a318b08ecfe3e9f7cac8767e80cfcb2` on `doris` (with updated `scripts/bench-bobine.sh` VLC harness) |
+| Commit / branch | `6ed81ebd0ba1a8957c49aa7d3d8fd6d8f635dc21` on `fiona` (pure-Blood AVX2 SIMD YUV/NV12, RGBA8 recycle pool, zero-copy `last_frame_rgba` swap, and event-driven paused wakeups) |
 | Build flags | `blood build --opt 3 --lto thin` |
 | Kernel | `Linux 7.3.10-arch1-1 x86_64 GNU/Linux` |
 | Blood | `blood 0.0.30 (#b47e811c, store vintage #0a10e4f8)` |
@@ -40,14 +40,14 @@ instrumented allocation profile.
 
 | Artifact | Bytes | MiB | Target | Status |
 | --- | ---: | ---: | --- | --- |
-| Release binary (`bobine`) | 13,210,352 | 12.60 | < 10 MiB (binary + assets) | Miss (+2.60 MiB) |
+| Release binary (`bobine`) | 13,234,480 | 12.62 | < 10 MiB (binary + assets) | Miss (+2.62 MiB) |
 | `assets/` | 0 | 0.00 | (no `assets/` directory) | — |
-| Compressed archive (`tar.gz -9`, binary + `LICENSE`) | 5,841,474 | 5.57 | Reported | — |
+| Compressed archive (`tar.gz -9`, binary + `LICENSE`) | 5,851,854 | 5.58 | Reported | — |
 | LGPL FFmpeg runtime libraries (`libavcodec` + `libavutil`) | 6,003,792 | 5.73 | Reported | — |
-| Clean install directory (binary + `LICENSE` + LGPL libs) | 19,225,589 | 18.33 | Reported | — |
+| Clean install directory (binary + `LICENSE` + LGPL libs) | 19,249,717 | 18.36 | Reported | — |
 
-The release binary misses the 10 MiB target (down 583 KiB / 596,536 B from
-`13.17 MiB` on Blood `0.0.28`). `blood profile` reports `text 11.1 MiB` and
+The release binary misses the 10 MiB target (down 559 KiB / 572,408 B from
+`13.17 MiB` on Blood `0.0.28`). `blood profile` reports `text 11.2 MiB` and
 `stripped 11.9 MiB`. The binary bundles `pkg/ui`, `wgpu` bindings, `bsqlite`,
 `pkg/image`, pure-Blood codecs, and the Blood runtime.
 
@@ -70,11 +70,11 @@ host (`profile: perf not found`).
 
 | Metric | Latest run |
 | --- | ---: |
-| Wall time (instrumented) | 10,109.30 ms |
-| Total heap allocations | 16.3K |
-| Total allocated bytes | 98.3 MiB (6,329.5 B/alloc) |
-| `buffer_copies` | 502 |
-| Regime / IPC | `MIXED` / 1.95 |
+| Wall time (instrumented) | 10,109.11 ms |
+| Total heap allocations | 15.8K |
+| Total allocated bytes | 33.6 MiB (2,224.9 B/alloc) |
+| `buffer_copies` | 500 |
+| Regime / IPC | `MIXED` / 1.92 |
 | Peak live heap | 7.1 MiB |
 | Live heap at exit (`--heap-live`) | 0 allocs / 0 B |
 | Retained slab at exit | 6.0 MiB mapped (16.0 KiB kept) |
@@ -82,13 +82,15 @@ host (`profile: perf not found`).
 
 Top allocation sites in the latest run:
 
-1. `65.9 MiB` (`300x`): `player_video_push_picture_with_duration`
-   (`pipeline/player/video_worker.blood:86`), one `Vec.filled(w*h*4, 0u8)` per
-   decoded frame (`320x180x4 = 230,400 B * 300`). Recycling requires a return
-   queue across threads because `pic_q` transfers ownership to the UI thread.
-2. `22.1 MiB` (`1,892x`): `ui.Window.poll_window` (inside `pkg/ui`).
-3. `2.2 MiB` (`550x`): `std.sys.telemetry_read_small` via
+1. `22.5 MiB` (`1,921x`): `ui.Window.poll_window` (inside `pkg/ui`).
+2. `2.2 MiB` (`550x`): `std.sys.telemetry_read_small` via
    `player_telemetry_accumulate`.
+3. `1.3 MiB` (`6x`): `player_rgba_pool_acquire`
+   (`pipeline/player/rgba_pool.blood:100`), down 98.0% from `65.9 MiB` (`300x`)
+   before adding the bounded `PlayerRgbaPool` recycle pool and zero-copy
+   `last_frame_rgba` swap (total session allocations fell 65.8% from `98.3 MiB`
+   to `33.6 MiB`, and `player_record_recent_video_pts` now shifts in place with
+   zero allocations).
 
 ### Historical before/after telemetry polling fix
 
@@ -114,8 +116,8 @@ Current run via `blood test playback/study_perf_tests.blood --release --show-out
 
 | Path | Samples | Min | Median | Worst | Total / avg allocs | Total / avg bytes | Copies | Target |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
-| `study_filter_cues_into` | 21 | 95 us | 109 us | 162 us | 12 / 21 (0.57) | 864 / 21 (41.1 B) | 0 | < 20 ms |
-| `study_filter_cues_needle_into` (warmed) | 21 | 95 us | 111 us | 175 us | 0 / 21 (0.00) | 0 / 21 (0.0 B) | 0 | < 20 ms |
+| `study_filter_cues_into` | 21 | 96 us | 116 us | 209 us | 12 / 21 (0.57) | 864 / 21 (41.1 B) | 0 | < 20 ms |
+| `study_filter_cues_needle_into` (warmed) | 21 | 110 us | 135 us | 225 us | 0 / 21 (0.00) | 0 / 21 (0.0 B) | 0 | < 20 ms |
 
 Historical pre-optimization reference numbers (measured once before
 precomputing `lower_texts`, not re-run by `scripts/bench-bobine.sh`):
@@ -154,18 +156,18 @@ unsupported codec). Process exit times are reported separately.
 
 | Path | Decoder reported | Samples | Min | Median | Worst | Notes |
 | --- | --- | ---: | ---: | ---: | ---: | --- |
-| Bobine `--hwdec off` (`first_frame_us`) | `software (yuv420p)` | 10 | 90.22 ms | 103.38 ms | 109.06 ms | Pass (< 300 ms, post-draw) |
-| Bobine `--hwdec off` (process exit) | `software (yuv420p)` | 10 | 1,599.12 ms | 1,612.85 ms | 1,621.97 ms | `--duration-ms 1500` |
-| mpv `--hwdec=no` (first frame) | `no` | 10 | 78.96 ms | 92.19 ms | 121.84 ms | Time to `--term-playing-msg` |
-| mpv `--hwdec=no` (process exit) | `no` | 10 | 544.72 ms | 560.52 ms | 583.87 ms | Separate from first frame |
-| VLC `--avcodec-hw=none` (first frame) | `software` (`avcodec`) | 10 | 38.67 ms | 51.63 ms | 73.57 ms | Time to `Received first picture` (`--vout=dummy`) |
-| VLC `--avcodec-hw=none` (process exit) | `software` (`avcodec`) | 10 | 1,168.08 ms | 1,185.17 ms | 1,217.25 ms | `--run-time=1 --play-and-exit` |
-| Bobine `--hwdec auto` (`first_frame_us`) | `vaapi (nv12)` | 10 | 138.57 ms | 154.03 ms | 193.17 ms | Pass (< 300 ms, post-draw) |
-| Bobine `--hwdec auto` (process exit) | `vaapi (nv12)` | 10 | 1,663.59 ms | 1,685.50 ms | 1,741.06 ms | `--duration-ms 1500` |
-| mpv `--hwdec=vaapi` (first frame) | `vaapi` requested | 10 | 77.53 ms | 90.73 ms | 104.25 ms | `--vo=null` disables VA-API surfaces |
-| mpv `--hwdec=vaapi` (process exit) | `vaapi` requested | 10 | 543.26 ms | 559.26 ms | 570.68 ms | Separate from first frame |
-| VLC `--avcodec-hw=vaapi` (first frame) | `vaapi` (Intel iHD) | 10 | 88.66 ms | 112.56 ms | 129.85 ms | Active VA-API decode (`--vout=dummy`) |
-| VLC `--avcodec-hw=vaapi` (process exit) | `vaapi` (Intel iHD) | 10 | 1,240.52 ms | 1,276.84 ms | 1,293.96 ms | `--run-time=1 --play-and-exit` |
+| Bobine `--hwdec off` (`first_frame_us`) | `software (yuv420p)` | 10 | 85.05 ms | 107.76 ms | 122.79 ms | Pass (< 300 ms, post-draw) |
+| Bobine `--hwdec off` (process exit) | `software (yuv420p)` | 10 | 1,601.38 ms | 1,623.83 ms | 1,644.21 ms | `--duration-ms 1500` |
+| mpv `--hwdec=no` (first frame) | `no` | 10 | 75.36 ms | 100.74 ms | 113.88 ms | Time to `--term-playing-msg` |
+| mpv `--hwdec=no` (process exit) | `no` | 10 | 530.81 ms | 566.04 ms | 582.85 ms | Separate from first frame |
+| VLC `--avcodec-hw=none` (first frame) | `software` (`avcodec`) | 10 | 38.18 ms | 51.61 ms | 65.47 ms | Time to `Received first picture` (`--vout=dummy`) |
+| VLC `--avcodec-hw=none` (process exit) | `software` (`avcodec`) | 10 | 1,171.04 ms | 1,190.50 ms | 1,199.29 ms | `--run-time=1 --play-and-exit` |
+| Bobine `--hwdec auto` (`first_frame_us`) | `vaapi (nv12)` | 10 | 146.27 ms | 158.10 ms | 195.68 ms | Pass (< 300 ms, post-draw) |
+| Bobine `--hwdec auto` (process exit) | `vaapi (nv12)` | 10 | 1,697.74 ms | 1,702.51 ms | 1,745.11 ms | `--duration-ms 1500` |
+| mpv `--hwdec=vaapi` (first frame) | `vaapi` requested | 10 | 79.17 ms | 85.24 ms | 122.44 ms | `--vo=null` disables VA-API surfaces |
+| mpv `--hwdec=vaapi` (process exit) | `vaapi` requested | 10 | 545.55 ms | 550.07 ms | 591.32 ms | Separate from first frame |
+| VLC `--avcodec-hw=vaapi` (first frame) | `vaapi` (Intel iHD) | 10 | 97.31 ms | 111.85 ms | 128.17 ms | Active VA-API decode (`--vout=dummy`) |
+| VLC `--avcodec-hw=vaapi` (process exit) | `vaapi` (Intel iHD) | 10 | 1,259.67 ms | 1,276.46 ms | 1,296.96 ms | `--run-time=1 --play-and-exit` |
 
 Cold launch (< 1 s target) was not measured because unprivileged `drop_caches`
 is unavailable.
@@ -190,15 +192,15 @@ until `Decoder wait done`. Children were always terminated and reaped in
 
 | Path | Decoder reported | Samples | Min | Median | Worst | Target (< 250 ms) |
 | --- | --- | ---: | ---: | ---: | ---: | --- |
-| Bobine `--hwdec off` (`seek_complete_us`) | `software (yuv420p)` | 10 | 65.97 ms | 75.12 ms | 84.72 ms | Pass (`10/10`, `seek_frame_pts_ns=5450000000`) |
-| Bobine `--hwdec auto` (`seek_complete_us`) | `vaapi (nv12)` | 10 | 231.84 ms | 264.35 ms | 316.31 ms | **Miss** (`10/10`, `seek_frame_pts_ns=5450000000`) |
-| mpv `--hwdec=no` IPC seek (`5.45 s`) | `hwdec-current=no` | 10 | 39.02 ms | 44.63 ms | 52.96 ms | Reference |
-| mpv `--hwdec=vaapi` IPC seek (`5.45 s`) | `hwdec-current=no` | 10 | 32.84 ms | 44.28 ms | 55.21 ms | Reference (`--vo=null` fell back to SW) |
-| VLC `--avcodec-hw=none` `oldrc` seek (`5 s`) | `software` (`avcodec`) | 10 | 41.33 ms | 62.05 ms | 63.71 ms | Reference (integer keyframe seek) |
-| VLC `--avcodec-hw=vaapi` `oldrc` seek (`5 s`) | `vaapi` (Intel iHD) | 10 | 57.77 ms | 58.45 ms | 75.45 ms | Reference (integer keyframe seek, active VA-API) |
+| Bobine `--hwdec off` (`seek_complete_us`) | `software (yuv420p)` | 10 | 67.52 ms | 80.71 ms | 87.67 ms | Pass (`10/10`, `seek_frame_pts_ns=5450000000`) |
+| Bobine `--hwdec auto` (`seek_complete_us`) | `vaapi (nv12)` | 10 | 234.40 ms | 278.34 ms | 329.00 ms | **Miss** (`10/10`, `seek_frame_pts_ns=5450000000`) |
+| mpv `--hwdec=no` IPC seek (`5.45 s`) | `hwdec-current=no` | 10 | 38.62 ms | 43.19 ms | 46.32 ms | Reference |
+| mpv `--hwdec=vaapi` IPC seek (`5.45 s`) | `hwdec-current=no` | 10 | 19.08 ms | 40.79 ms | 49.82 ms | Reference (`--vo=null` fell back to SW) |
+| VLC `--avcodec-hw=none` `oldrc` seek (`5 s`) | `software` (`avcodec`) | 10 | 49.03 ms | 61.69 ms | 96.15 ms | Reference (integer keyframe seek) |
+| VLC `--avcodec-hw=vaapi` `oldrc` seek (`5 s`) | `vaapi` (Intel iHD) | 10 | 57.88 ms | 58.24 ms | 59.07 ms | Reference (integer keyframe seek, active VA-API) |
 
-Software warm seek passes at 75.12 ms median (post-draw), and every run landed
-at `5450000000` ns (`5.450 s`). Opt-in VA-API readback takes 264.35 ms median
+Software warm seek passes at 80.71 ms median (post-draw), and every run landed
+at `5450000000` ns (`5.450 s`). Opt-in VA-API readback takes 278.34 ms median
 on seek (re-opening/mapping VA surfaces and copying frames back to CPU memory),
 missing the 250 ms target.
 
@@ -212,9 +214,9 @@ visible paused bar rather than hidden controls.
 
 | Player | Decoder | CPU seconds | Wall seconds | CPU (% of 1 core) | Peak RSS (`VmHWM`) | Target | Status |
 | --- | --- | ---: | ---: | ---: | ---: | --- | --- |
-| Bobine (`--headless --private`) | `software (yuv420p)` | 0.280 s | 60.00 s | **0.467%** | 154.43 MiB | < 1% | Pass |
-| mpv (`--vo=null --ao=null`) | `no` | 0.000 s | 60.00 s | 0.000% | 131.30 MiB | Reference | — |
-| VLC (`--vout=dummy --aout=dummy`) | `software` (`avcodec`) | 0.000 s | 60.00 s | 0.000% | 52.94 MiB | Reference | — |
+| Bobine (`--headless --private`) | `software (yuv420p)` | 0.070 s | 60.00 s | **0.117%** | 154.35 MiB | < 1% | Pass |
+| mpv (`--vo=null --ao=null`) | `no` | 0.010 s | 60.00 s | 0.017% | 130.62 MiB | Reference | — |
+| VLC (`--vout=dummy --aout=dummy`) | `software` (`avcodec`) | 0.000 s | 60.00 s | 0.000% | 51.77 MiB | Reference | — |
 
 ## Sustained playback
 
@@ -223,16 +225,20 @@ recording).
 
 | Clip / duration | Decoder path | Decoded / rendered / dropped | Underruns | Sync verdict | Sync med / p95 / max | CPU % | Peak RSS |
 | --- | --- | --- | ---: | --- | --- | ---: | ---: |
-| 1080p60 / 60.12 s | `software (yuv420p)` | 3,604 / 3,600 / 0 (0.00%) | 0 | **within 40 ms** | 2.71 / 4.06 / 5.40 ms | 67.46% | 163.36 MiB |
-| 1080p60 / 60.20 s | `vaapi (nv12)` | 3,604 / 3,600 / 0 (0.00%) | 0 | **over 40 ms** | 2.67 / 43.07 / 123.97 ms | 81.05% | 168.77 MiB |
-| 4K60 / 15.14 s | `software (yuv420p)` | 505 / 504 / 0 (0.00%) | 0 | **over 40 ms** | 2,413.27 / 5,276.75 / 5,595.51 ms | 119.18% | 260.00 MiB |
-| 4K60 / 15.19 s | `vaapi (nv12)` | 341 / 340 / 0 (0.00%) | 0 | **over 40 ms** | 3,794.05 / 8,119.10 / 8,567.20 ms | 84.95% | 248.99 MiB |
+| 1080p60 / 60.15 s | `software (yuv420p)` | 3,604 / 3,600 / 0 (0.00%) | 0 | **within 40 ms** | 2.42 / 3.78 / 19.69 ms | 62.61% | 155.92 MiB |
+| 1080p60 / 60.20 s | `vaapi (nv12)` | 3,604 / 3,600 / 0 (0.00%) | 0 | **within 40 ms** | 2.49 / 3.89 / 6.43 ms | 68.73% | 167.97 MiB |
+| 4K60 / 15.11 s | `software (yuv420p)` | 903 / 900 / 0 (0.00%) | 0 | **within 40 ms** | 4.49 / 8.19 / 9.62 ms | 96.73% | 290.94 MiB |
+| 4K60 / 15.20 s | `vaapi (nv12)` | 444 / 444 / 0 (0.00%) | 0 | **over 40 ms** | 3,271.43 / 6,332.97 / 6,692.06 ms | 74.72% | 247.68 MiB |
 
-Default `--hwdec off` software playback holds 0 dropped frames, 0 underruns, and
-5.40 ms max A/V offset over 60 seconds. Opt-in `--hwdec auto` pushes CPU to
-81.05% and spikes past 40 ms (max 123.97 ms) due to VA-API CPU readback.
-Neither path sustains real-time 4K60 on this CPU (`thread_count = 1` for
-software decode; readback overhead for VA-API). See
+With pure-Blood AVX2 SIMD YUV420p/NV12 conversion (`video/yuv.blood`,
+`video/nv12.blood`) and bounded RGBA8 buffer recycling
+(`pipeline/player/rgba_pool.blood`), single-threaded software playback now
+sustains real-time **4K60** (900/900 frames, 0 dropped, 0 underruns, 4.49 ms
+median / 9.62 ms max A/V offset, 96.73% CPU) as well as 60 s **1080p60**
+(62.61% CPU, 155.92 MiB RSS). Opt-in `--hwdec auto` also stays `within 40 ms`
+over 60 s at 1080p60 (6.43 ms max, 68.73% CPU), though VA-API CPU readback
+still lags at 4K60 (~29.2 fps) and on warm seeks (278.34 ms), so `--hwdec off`
+remains the default. See
 [decision 0021](decisions/0021-vaapi-nv12-and-gpu-import-evaluation.md).
 
 ## 100 open/close cycles after warm-up
@@ -247,19 +253,17 @@ fails the test explicitly if unavailable.
 
 | Metric | After warm-up (cycle 10) | After 100 measured cycles | Delta | Status |
 | --- | ---: | ---: | ---: | --- |
-| Process RSS (`/proc/self/statm`) | 10,080 KiB | 10,120 KiB | +40 KiB | Pass |
+| Process RSS (`/proc/self/statm`) | 10,044 KiB | 10,084 KiB | +40 KiB | Pass |
 | Open descriptors (`/proc/self/fd`) | 62 | 62 | 0 | Pass |
 
 ## Remaining misses and unmeasured items
 
-- **Binary size:** `12.60 MiB` (`13,210,352 B`) vs `< 10 MiB` target.
-  Compressed `.tar.gz` is `5.57 MiB`.
-- **VA-API warm seek:** `264.35 ms` median vs `< 250 ms` target (`software`
-  passes at `75.12 ms`).
-- **1080p60 VA-API readback A/V sync:** `over 40 ms` (max `123.97 ms`);
-  `--hwdec off` remains the default.
-- **4K60 real-time playback:** ~33 fps software and ~22 fps VA-API readback on
-  this CPU; neither sustains 60 fps.
+- **Binary size:** `12.62 MiB` (`13,234,480 B`) vs `< 10 MiB` target.
+  Compressed `.tar.gz` is `5.58 MiB`.
+- **VA-API warm seek and 4K60 readback:** opt-in `--hwdec auto` warm seek is
+  `278.34 ms` median (vs `< 250 ms` target) and 4K60 VA-API readback runs at
+  ~29.2 fps (`over 40 ms`); default `--hwdec off` software passes both
+  (`80.71 ms` warm seek, real-time 60 fps 4K60 `within 40 ms`).
 - **Cold page-cache launch:** unprivileged `drop_caches` is unavailable.
 - **CPU sampling (`--sample`):** `perf` is not installed on this host.
 - **GPU window open/close stability:** the 100-cycle test covers demux, decode

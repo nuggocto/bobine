@@ -536,6 +536,7 @@ priv fn player_enter_silent_fallback(
 priv fn player_clear_presented_frame(
     mut runner: ui.app.Runner<PlayerWinId, PlayerMsg>,
     mut state: PlayerState,
+    rgba_pool: Option<PlayerRgbaPool>,
 ) needs { ui.WindowHost } {
     if !state.frame_id.is_none() {
         let old_id: ui.ImageId = state.frame_id
@@ -545,6 +546,7 @@ priv fn player_clear_presented_frame(
         state.frame_id = ui.ImageId.none()
     }
     player_clear_last_frame_rgba(mut state)
+    player_rgba_pool_clear_opt(rgba_pool)
     if runner.is_open(.Main) {
         runner.invalidate(.Main)
     }
@@ -582,10 +584,12 @@ priv fn player_upload_picture(
     mut state: PlayerState,
     width: u64,
     height: u64,
-    rgba: Vec<u8>,
+    move rgba: Vec<u8>,
+    rgba_pool: Option<PlayerRgbaPool>,
 ) -> bool needs { ui.WindowHost } {
     let old_id: ui.ImageId = state.frame_id
     let new_id: ui.ImageId = ui.ImageId.none()
+    let expected_len: u64 = width * height * 4u64
     let with_ok = runner.with_window(.Main, { mut w =>
         if old_id.is_none() {
             new_id = w.upload_image(rgba.view_of(), width, height)
@@ -594,10 +598,13 @@ priv fn player_upload_picture(
         }
     })
     if !with_ok || new_id.is_none() {
+        player_rgba_pool_recycle_opt(rgba_pool, move rgba, expected_len)
         return false
     }
     state.frame_id = new_id
-    player_store_last_frame_rgba(mut state, width, height, rgba.view_of())
+    // Move-swap avoids copying 8.3 MiB (1080p) or 33.2 MiB (4K) per frame.
+    let prev = player_swap_last_frame_rgba(mut state, width, height, move rgba)
+    player_rgba_pool_recycle_opt(rgba_pool, move prev, expected_len)
     runner.invalidate(.Main)
     true
 }
@@ -615,11 +622,12 @@ priv fn player_present_due_picture(
     mut state: PlayerState,
     bridge: std.sync.Shared<std.sync.Mutex<PlayerShared>>,
     pic_q: BoundedQueue<PlayerPictureItem>,
+    rgba_pool: Option<PlayerRgbaPool>,
 ) -> PlayerPresentOutcome needs { ui.WindowHost } {
     let now_present: u64 = std.perf.now_ns()
     let clk_now = state.clock
     let media_ns: i64 = player_live_media_ns(mut clk_now, now_present)
-    let recv_result = try_recv_due_player_picture(pic_q, media_ns)
+    let recv_result = try_recv_due_player_picture_pooled(pic_q, media_ns, rgba_pool)
     let chosen: Option<PlayerPictureItem> = match recv_result {
         .Ok(entry) => {
             let (item, dropped) = entry
@@ -644,6 +652,8 @@ priv fn player_present_due_picture(
         } => {
             let _ = frame_index
             if generation != state.session.generation {
+                let buf_len: u64 = rgba.len()
+                player_rgba_pool_recycle_opt(rgba_pool, move rgba, buf_len)
                 return .Idle
             }
             PlayerPictureUpload {
@@ -663,7 +673,8 @@ priv fn player_present_due_picture(
         mut state,
         picture.width,
         picture.height,
-        picture.rgba,
+        move picture.rgba,
+        rgba_pool,
     ) {
         return .ImageFailed
     }
