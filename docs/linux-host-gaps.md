@@ -1,7 +1,7 @@
-# Linux host gaps in Blood 0.0.28
+# Linux host gaps in Blood 0.0.30
 
-Verified against Blood `0.0.28` (`refs/tags/v0.0.28`, commit
-`c3b7430d145ebedb7248e0b92a86780d14c8c211`) in `pkg/ui`.
+Verified against Blood `0.0.30` (`refs/tags/v0.0.30`, commit
+`c28f09053cb2fdabfd3bd6ee6aa8222ad3614309`) in `pkg/ui`.
 
 Bobine declares the full UI contract today. Five Linux shell limitations in
 Blood prevent parts of that contract from reaching the desktop. Headless
@@ -9,18 +9,18 @@ verification still covers Bobine's side of each gap.
 
 | Gap | Where in Blood | Effect in Bobine | Workaround / Upstream |
 | --- | --- | --- | --- |
-| AT-SPI screen-reader bridge disabled | `pkg/ui/linux/a11y_linux.c:1-4`; `pkg/ui/linux/shell_linux.c:18-19, 2209-2213` | Semantic nodes and live regions do not reach Orca | Verified headlessly with `Scene.a11y`, `FakeShell`, and `OutlineText` ([anomalyco/blood#13154](https://github.com/anomalyco/blood/issues/13154)) |
+| AT-SPI screen-reader bridge disabled | `pkg/ui/linux/a11y_linux.c:1-4`; `pkg/ui/linux/shell_linux.c:18-19, 2299-2303` | Semantic nodes and live regions do not reach Orca | Verified headlessly with `Scene.a11y`, `FakeShell`, and `OutlineText` ([anomalyco/blood#13154](https://github.com/anomalyco/blood/issues/13154)) |
 | OS file drag-and-drop not wired | `pkg/ui/linux/wayland_linux.c:411-420, 423-434, 675-685`; `pkg/ui/linux/x11_linux.c` | Dropping a film from a file manager does nothing | In-app file browser (`Ctrl+O` or bare startup) and `bobine -- film.mkv` ([anomalyco/blood#13153](https://github.com/anomalyco/blood/issues/13153)) |
-| No hidden OS pointer cursor | `pkg/ui/host/abi.blood:195-206` | The bottom bar hides, but the OS cursor stays visible in fullscreen | Bar still auto-hides ([anomalyco/blood#13152](https://github.com/anomalyco/blood/issues/13152)) |
-| Shell-owned chords intercepted | `pkg/ui/linux/shell_linux.c:839-843` | Ctrl+Q, bare F11, and Ctrl+Super+F never reach app key dispatch | Reserved in `ShortcutMap.rebind`; capture cancels cleanly on `EV_QUIT` |
-| Printable key repeats | `pkg/ui/linux/shell_linux.c:818-856` and `pkg/ui/step.blood:3030-3034` | Holding a printable shortcut can trigger it repeatedly | Bobine accepts rapid text input and suppresses explicit key repeats |
+| No hidden OS pointer cursor | `pkg/ui/host/abi.blood:225-236` | The bottom bar hides, but the OS cursor stays visible in fullscreen | Bar still auto-hides ([anomalyco/blood#13152](https://github.com/anomalyco/blood/issues/13152)) |
+| Shell-owned chords intercepted | `pkg/ui/linux/shell_linux.c:927-931` | Ctrl+Q, bare F11, and Ctrl+Super+F never reach app key dispatch | Reserved in `ShortcutMap.rebind`; capture cancels cleanly on `EV_QUIT` |
+| Printable key repeats | `pkg/ui/linux/shell_linux.c` and `pkg/ui/step.blood:3397-3401` | Holding a printable shortcut can trigger it repeatedly | Bobine accepts rapid text input and suppresses explicit key repeats |
 
 ## Printable keys and repeat detection
 
-Blood `0.0.28` on Linux sends plain printable keys as `EV_TEXT` without
+Blood `0.0.30` on Linux sends plain printable keys as `EV_TEXT` without
 a corresponding printable `EV_KEY_UP`. The host sets `MOD_REPEAT` and
 `pkg/ui/window/core.blood:80-82` decodes it. The conversion to
-`InputKind.Text` in `pkg/ui/step.blood:3030-3034` drops that metadata.
+`InputKind.Text` in `pkg/ui/step.blood:3397-3401` drops that metadata.
 Bobine cannot distinguish OS repeats from rapid typing on that path
 without dropping legitimate characters.
 
@@ -28,9 +28,9 @@ without dropping legitimate characters.
 
 Wayland distinguishes continuous motion from notches in
 `pkg/ui/linux/wayland_linux.c:897-918`. X11 sends 120 points per notch in
-`pkg/ui/linux/x11_linux.c:1575-1586`. Neither Linux backend sets
+`pkg/ui/linux/x11_linux.c:1632-1643`. Neither Linux backend sets
 `UI_WHEEL_PAGE`. The decoder in `pkg/ui/window/core.blood:630-642` preserves
-`notch` and `page` on `ui.Input.Wheel`, but `pkg/ui/step.blood:3528-3541`
+`notch` and `page` on `ui.Input.Wheel`, but `pkg/ui/step.blood:3896-3911`
 passes only `dx`, `dy` and `precise` to custom handlers through
 `ui.InputKind.Wheel` (`pkg/ui/view.blood:1747`). Bobine accumulates precise
 deltas and steps immediately on discrete events. Its virtualized rows
@@ -42,7 +42,7 @@ cannot distinguish page requests from other wheel events.
 Wayland/XCB headers and `dbus/dbus.h` are present, and that `UI_CAP_A11Y`
 stays gated off until full `org.a11y.Bus` AT-SPI2 object registration and
 `siiva{sv}` signal payloads are wired. `pkg/ui/linux/shell_linux.c:18-19`
-defaults `UI_LINUX_A11Y_ENABLED` to `0`, and lines `2209-2213` keep
+defaults `UI_LINUX_A11Y_ENABLED` to `0`, and lines `2299-2303` keep
 `UI_CAP_A11Y` off unless that flag is enabled. Simply flipping the compile-time
 flag is not sufficient because the D-Bus object registration and signal
 payloads are incomplete.
@@ -71,7 +71,7 @@ Upstream note: in `wl_clip_dd_enter`, advertise `text/uri-list` and accept a
 useful MIME type; on drop, read the URI list and emit a host drop event such as
 `EV_DROP` with the path. Add an XDND client/selection implementation on X11.
 
-## Slider semantics and Tab stops in Blood 0.0.28
+## Slider semantics and Tab stops in Blood 0.0.30
 
 `pkg/ui/a11y.blood:1011-1014, 1108-1117` records `describe_range` marks on
 clickable controls but still gives them the `Button` role in `Scene.a11y`; the
@@ -81,7 +81,7 @@ semantics need an explicit textual value. Bobine therefore calls
 `Scene.a11y.node(id)` carries a non-empty `value_len` and
 `Scene.a11y.speak(id)` includes the formatted time or volume percentage.
 
-`pkg/ui/routing/projection.blood:1086-1089` treats a non-scroll node with a non-zero
+`pkg/ui/routing/projection.blood:1186-1189` treats a non-scroll node with a non-zero
 input mask (`View.on_input`/`on_input_masked`) as clickable, so every visible
 handler node enters the Tab order. Bobine keeps pointer and wheel routing on
 the single `"player-root"`/`"overlays"` handler and removes `on_input` from
@@ -91,7 +91,7 @@ not a Tab stop while idle.
 
 ## No hidden OS pointer cursor variant
 
-`ui.PointerCursor` in `pkg/ui/host/abi.blood:195-206` defines only:
+`ui.PointerCursor` in `pkg/ui/host/abi.blood:225-236` defines only:
 
 - `Default`
 - `Pointer`
@@ -111,7 +111,7 @@ append-only.
 
 ## Shell-owned chords intercepted before `EV_KEY`
 
-`pkg/ui/linux/shell_linux.c:839-843` handles three chords before emitting
+`pkg/ui/linux/shell_linux.c:927-931` handles three chords before emitting
 `EV_KEY`:
 
 - `Ctrl+Q` emits `EV_QUIT`, indistinguishable from the window close `[X]`

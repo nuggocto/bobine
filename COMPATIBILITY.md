@@ -5,7 +5,7 @@ against. A combination is claimed only when the fixture exists and the status
 below was earned by running it. Combinations that fail are kept in the table
 until they pass, or listed as unsupported with the reason.
 
-Verified with Blood `0.0.28` (`toolchain: "0.0.28"` in `package.blood`).
+Verified with Blood `0.0.30` (`toolchain: "0.0.30"` in `package.blood`).
 
 ## Status ladder
 
@@ -96,7 +96,7 @@ physical headphone-jack unplug/replug, or live desktop dogfooding.
 
 ## Known gaps and release blockers
 
-- **Upstream Blood `0.0.28` Linux host gaps** (see [docs/linux-host-gaps.md](docs/linux-host-gaps.md)):
+- **Upstream Blood `0.0.30` Linux host gaps** (see [docs/linux-host-gaps.md](docs/linux-host-gaps.md)):
   AT-SPI screen-reader bridge is disabled (Orca announcements wait on Blood's
   AT-SPI2 adapter), OS file drag-and-drop is not wired, the OS pointer cursor
   cannot be hidden in fullscreen, shell-owned chords (`Ctrl+Q`, bare `F11`,
@@ -110,8 +110,8 @@ physical headphone-jack unplug/replug, or live desktop dogfooding.
 - **4K60 and VA-API readback:** 4K60 software decoding runs single-threaded,
   and VA-API uses unpooled per-frame CPU readback (`--hwdec off` remains the
   default; see [decision 0021](docs/decisions/0021-vaapi-nv12-and-gpu-import-evaluation.md)).
-- **Binary size:** the `--opt 3 --lto thin` release binary is `13.17 MiB`
-  (`13,806,888 B`), above the `10 MiB` binary-plus-assets target (`+3.17 MiB`).
+- **Binary size:** the `--opt 3 --lto thin` release binary is `12.60 MiB`
+  (`13,210,544 B`), above the `10 MiB` binary-plus-assets target (`+2.60 MiB`).
 - **Physical two-week dogfooding pending:** live daily-driver use on desktop
   hardware (including physical lid-close suspend/resume and headphone-jack
   unplug/replug) has not started yet. Track it in
@@ -434,7 +434,7 @@ Headless `ui.app.Runner` tests in
 `pipeline/player/player_transport_v9_tests.blood`,
 `pipeline/player/player_transport_v10_tests.blood`,
 `pipeline/player/player_transport_v11_tests.blood`, and scene/a11y tests in
-`pipeline/player/player_a11y_tape_tests.blood` passed with Blood `0.0.28`:
+`pipeline/player/player_a11y_tape_tests.blood` passed with Blood `0.0.30`:
 
 | Area | Verified behavior |
 | --- | --- |
@@ -558,7 +558,7 @@ layers, and headless windows; live physical lid-close suspend/resume and live
 physical headphone-jack unplug/replug tests on desktop hardware happen during
 the two-week daily-driver run.
 
-## Blood 0.0.28 test results
+## Blood 0.0.30 test results
 
 With `BOBINE_FFMPEG_LIB_DIR=/tmp/bobine-ffmpeg-lgpl-prefix/lib`,
 `BLOOD_JOBS=2 blood test` reported:
@@ -566,4 +566,4 @@ With `BOBINE_FFMPEG_LIB_DIR=/tmp/bobine-ffmpeg-lgpl-prefix/lib`,
 - Default VA-API host (`--hwdec off` default, opt-in `--hwdec auto`/`vaapi`):
   full run passed `1537/1537` (`listed=0 picked=1537 executed=1537 passed=1537 failed=0 skipped=0 refused=0`).
 - Software fallback (`BOBINE_VAAPI_DEVICE=/dev/null`):
-  prior full run passed `1490/1490` (`past_gap.duration_ms` restored to `800` ms).
+  historical Blood `0.0.28` full run passed `1490/1490` (`past_gap.duration_ms` restored to `800` ms).
