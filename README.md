@@ -16,6 +16,7 @@ blood build
 `blood build` writes `./bobine`. Run it with no arguments to open the file browser, or pass a film and optional startup flags:
 
 ```sh
+./bobine --version
 ./bobine
 ./bobine fixtures/reference-h264-aac.mkv
 ./bobine fixtures/reference-16bit-stereo.flac
@@ -176,7 +177,10 @@ album, artwork URL, and duration.
 
 ## Documentation
 
-- [docs/book.md](docs/book.md): setup, architecture, and diagnostic commands
+- [docs/install.md](docs/install.md): installation (`.tar.gz`, AUR `bobine-bin`, Nix flake), `x86-64-v3` CPU note, and LGPL FFmpeg replacement
+- [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md): licenses, FFmpeg `8.0.1` corresponding source offer, and runtime libraries
+- [SECURITY.md](SECURITY.md): threat model, input bounds, `--private` guarantee, and vulnerability reporting
+- [docs/book.md](docs/book.md): setup, architecture, release scripts (`scripts/build-release.sh`, `scripts/verify-release.sh`), AUR packaging (`packaging/aur/`), and diagnostic commands
 - [docs/benchmarks.md](docs/benchmarks.md): allocation profile, `@budget` results, and benchmark measurements ([`scripts/bench-bobine.sh`](scripts/bench-bobine.sh))
 - [COMPATIBILITY.md](COMPATIBILITY.md): verified fixtures, known gaps, and test status ([`scripts/verify-compat-matrix.sh`](scripts/verify-compat-matrix.sh))
 - [docs/dogfooding-log.md](docs/dogfooding-log.md): two-week daily-driver checklist and issue log

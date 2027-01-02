@@ -8,7 +8,7 @@ today.
 ## Toolchain and host setup
 
 Bobine pins Blood `0.0.30` in `package.blood` (`toolchain: "0.0.30"`), separate
-from Bobine's own package version (`0.0.4`).
+from Bobine's own package version (`0.1.0`).
 
 ### Linux x86_64 prerequisites
 
@@ -72,7 +72,16 @@ point.
 - `packaging/linux/bobine.desktop`: Linux desktop entry with Matroska, WebM, MP4,
   AVI, WAV, FLAC, MP3, Ogg, and Opus MIME types and `NoDisplay=false`.
 - `packaging/nix/package.nix`, `flake.nix`, and `flake.lock`: offline Nix
-  sandbox build.
+  sandbox build (with `bloodCpu = "generic"` override for pre-2013 CPUs).
+- `packaging/aur/PKGBUILD` and `packaging/aur/.SRCINFO`: Arch Linux AUR
+  `bobine-bin` binary package installing into `/opt/bobine` with a
+  `/usr/bin/bobine` symlink.
+- `scripts/build-release.sh` and `scripts/verify-release.sh`: self-contained
+  Linux `x86_64` archive builder (`DT_RUNPATH=$ORIGIN/../lib` via `BLOOD_CC`
+  wrapper, zero `patchelf`) and clean-install verifier.
+- [docs/install.md](install.md), [THIRD-PARTY-NOTICES.md](../THIRD-PARTY-NOTICES.md),
+  and [SECURITY.md](../SECURITY.md): installation, licensing/source offer, and
+  security policy.
 
 ### I/O, containers, and codecs
 
@@ -499,6 +508,8 @@ never runs a storage query during playback. See
 
 Run from the repository root after `blood build`:
 
+- `./bobine --version` / `./bobine -V`: prints `bobine 0.1.0` and exits `0`;
+  rejects extra arguments or flags with exit `2`.
 - `./bobine --pattern-check`: opens a headless Vulkan window, uploads and
   replaces RGBA8 test patterns, reads back pixels to verify the update, and
   fails nonzero if `wgpu-native` or Vulkan is missing.

@@ -112,9 +112,13 @@ physical headphone-jack unplug/replug, or live desktop dogfooding.
   see [decision 0021](docs/decisions/0021-vaapi-nv12-and-gpu-import-evaluation.md)).
 - **Binary size:** the `--opt 3 --lto thin` release binary is `12.62 MiB`
   (`13,234,480 B`), above the `10 MiB` binary-plus-assets target (`+2.62 MiB`).
-- **Physical two-week dogfooding pending:** live daily-driver use on desktop
-  hardware (including physical lid-close suspend/resume and headphone-jack
-  unplug/replug) has not started yet. Track it in
+- **Manual desktop/hardware checks deferred for `0.1.0`:** live two-week
+  daily-driver dogfooding (including physical lid-close suspend/resume,
+  headphone-jack unplug/replug, fractional scaling/multi-monitor moves, and
+  long-duration desktop pattern runs) was deferred/waived for `0.1.0` by the
+  maintainer; automated headless/simulated verification is complete, and real
+  AT-SPI screen-reader output waits on upstream Blood `pkg/ui`'s AT-SPI2
+  bridge. Track ongoing desktop dogfooding in
   [docs/dogfooding-log.md](docs/dogfooding-log.md).
 
 ## Subtitle coverage
