@@ -23,10 +23,13 @@ Run before starting the two-week human daily-driver window on Blood `0.0.30`:
 - Release `--pattern-check` and `--hwdec vaapi` NV12 `--decode-check` on H.264,
   HEVC, and AV1 fixtures: all passed (`13,210,352 B` release binary).
 - Full FFmpeg-enabled test suite: `1,531/1,531` passed.
-- Pending human desktop verification: the 14 checklist items below (two full
-  calendar weeks of daily use, live physical lid-close suspend/resume, physical
-  headphone-jack unplug/replug, live MPRIS media keys, XWayland window run, and
-  multi-monitor display moves).
+- Manual desktop/hardware status for `0.1.0`: the 14 checklist items below
+  (two full calendar weeks of daily use, live physical lid-close
+  suspend/resume, physical headphone-jack unplug/replug, fractional
+  scaling/multi-monitor moves, live MPRIS media keys, and XWayland window run)
+  are deferred/waived for `0.1.0` by the maintainer; automated
+  headless/simulated verification is complete. Real AT-SPI screen-reader
+  announcements await upstream Blood `pkg/ui`'s AT-SPI2 bridge.
 
 ## Daily checklist
 

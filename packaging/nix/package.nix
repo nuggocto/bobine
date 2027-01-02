@@ -547,7 +547,7 @@ let
 in
 stdenv.mkDerivation {
   pname = "bobine";
-  version = "0.0.4";
+  version = "0.1.0";
 
   src = lib.fileset.toSource {
     root = ../..;
@@ -557,6 +557,7 @@ stdenv.mkDerivation {
       ) ../..)
       ../../package.lock
       ../../LICENSE
+      ../../THIRD-PARTY-NOTICES.md
       ../../packaging/linux/bobine.desktop
       ../../fixtures
       ../../third_party/ffmpeg/COPYING.LGPLv2.1
@@ -573,6 +574,7 @@ stdenv.mkDerivation {
     llvmPackages_19.clang
     llvmPackages_19.lld
     binutils
+    glibc.bin
     desktop-file-utils
   ];
   buildInputs = buildLibraries;
@@ -653,17 +655,35 @@ stdenv.mkDerivation {
     BLOOD_JOBS=2 "$BLOOD_BIN" test
     "$BLOOD_BIN" check
     "$BLOOD_BIN" lint
-    "$BLOOD_BIN" build
+    "$BLOOD_BIN" build --opt 3 --lto thin
 
+    ./bobine --version | grep -Fx 'bobine 0.1.0'
     ./bobine --pattern-check
     env -u BOBINE_FFMPEG_LIB_DIR ./bobine --decode-check fixtures/reference-h264-aac.mkv
     env -u BOBINE_FFMPEG_LIB_DIR ./bobine --decode-check fixtures/reference-h264-aac.mp4
+    env -u BOBINE_FFMPEG_LIB_DIR ./bobine --decode-check fixtures/reference-vp9-opus.webm
+    env -u BOBINE_FFMPEG_LIB_DIR ./bobine --decode-check fixtures/reference-av1-opus.webm
+    env -u BOBINE_FFMPEG_LIB_DIR ./bobine --decode-check fixtures/reference-mjpeg-pcm.avi
+    env -u BOBINE_FFMPEG_LIB_DIR ./bobine --decode-check fixtures/reference-16bit-stereo.flac
 
     readelf -d ./bobine > "$TMPDIR/bobine.dynamic"
     grep -q 'libwgpu_native\.so' "$TMPDIR/bobine.dynamic"
-    for forbidden in libavcodec libavutil libx264 libx265 libfdk-aac libavformat libavfilter libswscale libswresample libpostproc; do
+    for forbidden in libavcodec libavutil libx264 libx265 libfdk-aac libavformat libavfilter libswscale libswresample libpostproc libSDL libSDL2 libSDL3; do
       if grep -Eq "\(NEEDED\).*$forbidden" "$TMPDIR/bobine.dynamic"; then
         echo "error: bobine must not link $forbidden" >&2
+        exit 1
+      fi
+    done
+    ldd_out="$(ldd ./bobine)"
+    test -n "$ldd_out"
+    if grep -Fq 'not found' <<< "$ldd_out"; then
+      echo "error: bobine has unresolved shared libraries" >&2
+      printf '%s\n' "$ldd_out" >&2
+      exit 1
+    fi
+    for forbidden_rt in libSDL libavcodec libavutil; do
+      if grep -Fq "$forbidden_rt" <<< "$ldd_out"; then
+        echo "error: bobine must not load $forbidden_rt at runtime" >&2
         exit 1
       fi
     done
@@ -675,11 +695,15 @@ stdenv.mkDerivation {
     runHook preInstall
     install -Dm755 bobine "$out/bin/bobine"
     install -Dm644 LICENSE "$out/share/licenses/bobine/LICENSE"
+    install -Dm644 THIRD-PARTY-NOTICES.md "$out/share/licenses/bobine/THIRD-PARTY-NOTICES.md"
     install -Dm644 third_party/ffmpeg/COPYING.LGPLv2.1 "$out/share/licenses/bobine/COPYING.LGPLv2.1"
     install -Dm644 third_party/dav1d/COPYING "$out/share/licenses/bobine/dav1d/COPYING"
     install -Dm644 third_party/opus/COPYING "$out/share/licenses/bobine/opus/COPYING"
     install -Dm644 third_party/libva/COPYING "$out/share/licenses/bobine/libva/COPYING"
     install -Dm644 third_party/libdrm/COPYING "$out/share/licenses/bobine/libdrm/COPYING"
+    install -Dm644 "${bloodToolchain}/LICENSE" "$out/share/licenses/bobine/blood/LICENSE"
+    install -Dm644 "${bloodToolchain}/THIRD-PARTY-NOTICES.md" "$out/share/licenses/bobine/blood/THIRD-PARTY-NOTICES.md"
+    install -Dm644 "${bloodToolchain}/UNICODE-LICENSE.txt" "$out/share/licenses/bobine/blood/UNICODE-LICENSE.txt"
     install -Dm644 packaging/linux/bobine.desktop "$out/share/applications/bobine.desktop"
     runHook postInstall
   '';

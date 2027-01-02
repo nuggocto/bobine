@@ -2,6 +2,63 @@
 
 All notable changes to Bobine are recorded here.
 
+## `0.1.0` — 2027-01-02
+
+### Added
+
+- `--version` and `-V` CLI flags printing `bobine 0.1.0` and rejecting extra
+  arguments or conflicting flags with exit code `2`.
+- Opt-in VA-API hardware video decoding (`--hwdec auto|vaapi|off`, defaulting
+  to `off`) with NV12 SIMD conversion, rotated strip conversion, and automatic
+  fallback to software YUV420p when VA-API is unavailable.
+- Pure-Blood AVX2 SIMD YUV420p and NV12 conversion (`video/yuv.blood`,
+  `video/nv12.blood`), a bounded RGBA8 recycle pool (`pipeline/player/rgba_pool.blood`),
+  and zero-copy displayed-frame swaps sustaining real-time 1080p60 and 4K60
+  software playback (`within 40 ms`, 0 dropped frames, 0 underruns).
+- Coalesced real-time video scrubbing previews (~30 Hz silent preview epochs
+  during scrubber drag, paused audio while dragging, and clean commit/cancel
+  restoration).
+- Release documentation: [docs/install.md](docs/install.md) (including the
+  `x86-64-v3` baseline and `BLOOD_CPU=generic` override),
+  [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md), and
+  [SECURITY.md](SECURITY.md).
+- Self-contained Linux `x86_64` release archive builder
+  (`scripts/build-release.sh`, rewriting `DT_RUNPATH` to `$ORIGIN/../lib`
+  without `patchelf`), clean-install verifier (`scripts/verify-release.sh`
+  checking offline playback, LGPL library swaps, `--private` zero writes, and
+  upgrade/uninstall retention), and Arch Linux AUR `bobine-bin` packaging
+  (`packaging/aur/PKGBUILD` and `.SRCINFO`).
+- Paired `mpv` and VLC benchmark comparisons in
+  [docs/benchmarks.md](docs/benchmarks.md) (`scripts/bench-bobine.sh`).
+- Stress test suites covering suspend/resume monotonic jumps, display-scale
+  and extreme resize clamping, repeated headphone unplug/recovery cycles, and
+  100 open/close plus rapid replacement cycles.
+
+### Changed
+
+- Upgraded Blood toolchain and locked packages to `0.0.30`.
+- Reduced paused CPU usage to `0.117%` of one core over a 60-second window by
+  replacing polling with event-driven paused demux/audio wakeups and throttling
+  periodic telemetry reads.
+- Hardened `packaging/nix/package.nix` for `0.1.0` with `--opt 3 --lto thin`,
+  `THIRD-PARTY-NOTICES.md` packaging, `--version`, zero-SDL, and
+  WebM/AVI/FLAC decode checks.
+- Extended `.github/workflows/ci.yml` to shellcheck release scripts and verify
+  `--version` and zero-SDL linkage on both Linux and Nix builds.
+
+### Fixed
+
+- Enforced header-only Matroska attachment bounds (`16 MiB` single, `64 MiB`
+  total), including `SeekHead`-indexed post-cluster attachments on open,
+  offset deduplication, and rejection of stray/nested/duplicate `FileData`.
+- Hardened suspend/resume clock rebasing, viewport clamping, and ALSA
+  `-ENOSYS`/timeout recovery paths.
+- Verified 33/33 compatibility matrix checks (`pass=33 fail=0` in
+  `COMPATIBILITY.md`), including two-hour FLAC streaming/seek/RSS and
+  non-UTF-8 `--private` SHA-256 invariance.
+- Removed dead test-only helpers and styling-only tests (`blood lint --dead`
+  reports `0 dead`).
+
 ## `0.0.4` — 2026-12-31
 
 ### Added
